@@ -44,6 +44,24 @@ pub const MAX_UNKNOWN_FIELD_BYTES: usize = 64 * 1024;
 /// Maximum critical extension identifiers per carrier or hello message.
 pub const MAX_CRITICAL_EXTENSIONS: usize = 64;
 
+/// Maximum transport bindings advertised in `AgentHello` or `NegotiationPolicy`.
+pub const MAX_HELLO_TRANSPORT_BINDINGS: usize = 8;
+
+/// Maximum schema version entries advertised in `AgentHello` or `NegotiationPolicy`.
+pub const MAX_HELLO_SCHEMA_VERSIONS: usize = 32;
+
+/// Maximum capability entries advertised in `AgentHello` or `NegotiationPolicy`.
+pub const MAX_HELLO_CAPABILITIES: usize = 64;
+
+/// Maximum cryptographic profiles advertised in `AgentHello`.
+pub const MAX_HELLO_CRYPTO_PROFILES: usize = 8;
+
+/// Maximum envelope suites advertised in `AgentHello`.
+pub const MAX_HELLO_ENVELOPE_SUITES: usize = 16;
+
+/// Maximum signature suites advertised in `AgentHello`.
+pub const MAX_HELLO_SIGNATURE_SUITES: usize = 16;
+
 /// Maximum UTF-8 byte length for identifier-like carrier string fields.
 pub const MAX_FIELD_STRING_BYTES: usize = 4096;
 

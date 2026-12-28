@@ -5,39 +5,30 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{
+    DOMAIN_CAS_CHUNK_SHA256_TAG, DOMAIN_CAS_FILE_SHA256_TAG, DOMAIN_CAS_NODE_SHA256_TAG,
+    Sha256Digest,
+};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
-use munio_crypto::digest::try_sha256;
+use munio_crypto::digest::{Sha256DomainHasher, try_sha256_domain};
 
 use crate::error::ProtoError;
 use crate::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
 use crate::wire::ct_eq_bytes;
 
-/// Domain-separation prefix for CAS chunk digests:
-/// `SHA-256("munio/cas/chunk/1" || u64_be(len) || chunk_bytes)`.
-pub const CAS_CHUNK_DOMAIN: &[u8] = b"munio/cas/chunk/1";
-
-/// Domain-separation prefix for CAS file-manifest digests:
-/// `SHA-256("munio/cas/file/1" || mcj1(manifest))`.
-pub const CAS_FILE_DOMAIN: &[u8] = b"munio/cas/file/1";
-
-/// Domain-separation prefix for CAS Merkle interior-node digests:
-/// `SHA-256("munio/cas/node/1" || mcj1(node))`.
-pub const CAS_NODE_DOMAIN: &[u8] = b"munio/cas/node/1";
-
-/// Maximum chunk entries permitted in a single [`CasManifest`] (`1 TiB` at 1 MiB chunks).
-pub const MAX_CAS_MANIFEST_CHUNKS: usize = 1_048_576;
+/// Maximum chunk entries permitted in a single inline [`CasManifest`] (`8 GiB` at 1 MiB chunks).
+///
+/// Sized so the canonical MCJ-1 JSON representation (`8_192 * 108 + 66 = 884_802` bytes) stays
+/// strictly within `MCJ1_MAX_STRING_BYTES` (`1 MiB`) and fits inside a single
+/// [`crate::wire::CanonicalCarrier`]. Multi-TiB/PiB objects compose inline manifests with
+/// [`CasMerkleNode`] trees.
+pub const MAX_CAS_MANIFEST_CHUNKS: usize = 8_192;
 
 /// Maximum child digests permitted in a single [`CasMerkleNode`].
 pub const MAX_MERKLE_NODE_CHILDREN: usize = 1024;
 
 /// Maximum peer entries tracked simultaneously by [`CasPeerQuarantine`].
 pub const MAX_TRACKED_CAS_PEERS: usize = 4096;
-
-/// Compute SHA-256 over a pre-framed CAS input buffer, failing closed on length overflow.
-fn hash_cas_input(input: &[u8], limit: &'static str) -> Result<Sha256Digest, ProtoError> {
-    try_sha256(input).map_err(|_| ProtoError::LimitExceeded { limit })
-}
 
 /// Encode a canonical MCJ-1 JSON object into UTF-8 bytes.
 fn encode_cas_mcj1(
@@ -50,8 +41,12 @@ fn encode_cas_mcj1(
         .map_err(|_| ProtoError::InvalidCanonicalJson { reason })
 }
 
-/// Compute the domain-separated SHA-256 digest of a non-empty CAS chunk (`1..=1 MiB`):
-/// `SHA-256("munio/cas/chunk/1" || u64_be(chunk_bytes.len()) || chunk_bytes)`.
+/// Compute the domain-separated SHA-256 digest of a non-empty CAS chunk (`1..=1 MiB`) using
+/// streaming hashing with zero combined-buffer allocation:
+/// `SHA-256("munio:cas:chunk:sha256:v1\0" || u64_be(chunk_bytes.len()) || chunk_bytes)`.
+///
+/// Cryptographically distinct from `munio_crypto::digest::try_digest_cas_object`, which addresses
+/// generic unchunked local-store CAS objects under `DOMAIN_CAS_OBJECT_SHA256_TAG`.
 ///
 /// # Errors
 ///
@@ -63,15 +58,23 @@ pub fn digest_cas_chunk(chunk_bytes: &[u8]) -> Result<Sha256Digest, ProtoError> 
             reason: "chunk_size_out_of_bounds",
         });
     }
-    let mut input = Vec::with_capacity(CAS_CHUNK_DOMAIN.len() + 8 + chunk_bytes.len());
-    input.extend_from_slice(CAS_CHUNK_DOMAIN);
-    input.extend_from_slice(&(chunk_bytes.len() as u64).to_be_bytes());
-    input.extend_from_slice(chunk_bytes);
-    hash_cas_input(&input, "cas_chunk_digest_input")
+    let map_err = |_| ProtoError::LimitExceeded {
+        limit: "cas_chunk_digest_input",
+    };
+    let mut hasher = Sha256DomainHasher::try_new(DOMAIN_CAS_CHUNK_SHA256_TAG).map_err(map_err)?;
+    hasher
+        .try_update(&(chunk_bytes.len() as u64).to_be_bytes())
+        .map_err(map_err)?;
+    hasher.try_update(chunk_bytes).map_err(map_err)?;
+    hasher.try_finalize().map_err(map_err)
 }
 
-/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 CAS file manifest bytes:
-/// `SHA-256("munio/cas/file/1" || canonical_manifest_bytes)`.
+/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 CAS file manifest bytes using
+/// streaming hashing:
+/// `SHA-256("munio:cas:file:sha256:v1\0" || canonical_manifest_bytes)`.
+///
+/// Cryptographically distinct from `DOMAIN_CAS_OBJECT_SHA256_TAG`,
+/// [`DOMAIN_CAS_CHUNK_SHA256_TAG`], and [`DOMAIN_CAS_NODE_SHA256_TAG`].
 ///
 /// # Errors
 ///
@@ -85,14 +88,19 @@ pub fn digest_cas_file_manifest(
             reason: "empty_manifest_bytes",
         });
     }
-    let mut input = Vec::with_capacity(CAS_FILE_DOMAIN.len() + canonical_manifest_bytes.len());
-    input.extend_from_slice(CAS_FILE_DOMAIN);
-    input.extend_from_slice(canonical_manifest_bytes);
-    hash_cas_input(&input, "cas_file_digest_input")
+    try_sha256_domain(DOMAIN_CAS_FILE_SHA256_TAG, canonical_manifest_bytes).map_err(|_| {
+        ProtoError::LimitExceeded {
+            limit: "cas_file_digest_input",
+        }
+    })
 }
 
-/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 CAS Merkle node bytes:
-/// `SHA-256("munio/cas/node/1" || canonical_node_bytes)`.
+/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 CAS Merkle node bytes using
+/// streaming hashing:
+/// `SHA-256("munio:cas:node:sha256:v1\0" || canonical_node_bytes)`.
+///
+/// Cryptographically distinct from `DOMAIN_CAS_OBJECT_SHA256_TAG`,
+/// [`DOMAIN_CAS_CHUNK_SHA256_TAG`], and [`DOMAIN_CAS_FILE_SHA256_TAG`].
 ///
 /// # Errors
 ///
@@ -104,10 +112,11 @@ pub fn digest_cas_merkle_node(canonical_node_bytes: &[u8]) -> Result<Sha256Diges
             reason: "empty_merkle_node_bytes",
         });
     }
-    let mut input = Vec::with_capacity(CAS_NODE_DOMAIN.len() + canonical_node_bytes.len());
-    input.extend_from_slice(CAS_NODE_DOMAIN);
-    input.extend_from_slice(canonical_node_bytes);
-    hash_cas_input(&input, "cas_node_digest_input")
+    try_sha256_domain(DOMAIN_CAS_NODE_SHA256_TAG, canonical_node_bytes).map_err(|_| {
+        ProtoError::LimitExceeded {
+            limit: "cas_node_digest_input",
+        }
+    })
 }
 
 /// Single chunk descriptor inside a [`CasManifest`].
@@ -267,6 +276,45 @@ impl CasManifest {
         }
         Ok(())
     }
+
+    /// Consume and verify `self` once against `expected_file_digest`, returning a
+    /// [`VerifiedCasManifest`] suitable for repeated `O(1)` chunk verifications without
+    /// re-serializing or re-hashing the manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasLayoutViolation`] or [`ProtoError::CasIntegrityFailure`].
+    pub fn verify_into(
+        self,
+        expected_file_digest: &Sha256Digest,
+    ) -> Result<VerifiedCasManifest, ProtoError> {
+        self.verify_against_file_digest(expected_file_digest)?;
+        Ok(VerifiedCasManifest {
+            manifest: self,
+            file_digest: *expected_file_digest,
+        })
+    }
+}
+
+/// Authenticated [`CasManifest`] paired with its pre-verified domain-separated file digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCasManifest {
+    manifest: CasManifest,
+    file_digest: Sha256Digest,
+}
+
+impl VerifiedCasManifest {
+    /// Borrow the verified [`CasManifest`].
+    #[must_use]
+    pub const fn manifest(&self) -> &CasManifest {
+        &self.manifest
+    }
+
+    /// Borrow the verified domain-separated file manifest digest.
+    #[must_use]
+    pub const fn file_digest(&self) -> &Sha256Digest {
+        &self.file_digest
+    }
 }
 
 /// Interior Merkle tree node hashing an ordered list of child digests under `munio/cas/node/1`.
@@ -355,8 +403,9 @@ pub struct CasChunkPayload {
 }
 
 impl CasChunkPayload {
-    /// Verify `self` against an already-authenticated [`CasManifest`], checking manifest digest,
-    /// chunk index, exact declared byte length, and constant-time domain-separated chunk digest.
+    /// Verify `self` against an already-authenticated [`VerifiedCasManifest`] in `O(1)` manifest
+    /// overhead (constant-time digest match against `verified.file_digest()`), checking chunk
+    /// index, exact declared byte length, and constant-time domain-separated chunk digest.
     ///
     /// # Errors
     ///
@@ -364,10 +413,17 @@ impl CasChunkPayload {
     /// mismatch.
     pub fn verify_against_manifest(
         &self,
-        manifest: &CasManifest,
+        verified: &VerifiedCasManifest,
     ) -> Result<Sha256Digest, ProtoError> {
-        manifest.verify_against_file_digest(&self.manifest_digest)?;
-        let Some(entry) = manifest.chunks.get(self.chunk_index as usize) else {
+        if !ct_eq_bytes(
+            self.manifest_digest.as_bytes(),
+            verified.file_digest().as_bytes(),
+        ) {
+            return Err(ProtoError::CasIntegrityFailure {
+                reason: "manifest_digest_mismatch",
+            });
+        }
+        let Some(entry) = verified.manifest().chunks.get(self.chunk_index as usize) else {
             return Err(ProtoError::CasLayoutViolation {
                 reason: "chunk_index_out_of_range",
             });
@@ -388,17 +444,78 @@ impl CasChunkPayload {
 }
 
 /// Tenant-scoped, time-bounded CAS read capability preventing cross-tenant existence oracles.
+///
+/// Fields are private so scopes can only be constructed after upstream cryptographic token
+/// signature verification via [`Self::from_verified_token`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasCapabilityScope {
-    /// Authorized tenant identifier.
-    pub tenant_id: String,
-    /// Authorized CAS object (file manifest or chunk) digest.
-    pub object_digest: Sha256Digest,
-    /// Exclusive expiry timestamp in Unix seconds (`now < expires_at_unix_secs`).
-    pub expires_at_unix_secs: u64,
+    issuer_key_id: String,
+    tenant_id: String,
+    object_digest: Sha256Digest,
+    expires_at_unix_secs: u64,
 }
 
 impl CasCapabilityScope {
+    /// Construct a validated [`CasCapabilityScope`] from claims extracted from a cryptographically
+    /// verified capability token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasCapabilityDenied`] if `issuer_key_id` or `tenant_id` is empty or
+    /// exceeds [`MAX_FIELD_STRING_BYTES`], or if `expires_at_unix_secs == 0`.
+    pub fn from_verified_token(
+        issuer_key_id: String,
+        tenant_id: String,
+        object_digest: Sha256Digest,
+        expires_at_unix_secs: u64,
+    ) -> Result<Self, ProtoError> {
+        if issuer_key_id.is_empty() || issuer_key_id.len() > MAX_FIELD_STRING_BYTES {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_issuer_key_id",
+            });
+        }
+        if tenant_id.is_empty() || tenant_id.len() > MAX_FIELD_STRING_BYTES {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_tenant_scope",
+            });
+        }
+        if expires_at_unix_secs == 0 {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "capability_expired",
+            });
+        }
+        Ok(Self {
+            issuer_key_id,
+            tenant_id,
+            object_digest,
+            expires_at_unix_secs,
+        })
+    }
+
+    /// Key identifier of the verified capability issuer.
+    #[must_use]
+    pub fn issuer_key_id(&self) -> &str {
+        &self.issuer_key_id
+    }
+
+    /// Authorized tenant identifier.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// Authorized CAS object digest.
+    #[must_use]
+    pub const fn object_digest(&self) -> &Sha256Digest {
+        &self.object_digest
+    }
+
+    /// Exclusive expiry timestamp in Unix seconds.
+    #[must_use]
+    pub const fn expires_at_unix_secs(&self) -> u64 {
+        self.expires_at_unix_secs
+    }
+
     /// Authorize a read of `requested_object` by `requested_tenant` at `now_unix_secs`.
     ///
     /// Both tenant mismatch and object-digest mismatch return the same opaque
@@ -407,24 +524,20 @@ impl CasCapabilityScope {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasCapabilityDenied`] if the capability is malformed, expired, or
-    /// does not authorize `(requested_tenant, requested_object)`.
+    /// Returns [`ProtoError::CasCapabilityDenied`] if `requested_tenant` is malformed, the
+    /// capability is expired, or `(requested_tenant, requested_object)` does not match.
     pub fn authorize(
         &self,
         requested_tenant: &str,
         requested_object: &Sha256Digest,
         now_unix_secs: u64,
     ) -> Result<(), ProtoError> {
-        if self.tenant_id.is_empty()
-            || self.tenant_id.len() > MAX_FIELD_STRING_BYTES
-            || requested_tenant.is_empty()
-            || requested_tenant.len() > MAX_FIELD_STRING_BYTES
-        {
+        if requested_tenant.is_empty() || requested_tenant.len() > MAX_FIELD_STRING_BYTES {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope",
             });
         }
-        if self.expires_at_unix_secs == 0 || now_unix_secs >= self.expires_at_unix_secs {
+        if now_unix_secs >= self.expires_at_unix_secs {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "capability_expired",
             });
@@ -444,11 +557,15 @@ impl CasCapabilityScope {
 /// manifests.
 ///
 /// Any verified cryptographic integrity mismatch immediately quarantines the offending peer and
-/// records its violation count, capped at [`MAX_TRACKED_CAS_PEERS`].
+/// records its violation count, capped at [`MAX_TRACKED_CAS_PEERS`]. If distinct offending peers
+/// ever overflow [`MAX_TRACKED_CAS_PEERS`], the ledger latches into fail-closed saturation denial
+/// so unrecorded malicious peers cannot bypass quarantine under Sybil flooding until explicit
+/// operator recovery via [`Self::clear_all`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CasPeerQuarantine {
     quarantined: BTreeSet<String>,
     violation_counts: BTreeMap<String, u32>,
+    saturated_denial: bool,
 }
 
 impl CasPeerQuarantine {
@@ -458,16 +575,21 @@ impl CasPeerQuarantine {
         Self {
             quarantined: BTreeSet::new(),
             violation_counts: BTreeMap::new(),
+            saturated_denial: false,
         }
     }
 
     /// Record a cryptographic corruption event from `peer_id` and immediately quarantine the peer.
     ///
+    /// If `peer_id` is unseen and tracking it would exceed [`MAX_TRACKED_CAS_PEERS`], latches
+    /// [`Self::is_saturated`] fail-closed and returns
+    /// `Err(ProtoError::LimitExceeded { limit: "max_tracked_cas_peers" })`.
+    ///
     /// # Errors
     ///
     /// Returns [`ProtoError::MissingRequiredField`] for an empty peer ID or
-    /// [`ProtoError::LimitExceeded`] if tracking a new peer would exceed
-    /// [`MAX_TRACKED_CAS_PEERS`].
+    /// [`ProtoError::LimitExceeded`] if `peer_id` exceeds [`MAX_FIELD_STRING_BYTES`] or tracking
+    /// a new peer overflows [`MAX_TRACKED_CAS_PEERS`].
     pub fn record_corruption(&mut self, peer_id: &str) -> Result<u32, ProtoError> {
         if peer_id.is_empty() {
             return Err(ProtoError::MissingRequiredField { field: "peer_id" });
@@ -478,6 +600,7 @@ impl CasPeerQuarantine {
         if !self.violation_counts.contains_key(peer_id)
             && self.violation_counts.len() >= MAX_TRACKED_CAS_PEERS
         {
+            self.saturated_denial = true;
             return Err(ProtoError::LimitExceeded {
                 limit: "max_tracked_cas_peers",
             });
@@ -493,21 +616,47 @@ impl CasPeerQuarantine {
         Ok(next)
     }
 
-    /// Reject requests to a quarantined peer.
+    /// Reject requests to a quarantined peer, or fail closed for all peers when the quarantine
+    /// ledger has latched into saturation denial.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::PeerQuarantined`] if `peer_id` is currently quarantined.
+    /// Returns [`ProtoError::PeerQuarantined`] if `peer_id` is quarantined, or
+    /// [`ProtoError::LimitExceeded`] (`"quarantine_ledger_saturated"`) when saturated.
     pub fn check_peer(&self, peer_id: &str) -> Result<(), ProtoError> {
         if self.quarantined.contains(peer_id) {
             return Err(ProtoError::PeerQuarantined(peer_id.to_string()));
         }
+        if self.saturated_denial {
+            return Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated",
+            });
+        }
         Ok(())
     }
 
-    /// Release a previously quarantined peer after operator/health remediation.
-    pub fn release_peer(&mut self, peer_id: &str) -> bool {
-        self.quarantined.remove(peer_id)
+    /// Release a previously quarantined peer after operator/health remediation and reclaim its
+    /// ledger capacity, returning its recorded violation count if it was tracked.
+    ///
+    /// Does not clear [`Self::is_saturated`]; call [`Self::clear_all`] after operator triage.
+    pub fn release_peer(&mut self, peer_id: &str) -> Option<u32> {
+        self.quarantined.remove(peer_id);
+        self.violation_counts.remove(peer_id)
+    }
+
+    /// Whether the quarantine ledger has overflowed [`MAX_TRACKED_CAS_PEERS`] and latched into
+    /// fail-closed saturation denial.
+    #[must_use]
+    pub const fn is_saturated(&self) -> bool {
+        self.saturated_denial
+    }
+
+    /// Clear all quarantine entries, violation counts, and saturation denial after explicit
+    /// operator recovery.
+    pub fn clear_all(&mut self) {
+        self.quarantined.clear();
+        self.violation_counts.clear();
+        self.saturated_denial = false;
     }
 
     /// Cumulative corruption count observed for `peer_id`.
@@ -562,21 +711,29 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use munio_contracts::mcj1::MCJ1_MAX_STRING_BYTES;
+    use munio_crypto::digest::try_digest_cas_object;
+
+    use crate::wire::{CanonicalCarrier, DigestAlgorithm};
 
     use super::*;
 
     #[test]
-    fn cas_domain_separation_is_strict_and_matches_spec() {
+    fn cas_domain_separation_matches_independent_kats_and_separates_from_cas_object() {
         let chunk = b"hello cas chunk";
         let d_chunk = digest_cas_chunk(chunk);
         assert!(d_chunk.is_ok());
-
-        // Compare directly against raw SHA-256("munio/cas/chunk/1" || u64_be(len) || chunk).
-        let mut expected_preimage = Vec::new();
-        expected_preimage.extend_from_slice(b"munio/cas/chunk/1");
-        expected_preimage.extend_from_slice(&(chunk.len() as u64).to_be_bytes());
-        expected_preimage.extend_from_slice(chunk);
-        assert_eq!(d_chunk.ok(), try_sha256(&expected_preimage).ok());
+        if let Ok(d) = d_chunk {
+            assert_eq!(
+                d.to_hex(),
+                "71d94932d73101a351e5f8c0d726cd085ffab864dbf03b13a44e0babce3576fe"
+            );
+            // Must never collide with generic unchunked CAS object digest.
+            let mut framed = Vec::with_capacity(8 + chunk.len());
+            framed.extend_from_slice(&(chunk.len() as u64).to_be_bytes());
+            framed.extend_from_slice(chunk);
+            assert_ne!(Ok(d), try_digest_cas_object(&framed));
+        }
 
         // Empty and > 1 MiB chunks rejected.
         assert_eq!(
@@ -593,13 +750,27 @@ mod tests {
             })
         );
 
-        // Domain separation between file and node digests over identical bytes.
+        // Domain separation between file, node, and generic CAS object digests over identical bytes.
         let payload = br#"{"x":1}"#;
         let d_file = digest_cas_file_manifest(payload);
         let d_node = digest_cas_merkle_node(payload);
+        let d_obj = try_digest_cas_object(payload);
         assert!(d_file.is_ok());
         assert!(d_node.is_ok());
-        assert_ne!(d_file, d_node);
+        assert!(d_obj.is_ok());
+        if let (Ok(df), Ok(dn), Ok(do_)) = (d_file, d_node, d_obj) {
+            assert_eq!(
+                df.to_hex(),
+                "27f6624d99ccf75cf5d30c83ad8bf02227138e343526b10cdc66d799be230908"
+            );
+            assert_eq!(
+                dn.to_hex(),
+                "7d69b8dc10cc0c00730d2e5428f0d3b057d93ff1b8e232ec6faf103bddcea80c"
+            );
+            assert_ne!(df, dn);
+            assert_ne!(df, do_);
+            assert_ne!(dn, do_);
+        }
         assert_eq!(
             digest_cas_file_manifest(b""),
             Err(ProtoError::CasLayoutViolation {
@@ -678,43 +849,67 @@ mod tests {
                     })
                 );
 
-                // Valid chunk verification.
-                let payload = CasChunkPayload {
-                    manifest_digest: fd,
-                    chunk_index: 1,
-                    data: chunk1_data.clone(),
-                };
-                assert_eq!(payload.verify_against_manifest(&manifest), Ok(d1));
-
-                // Tampered chunk byte rejected.
-                let mut tampered = payload.clone();
-                tampered.data[0] ^= 0x01;
+                // Verify once into VerifiedCasManifest for O(1) per-chunk checks.
                 assert_eq!(
-                    tampered.verify_against_manifest(&manifest),
+                    manifest.clone().verify_into(&wrong_fd),
                     Err(ProtoError::CasIntegrityFailure {
-                        reason: "chunk_digest_mismatch"
+                        reason: "manifest_digest_mismatch"
                     })
                 );
+                let verified_manifest = manifest.clone().verify_into(&fd);
+                assert!(verified_manifest.is_ok());
+                if let Ok(vm) = verified_manifest {
+                    assert_eq!(vm.file_digest(), &fd);
+                    assert_eq!(vm.manifest(), &manifest);
 
-                // Wrong chunk length rejected.
-                let mut short = payload.clone();
-                short.data.pop();
-                assert_eq!(
-                    short.verify_against_manifest(&manifest),
-                    Err(ProtoError::CasIntegrityFailure {
-                        reason: "chunk_length_mismatch"
-                    })
-                );
+                    // Valid chunk verification.
+                    let payload = CasChunkPayload {
+                        manifest_digest: fd,
+                        chunk_index: 1,
+                        data: chunk1_data.clone(),
+                    };
+                    assert_eq!(payload.verify_against_manifest(&vm), Ok(d1));
 
-                // Out-of-range chunk index rejected.
-                let mut oob = payload;
-                oob.chunk_index = 2;
-                assert_eq!(
-                    oob.verify_against_manifest(&manifest),
-                    Err(ProtoError::CasLayoutViolation {
-                        reason: "chunk_index_out_of_range"
-                    })
-                );
+                    // Wrong manifest digest rejected in O(1).
+                    let mut wrong_manifest = payload.clone();
+                    wrong_manifest.manifest_digest = wrong_fd;
+                    assert_eq!(
+                        wrong_manifest.verify_against_manifest(&vm),
+                        Err(ProtoError::CasIntegrityFailure {
+                            reason: "manifest_digest_mismatch"
+                        })
+                    );
+
+                    // Tampered chunk byte rejected.
+                    let mut tampered = payload.clone();
+                    tampered.data[0] ^= 0x01;
+                    assert_eq!(
+                        tampered.verify_against_manifest(&vm),
+                        Err(ProtoError::CasIntegrityFailure {
+                            reason: "chunk_digest_mismatch"
+                        })
+                    );
+
+                    // Wrong chunk length rejected.
+                    let mut short = payload.clone();
+                    short.data.pop();
+                    assert_eq!(
+                        short.verify_against_manifest(&vm),
+                        Err(ProtoError::CasIntegrityFailure {
+                            reason: "chunk_length_mismatch"
+                        })
+                    );
+
+                    // Out-of-range chunk index rejected.
+                    let mut oob = payload;
+                    oob.chunk_index = 2;
+                    assert_eq!(
+                        oob.verify_against_manifest(&vm),
+                        Err(ProtoError::CasLayoutViolation {
+                            reason: "chunk_index_out_of_range"
+                        })
+                    );
+                }
 
                 // Merkle node verification.
                 let node = CasMerkleNode {
@@ -733,31 +928,40 @@ mod tests {
                     );
                 }
 
-                // Capability scope: valid, expired, cross-tenant, wrong-object (uniform error).
-                let cap = CasCapabilityScope {
-                    tenant_id: "tenant-a".to_string(),
-                    object_digest: fd,
-                    expires_at_unix_secs: 1_800_000_000,
-                };
-                assert_eq!(cap.authorize("tenant-a", &fd, 1_799_999_999), Ok(()));
-                assert_eq!(
-                    cap.authorize("tenant-a", &fd, 1_800_000_000),
-                    Err(ProtoError::CasCapabilityDenied {
-                        reason: "capability_expired"
-                    })
+                // Capability scope: verified construction, accessors, valid, expired, cross-tenant,
+                // wrong-object (uniform error).
+                let cap_res = CasCapabilityScope::from_verified_token(
+                    "issuer-key-1".to_string(),
+                    "tenant-a".to_string(),
+                    fd,
+                    1_800_000_000,
                 );
-                assert_eq!(
-                    cap.authorize("tenant-b", &fd, 1_799_999_999),
-                    Err(ProtoError::CasCapabilityDenied {
-                        reason: "scope_mismatch"
-                    })
-                );
-                assert_eq!(
-                    cap.authorize("tenant-a", &wrong_fd, 1_799_999_999),
-                    Err(ProtoError::CasCapabilityDenied {
-                        reason: "scope_mismatch"
-                    })
-                );
+                assert!(cap_res.is_ok());
+                if let Ok(cap) = cap_res {
+                    assert_eq!(cap.issuer_key_id(), "issuer-key-1");
+                    assert_eq!(cap.tenant_id(), "tenant-a");
+                    assert_eq!(cap.object_digest(), &fd);
+                    assert_eq!(cap.expires_at_unix_secs(), 1_800_000_000);
+                    assert_eq!(cap.authorize("tenant-a", &fd, 1_799_999_999), Ok(()));
+                    assert_eq!(
+                        cap.authorize("tenant-a", &fd, 1_800_000_000),
+                        Err(ProtoError::CasCapabilityDenied {
+                            reason: "capability_expired"
+                        })
+                    );
+                    assert_eq!(
+                        cap.authorize("tenant-b", &fd, 1_799_999_999),
+                        Err(ProtoError::CasCapabilityDenied {
+                            reason: "scope_mismatch"
+                        })
+                    );
+                    assert_eq!(
+                        cap.authorize("tenant-a", &wrong_fd, 1_799_999_999),
+                        Err(ProtoError::CasCapabilityDenied {
+                            reason: "scope_mismatch"
+                        })
+                    );
+                }
             }
 
             // Layout violations: wrong chunk_size, non-final short chunk, non-contiguous index, sum mismatch.
@@ -819,6 +1023,7 @@ mod tests {
 
         // Corrupt-peer quarantine.
         let mut q = CasPeerQuarantine::new();
+        assert!(!q.is_saturated());
         assert_eq!(q.check_peer("peer-1"), Ok(()));
         assert_eq!(q.record_corruption("peer-1"), Ok(1));
         assert_eq!(q.violation_count("peer-1"), 1);
@@ -827,10 +1032,10 @@ mod tests {
             Err(ProtoError::PeerQuarantined("peer-1".to_string()))
         );
         assert_eq!(q.record_corruption("peer-1"), Ok(2));
-        assert!(q.release_peer("peer-1"));
-        assert!(!q.release_peer("peer-1"));
+        assert_eq!(q.release_peer("peer-1"), Some(2));
+        assert_eq!(q.release_peer("peer-1"), None);
         assert_eq!(q.check_peer("peer-1"), Ok(()));
-        assert_eq!(q.violation_count("peer-1"), 2);
+        assert_eq!(q.violation_count("peer-1"), 0);
     }
 
     #[test]
@@ -926,59 +1131,84 @@ mod tests {
             })
         );
 
-        // CasCapabilityScope invalid tenant scope & zero expiry.
-        let bad_cap_empty = CasCapabilityScope {
-            tenant_id: String::new(),
-            object_digest: dummy_digest,
-            expires_at_unix_secs: 100,
-        };
+        // CasCapabilityScope verified-token validation (issuer, tenant, expiry) & authorize bounds.
         assert_eq!(
-            bad_cap_empty.authorize("t", &dummy_digest, 50),
+            CasCapabilityScope::from_verified_token(
+                String::new(),
+                "t".to_string(),
+                dummy_digest,
+                100,
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_issuer_key_id"
+            })
+        );
+        assert_eq!(
+            CasCapabilityScope::from_verified_token(
+                oversized_str.clone(),
+                "t".to_string(),
+                dummy_digest,
+                100,
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_issuer_key_id"
+            })
+        );
+        assert_eq!(
+            CasCapabilityScope::from_verified_token(
+                "iss".to_string(),
+                String::new(),
+                dummy_digest,
+                100,
+            ),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope"
             })
         );
-        let bad_cap_over = CasCapabilityScope {
-            tenant_id: oversized_str.clone(),
-            object_digest: dummy_digest,
-            expires_at_unix_secs: 100,
-        };
         assert_eq!(
-            bad_cap_over.authorize("t", &dummy_digest, 50),
-            Err(ProtoError::CasCapabilityDenied {
-                reason: "invalid_tenant_scope"
-            })
-        );
-        let valid_cap = CasCapabilityScope {
-            tenant_id: "t".to_string(),
-            object_digest: dummy_digest,
-            expires_at_unix_secs: 100,
-        };
-        assert_eq!(
-            valid_cap.authorize("", &dummy_digest, 50),
+            CasCapabilityScope::from_verified_token(
+                "iss".to_string(),
+                oversized_str.clone(),
+                dummy_digest,
+                100,
+            ),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope"
             })
         );
         assert_eq!(
-            valid_cap.authorize(&oversized_str, &dummy_digest, 50),
-            Err(ProtoError::CasCapabilityDenied {
-                reason: "invalid_tenant_scope"
-            })
-        );
-        let zero_exp_cap = CasCapabilityScope {
-            tenant_id: "t".to_string(),
-            object_digest: dummy_digest,
-            expires_at_unix_secs: 0,
-        };
-        assert_eq!(
-            zero_exp_cap.authorize("t", &dummy_digest, 0),
+            CasCapabilityScope::from_verified_token(
+                "iss".to_string(),
+                "t".to_string(),
+                dummy_digest,
+                0,
+            ),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "capability_expired"
             })
         );
+        if let Ok(valid_cap) = CasCapabilityScope::from_verified_token(
+            "iss".to_string(),
+            "t".to_string(),
+            dummy_digest,
+            100,
+        ) {
+            assert_eq!(
+                valid_cap.authorize("", &dummy_digest, 50),
+                Err(ProtoError::CasCapabilityDenied {
+                    reason: "invalid_tenant_scope"
+                })
+            );
+            assert_eq!(
+                valid_cap.authorize(&oversized_str, &dummy_digest, 50),
+                Err(ProtoError::CasCapabilityDenied {
+                    reason: "invalid_tenant_scope"
+                })
+            );
+        }
 
-        // CasPeerQuarantine empty, oversized, and tracked-peer cap.
+        // CasPeerQuarantine empty, oversized, tracked-peer cap, fail-closed saturation denial,
+        // capacity reclamation via release_peer, and operator clear_all recovery.
         let mut q = CasPeerQuarantine::default();
         assert_eq!(
             q.record_corruption(""),
@@ -992,42 +1222,91 @@ mod tests {
             let pid = alloc::format!("peer-{i}");
             assert_eq!(q.record_corruption(&pid), Ok(1));
         }
+        assert!(!q.is_saturated());
+        assert_eq!(q.check_peer("unseen-peer"), Ok(()));
+
+        // Releasing one peer reclaims capacity before saturation.
+        assert_eq!(q.release_peer("peer-0"), Some(1));
+        assert_eq!(q.record_corruption("peer-reclaimed"), Ok(1));
+        assert!(!q.is_saturated());
+
+        // Overflow latches saturation denial fail-closed.
         assert_eq!(
             q.record_corruption("peer-overflow"),
             Err(ProtoError::LimitExceeded {
                 limit: "max_tracked_cas_peers"
             })
         );
+        assert!(q.is_saturated());
+        // Quarantined peer still reports PeerQuarantined; unseen peer fails closed with saturation.
+        assert_eq!(
+            q.check_peer("peer-1"),
+            Err(ProtoError::PeerQuarantined("peer-1".to_string()))
+        );
+        assert_eq!(
+            q.check_peer("unseen-peer"),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated"
+            })
+        );
         // Existing peer can still increment even at capacity.
-        assert_eq!(q.record_corruption("peer-0"), Ok(2));
+        assert_eq!(q.record_corruption("peer-1"), Ok(2));
+        // release_peer does NOT clear saturation latch.
+        assert_eq!(q.release_peer("peer-1"), Some(2));
+        assert!(q.is_saturated());
+        assert_eq!(
+            q.check_peer("peer-1"),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated"
+            })
+        );
+        // Operator clear_all recovers cleanly.
+        q.clear_all();
+        assert!(!q.is_saturated());
+        assert_eq!(q.check_peer("unseen-peer"), Ok(()));
+        assert_eq!(q.violation_count("peer-2"), 0);
     }
 
     #[test]
-    fn cas_exact_upper_boundaries_succeed() {
+    fn cas_exact_upper_boundaries_succeed_and_fit_mcj1_and_carrier_limits() {
         let dummy_digest = match digest_cas_chunk(b"x") {
             Ok(d) => d,
             Err(_) => return,
         };
 
-        // Exact MAX_CAS_MANIFEST_CHUNKS is NOT rejected as too_many_chunks.
-        let exact_max_chunks = CasManifest {
-            chunk_size: CAS_CHUNK_BYTES,
-            total_bytes: 0,
-            chunks: alloc::vec![
-                CasChunkEntry {
-                    index: 1,
-                    length: 1,
-                    digest: dummy_digest,
-                };
-                MAX_CAS_MANIFEST_CHUNKS
-            ],
-        };
-        assert_eq!(
-            exact_max_chunks.validate(),
-            Err(ProtoError::CasLayoutViolation {
-                reason: "non_contiguous_chunk_index"
+        // Real full-boundary CasManifest at exact MAX_CAS_MANIFEST_CHUNKS (8_192) validates,
+        // serializes within MCJ1_MAX_STRING_BYTES (1 MiB), computes file_digest, and fits in a
+        // CanonicalCarrier!
+        let max_chunks: Vec<CasChunkEntry> = (0..MAX_CAS_MANIFEST_CHUNKS)
+            .map(|i| CasChunkEntry {
+                index: i as u32,
+                length: CAS_CHUNK_BYTES,
+                digest: dummy_digest,
             })
-        );
+            .collect();
+        let exact_max_manifest = CasManifest {
+            chunk_size: CAS_CHUNK_BYTES,
+            total_bytes: (MAX_CAS_MANIFEST_CHUNKS as u64) * u64::from(CAS_CHUNK_BYTES),
+            chunks: max_chunks,
+        };
+        assert_eq!(exact_max_manifest.validate(), Ok(()));
+        let manifest_json = exact_max_manifest.to_canonical_json_bytes();
+        assert!(manifest_json.is_ok());
+        if let Ok(bytes) = manifest_json {
+            assert!(bytes.len() <= MCJ1_MAX_STRING_BYTES);
+            let json_str = core::str::from_utf8(&bytes).unwrap_or("");
+            assert!(
+                CanonicalCarrier::build_verified(
+                    "CasManifest",
+                    json_str,
+                    DigestAlgorithm::Sha256,
+                    "req-max-manifest",
+                    &[],
+                )
+                .is_ok()
+            );
+        }
+        assert!(exact_max_manifest.file_digest().is_ok());
 
         // Exact MCJ1_MAX_SAFE_INT total_bytes is NOT rejected as total_bytes_exceeds_mcj1_safe_int.
         let exact_safe_int = CasManifest {
@@ -1054,21 +1333,40 @@ mod tests {
         };
         assert_eq!(full_final.validate(), Ok(()));
 
-        // Exact MAX_MERKLE_NODE_CHILDREN succeeds.
+        // Exact MAX_MERKLE_NODE_CHILDREN succeeds through node_digest and CanonicalCarrier.
         let full_node = CasMerkleNode {
             level: 1,
             children: alloc::vec![dummy_digest; MAX_MERKLE_NODE_CHILDREN],
         };
         assert_eq!(full_node.validate(), Ok(()));
+        assert!(full_node.node_digest().is_ok());
+        if let Ok(node_json) = full_node.to_canonical_json_bytes() {
+            assert!(node_json.len() <= MCJ1_MAX_STRING_BYTES);
+            let json_str = core::str::from_utf8(&node_json).unwrap_or("");
+            assert!(
+                CanonicalCarrier::build_verified(
+                    "CasMerkleNode",
+                    json_str,
+                    DigestAlgorithm::Sha256,
+                    "req-max-node",
+                    &[],
+                )
+                .is_ok()
+            );
+        }
 
-        // Exact MAX_FIELD_STRING_BYTES on CasCapabilityScope tenant_id and requested_tenant succeeds.
+        // Exact MAX_FIELD_STRING_BYTES on CasCapabilityScope issuer, tenant_id, and requested_tenant succeeds.
         let max_str = "t".repeat(MAX_FIELD_STRING_BYTES);
-        let cap = CasCapabilityScope {
-            tenant_id: max_str.clone(),
-            object_digest: dummy_digest,
-            expires_at_unix_secs: 100,
-        };
-        assert_eq!(cap.authorize(&max_str, &dummy_digest, 99), Ok(()));
+        let cap = CasCapabilityScope::from_verified_token(
+            max_str.clone(),
+            max_str.clone(),
+            dummy_digest,
+            100,
+        );
+        assert!(cap.is_ok());
+        if let Ok(c) = cap {
+            assert_eq!(c.authorize(&max_str, &dummy_digest, 99), Ok(()));
+        }
 
         // Exact MAX_FIELD_STRING_BYTES on CasPeerQuarantine peer_id succeeds.
         let mut q = CasPeerQuarantine::new();

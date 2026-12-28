@@ -160,10 +160,23 @@ pub fn decode_grpc_frame(frame: &[u8], max_message_bytes: u32) -> Result<&[u8], 
     Ok(&frame[GRPC_FRAME_HEADER_BYTES..expected_total])
 }
 
+/// Bounded batch returned by [`GrpcFrameDecoder::push_and_drain_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameDrainBatch {
+    /// Complete message payloads extracted in wire order (at most `max_frames`).
+    pub frames: Vec<Vec<u8>>,
+    /// Exact number of bytes consumed from the `incoming` slice.
+    ///
+    /// When `frames.len() == max_frames` and `bytes_consumed < incoming.len()`, the caller can
+    /// resume decoding by passing `&incoming[bytes_consumed..]` on the next call.
+    pub bytes_consumed: usize,
+}
+
 /// Incremental, bounded decoder for streams of 5-byte gRPC message frames.
 ///
-/// Rejects compressed or oversized frames as soon as the 5-byte header arrives, before buffering
-/// the payload, and caps total buffered bytes to `max_message_bytes + 5`.
+/// Validates every 5-byte frame header before buffering payload bytes, caps retained buffered
+/// bytes to `max_message_bytes + 5`, and scans coalesced frames in `O(n)` total time with zero
+/// quadratic front-draining.
 #[derive(Debug, Clone)]
 pub struct GrpcFrameDecoder {
     max_message_bytes: u32,
@@ -188,45 +201,130 @@ impl GrpcFrameDecoder {
         })
     }
 
-    /// Number of currently buffered undecoded bytes.
+    /// Number of currently buffered undecoded bytes (`<= max_message_bytes + 5`).
     #[must_use]
     pub const fn buffered_len(&self) -> usize {
         self.buffer.len()
     }
 
-    /// Append incoming transport bytes and extract all complete gRPC message payloads currently
-    /// buffered.
+    /// Incrementally decode every complete frame contained in `incoming` (plus any previously
+    /// buffered partial frame), invoking `on_frame` on each payload slice in order without
+    /// allocating a `Vec<Vec<u8>>` or performing quadratic buffer drains.
+    ///
+    /// Complete frames residing entirely inside `incoming` are yielded zero-copy directly from
+    /// `incoming`; only partial frames spanning chunk boundaries are retained in `self.buffer`,
+    /// bounded strictly to `max_message_bytes + 5` bytes.
     ///
     /// # Errors
     ///
-    /// Fails closed on compression flags, oversized frames, or excessive buffered backlog.
-    pub fn push_and_drain(&mut self, incoming: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-        let max_buf = (self.max_message_bytes as usize).saturating_add(GRPC_FRAME_HEADER_BYTES);
-        let next_len = self.buffer.len().saturating_add(incoming.len());
-        // If the buffer already holds a header, check it before extending past the frame cap.
-        if self.buffer.len() >= GRPC_FRAME_HEADER_BYTES {
-            let _ = parse_grpc_frame_header(&self.buffer, self.max_message_bytes)?;
-        }
-        if next_len > max_buf.saturating_mul(2) {
-            return Err(ProtoError::MessageTooLarge {
-                actual: next_len,
-                limit: self.max_message_bytes,
+    /// Fails closed on compressed frames, oversized frames, or any error returned by `on_frame`.
+    pub fn decode_each<F>(&mut self, incoming: &[u8], on_frame: F) -> Result<(), ProtoError>
+    where
+        F: FnMut(&[u8]) -> Result<(), ProtoError>,
+    {
+        self.decode_stream(incoming, None, on_frame).map(|_| ())
+    }
+
+    /// Incrementally decode up to `max_frames` complete frames from `incoming` (plus any
+    /// previously buffered partial frame), returning the extracted payloads and the exact number
+    /// of bytes consumed from `incoming`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] when `max_frames == 0`, or fails closed on
+    /// compressed or oversized frame headers before buffering payload bytes.
+    pub fn push_and_drain_bounded(
+        &mut self,
+        incoming: &[u8],
+        max_frames: usize,
+    ) -> Result<FrameDrainBatch, ProtoError> {
+        if max_frames == 0 {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_frames",
             });
         }
-        self.buffer.extend_from_slice(incoming);
-
         let mut frames = Vec::new();
-        while self.buffer.len() >= GRPC_FRAME_HEADER_BYTES {
-            let declared = parse_grpc_frame_header(&self.buffer, self.max_message_bytes)?;
+        let bytes_consumed = self.decode_stream(incoming, Some(max_frames), |payload| {
+            frames.push(payload.to_vec());
+            Ok(())
+        })?;
+        Ok(FrameDrainBatch {
+            frames,
+            bytes_consumed,
+        })
+    }
+
+    fn decode_stream<F>(
+        &mut self,
+        incoming: &[u8],
+        max_frames: Option<usize>,
+        mut on_frame: F,
+    ) -> Result<usize, ProtoError>
+    where
+        F: FnMut(&[u8]) -> Result<(), ProtoError>,
+    {
+        let mut pos = 0usize;
+        let mut emitted = 0usize;
+
+        if !self.buffer.is_empty() {
+            let need_hdr = GRPC_FRAME_HEADER_BYTES.saturating_sub(self.buffer.len());
+            let take_hdr = need_hdr.min(incoming.len());
+            self.buffer.extend_from_slice(&incoming[..take_hdr]);
+            pos = take_hdr;
+            if self.buffer.len() < GRPC_FRAME_HEADER_BYTES {
+                return Ok(pos);
+            }
+            let declared = match parse_grpc_frame_header(&self.buffer, self.max_message_bytes) {
+                Ok(d) => d,
+                Err(err) => {
+                    self.buffer.clear();
+                    return Err(err);
+                }
+            };
             let total = GRPC_FRAME_HEADER_BYTES + declared as usize;
-            if self.buffer.len() < total {
+            let need_payload = total - self.buffer.len();
+            let avail = incoming.len() - pos;
+            if avail < need_payload {
+                self.buffer.extend_from_slice(&incoming[pos..]);
+                return Ok(incoming.len());
+            }
+            self.buffer
+                .extend_from_slice(&incoming[pos..pos + need_payload]);
+            pos += need_payload;
+            let res = on_frame(&self.buffer[GRPC_FRAME_HEADER_BYTES..total]);
+            self.buffer.clear();
+            res?;
+            emitted += 1;
+        }
+
+        loop {
+            if pos == incoming.len() {
                 break;
             }
-            let payload = self.buffer[GRPC_FRAME_HEADER_BYTES..total].to_vec();
-            self.buffer.drain(..total);
-            frames.push(payload);
+            if let Some(limit) = max_frames
+                && emitted >= limit
+            {
+                break;
+            }
+            let rem = &incoming[pos..];
+            if rem.len() < GRPC_FRAME_HEADER_BYTES {
+                self.buffer.extend_from_slice(rem);
+                pos = incoming.len();
+                break;
+            }
+            let declared = parse_grpc_frame_header(rem, self.max_message_bytes)?;
+            let total = GRPC_FRAME_HEADER_BYTES + declared as usize;
+            if rem.len() < total {
+                self.buffer.extend_from_slice(rem);
+                pos = incoming.len();
+                break;
+            }
+            on_frame(&rem[GRPC_FRAME_HEADER_BYTES..total])?;
+            pos += total;
+            emitted += 1;
         }
-        Ok(frames)
+
+        Ok(pos)
     }
 
     /// Verify that no truncated partial frame remains buffered when the transport stream ends.
@@ -444,6 +542,17 @@ impl GrpcStatusCode {
     }
 }
 
+/// Whether a cancellation or timeout occurred after request submission so that target state
+/// outcome is ambiguous until durably queried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutcomeAmbiguity {
+    /// Failure occurred before submission or with a definite non-ambiguous target outcome.
+    Definite,
+    /// Failure occurred after submission; caller must query durable outcome before deciding
+    /// whether to retry.
+    PostSubmissionAmbiguous,
+}
+
 /// Validate error-precedence consistency between an enclosing gRPC status code and an inner
 /// `ErrorDetail`.
 ///
@@ -452,9 +561,10 @@ impl GrpcStatusCode {
 /// - `ErrorDetail.code` matches either the status's outer category or a permitted domain-specific
 ///   refinement (`crypto_profile_unavailable`, `protocol_incompatible`, `integrity`, `safety`,
 ///   `blocked`, `safety_unknown`, `independent_authorization_unavailable`) consistent with that
-///   status category (never a contradictory category from a different status), and
-/// - `DEADLINE_EXCEEDED` and `CANCELLED` carry `RetryClass::QueryOutcome` when reporting an
-///   ambiguous post-submission outcome (never `RetryClass::Never` for `DEADLINE_EXCEEDED`).
+///   status category (never a contradictory category from a different status),
+/// - `DEADLINE_EXCEEDED` always carries `RetryClass::QueryOutcome`, and
+/// - `CANCELLED` carries `RetryClass::QueryOutcome` whenever `ambiguity` is
+///   [`OutcomeAmbiguity::PostSubmissionAmbiguous`].
 ///
 /// # Errors
 ///
@@ -463,6 +573,7 @@ impl GrpcStatusCode {
 pub fn validate_error_precedence(
     status: GrpcStatusCode,
     detail: &ErrorDetail,
+    ambiguity: OutcomeAmbiguity,
 ) -> Result<(), ProtoError> {
     let Some(mapping) = status.error_mapping() else {
         return Err(ProtoError::StatusCategoryMismatch {
@@ -508,9 +619,10 @@ pub fn validate_error_precedence(
         });
     }
 
-    if matches!(status, GrpcStatusCode::DeadlineExceeded)
-        && !matches!(detail.retry_class, RetryClass::QueryOutcome)
-    {
+    let requires_query_outcome = matches!(status, GrpcStatusCode::DeadlineExceeded)
+        || (matches!(status, GrpcStatusCode::Cancelled)
+            && matches!(ambiguity, OutcomeAmbiguity::PostSubmissionAmbiguous));
+    if requires_query_outcome && !matches!(detail.retry_class, RetryClass::QueryOutcome) {
         return Err(ProtoError::StatusCategoryMismatch {
             status: status.as_str(),
             detail_code: detail.retry_class.as_str().to_string(),
@@ -781,14 +893,23 @@ mod tests {
             })
         );
 
-        let mut decoder = GrpcFrameDecoder::new(16).unwrap_or_else(|_| {
-            // Unreachable for valid non-zero limit.
-            GrpcFrameDecoder {
-                max_message_bytes: 16,
-                buffer: Vec::new(),
-            }
+        let mut decoder = GrpcFrameDecoder::new(16).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 16,
+            buffer: Vec::new(),
         });
-        assert_eq!(decoder.push_and_drain(&frame[..3]), Ok(Vec::new()));
+        assert_eq!(
+            decoder.push_and_drain_bounded(&frame, 0),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_frames"
+            })
+        );
+        assert_eq!(
+            decoder.push_and_drain_bounded(&frame[..3], 4),
+            Ok(FrameDrainBatch {
+                frames: Vec::new(),
+                bytes_consumed: 3,
+            })
+        );
         assert_eq!(decoder.buffered_len(), 3);
         assert_eq!(
             decoder.finish(),
@@ -799,28 +920,159 @@ mod tests {
         let frame2 = encode_grpc_frame(b"ab", 16).unwrap_or_default();
         let mut rest = frame[3..].to_vec();
         rest.extend_from_slice(&frame2);
-        let drained = decoder.push_and_drain(&rest);
-        assert_eq!(drained, Ok(alloc::vec![b"hello".to_vec(), b"ab".to_vec()]));
+        let drained = decoder.push_and_drain_bounded(&rest, 8);
+        assert_eq!(
+            drained,
+            Ok(FrameDrainBatch {
+                frames: alloc::vec![b"hello".to_vec(), b"ab".to_vec()],
+                bytes_consumed: rest.len(),
+            })
+        );
         assert_eq!(decoder.buffered_len(), 0);
         assert_eq!(decoder.finish(), Ok(()));
 
-        // Reject compressed header mid-stream and oversized backlog.
+        // Reject compressed header mid-stream and split across partial buffer without retaining payload.
         assert_eq!(
-            decoder.push_and_drain(&compressed),
+            decoder.decode_each(&compressed, |_| Ok(())),
             Err(ProtoError::CompressedFrameForbidden { flag: 1 })
         );
+        assert_eq!(decoder.buffered_len(), 0);
+        assert_eq!(decoder.decode_each(&compressed[..2], |_| Ok(())), Ok(()));
+        assert_eq!(decoder.buffered_len(), 2);
+        assert_eq!(
+            decoder.decode_each(&compressed[2..], |_| Ok(())),
+            Err(ProtoError::CompressedFrameForbidden { flag: 1 })
+        );
+        assert_eq!(decoder.buffered_len(), 0);
+
+        // Oversized header rejected immediately before buffering payload.
         let mut decoder2 = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
             max_message_bytes: 8,
             buffer: Vec::new(),
         });
-        let huge = alloc::vec![0u8; 40];
+        let oversized_hdr = [0x00, 0x00, 0x00, 0x00, 0x09, 0xAA, 0xBB];
         assert_eq!(
-            decoder2.push_and_drain(&huge),
+            decoder2.decode_each(&oversized_hdr, |_| Ok(())),
             Err(ProtoError::MessageTooLarge {
-                actual: 40,
+                actual: 9,
                 limit: 8
             })
         );
+        assert_eq!(decoder2.buffered_len(), 0);
+    }
+
+    #[test]
+    fn streaming_decoder_is_partition_invariant_and_handles_large_coalesced_batches() {
+        let payloads: [&[u8]; 4] = [b"alpha", b"", b"01234567", b"omega"];
+        let mut stream = Vec::new();
+        for p in payloads {
+            stream.extend_from_slice(&encode_grpc_frame(p, 8).unwrap_or_default());
+        }
+        let expected: Vec<Vec<u8>> = payloads.iter().map(|p| p.to_vec()).collect();
+
+        // Single-cut partition invariance across every byte offset (0..=stream.len()).
+        for cut in 0..=stream.len() {
+            let mut dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
+                max_message_bytes: 8,
+                buffer: Vec::new(),
+            });
+            let mut got = Vec::new();
+            assert_eq!(
+                dec.decode_each(&stream[..cut], |p| {
+                    got.push(p.to_vec());
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert!(dec.buffered_len() <= 8 + GRPC_FRAME_HEADER_BYTES);
+            assert_eq!(
+                dec.decode_each(&stream[cut..], |p| {
+                    got.push(p.to_vec());
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert_eq!(dec.finish(), Ok(()));
+            assert_eq!(got, expected);
+        }
+
+        // Two-cut partition invariance including mid-payload partial continuations.
+        for cut1 in (0..stream.len()).step_by(3) {
+            for cut2 in (cut1..=stream.len()).step_by(3) {
+                let mut dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
+                    max_message_bytes: 8,
+                    buffer: Vec::new(),
+                });
+                let mut got = Vec::new();
+                for chunk in [&stream[..cut1], &stream[cut1..cut2], &stream[cut2..]] {
+                    assert_eq!(
+                        dec.decode_each(chunk, |p| {
+                            got.push(p.to_vec());
+                            Ok(())
+                        }),
+                        Ok(())
+                    );
+                    assert!(dec.buffered_len() <= 8 + GRPC_FRAME_HEADER_BYTES);
+                }
+                assert_eq!(dec.finish(), Ok(()));
+                assert_eq!(got, expected);
+            }
+        }
+
+        // Bounded drain with max_frames = 1 resumes cleanly via bytes_consumed.
+        let mut bounded_dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 8,
+            buffer: Vec::new(),
+        });
+        let mut cursor = 0usize;
+        let mut bounded_got = Vec::new();
+        while cursor < stream.len() {
+            let batch = bounded_dec.push_and_drain_bounded(&stream[cursor..], 1);
+            assert!(batch.is_ok());
+            if let Ok(b) = batch {
+                assert!(b.bytes_consumed > 0);
+                assert!(b.frames.len() <= 1);
+                bounded_got.extend(b.frames);
+                cursor += b.bytes_consumed;
+            }
+        }
+        assert_eq!(bounded_dec.finish(), Ok(()));
+        assert_eq!(bounded_got, expected);
+
+        // Large coalesced batch (> 2 * max_buf, 1200 frames) decodes in one pass without
+        // rejecting valid coalesced frames or performing quadratic front-drains.
+        let small_frame = encode_grpc_frame(b"xy", 8).unwrap_or_default();
+        let mut many = Vec::with_capacity(small_frame.len() * 1200);
+        for _ in 0..1200 {
+            many.extend_from_slice(&small_frame);
+        }
+        let mut fast_dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 8,
+            buffer: Vec::new(),
+        });
+        let mut count = 0usize;
+        assert_eq!(
+            fast_dec.decode_each(&many, |p| {
+                assert_eq!(p, b"xy");
+                count += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(count, 1200);
+        assert_eq!(fast_dec.buffered_len(), 0);
+        assert_eq!(fast_dec.finish(), Ok(()));
+
+        // Callback error propagates cleanly and leaves buffer empty.
+        let mut err_dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 8,
+            buffer: Vec::new(),
+        });
+        assert_eq!(
+            err_dec.decode_each(&stream, |_| Err(ProtoError::StreamAlreadyTerminated)),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+        assert_eq!(err_dec.buffered_len(), 0);
     }
 
     #[test]
@@ -947,37 +1199,74 @@ mod tests {
                 RetryClass::Never
             };
             assert_eq!(
-                validate_error_precedence(code, &sample_detail(err_code, retry)),
+                validate_error_precedence(
+                    code,
+                    &sample_detail(err_code, retry),
+                    OutcomeAmbiguity::Definite
+                ),
                 Ok(())
             );
         }
+
+        // Post-submission ambiguous CANCELLED requires RetryClass::QueryOutcome; definite allows Never.
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::Cancelled,
+                &sample_detail("observation_canceled", RetryClass::Never),
+                OutcomeAmbiguity::Definite,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::Cancelled,
+                &sample_detail("observation_canceled", RetryClass::QueryOutcome),
+                OutcomeAmbiguity::PostSubmissionAmbiguous,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::Cancelled,
+                &sample_detail("observation_canceled", RetryClass::Never),
+                OutcomeAmbiguity::PostSubmissionAmbiguous,
+            ),
+            Err(ProtoError::StatusCategoryMismatch {
+                status: "CANCELLED",
+                detail_code: "never".to_string(),
+            })
+        );
 
         // Permitted domain refinements.
         assert_eq!(
             validate_error_precedence(
                 GrpcStatusCode::FailedPrecondition,
-                &sample_detail("crypto_profile_unavailable", RetryClass::AfterOperator)
+                &sample_detail("crypto_profile_unavailable", RetryClass::AfterOperator),
+                OutcomeAmbiguity::Definite,
             ),
             Ok(())
         );
         assert_eq!(
             validate_error_precedence(
                 GrpcStatusCode::FailedPrecondition,
-                &sample_detail("safety_unknown", RetryClass::AfterOperator)
+                &sample_detail("safety_unknown", RetryClass::AfterOperator),
+                OutcomeAmbiguity::Definite,
             ),
             Ok(())
         );
         assert_eq!(
             validate_error_precedence(
                 GrpcStatusCode::OutOfRange,
-                &sample_detail("protocol_incompatible", RetryClass::AfterOperator)
+                &sample_detail("protocol_incompatible", RetryClass::AfterOperator),
+                OutcomeAmbiguity::Definite,
             ),
             Ok(())
         );
         assert_eq!(
             validate_error_precedence(
                 GrpcStatusCode::InvalidArgument,
-                &sample_detail("integrity", RetryClass::Never)
+                &sample_detail("integrity", RetryClass::Never),
+                OutcomeAmbiguity::Definite,
             ),
             Ok(())
         );
@@ -987,7 +1276,8 @@ mod tests {
                 &sample_detail(
                     "independent_authorization_unavailable",
                     RetryClass::AfterOperator
-                )
+                ),
+                OutcomeAmbiguity::Definite,
             ),
             Ok(())
         );
@@ -996,21 +1286,32 @@ mod tests {
         assert!(
             validate_error_precedence(
                 GrpcStatusCode::Ok,
-                &sample_detail("usage", RetryClass::Never)
+                &sample_detail("usage", RetryClass::Never),
+                OutcomeAmbiguity::Definite,
             )
             .is_err()
         );
         assert!(
             validate_error_precedence(
                 GrpcStatusCode::Unauthenticated,
-                &sample_detail("not_found", RetryClass::Never)
+                &sample_detail("not_found", RetryClass::Never),
+                OutcomeAmbiguity::Definite,
             )
             .is_err()
         );
         assert!(
             validate_error_precedence(
                 GrpcStatusCode::DeadlineExceeded,
-                &sample_detail("outcome_unknown", RetryClass::Never)
+                &sample_detail("outcome_unknown", RetryClass::Never),
+                OutcomeAmbiguity::Definite,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_error_precedence(
+                GrpcStatusCode::DeadlineExceeded,
+                &sample_detail("outcome_unknown", RetryClass::Backoff),
+                OutcomeAmbiguity::PostSubmissionAmbiguous,
             )
             .is_err()
         );
@@ -1074,20 +1375,77 @@ mod tests {
         // Exact 5-byte header succeeds.
         assert_eq!(parse_grpc_frame_header(&[0, 0, 0, 0, 8], 8), Ok(8));
 
-        // Exact 2 * max_buf incoming slice succeeds (max_message_bytes=4 => max_buf=9 => 18 bytes).
-        if let (Ok(mut dec), Ok(f1), Ok(f2)) = (
+        // Three coalesced frames exceeding 2 * (4 + 5) = 18 bytes still succeed cleanly.
+        if let (Ok(mut dec), Ok(f1), Ok(f2), Ok(f3)) = (
             GrpcFrameDecoder::new(4),
             encode_grpc_frame(&[1u8; 4], 4),
             encode_grpc_frame(&[2u8; 4], 4),
+            encode_grpc_frame(&[3u8; 4], 4),
         ) {
-            let mut exact_double = Vec::new();
-            exact_double.extend_from_slice(&f1);
-            exact_double.extend_from_slice(&f2);
-            assert_eq!(exact_double.len(), 18);
+            let mut three_frames = Vec::new();
+            three_frames.extend_from_slice(&f1);
+            three_frames.extend_from_slice(&f2);
+            three_frames.extend_from_slice(&f3);
+            assert_eq!(three_frames.len(), 27);
             assert_eq!(
-                dec.push_and_drain(&exact_double),
-                Ok(alloc::vec![alloc::vec![1u8; 4], alloc::vec![2u8; 4]])
+                dec.push_and_drain_bounded(&three_frames, 4),
+                Ok(FrameDrainBatch {
+                    frames: alloc::vec![
+                        alloc::vec![1u8; 4],
+                        alloc::vec![2u8; 4],
+                        alloc::vec![3u8; 4]
+                    ],
+                    bytes_consumed: 27,
+                })
             );
+        }
+
+        // Exact 5-byte empty gRPC frame is decoded immediately rather than buffered.
+        if let Ok(mut empty_dec) = GrpcFrameDecoder::new(8) {
+            assert_eq!(
+                empty_dec.push_and_drain_bounded(&[0, 0, 0, 0, 0], 4),
+                Ok(FrameDrainBatch {
+                    frames: alloc::vec![Vec::new()],
+                    bytes_consumed: 5,
+                })
+            );
+            assert_eq!(empty_dec.finish(), Ok(()));
+        }
+
+        // Exact 5-byte header buffered in call 1, followed by payload + second frame in call 2
+        // with max_frames=1: completes buffered frame and stops before decoding frame 2.
+        if let (Ok(mut split_dec), Ok(f1), Ok(f2)) = (
+            GrpcFrameDecoder::new(4),
+            encode_grpc_frame(&[0x11, 0x22], 4),
+            encode_grpc_frame(&[0x33, 0x44], 4),
+        ) {
+            // Call 1 buffers exact 5-byte header (payload length 2, not yet arrived).
+            assert_eq!(
+                split_dec.push_and_drain_bounded(&f1[..GRPC_FRAME_HEADER_BYTES], 1),
+                Ok(FrameDrainBatch {
+                    frames: Vec::new(),
+                    bytes_consumed: GRPC_FRAME_HEADER_BYTES,
+                })
+            );
+            let mut rest = Vec::new();
+            rest.extend_from_slice(&f1[GRPC_FRAME_HEADER_BYTES..]);
+            rest.extend_from_slice(&f2);
+            // Call 2 with max_frames=1 must emit only f1 and leave f2 unconsumed.
+            assert_eq!(
+                split_dec.push_and_drain_bounded(&rest, 1),
+                Ok(FrameDrainBatch {
+                    frames: alloc::vec![alloc::vec![0x11, 0x22]],
+                    bytes_consumed: 2,
+                })
+            );
+            assert_eq!(
+                split_dec.push_and_drain_bounded(&rest[2..], 1),
+                Ok(FrameDrainBatch {
+                    frames: alloc::vec![alloc::vec![0x33, 0x44]],
+                    bytes_consumed: f2.len(),
+                })
+            );
+            assert_eq!(split_dec.finish(), Ok(()));
         }
 
         // GrpcStatusCode::DataLoss pairs with integrity error detail.
@@ -1100,7 +1458,11 @@ mod tests {
             retry_after_ms: None,
         };
         assert_eq!(
-            validate_error_precedence(GrpcStatusCode::DataLoss, &integrity_detail),
+            validate_error_precedence(
+                GrpcStatusCode::DataLoss,
+                &integrity_detail,
+                OutcomeAmbiguity::Definite,
+            ),
             Ok(())
         );
     }

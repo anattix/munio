@@ -11,7 +11,12 @@ use munio_crypto::registry::{AssuranceLabel, CryptoProfile, EnvelopeSuite, Signa
 
 use crate::error::ProtoError;
 use crate::framing::{TransportBinding, select_transport_binding};
-use crate::limits::{AgentWireLimits, MAX_CRITICAL_EXTENSIONS, MAX_FIELD_STRING_BYTES};
+use crate::limits::{
+    AgentWireLimits, MAX_CRITICAL_EXTENSIONS, MAX_FIELD_STRING_BYTES, MAX_HELLO_CAPABILITIES,
+    MAX_HELLO_CRYPTO_PROFILES, MAX_HELLO_ENVELOPE_SUITES, MAX_HELLO_SCHEMA_VERSIONS,
+    MAX_HELLO_SIGNATURE_SUITES, MAX_HELLO_TRANSPORT_BINDINGS,
+};
+use crate::wire::ct_eq_bytes;
 
 /// Strict unsigned 64-bit wire counter serialized as a canonical decimal string matching
 /// `^(0|[1-9][0-9]*)$`.
@@ -118,6 +123,29 @@ impl fmt::Display for WireCounter {
     }
 }
 
+/// Transport-authenticated peer identity derived from verified mTLS / SPIFFE credentials outside
+/// the untrusted `AgentHello` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPeerIdentity {
+    /// Authenticated tenant identifier bound to the peer's transport identity.
+    pub tenant_id: String,
+    /// Authenticated agent identifier bound to the peer's transport identity.
+    pub agent_id: String,
+}
+
+impl AuthenticatedPeerIdentity {
+    /// Validate that both authenticated identifiers are non-empty and within wire string bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::MissingRequiredField`] or [`ProtoError::LimitExceeded`].
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_non_empty_id(&self.tenant_id, "tenant_id")?;
+        validate_non_empty_id(&self.agent_id, "agent_id")?;
+        Ok(())
+    }
+}
+
 /// Agent session hello advertisement submitted on `/munio.agent.v1.AgentService/Hello`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentHello {
@@ -162,40 +190,68 @@ impl AgentHello {
                 field: "transport_bindings",
             });
         }
+        validate_unique_bounded(
+            &self.transport_bindings,
+            MAX_HELLO_TRANSPORT_BINDINGS,
+            "transport_bindings",
+            "duplicate_transport_binding",
+        )?;
         if self.schema_versions.is_empty() {
             return Err(ProtoError::MissingRequiredField {
                 field: "schema_versions",
             });
         }
+        validate_unique_strings(
+            &self.schema_versions,
+            MAX_HELLO_SCHEMA_VERSIONS,
+            "schema_versions",
+            "duplicate_schema_version",
+        )?;
+        validate_unique_strings(
+            &self.capabilities,
+            MAX_HELLO_CAPABILITIES,
+            "capabilities",
+            "duplicate_capability",
+        )?;
+        validate_unique_strings(
+            &self.critical_extensions,
+            MAX_CRITICAL_EXTENSIONS,
+            "critical_extensions",
+            "duplicate_critical_extension",
+        )?;
         if self.offered_crypto_profiles.is_empty() {
             return Err(ProtoError::MissingRequiredField {
                 field: "offered_crypto_profiles",
             });
         }
+        validate_unique_bounded(
+            &self.offered_crypto_profiles,
+            MAX_HELLO_CRYPTO_PROFILES,
+            "offered_crypto_profiles",
+            "duplicate_crypto_profile",
+        )?;
         if self.offered_envelope_suites.is_empty() {
             return Err(ProtoError::MissingRequiredField {
                 field: "offered_envelope_suites",
             });
         }
+        validate_unique_bounded(
+            &self.offered_envelope_suites,
+            MAX_HELLO_ENVELOPE_SUITES,
+            "offered_envelope_suites",
+            "duplicate_envelope_suite",
+        )?;
         if self.offered_signature_suites.is_empty() {
             return Err(ProtoError::MissingRequiredField {
                 field: "offered_signature_suites",
             });
         }
-        if self.critical_extensions.len() > MAX_CRITICAL_EXTENSIONS {
-            return Err(ProtoError::LimitExceeded {
-                limit: "critical_extensions",
-            });
-        }
-        for ext in &self.critical_extensions {
-            validate_non_empty_id(ext, "critical_extensions")?;
-        }
-        for schema in &self.schema_versions {
-            validate_non_empty_id(schema, "schema_versions")?;
-        }
-        for cap in &self.capabilities {
-            validate_non_empty_id(cap, "capabilities")?;
-        }
+        validate_unique_bounded(
+            &self.offered_signature_suites,
+            MAX_HELLO_SIGNATURE_SUITES,
+            "offered_signature_suites",
+            "duplicate_signature_suite",
+        )?;
         self.requested_limits.validate()
     }
 }
@@ -254,11 +310,35 @@ impl NegotiationPolicy {
                 reason: "no_admitted_transport_bindings",
             });
         }
+        validate_unique_bounded(
+            &self.admitted_bindings,
+            MAX_HELLO_TRANSPORT_BINDINGS,
+            "admitted_bindings",
+            "duplicate_transport_binding",
+        )?;
         if self.supported_schema_versions.is_empty() {
             return Err(ProtoError::ProtocolIncompatible {
                 reason: "no_supported_schema_versions",
             });
         }
+        validate_unique_strings(
+            &self.supported_schema_versions,
+            MAX_HELLO_SCHEMA_VERSIONS,
+            "supported_schema_versions",
+            "duplicate_schema_version",
+        )?;
+        validate_unique_strings(
+            &self.supported_capabilities,
+            MAX_HELLO_CAPABILITIES,
+            "supported_capabilities",
+            "duplicate_capability",
+        )?;
+        validate_unique_strings(
+            &self.supported_critical_extensions,
+            MAX_CRITICAL_EXTENSIONS,
+            "supported_critical_extensions",
+            "duplicate_critical_extension",
+        )?;
         self.tenant_quota.validate()?;
         derive_and_validate_crypto_assurance(
             self.active_profile,
@@ -276,6 +356,10 @@ impl NegotiationPolicy {
 pub struct AgentNegotiation {
     /// Negotiated session identifier.
     pub session_id: String,
+    /// Verified transport-authenticated tenant identifier bound to this session.
+    pub tenant_id: String,
+    /// Verified transport-authenticated agent identifier bound to this session.
+    pub agent_id: String,
     /// Negotiated protocol train number.
     pub protocol_train: u32,
     /// Selected transport binding.
@@ -311,6 +395,8 @@ impl AgentNegotiation {
     /// Returns [`ProtoError`] on any invariant violation.
     pub fn validate(&self) -> Result<(), ProtoError> {
         validate_non_empty_id(&self.session_id, "session_id")?;
+        validate_non_empty_id(&self.tenant_id, "tenant_id")?;
+        validate_non_empty_id(&self.agent_id, "agent_id")?;
         if self.negotiated_schema_versions.is_empty() {
             return Err(ProtoError::ProtocolIncompatible {
                 reason: "empty_negotiated_schemas",
@@ -406,19 +492,37 @@ pub fn derive_and_validate_crypto_assurance(
     }
 }
 
-/// Evaluate an [`AgentHello`] against a signed [`NegotiationPolicy`] fail-closed.
+/// Evaluate an [`AgentHello`] against a transport-authenticated [`AuthenticatedPeerIdentity`] and
+/// a signed [`NegotiationPolicy`] fail-closed.
 ///
 /// # Errors
 ///
-/// Returns [`ProtoError`] when critical extensions are unsupported, protocol train or key-set
-/// epoch falls below policy floors, transport binding / schema / cryptographic profile-suite
+/// Returns [`ProtoError`] when `hello.tenant_id` or `hello.agent_id` does not match
+/// `authenticated_peer`, critical extensions are unsupported, protocol train or key-set epoch
+/// falls below policy floors, transport binding / schema / cryptographic profile-suite
 /// intersection is empty, or limits violate policy.
 pub fn negotiate_agent_session(
     hello: &AgentHello,
+    authenticated_peer: &AuthenticatedPeerIdentity,
     policy: &NegotiationPolicy,
 ) -> Result<AgentNegotiation, ProtoError> {
     let assurance_label = policy.validate_and_derive_assurance()?;
+    authenticated_peer.validate()?;
     hello.validate()?;
+
+    let tenant_matches = ct_eq_bytes(
+        hello.tenant_id.as_bytes(),
+        authenticated_peer.tenant_id.as_bytes(),
+    );
+    let agent_matches = ct_eq_bytes(
+        hello.agent_id.as_bytes(),
+        authenticated_peer.agent_id.as_bytes(),
+    );
+    if !(tenant_matches && agent_matches) {
+        return Err(ProtoError::ProtocolIncompatible {
+            reason: "authenticated_identity_mismatch",
+        });
+    }
 
     for ext in &hello.critical_extensions {
         if !policy
@@ -509,6 +613,8 @@ pub fn negotiate_agent_session(
 
     let negotiation = AgentNegotiation {
         session_id: policy.session_id.clone(),
+        tenant_id: authenticated_peer.tenant_id.clone(),
+        agent_id: authenticated_peer.agent_id.clone(),
         protocol_train: hello.protocol_train,
         transport_binding,
         negotiated_schema_versions,
@@ -527,14 +633,51 @@ pub fn negotiate_agent_session(
 }
 
 fn intersect_ordered(policy_order: &[String], offered: &[String]) -> Vec<String> {
+    let offered_set: BTreeSet<&str> = offered.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for item in policy_order {
-        if offered.iter().any(|candidate| candidate == item) && seen.insert(item.as_str()) {
+        if offered_set.contains(item.as_str()) && seen.insert(item.as_str()) {
             out.push(item.clone());
         }
     }
     out
+}
+
+fn validate_unique_bounded<T: PartialEq>(
+    items: &[T],
+    max_len: usize,
+    limit: &'static str,
+    dup_reason: &'static str,
+) -> Result<(), ProtoError> {
+    if items.len() > max_len {
+        return Err(ProtoError::LimitExceeded { limit });
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if items[..idx].contains(item) {
+            return Err(ProtoError::ProtocolIncompatible { reason: dup_reason });
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_strings(
+    items: &[String],
+    max_len: usize,
+    field: &'static str,
+    dup_reason: &'static str,
+) -> Result<(), ProtoError> {
+    if items.len() > max_len {
+        return Err(ProtoError::LimitExceeded { limit: field });
+    }
+    let mut seen = BTreeSet::new();
+    for item in items {
+        validate_non_empty_id(item, field)?;
+        if !seen.insert(item.as_str()) {
+            return Err(ProtoError::ProtocolIncompatible { reason: dup_reason });
+        }
+    }
+    Ok(())
 }
 
 fn validate_non_empty_id(value: &str, field: &'static str) -> Result<(), ProtoError> {
@@ -867,6 +1010,13 @@ mod tests {
         }
     }
 
+    fn base_peer() -> AuthenticatedPeerIdentity {
+        AuthenticatedPeerIdentity {
+            tenant_id: "tenant-a".to_string(),
+            agent_id: "agent-01".to_string(),
+        }
+    }
+
     fn base_policy() -> NegotiationPolicy {
         NegotiationPolicy {
             session_id: "sess-01".to_string(),
@@ -928,12 +1078,33 @@ mod tests {
     #[test]
     fn session_negotiation_covers_all_crypto_profiles_and_policy_gates() {
         let hello = base_hello();
+        let peer = base_peer();
         let policy = base_policy();
 
+        // 0. Authenticated identity binding rejects tenant or agent spoofing.
+        let mut wrong_tenant_peer = peer.clone();
+        wrong_tenant_peer.tenant_id = "tenant-b".to_string();
+        assert_eq!(
+            negotiate_agent_session(&hello, &wrong_tenant_peer, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "authenticated_identity_mismatch"
+            })
+        );
+        let mut wrong_agent_peer = peer.clone();
+        wrong_agent_peer.agent_id = "agent-99".to_string();
+        assert_eq!(
+            negotiate_agent_session(&hello, &wrong_agent_peer, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "authenticated_identity_mismatch"
+            })
+        );
+
         // 1. Hybrid full-diversity (mns3 + mne3, no exception ref).
-        let neg = negotiate_agent_session(&hello, &policy);
+        let neg = negotiate_agent_session(&hello, &peer, &policy);
         assert!(neg.is_ok());
         if let Ok(n) = neg {
+            assert_eq!(n.tenant_id, "tenant-a");
+            assert_eq!(n.agent_id, "agent-01");
             assert_eq!(n.transport_binding, TransportBinding::H3MunioGrpcV1);
             assert_eq!(n.assurance_label, AssuranceLabel::FullDiversity);
             assert_eq!(n.negotiated_schema_versions, vec!["1.1", "1.0"]);
@@ -946,7 +1117,7 @@ mod tests {
         let mut bad_unexpected = policy.clone();
         bad_unexpected.profile_exception_ref = Some(sample_digest(1));
         assert_eq!(
-            negotiate_agent_session(&hello, &bad_unexpected),
+            negotiate_agent_session(&hello, &peer, &bad_unexpected),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "unexpected_profile_exception_ref"
             })
@@ -956,13 +1127,13 @@ mod tests {
         let mut reduced = policy.clone();
         reduced.selected_envelope_suite = EnvelopeSuite::Mne2X25519MlKem768;
         assert_eq!(
-            negotiate_agent_session(&hello, &reduced),
+            negotiate_agent_session(&hello, &peer, &reduced),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "missing_profile_exception_ref"
             })
         );
         reduced.profile_exception_ref = Some(sample_digest(2));
-        let neg_reduced = negotiate_agent_session(&hello, &reduced);
+        let neg_reduced = negotiate_agent_session(&hello, &peer, &reduced);
         assert!(neg_reduced.is_ok());
         if let Ok(n) = neg_reduced {
             assert_eq!(n.assurance_label, AssuranceLabel::ReducedDiversity);
@@ -975,22 +1146,22 @@ mod tests {
         cnsa.selected_envelope_suite = EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm;
         cnsa.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87;
         assert_eq!(
-            negotiate_agent_session(&hello, &cnsa),
+            negotiate_agent_session(&hello, &peer, &cnsa),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "missing_profile_selection_ref"
             })
         );
         cnsa.profile_selection_ref = Some(sample_digest(3));
-        if let Ok(n) = negotiate_agent_session(&hello, &cnsa) {
+        if let Ok(n) = negotiate_agent_session(&hello, &peer, &cnsa) {
             assert_eq!(n.assurance_label, AssuranceLabel::CnsaSingleFamily);
         }
         cnsa.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87Slh256s;
-        if let Ok(n) = negotiate_agent_session(&hello, &cnsa) {
+        if let Ok(n) = negotiate_agent_session(&hello, &peer, &cnsa) {
             assert_eq!(n.assurance_label, AssuranceLabel::CnsaHashHedged);
         }
         cnsa.profile_exception_ref = Some(sample_digest(4));
         assert_eq!(
-            negotiate_agent_session(&hello, &cnsa),
+            negotiate_agent_session(&hello, &peer, &cnsa),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "unexpected_profile_exception_ref"
             })
@@ -1000,7 +1171,7 @@ mod tests {
         let mut mixed = policy.clone();
         mixed.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87;
         assert_eq!(
-            negotiate_agent_session(&hello, &mixed),
+            negotiate_agent_session(&hello, &peer, &mixed),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "cross_profile_suite_mixing"
             })
@@ -1010,7 +1181,7 @@ mod tests {
         let mut bad_ext = hello.clone();
         bad_ext.critical_extensions.push("ext.future".to_string());
         assert_eq!(
-            negotiate_agent_session(&bad_ext, &policy),
+            negotiate_agent_session(&bad_ext, &peer, &policy),
             Err(ProtoError::UnknownCriticalExtension(
                 "ext.future".to_string()
             ))
@@ -1019,7 +1190,7 @@ mod tests {
         let mut bad_train = hello.clone();
         bad_train.protocol_train = 0;
         assert_eq!(
-            negotiate_agent_session(&bad_train, &policy),
+            negotiate_agent_session(&bad_train, &peer, &policy),
             Err(ProtoError::ProtocolIncompatible {
                 reason: "protocol_train_out_of_range"
             })
@@ -1028,7 +1199,7 @@ mod tests {
         let mut bad_epoch = hello.clone();
         bad_epoch.key_set_epoch = 2;
         assert_eq!(
-            negotiate_agent_session(&bad_epoch, &policy),
+            negotiate_agent_session(&bad_epoch, &peer, &policy),
             Err(ProtoError::ProtocolIncompatible {
                 reason: "key_set_epoch_below_floor"
             })
@@ -1037,7 +1208,7 @@ mod tests {
         let mut bad_schema = hello.clone();
         bad_schema.schema_versions = vec!["9.0".to_string()];
         assert_eq!(
-            negotiate_agent_session(&bad_schema, &policy),
+            negotiate_agent_session(&bad_schema, &peer, &policy),
             Err(ProtoError::ProtocolIncompatible {
                 reason: "no_compatible_schema_version"
             })
@@ -1046,7 +1217,7 @@ mod tests {
         let mut no_suite = hello.clone();
         no_suite.offered_signature_suites = vec![SignatureSuite::Mns2Ed25519MlDsa65];
         assert_eq!(
-            negotiate_agent_session(&no_suite, &policy),
+            negotiate_agent_session(&no_suite, &peer, &policy),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "signature_suite_not_offered"
             })
@@ -1057,7 +1228,7 @@ mod tests {
         tight_quota.tenant_quota.max_message_bytes = 512 * 1024;
         tight_quota.tenant_quota.max_control_bytes = 256 * 1024;
         tight_quota.tenant_quota.max_concurrent_work_streams = 2;
-        let clamped = negotiate_agent_session(&hello, &tight_quota);
+        let clamped = negotiate_agent_session(&hello, &peer, &tight_quota);
         assert!(clamped.is_ok());
         if let Ok(n) = clamped {
             assert_eq!(n.effective_limits.max_message_bytes, 512 * 1024);
@@ -1159,10 +1330,25 @@ mod tests {
     #[test]
     fn session_validation_and_boundary_error_paths() {
         let hello = base_hello();
+        let peer = base_peer();
         let policy = base_policy();
         let oversized = "k".repeat(MAX_FIELD_STRING_BYTES + 1);
 
-        // AgentHello::validate error paths.
+        // AuthenticatedPeerIdentity::validate error paths.
+        let mut bad_peer = peer.clone();
+        bad_peer.tenant_id.clear();
+        assert_eq!(
+            bad_peer.validate(),
+            Err(ProtoError::MissingRequiredField { field: "tenant_id" })
+        );
+        bad_peer = peer.clone();
+        bad_peer.agent_id = oversized.clone();
+        assert_eq!(
+            bad_peer.validate(),
+            Err(ProtoError::LimitExceeded { limit: "agent_id" })
+        );
+
+        // AgentHello::validate error paths (including collection ceilings and duplicates).
         let mut h = hello.clone();
         h.agent_id.clear();
         assert_eq!(
@@ -1183,11 +1369,63 @@ mod tests {
             })
         );
         h = hello.clone();
+        h.transport_bindings = vec![TransportBinding::H2GrpcV1; MAX_HELLO_TRANSPORT_BINDINGS + 1];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "transport_bindings"
+            })
+        );
+        h = hello.clone();
+        h.transport_bindings = vec![TransportBinding::H2GrpcV1, TransportBinding::H2GrpcV1];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_transport_binding"
+            })
+        );
+        h = hello.clone();
         h.schema_versions.clear();
         assert_eq!(
             h.validate(),
             Err(ProtoError::MissingRequiredField {
                 field: "schema_versions"
+            })
+        );
+        h = hello.clone();
+        h.schema_versions = (0..=MAX_HELLO_SCHEMA_VERSIONS)
+            .map(|i| alloc::format!("s{i}"))
+            .collect();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "schema_versions"
+            })
+        );
+        h = hello.clone();
+        h.schema_versions = vec!["1.0".to_string(), "1.0".to_string()];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_schema_version"
+            })
+        );
+        h = hello.clone();
+        h.capabilities = (0..=MAX_HELLO_CAPABILITIES)
+            .map(|i| alloc::format!("c{i}"))
+            .collect();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "capabilities"
+            })
+        );
+        h = hello.clone();
+        h.capabilities = vec!["cap.a".to_string(), "cap.a".to_string()];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_capability"
             })
         );
         h = hello.clone();
@@ -1199,6 +1437,26 @@ mod tests {
             })
         );
         h = hello.clone();
+        h.offered_crypto_profiles =
+            vec![CryptoProfile::HybridDefenseInDepth; MAX_HELLO_CRYPTO_PROFILES + 1];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "offered_crypto_profiles"
+            })
+        );
+        h = hello.clone();
+        h.offered_crypto_profiles = vec![
+            CryptoProfile::HybridDefenseInDepth,
+            CryptoProfile::HybridDefenseInDepth,
+        ];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_crypto_profile"
+            })
+        );
+        h = hello.clone();
         h.offered_envelope_suites.clear();
         assert_eq!(
             h.validate(),
@@ -1207,11 +1465,51 @@ mod tests {
             })
         );
         h = hello.clone();
+        h.offered_envelope_suites =
+            vec![EnvelopeSuite::Mne3X25519MlKem768Hqc3; MAX_HELLO_ENVELOPE_SUITES + 1];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "offered_envelope_suites"
+            })
+        );
+        h = hello.clone();
+        h.offered_envelope_suites = vec![
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+        ];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_envelope_suite"
+            })
+        );
+        h = hello.clone();
         h.offered_signature_suites.clear();
         assert_eq!(
             h.validate(),
             Err(ProtoError::MissingRequiredField {
                 field: "offered_signature_suites"
+            })
+        );
+        h = hello.clone();
+        h.offered_signature_suites =
+            vec![SignatureSuite::Mns3Ed25519MlDsa65Slh192s; MAX_HELLO_SIGNATURE_SUITES + 1];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "offered_signature_suites"
+            })
+        );
+        h = hello.clone();
+        h.offered_signature_suites = vec![
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+        ];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_signature_suite"
             })
         );
         h = hello.clone();
@@ -1225,6 +1523,14 @@ mod tests {
             })
         );
         h = hello.clone();
+        h.critical_extensions = vec!["e1".to_string(), "e1".to_string()];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_critical_extension"
+            })
+        );
+        h = hello.clone();
         h.capabilities = vec![String::new()];
         assert_eq!(
             h.validate(),
@@ -1233,7 +1539,7 @@ mod tests {
             })
         );
 
-        // NegotiationPolicy::validate_and_derive_assurance error paths.
+        // NegotiationPolicy::validate_and_derive_assurance error paths (including ceilings & duplicates).
         let mut p = policy.clone();
         p.min_protocol_train = 5;
         p.max_protocol_train = 2;
@@ -1252,6 +1558,14 @@ mod tests {
             })
         );
         p = policy.clone();
+        p.admitted_bindings = vec![TransportBinding::H2GrpcV1, TransportBinding::H2GrpcV1];
+        assert_eq!(
+            p.validate_and_derive_assurance(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_transport_binding"
+            })
+        );
+        p = policy.clone();
         p.supported_schema_versions.clear();
         assert_eq!(
             p.validate_and_derive_assurance(),
@@ -1259,13 +1573,35 @@ mod tests {
                 reason: "no_supported_schema_versions"
             })
         );
+        p = policy.clone();
+        p.supported_capabilities = (0..=MAX_HELLO_CAPABILITIES)
+            .map(|i| alloc::format!("sc{i}"))
+            .collect();
+        assert_eq!(
+            p.validate_and_derive_assurance(),
+            Err(ProtoError::LimitExceeded {
+                limit: "supported_capabilities"
+            })
+        );
 
         // AgentNegotiation::validate error paths.
-        if let Ok(base_neg) = negotiate_agent_session(&hello, &policy) {
+        if let Ok(base_neg) = negotiate_agent_session(&hello, &peer, &policy) {
             let mut n = base_neg.clone();
-            n.negotiated_schema_versions.clear();
+            n.tenant_id.clear();
             assert_eq!(
                 n.validate(),
+                Err(ProtoError::MissingRequiredField { field: "tenant_id" })
+            );
+            let mut n2 = base_neg.clone();
+            n2.agent_id.clear();
+            assert_eq!(
+                n2.validate(),
+                Err(ProtoError::MissingRequiredField { field: "agent_id" })
+            );
+            let mut n3 = base_neg.clone();
+            n3.negotiated_schema_versions.clear();
+            assert_eq!(
+                n3.validate(),
                 Err(ProtoError::ProtocolIncompatible {
                     reason: "empty_negotiated_schemas"
                 })
@@ -1308,7 +1644,7 @@ mod tests {
         let mut h_hi = hello.clone();
         h_hi.protocol_train = 99;
         assert_eq!(
-            negotiate_agent_session(&h_hi, &policy),
+            negotiate_agent_session(&h_hi, &peer, &policy),
             Err(ProtoError::ProtocolIncompatible {
                 reason: "protocol_train_out_of_range"
             })
@@ -1316,7 +1652,7 @@ mod tests {
         let mut h_no_prof = hello.clone();
         h_no_prof.offered_crypto_profiles = vec![CryptoProfile::Cnsa2_0];
         assert_eq!(
-            negotiate_agent_session(&h_no_prof, &policy),
+            negotiate_agent_session(&h_no_prof, &peer, &policy),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "profile_not_offered"
             })
@@ -1324,7 +1660,7 @@ mod tests {
         let mut h_no_env = hello.clone();
         h_no_env.offered_envelope_suites = vec![EnvelopeSuite::Mne2X25519MlKem768];
         assert_eq!(
-            negotiate_agent_session(&h_no_env, &policy),
+            negotiate_agent_session(&h_no_env, &peer, &policy),
             Err(ProtoError::CryptoPolicyViolation {
                 reason: "envelope_suite_not_offered"
             })
@@ -1370,12 +1706,23 @@ mod tests {
     #[test]
     fn negotiation_exact_boundaries_succeed() {
         let mut hello = base_hello();
+        let peer = base_peer();
         let mut policy = base_policy();
         let exts: Vec<String> = (0..MAX_CRITICAL_EXTENSIONS)
             .map(|i| alloc::format!("ext-{i}"))
             .collect();
         hello.critical_extensions = exts.clone();
         policy.supported_critical_extensions = exts;
+        let schemas: Vec<String> = (0..MAX_HELLO_SCHEMA_VERSIONS)
+            .map(|i| alloc::format!("1.{i}"))
+            .collect();
+        hello.schema_versions = schemas.clone();
+        policy.supported_schema_versions = schemas;
+        let caps: Vec<String> = (0..MAX_HELLO_CAPABILITIES)
+            .map(|i| alloc::format!("cap.{i}"))
+            .collect();
+        hello.capabilities = caps.clone();
+        policy.supported_capabilities = caps;
         policy.min_protocol_train = 1;
         policy.max_protocol_train = 1;
         hello.protocol_train = 1;
@@ -1383,12 +1730,27 @@ mod tests {
         hello.key_set_epoch = 42;
         policy.session_id = "s".repeat(MAX_FIELD_STRING_BYTES);
 
-        let neg = negotiate_agent_session(&hello, &policy);
+        let neg = negotiate_agent_session(&hello, &peer, &policy);
         assert!(neg.is_ok());
         if let Ok(n) = neg {
             assert_eq!(n.protocol_train, 1);
             assert_eq!(n.key_set_epoch, 42);
             assert_eq!(n.session_id.len(), MAX_FIELD_STRING_BYTES);
+            assert_eq!(
+                n.negotiated_schema_versions.len(),
+                MAX_HELLO_SCHEMA_VERSIONS
+            );
+            assert_eq!(n.negotiated_capabilities.len(), MAX_HELLO_CAPABILITIES);
         }
+
+        // Exact max_len succeeds in validate_unique_bounded; max_len + 1 fails with LimitExceeded.
+        assert_eq!(
+            validate_unique_bounded(&[1u8, 2, 3], 3, "items", "dup"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_unique_bounded(&[1u8, 2, 3, 4], 3, "items", "dup"),
+            Err(ProtoError::LimitExceeded { limit: "items" })
+        );
     }
 }

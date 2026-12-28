@@ -7,11 +7,12 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::hint::black_box;
 
+use munio_contracts::digest::{DOMAIN_AGENT_CARRIER_SHA256_TAG, DOMAIN_AGENT_CARRIER_SHA512_TAG};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, canonicalize, parse};
-use munio_crypto::digest::{try_sha256, try_sha512};
+use munio_crypto::digest::{Sha256DomainHasher, Sha512StreamHasher};
 
 use crate::error::ProtoError;
-use crate::framing::{GrpcStatusCode, validate_error_precedence};
+use crate::framing::{GrpcStatusCode, OutcomeAmbiguity, validate_error_precedence};
 use crate::limits::{
     MAX_CRITICAL_EXTENSIONS, MAX_FIELD_STRING_BYTES, MAX_UNKNOWN_FIELD_BYTES, MAX_UNKNOWN_FIELDS,
 };
@@ -312,23 +313,86 @@ impl DigestAlgorithm {
         }
     }
 
-    /// Compute the raw digest bytes over `payload`.
+    /// Compute the domain-separated, metadata-bound raw carrier digest over
+    /// `(schema_id, request_id, critical_extensions, canonical_bytes)` using streaming hashing
+    /// without allocating a combined preimage buffer.
+    ///
+    /// The hashed preimage is:
+    /// `domain_tag || u32_be(schema_id.len()) || schema_id || u32_be(request_id.len()) || request_id || u32_be(critical_extensions.len()) || [u32_be(ext.len()) || ext]* || u64_be(canonical_bytes.len()) || canonical_bytes`
+    /// where `domain_tag` is [`DOMAIN_AGENT_CARRIER_SHA256_TAG`] for SHA-256 or
+    /// [`DOMAIN_AGENT_CARRIER_SHA512_TAG`] for SHA-512.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::LimitExceeded`] if `payload` exceeds FIPS 180-4 length limits.
-    pub fn compute_bytes(self, payload: &[u8]) -> Result<Vec<u8>, ProtoError> {
+    /// Returns [`ProtoError::LimitExceeded`] if any length or total input exceeds framing or
+    /// FIPS 180-4 length limits.
+    pub fn compute_carrier_digest(
+        self,
+        schema_id: &str,
+        request_id: &str,
+        critical_extensions: &[&str],
+        canonical_bytes: &[u8],
+    ) -> Result<Vec<u8>, ProtoError> {
+        let schema_len = u32::try_from(schema_id.len()).map_err(|_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        })?;
+        let req_len = u32::try_from(request_id.len()).map_err(|_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        })?;
+        let ext_count =
+            u32::try_from(critical_extensions.len()).map_err(|_| ProtoError::LimitExceeded {
+                limit: "digest_input_bytes",
+            })?;
+        let payload_len =
+            u64::try_from(canonical_bytes.len()).map_err(|_| ProtoError::LimitExceeded {
+                limit: "digest_input_bytes",
+            })?;
+        let map_err = |_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        };
+
         match self {
             Self::Sha256 => {
-                let d = try_sha256(payload).map_err(|_| ProtoError::LimitExceeded {
-                    limit: "digest_input_bytes",
-                })?;
+                let mut h = Sha256DomainHasher::try_new(DOMAIN_AGENT_CARRIER_SHA256_TAG)
+                    .map_err(map_err)?;
+                h.try_update(&schema_len.to_be_bytes()).map_err(map_err)?;
+                h.try_update(schema_id.as_bytes()).map_err(map_err)?;
+                h.try_update(&req_len.to_be_bytes()).map_err(map_err)?;
+                h.try_update(request_id.as_bytes()).map_err(map_err)?;
+                h.try_update(&ext_count.to_be_bytes()).map_err(map_err)?;
+                for &ext in critical_extensions {
+                    let ext_len =
+                        u32::try_from(ext.len()).map_err(|_| ProtoError::LimitExceeded {
+                            limit: "digest_input_bytes",
+                        })?;
+                    h.try_update(&ext_len.to_be_bytes()).map_err(map_err)?;
+                    h.try_update(ext.as_bytes()).map_err(map_err)?;
+                }
+                h.try_update(&payload_len.to_be_bytes()).map_err(map_err)?;
+                h.try_update(canonical_bytes).map_err(map_err)?;
+                let d = h.try_finalize().map_err(map_err)?;
                 Ok(d.as_bytes().to_vec())
             }
             Self::Sha512 => {
-                let d = try_sha512(payload).map_err(|_| ProtoError::LimitExceeded {
-                    limit: "digest_input_bytes",
-                })?;
+                let mut h = Sha512StreamHasher::new();
+                h.try_update(DOMAIN_AGENT_CARRIER_SHA512_TAG.as_bytes())
+                    .map_err(map_err)?;
+                h.try_update(&schema_len.to_be_bytes()).map_err(map_err)?;
+                h.try_update(schema_id.as_bytes()).map_err(map_err)?;
+                h.try_update(&req_len.to_be_bytes()).map_err(map_err)?;
+                h.try_update(request_id.as_bytes()).map_err(map_err)?;
+                h.try_update(&ext_count.to_be_bytes()).map_err(map_err)?;
+                for &ext in critical_extensions {
+                    let ext_len =
+                        u32::try_from(ext.len()).map_err(|_| ProtoError::LimitExceeded {
+                            limit: "digest_input_bytes",
+                        })?;
+                    h.try_update(&ext_len.to_be_bytes()).map_err(map_err)?;
+                    h.try_update(ext.as_bytes()).map_err(map_err)?;
+                }
+                h.try_update(&payload_len.to_be_bytes()).map_err(map_err)?;
+                h.try_update(canonical_bytes).map_err(map_err)?;
+                let d = h.try_finalize().map_err(map_err)?;
                 Ok(d.as_bytes().to_vec())
             }
         }
@@ -418,7 +482,12 @@ impl CanonicalCarrier {
             reason: "mcj1_parse_failed",
         })?;
         let canonical_bytes = canonical.into_bytes();
-        let digest_bytes = digest_algorithm.compute_bytes(&canonical_bytes)?;
+        let digest_bytes = digest_algorithm.compute_carrier_digest(
+            schema_id,
+            request_id,
+            critical_extensions,
+            &canonical_bytes,
+        )?;
 
         Ok(Self {
             schema_id: schema_id.to_string(),
@@ -645,7 +714,13 @@ impl CanonicalCarrier {
             return Err(ProtoError::DigestMismatch);
         }
 
-        let expected_digest = digest_algorithm.compute_bytes(&canonical_bytes)?;
+        let ext_refs: Vec<&str> = critical_extensions.iter().map(String::as_str).collect();
+        let expected_digest = digest_algorithm.compute_carrier_digest(
+            &schema_id,
+            &request_id,
+            &ext_refs,
+            &canonical_bytes,
+        )?;
         if !ct_eq_bytes(&digest_bytes, &expected_digest) {
             return Err(ProtoError::DigestMismatch);
         }
@@ -953,6 +1028,12 @@ impl ErrorDetail {
             }
         };
 
+        if !map.is_empty() {
+            return Err(ProtoError::InvalidCanonicalJson {
+                reason: "unknown_error_detail_field",
+            });
+        }
+
         let detail = Self {
             code,
             message_key,
@@ -1252,17 +1333,21 @@ impl ResponseCarrier {
     }
 }
 
-/// Minimal Proto3 `google.protobuf.Any` message (`tag 1 = type_url`, `tag 2 = value`).
+/// Minimal Proto3 `google.protobuf.Any` message (`tag 1 = type_url`, `tag 2 = value`), preserving
+/// unknown Proto3 fields losslessly and rejecting duplicate singular tags fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtobufAny {
     /// Type URL (e.g. `"type.googleapis.com/munio.agent.v1.ErrorCarrier"`).
     pub type_url: String,
     /// Serialized Proto3 payload bytes.
     pub value: Vec<u8>,
+    /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    pub unknown_fields: Vec<UnknownField>,
 }
 
 impl ProtobufAny {
-    /// Encode this `google.protobuf.Any` message into Proto3 wire bytes.
+    /// Encode this `google.protobuf.Any` message into Proto3 wire bytes, preserving any retained
+    /// unknown fields.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.type_url.len() + self.value.len() + 16);
@@ -1272,6 +1357,9 @@ impl ProtobufAny {
         if !self.value.is_empty() {
             encode_bytes_field(2, &self.value, &mut out);
         }
+        for unknown in &self.unknown_fields {
+            unknown.encode_into(&mut out);
+        }
         out
     }
 
@@ -1279,7 +1367,8 @@ impl ProtobufAny {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] on size limit violation, malformed wire data, or invalid UTF-8.
+    /// Returns [`ProtoError`] on size limit violation, malformed wire data, duplicate singular
+    /// tags, unknown-field budget overflow, or invalid UTF-8.
     pub fn decode(bytes: &[u8], max_bytes: u32) -> Result<Self, ProtoError> {
         if bytes.len() > max_bytes as usize {
             return Err(ProtoError::MessageTooLarge {
@@ -1287,8 +1376,10 @@ impl ProtobufAny {
                 limit: max_bytes,
             });
         }
-        let mut type_url = String::new();
-        let mut value = Vec::new();
+        let mut type_url: Option<String> = None;
+        let mut value: Option<Vec<u8>> = None;
+        let mut unknown_fields: Vec<UnknownField> = Vec::new();
+        let mut unknown_bytes: usize = 0;
         let mut rest = bytes;
         while !rest.is_empty() {
             let (tag, wire_type, key_len) = decode_key(rest)?;
@@ -1302,7 +1393,10 @@ impl ProtobufAny {
                             reason: "unexpected_wire_type",
                         });
                     }
-                    type_url = parse_utf8_bounded(raw, "type_url")?;
+                    if type_url.is_some() {
+                        return Err(ProtoError::DuplicateCarrierField { tag: 1 });
+                    }
+                    type_url = Some(parse_utf8_bounded(raw, "type_url")?);
                 }
                 2 => {
                     if wire_type != WireType::LengthDelimited {
@@ -1310,17 +1404,33 @@ impl ProtobufAny {
                             reason: "unexpected_wire_type",
                         });
                     }
-                    value = raw.to_vec();
+                    if value.is_some() {
+                        return Err(ProtoError::DuplicateCarrierField { tag: 2 });
+                    }
+                    value = Some(raw.to_vec());
                 }
-                _ => {}
+                _ => {
+                    push_unknown_field(
+                        &mut unknown_fields,
+                        &mut unknown_bytes,
+                        tag,
+                        wire_type,
+                        raw,
+                    )?;
+                }
             }
         }
-        Ok(Self { type_url, value })
+        Ok(Self {
+            type_url: type_url.unwrap_or_default(),
+            value: value.unwrap_or_default(),
+            unknown_fields,
+        })
     }
 }
 
 /// Minimal Proto3 `google.rpc.Status` message encoded inside the `grpc-status-details-bin`
-/// trailer (`tag 1 = code`, `tag 2 = message`, `tag 3 = repeated google.protobuf.Any details`).
+/// trailer (`tag 1 = code`, `tag 2 = message`, `tag 3 = repeated google.protobuf.Any details`),
+/// preserving unknown Proto3 fields losslessly and rejecting duplicate singular tags fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoogleRpcStatus {
     /// Canonical gRPC status code (`0..=16`).
@@ -1329,11 +1439,13 @@ pub struct GoogleRpcStatus {
     pub message: String,
     /// Attached structured detail payloads.
     pub details: Vec<ProtobufAny>,
+    /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    pub unknown_fields: Vec<UnknownField>,
 }
 
 impl GoogleRpcStatus {
     /// Construct a `google.rpc.Status` carrying an embedded `ErrorCarrier` after validating error
-    /// precedence between `code` and `detail`.
+    /// precedence between `code`, `detail`, and `ambiguity`.
     ///
     /// # Errors
     ///
@@ -1343,8 +1455,9 @@ impl GoogleRpcStatus {
         package: RpcPackage,
         message: &str,
         detail: &ErrorDetail,
+        ambiguity: OutcomeAmbiguity,
     ) -> Result<Self, ProtoError> {
-        validate_error_precedence(code, detail)?;
+        validate_error_precedence(code, detail, ambiguity)?;
         let carrier = ErrorCarrier::from_detail(detail)?;
         Ok(Self {
             code,
@@ -1352,12 +1465,14 @@ impl GoogleRpcStatus {
             details: alloc::vec![ProtobufAny {
                 type_url: package.error_carrier_type_url().to_string(),
                 value: carrier.encode(),
+                unknown_fields: Vec::new(),
             }],
+            unknown_fields: Vec::new(),
         })
     }
 
     /// Encode this `google.rpc.Status` into Proto3 wire bytes suitable for
-    /// `grpc-status-details-bin`.
+    /// `grpc-status-details-bin`, preserving any retained unknown fields.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1373,6 +1488,9 @@ impl GoogleRpcStatus {
             let encoded_any = any.encode();
             encode_bytes_field(3, &encoded_any, &mut out);
         }
+        for unknown in &self.unknown_fields {
+            unknown.encode_into(&mut out);
+        }
         out
     }
 
@@ -1380,8 +1498,8 @@ impl GoogleRpcStatus {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] on size limit violation, malformed Proto3 structure, or unknown
-    /// gRPC status code outside `0..=16`.
+    /// Returns [`ProtoError`] on size limit violation, malformed Proto3 structure, duplicate
+    /// singular tags, unknown-field budget overflow, or unknown gRPC status code outside `0..=16`.
     pub fn decode(bytes: &[u8], max_bytes: u32) -> Result<Self, ProtoError> {
         if bytes.len() > max_bytes as usize {
             return Err(ProtoError::MessageTooLarge {
@@ -1389,9 +1507,11 @@ impl GoogleRpcStatus {
                 limit: max_bytes,
             });
         }
-        let mut raw_code = 0i32;
-        let mut message = String::new();
+        let mut raw_code: Option<i32> = None;
+        let mut message: Option<String> = None;
         let mut details = Vec::new();
+        let mut unknown_fields: Vec<UnknownField> = Vec::new();
+        let mut unknown_bytes: usize = 0;
         let mut rest = bytes;
         while !rest.is_empty() {
             let (tag, wire_type, key_len) = decode_key(rest)?;
@@ -1405,9 +1525,12 @@ impl GoogleRpcStatus {
                             reason: "unexpected_wire_type",
                         });
                     }
+                    if raw_code.is_some() {
+                        return Err(ProtoError::DuplicateCarrierField { tag: 1 });
+                    }
                     let (v, _) = decode_varint_u64(raw)?;
                     let v_i32 = i32::try_from(v).map_err(|_| ProtoError::InvalidStatusCode(-1))?;
-                    raw_code = v_i32;
+                    raw_code = Some(v_i32);
                 }
                 2 => {
                     if wire_type != WireType::LengthDelimited {
@@ -1415,7 +1538,10 @@ impl GoogleRpcStatus {
                             reason: "unexpected_wire_type",
                         });
                     }
-                    message = parse_utf8_bounded(raw, "message")?;
+                    if message.is_some() {
+                        return Err(ProtoError::DuplicateCarrierField { tag: 2 });
+                    }
+                    message = Some(parse_utf8_bounded(raw, "message")?);
                 }
                 3 => {
                     if wire_type != WireType::LengthDelimited {
@@ -1430,28 +1556,38 @@ impl GoogleRpcStatus {
                     }
                     details.push(ProtobufAny::decode(raw, max_bytes)?);
                 }
-                _ => {}
+                _ => {
+                    push_unknown_field(
+                        &mut unknown_fields,
+                        &mut unknown_bytes,
+                        tag,
+                        wire_type,
+                        raw,
+                    )?;
+                }
             }
         }
-        let code = GrpcStatusCode::from_i32(raw_code)?;
+        let code = GrpcStatusCode::from_i32(raw_code.unwrap_or(0))?;
         Ok(Self {
             code,
-            message,
+            message: message.unwrap_or_default(),
             details,
+            unknown_fields,
         })
     }
 
     /// Extract and verify the single `ErrorCarrier` matching `package` from `self.details`,
-    /// enforcing [`validate_error_precedence`] against `self.code`.
+    /// enforcing [`validate_error_precedence`] against `self.code` and `ambiguity`.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] when multiple matching `ErrorCarrier` details exist, inner
-    /// verification fails, or `ErrorDetail` contradicts `self.code`.
+    /// verification fails, or `ErrorDetail` contradicts `self.code` and `ambiguity`.
     pub fn extract_verified_error_detail(
         &self,
         package: RpcPackage,
         max_bytes: u32,
+        ambiguity: OutcomeAmbiguity,
     ) -> Result<Option<ErrorDetail>, ProtoError> {
         let target_url = package.error_carrier_type_url();
         let mut found: Option<ErrorDetail> = None;
@@ -1461,7 +1597,7 @@ impl GoogleRpcStatus {
                     return Err(ProtoError::AmbiguousResponseOutcome);
                 }
                 let (_, detail) = ErrorCarrier::decode_and_verify(&any.value, max_bytes)?;
-                validate_error_precedence(self.code, &detail)?;
+                validate_error_precedence(self.code, &detail, ambiguity)?;
                 found = Some(detail);
             }
         }
@@ -1698,10 +1834,65 @@ mod tests {
                 Err(ProtoError::DigestMismatch)
             );
 
-            // Non-canonical JSON with recomputed matching digest still rejected!
+            // Tampering metadata fields (`schema_id`, `request_id`, `critical_extensions`
+            // order or membership) MUST fail digest verification fail-closed.
+            if let Ok(ext_carrier) = CanonicalCarrier::build_verified(
+                "AgentHello",
+                r#"{"k":1}"#,
+                DigestAlgorithm::Sha256,
+                "req-1",
+                &["ext.a", "ext.b"],
+            ) {
+                let mut swapped_schema = ext_carrier.clone();
+                swapped_schema.schema_id = "WorkItem".to_string();
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &swapped_schema.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &["ext.a", "ext.b"],
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+
+                let mut swapped_req = ext_carrier.clone();
+                swapped_req.request_id = "req-2".to_string();
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &swapped_req.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &["ext.a", "ext.b"],
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+
+                let mut reordered_ext = ext_carrier.clone();
+                reordered_ext.critical_extensions =
+                    alloc::vec!["ext.b".to_string(), "ext.a".to_string()];
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &reordered_ext.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &["ext.a", "ext.b"],
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+
+                let mut stripped_ext = ext_carrier;
+                stripped_ext.critical_extensions = alloc::vec!["ext.a".to_string()];
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &stripped_ext.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &["ext.a", "ext.b"],
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+            }
+
+            // Non-canonical JSON with recomputed matching metadata-bound digest still rejected!
             let non_canonical = b"{ \"k\": 1 }".to_vec();
             let matching_digest = DigestAlgorithm::Sha256
-                .compute_bytes(&non_canonical)
+                .compute_carrier_digest("AgentHello", "req-1", &[], &non_canonical)
                 .unwrap_or_default();
             let bad_json_carrier = CanonicalCarrier {
                 schema_id: "AgentHello".to_string(),
@@ -1850,6 +2041,7 @@ mod tests {
             RpcPackage::MunioAgentV1,
             "precondition failed",
             &detail,
+            OutcomeAmbiguity::Definite,
         );
         assert!(status.is_ok());
         if let Ok(st) = status {
@@ -1859,12 +2051,17 @@ mod tests {
             assert_eq!(
                 st.extract_verified_error_detail(
                     RpcPackage::MunioAgentV1,
-                    DEFAULT_MAX_MESSAGE_BYTES
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    OutcomeAmbiguity::Definite,
                 ),
                 Ok(Some(detail.clone()))
             );
             assert_eq!(
-                st.extract_verified_error_detail(RpcPackage::MunioCasV1, DEFAULT_MAX_MESSAGE_BYTES),
+                st.extract_verified_error_detail(
+                    RpcPackage::MunioCasV1,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    OutcomeAmbiguity::Definite,
+                ),
                 Ok(None)
             );
 
@@ -1875,9 +2072,65 @@ mod tests {
             assert_eq!(
                 dup_st.extract_verified_error_detail(
                     RpcPackage::MunioAgentV1,
-                    DEFAULT_MAX_MESSAGE_BYTES
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    OutcomeAmbiguity::Definite,
                 ),
                 Err(ProtoError::AmbiguousResponseOutcome)
+            );
+        }
+
+        // Post-submission ambiguous CANCELLED allows QueryOutcome with matching error code.
+        let mut query_detail = detail.clone();
+        query_detail.code = "observation_canceled".to_string();
+        query_detail.retry_class = RetryClass::QueryOutcome;
+        let ambiguous_status = GoogleRpcStatus::from_error_detail(
+            GrpcStatusCode::Cancelled,
+            RpcPackage::MunioAgentV1,
+            "cancelled after submit",
+            &query_detail,
+            OutcomeAmbiguity::PostSubmissionAmbiguous,
+        );
+        assert!(ambiguous_status.is_ok());
+        if let Ok(st) = ambiguous_status {
+            assert_eq!(
+                st.extract_verified_error_detail(
+                    RpcPackage::MunioAgentV1,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    OutcomeAmbiguity::PostSubmissionAmbiguous,
+                ),
+                Ok(Some(query_detail.clone()))
+            );
+        }
+
+        // Definite CANCELLED allows non-QueryOutcome retry classes, but extracting the same
+        // status under PostSubmissionAmbiguous fails closed.
+        let mut definite_cancel = detail.clone();
+        definite_cancel.code = "observation_canceled".to_string();
+        definite_cancel.retry_class = RetryClass::Never;
+        let definite_status = GoogleRpcStatus::from_error_detail(
+            GrpcStatusCode::Cancelled,
+            RpcPackage::MunioAgentV1,
+            "cancelled before submit",
+            &definite_cancel,
+            OutcomeAmbiguity::Definite,
+        );
+        assert!(definite_status.is_ok());
+        if let Ok(st) = definite_status {
+            assert_eq!(
+                st.extract_verified_error_detail(
+                    RpcPackage::MunioAgentV1,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    OutcomeAmbiguity::Definite,
+                ),
+                Ok(Some(definite_cancel))
+            );
+            assert!(
+                st.extract_verified_error_detail(
+                    RpcPackage::MunioAgentV1,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    OutcomeAmbiguity::PostSubmissionAmbiguous,
+                )
+                .is_err()
             );
         }
 
@@ -1888,6 +2141,7 @@ mod tests {
                 RpcPackage::MunioAgentV1,
                 "wrong",
                 &detail,
+                OutcomeAmbiguity::Definite,
             )
             .is_err()
         );
@@ -2210,10 +2464,10 @@ mod tests {
                 Err(ProtoError::DigestMismatch)
             );
 
-            // Non-UTF-8 canonical bytes with matching digest rejected.
+            // Non-UTF-8 canonical bytes with matching metadata-bound digest rejected.
             let raw_bad_utf8 = alloc::vec![0xffu8, 0xfe];
             let raw_bad_digest = DigestAlgorithm::Sha256
-                .compute_bytes(&raw_bad_utf8)
+                .compute_carrier_digest("S", "r", &[], &raw_bad_utf8)
                 .unwrap_or_default();
             let bad_utf8_carrier = CanonicalCarrier {
                 schema_id: "S".to_string(),
@@ -2233,10 +2487,10 @@ mod tests {
                 Err(ProtoError::InvalidUtf8)
             );
 
-            // Invalid JSON canonical bytes with matching digest rejected.
+            // Invalid JSON canonical bytes with matching metadata-bound digest rejected.
             let raw_bad_json = b"{not-json".to_vec();
             let raw_bad_json_digest = DigestAlgorithm::Sha256
-                .compute_bytes(&raw_bad_json)
+                .compute_carrier_digest("S", "r", &[], &raw_bad_json)
                 .unwrap_or_default();
             let bad_json_carrier = CanonicalCarrier {
                 schema_id: "S".to_string(),
@@ -2376,6 +2630,14 @@ mod tests {
                 reason: "invalid_retry_after_ms"
             })
         );
+        assert_eq!(
+            ErrorDetail::from_canonical_json_bytes(
+                br#"{"code":"e","correlation_id":"c","details":{},"extra":1,"message_key":"m","retry_class":"never"}"#
+            ),
+            Err(ProtoError::InvalidCanonicalJson {
+                reason: "unknown_error_detail_field"
+            })
+        );
 
         // ErrorCarrier size limit, wire type, duplicate tag 7, missing tag 7, unknown fields.
         if let Ok(ec) = ErrorCarrier::from_detail(&base) {
@@ -2502,10 +2764,12 @@ mod tests {
             );
         }
 
-        // ProtobufAny edge cases: empty encode/decode, size limit, wrong wire type, unknown tag.
+        // ProtobufAny edge cases: empty encode/decode, size limit, wrong wire type, duplicate
+        // singular tags, and unknown-field preservation.
         let empty_any = ProtobufAny {
             type_url: String::new(),
             value: Vec::new(),
+            unknown_fields: Vec::new(),
         };
         assert!(empty_any.encode().is_empty());
         assert_eq!(ProtobufAny::decode(&[], 16), Ok(empty_any));
@@ -2526,27 +2790,46 @@ mod tests {
                     reason: "unexpected_wire_type"
                 })
             );
+            let mut dup = Vec::new();
+            encode_bytes_field(tag, b"a", &mut dup);
+            encode_bytes_field(tag, b"b", &mut dup);
+            assert_eq!(
+                ProtobufAny::decode(&dup, 64),
+                Err(ProtoError::DuplicateCarrierField { tag })
+            );
         }
+        let any_unk = UnknownField {
+            tag: 9,
+            wire_type: WireType::Varint,
+            raw_value: alloc::vec![1],
+        };
         let mut any_with_unk = ProtobufAny {
             type_url: "t".to_string(),
             value: b"v".to_vec(),
+            unknown_fields: Vec::new(),
         }
         .encode();
-        encode_tag(9, WireType::Varint, &mut any_with_unk);
-        any_with_unk.push(1);
+        any_unk.encode_into(&mut any_with_unk);
+        let decoded_any = ProtobufAny::decode(&any_with_unk, 64);
         assert_eq!(
-            ProtobufAny::decode(&any_with_unk, 64),
+            decoded_any,
             Ok(ProtobufAny {
                 type_url: "t".to_string(),
                 value: b"v".to_vec(),
+                unknown_fields: alloc::vec![any_unk],
             })
         );
+        if let Ok(a) = decoded_any {
+            assert_eq!(a.encode(), any_with_unk);
+        }
 
-        // GoogleRpcStatus edge cases: Ok/empty encode, size limit, wire types, invalid code, detail cap, unknown tag.
+        // GoogleRpcStatus edge cases: Ok/empty encode, size limit, wire types, duplicate singular
+        // tags, invalid code, detail cap, unknown-field preservation.
         let ok_status = GoogleRpcStatus {
             code: GrpcStatusCode::Ok,
             message: String::new(),
             details: Vec::new(),
+            unknown_fields: Vec::new(),
         };
         assert!(ok_status.encode().is_empty());
         assert_eq!(GoogleRpcStatus::decode(&[], 16), Ok(ok_status));
@@ -2564,6 +2847,22 @@ mod tests {
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
+        );
+        let mut st_dup1 = Vec::new();
+        encode_tag(1, WireType::Varint, &mut st_dup1);
+        st_dup1.push(1);
+        encode_tag(1, WireType::Varint, &mut st_dup1);
+        st_dup1.push(2);
+        assert_eq!(
+            GoogleRpcStatus::decode(&st_dup1, 64),
+            Err(ProtoError::DuplicateCarrierField { tag: 1 })
+        );
+        let mut st_dup2 = Vec::new();
+        encode_string_field(2, "a", &mut st_dup2);
+        encode_string_field(2, "b", &mut st_dup2);
+        assert_eq!(
+            GoogleRpcStatus::decode(&st_dup2, 64),
+            Err(ProtoError::DuplicateCarrierField { tag: 2 })
         );
         for tag in [2u32, 3] {
             let mut bad = Vec::new();
@@ -2593,17 +2892,26 @@ mod tests {
                 limit: "status_details"
             })
         );
+        let st_unk_field = UnknownField {
+            tag: 99,
+            wire_type: WireType::Varint,
+            raw_value: alloc::vec![1],
+        };
         let mut st_unk = Vec::new();
-        encode_tag(99, WireType::Varint, &mut st_unk);
-        st_unk.push(1);
+        st_unk_field.encode_into(&mut st_unk);
+        let decoded_st_unk = GoogleRpcStatus::decode(&st_unk, 64);
         assert_eq!(
-            GoogleRpcStatus::decode(&st_unk, 64),
+            decoded_st_unk,
             Ok(GoogleRpcStatus {
                 code: GrpcStatusCode::Ok,
                 message: String::new(),
                 details: Vec::new(),
+                unknown_fields: alloc::vec![st_unk_field],
             })
         );
+        if let Ok(s) = decoded_st_unk {
+            assert_eq!(s.encode(), st_unk);
+        }
     }
 
     #[test]
@@ -2720,6 +3028,7 @@ mod tests {
         let any = ProtobufAny {
             type_url: "type.googleapis.com/munio.agent.v1.ErrorCarrier".to_string(),
             value: alloc::vec![1, 2, 3],
+            unknown_fields: Vec::new(),
         };
         let any_bytes = any.encode();
         let any_len = u32::try_from(any_bytes.len()).unwrap_or(u32::MAX);
@@ -2729,9 +3038,50 @@ mod tests {
             code: GrpcStatusCode::PermissionDenied,
             message: "denied".to_string(),
             details: Vec::new(),
+            unknown_fields: Vec::new(),
         };
         let st_bytes = st.encode();
         let st_len = u32::try_from(st_bytes.len()).unwrap_or(u32::MAX);
         assert_eq!(GoogleRpcStatus::decode(&st_bytes, st_len), Ok(st));
+    }
+
+    #[test]
+    fn carrier_digest_matches_independent_kat_vectors() {
+        let to_hex = |bytes: &[u8]| -> String {
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                use core::fmt::Write;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        };
+
+        let d256 = DigestAlgorithm::Sha256.compute_carrier_digest(
+            "AgentHello",
+            "req-kat-1",
+            &["ext.a", "ext.b"],
+            br#"{"a":1,"b":2}"#,
+        );
+        assert!(d256.is_ok());
+        if let Ok(bytes) = d256 {
+            assert_eq!(
+                to_hex(&bytes),
+                "6c39c84c8fa6427b42553e44e02b2b6cfa6d91837bd03535c08346ff813cb7c6"
+            );
+        }
+
+        let d512 = DigestAlgorithm::Sha512.compute_carrier_digest(
+            "AgentHello",
+            "req-kat-1",
+            &["ext.a", "ext.b"],
+            br#"{"a":1,"b":2}"#,
+        );
+        assert!(d512.is_ok());
+        if let Ok(bytes) = d512 {
+            assert_eq!(
+                to_hex(&bytes),
+                "3b83a4c5da2b62c1c9edcfb2dc7be8ada9938982b32138b45d2607b1efabecf4657da12afe2bea53dcd1c7b0b9abd7c5f930aba0ff29c8066795a2f741419098"
+            );
+        }
     }
 }

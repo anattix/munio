@@ -40,13 +40,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   - Added four bounded Kani proofs covering Linux managed-root confinement, `/proc/sys` sysctl path mapping, file mode bit restrictions, and IPC timeout/`SO_PEERCRED` bounds, and extended `xtask` dependency firewalls to isolate `munio-host-linux` from management-plane surfaces, trust-anchor, and management stores while enforcing per-crate `rustix` feature ceilings.
 - **Agent and CAS wire protocol crate and protobuf schemas (`munio-agent-proto`, `api/proto/munio/{agent,cas}/v1/*.proto`):**
   - Added `no_std + alloc` crate `munio-agent-proto` (`#![forbid(unsafe_code)]`) implementing
-    transport-independent gRPC 5-byte length-prefixed framing with strict identity-only compression
-    and transport binding selection (`H3Quic` / `H2Tcp`), canonical Proto3 varint and wire
-    encoding with lossless unknown-field preservation, `CanonicalCarrier` / `ErrorCarrier` /
-    `ResponseCarrier` / `GoogleRpcStatus` carriers, strict `WireCounter` and `AgentHello` /
-    `AgentNegotiation` crypto assurance derivation, bounded work-stream and monotonic receipt-window
-    trackers, relay hop-envelope verification, domain-separated CAS chunk/file/Merkle digests and
-    peer-quarantine state machines, protobuf schema drift tests, and five bounded Kani harnesses.
+    transport-independent gRPC 5-byte length-prefixed framing with strict identity-only compression,
+    linear partition-invariant bounded streaming decode, and transport binding selection
+    (`H3MunioGrpcV1` / `H2GrpcV1`), canonical Proto3 varint and wire encoding with lossless
+    unknown-field preservation, domain-separated metadata-bound `CanonicalCarrier` / `ErrorCarrier`
+    / `ResponseCarrier` / `GoogleRpcStatus` carriers, strict `WireCounter` and authenticated
+    `AgentHello` / `AgentNegotiation` crypto assurance derivation, bounded work-stream and
+    monotonic receipt-window trackers, relay hop-envelope verification, centralized domain-separated
+    CAS chunk/file/Merkle digests (`VerifiedCasManifest`, trust-boundary capability scopes, and
+    fail-closed peer-quarantine saturation), structural protobuf schema drift tests, and five
+    bounded Kani harnesses.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,
