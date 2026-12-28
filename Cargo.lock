@@ -266,6 +266,14 @@ name = "munio-test-support"
 version = "0.1.0"
 
 [[package]]
+name = "munio-tofu-provider"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+]
+
+[[package]]
 name = "munio-trust-anchor"
 version = "0.1.0"
 dependencies = [

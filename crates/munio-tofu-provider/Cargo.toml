@@ -1,0 +1,20 @@
+[package]
+name = "munio-tofu-provider"
+description = "Native Rust OpenTofu tfplugin6 provider for the Munio public API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "terraform-provider-munio"
+path = "src/main.rs"
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+
+[lints]
+workspace = true
