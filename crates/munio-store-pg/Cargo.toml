@@ -1,0 +1,18 @@
+[package]
+name = "munio-store-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "PostgreSQL multi-tenant RLS transaction wrapper, schema admission, GUC audit controls, and persistence stores for Munio"
+
+[dependencies]
+munio-contracts = { path = "../munio-contracts", version = "=0.1.0" }
+munio-crypto = { path = "../munio-crypto", version = "=0.1.0" }
+munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }
+munio-tenancy = { path = "../munio-tenancy", version = "=0.1.0" }
+
+[lints]
+workspace = true

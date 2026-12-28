@@ -47,6 +47,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `--target <branch|tag>` for operator-run live branch/tag ruleset drift verification, enforced
     `required_linear_history` and `required_review_thread_resolution: true` as mandatory
     branch-ruleset invariants, and enabled both in `.github/rulesets/branches.json`.
+- **PostgreSQL multi-tenant RLS transaction wrapper, role register, schema admission, GUC audit, and persistence stores (`munio-store-pg`):**
+  - Added pure-Rust PostgreSQL v3.0 wire protocol codec (`wire`), minimum security patch floor enforcement (`15.20+`, `16.16+`, `17.12+`, `18.7+`, `19.0+`) with Kani proof, and statement-pooling rejection probe.
+  - Added the normative seven-role tenant runtime register plus pre-context `munio_resolver`, least-privilege table-operation matrix, and session role posture verifier (`roles`).
+  - Added canonical pre-`v0.1.0` PostgreSQL DDL generation (`munio` schema, 5 core tables, 35 per-role `TenantRlsDdl` bundles, `ResolverRlsDdl`, and `SECURITY INVOKER` `munio.munio_guc_guard` raising `MU001`) plus static schema-admission validation with Kani proof (`schema`).
+  - Added type-state `TenantTx` with clean baseline GUC verification, fixed 8-GUC transaction-local binding, closed `QueryTemplate` execution with per-statement salted guard digests, post-binding savepoint stack tracking with Kani proof, pre-commit 8-GUC re-verification, and poison-on-drop semantics (`tenant_tx`).
+  - Added out-of-band `security.rls.guc_rebind_detected` / `security.rls.guc_audit_coverage_lost` alerts, `pg_stat_statements` shape auditing, and 1-to-1 per-statement guard journal reconciliation (`guc_audit`).
+  - Added `PgMonotonicFloorStore` (fail-closed direct advance, anchor-first two-phase commits, and restore-admission execution fencing), `PgDurableReceiptStore`, `PgOutboxStore`, and `PgIdempotencyStore` (`floor_store`), backed by deterministic in-memory RLS lifecycle tests and an opt-in live PostgreSQL 15–19 conformance suite.
 - **Pinned NIST OSCAL 1.2.3 released-schema conformance harness (`munio-policy`):**
   - Vendored the verbatim released NIST OSCAL `v1.2.3` Draft-07 JSON Schemas (`assessment-results`
     and `assessment-plan`) with pinned SHA-256 provenance metadata under

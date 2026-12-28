@@ -1,0 +1,1690 @@
+//! Type-state multi-tenant PostgreSQL transaction wrapper (`TenantTx`) with closed query
+//! templates, per-statement `munio_guc_guard` enforcement, post-binding savepoint stack tracking,
+//! pre-commit 8-GUC re-verification, and fail-closed poison-on-drop semantics.
+
+use munio_contracts::ids::TenantId;
+use munio_contracts::tenancy::{ContextGucStatement, is_canonical_pg_identifier};
+use munio_crypto::digest::try_sha256;
+use munio_tenancy::hierarchy::OrgUnitId;
+use munio_tenancy::identity::{ActionScope, ResolvedTenantContext};
+
+use crate::error::{PgStoreError, SQLSTATE_GUC_GUARD_MISMATCH, SQLSTATE_SERIALIZATION_FAILURE};
+use crate::guc_audit::{GuardJournalEntry, GucRebindAlert};
+use crate::roles::{CoreTable, RoleOperation, RuntimeRole, is_role_operation_admitted};
+use crate::wire::{ConnectionHealth, PgConnection, QueryResult};
+
+/// Minimum required guard salt length in bytes (`16` bytes / 128 bits).
+pub const MIN_GUARD_SALT_LEN: usize = 16;
+
+/// Maximum permitted guard salt length in bytes (`64` bytes / 512 bits).
+pub const MAX_GUARD_SALT_LEN: usize = 64;
+
+/// Maximum nested savepoints tracked within a single [`TenantTx`].
+pub const MAX_ACTIVE_SAVEPOINTS: usize = 32;
+
+/// PostgreSQL transaction isolation level for [`TenantTx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxIsolation {
+    /// `BEGIN ISOLATION LEVEL READ COMMITTED`.
+    ReadCommitted,
+    /// `BEGIN ISOLATION LEVEL SERIALIZABLE` (required for monotonic trust-floor compare-and-advance).
+    Serializable,
+}
+
+impl TxIsolation {
+    /// Fixed SQL `BEGIN` statement for this isolation level.
+    #[must_use]
+    pub const fn begin_sql(self) -> &'static str {
+        match self {
+            Self::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Self::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        }
+    }
+}
+
+/// Closed registry of protected parameterized SQL query templates executed inside [`TenantTx`].
+///
+/// Every template opens with the materialized `munio.munio_guc_guard($1, $2, $3, $4)` CTE and
+/// binds all runtime arguments through PostgreSQL's extended query protocol (`$5`, `$6`, ...).
+/// Arbitrary SQL strings are never accepted by [`TenantTx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueryTemplate {
+    /// Read the highest persisted trust-floor epoch and state digest for the bound tenant.
+    SelectLatestTrustFloor,
+    /// Append a strictly higher trust-floor checkpoint row for the bound tenant.
+    InsertTrustFloor,
+    /// Read a single durable receipt by `(tenant_id, receipt_id)`.
+    SelectReceiptById,
+    /// List all durable receipts for the bound tenant in append order.
+    ListReceipts,
+    /// Append a new durable receipt row for the bound tenant.
+    InsertReceipt,
+    /// Enqueue a new transactional outbox event for the bound tenant.
+    InsertOutboxEvent,
+    /// Claim pending outbox events for the bound tenant.
+    ClaimPendingOutboxEvents,
+    /// Mark a claimed outbox event as delivered.
+    MarkOutboxEventDelivered,
+    /// Purge expired outbox events (`munio_worker_retention` only).
+    PurgeExpiredOutboxEvents,
+    /// Lookup an idempotency outcome by `(tenant_id, idempotency_key)`.
+    SelectIdempotencyOutcome,
+    /// Insert a new idempotency outcome row.
+    InsertIdempotencyOutcome,
+    /// Purge expired idempotency outcomes (`munio_worker_retention` only).
+    PurgeExpiredIdempotencyOutcomes,
+    /// Read the bound tenant row from `munio.tenants`.
+    SelectTenantById,
+    /// Update lifecycle state and revision on `munio.tenants`.
+    UpdateTenantLifecycle,
+}
+
+impl QueryTemplate {
+    /// All closed query templates for static admission verification.
+    pub const ALL: &'static [Self] = &[
+        Self::SelectLatestTrustFloor,
+        Self::InsertTrustFloor,
+        Self::SelectReceiptById,
+        Self::ListReceipts,
+        Self::InsertReceipt,
+        Self::InsertOutboxEvent,
+        Self::ClaimPendingOutboxEvents,
+        Self::MarkOutboxEventDelivered,
+        Self::PurgeExpiredOutboxEvents,
+        Self::SelectIdempotencyOutcome,
+        Self::InsertIdempotencyOutcome,
+        Self::PurgeExpiredIdempotencyOutcomes,
+        Self::SelectTenantById,
+        Self::UpdateTenantLifecycle,
+    ];
+
+    /// Stable machine identifier for diagnostics and argument-digest domain binding.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::SelectLatestTrustFloor => "select_latest_trust_floor",
+            Self::InsertTrustFloor => "insert_trust_floor",
+            Self::SelectReceiptById => "select_receipt_by_id",
+            Self::ListReceipts => "list_receipts",
+            Self::InsertReceipt => "insert_receipt",
+            Self::InsertOutboxEvent => "insert_outbox_event",
+            Self::ClaimPendingOutboxEvents => "claim_pending_outbox_events",
+            Self::MarkOutboxEventDelivered => "mark_outbox_event_delivered",
+            Self::PurgeExpiredOutboxEvents => "purge_expired_outbox_events",
+            Self::SelectIdempotencyOutcome => "select_idempotency_outcome",
+            Self::InsertIdempotencyOutcome => "insert_idempotency_outcome",
+            Self::PurgeExpiredIdempotencyOutcomes => "purge_expired_idempotency_outcomes",
+            Self::SelectTenantById => "select_tenant_by_id",
+            Self::UpdateTenantLifecycle => "update_tenant_lifecycle",
+        }
+    }
+
+    /// Target core table accessed by this template.
+    #[must_use]
+    pub const fn table(self) -> CoreTable {
+        match self {
+            Self::SelectLatestTrustFloor | Self::InsertTrustFloor => CoreTable::TrustFloorVersions,
+            Self::SelectReceiptById | Self::ListReceipts | Self::InsertReceipt => {
+                CoreTable::DurableReceipts
+            }
+            Self::InsertOutboxEvent
+            | Self::ClaimPendingOutboxEvents
+            | Self::MarkOutboxEventDelivered
+            | Self::PurgeExpiredOutboxEvents => CoreTable::OutboxEvents,
+            Self::SelectIdempotencyOutcome
+            | Self::InsertIdempotencyOutcome
+            | Self::PurgeExpiredIdempotencyOutcomes => CoreTable::IdempotencyOutcomes,
+            Self::SelectTenantById | Self::UpdateTenantLifecycle => CoreTable::Tenants,
+        }
+    }
+
+    /// Required SQL table privilege operation for this template.
+    #[must_use]
+    pub const fn operation(self) -> RoleOperation {
+        match self {
+            Self::SelectLatestTrustFloor
+            | Self::SelectReceiptById
+            | Self::ListReceipts
+            | Self::ClaimPendingOutboxEvents
+            | Self::SelectIdempotencyOutcome
+            | Self::SelectTenantById => RoleOperation::Select,
+            Self::InsertTrustFloor
+            | Self::InsertReceipt
+            | Self::InsertOutboxEvent
+            | Self::InsertIdempotencyOutcome => RoleOperation::Insert,
+            Self::MarkOutboxEventDelivered | Self::UpdateTenantLifecycle => RoleOperation::Update,
+            Self::PurgeExpiredOutboxEvents | Self::PurgeExpiredIdempotencyOutcomes => {
+                RoleOperation::Delete
+            }
+        }
+    }
+
+    /// Exact number of domain arguments expected after the four guard parameters (`$1..=$4`).
+    #[must_use]
+    pub const fn expected_arg_count(self) -> usize {
+        match self {
+            Self::SelectLatestTrustFloor | Self::ListReceipts | Self::SelectTenantById => 1,
+            Self::SelectReceiptById
+            | Self::ClaimPendingOutboxEvents
+            | Self::MarkOutboxEventDelivered
+            | Self::PurgeExpiredOutboxEvents
+            | Self::SelectIdempotencyOutcome
+            | Self::PurgeExpiredIdempotencyOutcomes => 2,
+            Self::InsertTrustFloor | Self::UpdateTenantLifecycle => 3,
+            Self::InsertReceipt => 4,
+            Self::InsertIdempotencyOutcome => 5,
+            Self::InsertOutboxEvent => 6,
+        }
+    }
+
+    /// Fixed compile-time parameterized SQL statement prefixed with the materialized
+    /// `munio.munio_guc_guard($1, $2, $3, $4)` CTE.
+    #[must_use]
+    pub const fn sql(self) -> &'static str {
+        match self {
+            Self::SelectLatestTrustFloor => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 SELECT epoch::text, state_digest FROM \"munio\".\"trust_floor_versions\" \
+                 WHERE tenant_id = $5::uuid ORDER BY epoch DESC LIMIT 1"
+            }
+            Self::InsertTrustFloor => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 INSERT INTO \"munio\".\"trust_floor_versions\" (tenant_id, epoch, state_digest) \
+                 VALUES ($5::uuid, $6::bigint, $7)"
+            }
+            Self::SelectReceiptById => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 SELECT receipt_id, floor_epoch::text, payload_digest \
+                 FROM \"munio\".\"durable_receipts\" \
+                 WHERE tenant_id = $5::uuid AND receipt_id = $6"
+            }
+            Self::ListReceipts => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 SELECT receipt_id, floor_epoch::text, payload_digest \
+                 FROM \"munio\".\"durable_receipts\" \
+                 WHERE tenant_id = $5::uuid ORDER BY seq ASC"
+            }
+            Self::InsertReceipt => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 INSERT INTO \"munio\".\"durable_receipts\" \
+                 (tenant_id, receipt_id, floor_epoch, payload_digest) \
+                 VALUES ($5::uuid, $6, $7::bigint, $8)"
+            }
+            Self::InsertOutboxEvent => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 INSERT INTO \"munio\".\"outbox_events\" \
+                 (tenant_id, event_id, event_kind, payload_digest, status, expires_at_unix_secs) \
+                 VALUES ($5::uuid, $6, $7, $8, $9, $10::bigint)"
+            }
+            Self::ClaimPendingOutboxEvents => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 SELECT event_id, event_kind, payload_digest, status, expires_at_unix_secs::text \
+                 FROM \"munio\".\"outbox_events\" \
+                 WHERE tenant_id = $5::uuid AND status = 'pending' \
+                 ORDER BY event_id ASC LIMIT $6::bigint"
+            }
+            Self::MarkOutboxEventDelivered => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 UPDATE \"munio\".\"outbox_events\" SET status = 'delivered' \
+                 WHERE tenant_id = $5::uuid AND event_id = $6"
+            }
+            Self::PurgeExpiredOutboxEvents => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 DELETE FROM \"munio\".\"outbox_events\" \
+                 WHERE tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
+            }
+            Self::SelectIdempotencyOutcome => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 SELECT idempotency_key, request_digest, response_digest, expires_at_unix_secs::text \
+                 FROM \"munio\".\"idempotency_outcomes\" \
+                 WHERE tenant_id = $5::uuid AND idempotency_key = $6"
+            }
+            Self::InsertIdempotencyOutcome => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 INSERT INTO \"munio\".\"idempotency_outcomes\" \
+                 (tenant_id, idempotency_key, request_digest, response_digest, expires_at_unix_secs) \
+                 VALUES ($5::uuid, $6, $7, $8, $9::bigint)"
+            }
+            Self::PurgeExpiredIdempotencyOutcomes => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 DELETE FROM \"munio\".\"idempotency_outcomes\" \
+                 WHERE tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
+            }
+            Self::SelectTenantById => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 SELECT tenant_id::text, slug, lifecycle_state, msp_parent_id::text, revision::text \
+                 FROM \"munio\".\"tenants\" WHERE tenant_id = $5::uuid"
+            }
+            Self::UpdateTenantLifecycle => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4)) \
+                 UPDATE \"munio\".\"tenants\" SET lifecycle_state = $6, revision = $7::bigint \
+                 WHERE tenant_id = $5::uuid"
+            }
+        }
+    }
+}
+
+/// Reject SQL containing forbidden cross-transaction session-state carriers (`SET SESSION`,
+/// `LISTEN`, `WITH HOLD`, `CREATE TEMP` / `CREATE TEMPORARY`, or session-scoped advisory locks).
+///
+/// # Errors
+///
+/// Returns [`PgStoreError::ForbiddenSessionCarrier`] if any forbidden carrier is detected.
+pub fn reject_forbidden_session_carrier(sql: &str) -> Result<(), PgStoreError> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in sql.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.push(core::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(idx + 1).map(String::as_str);
+        if tok == "listen" {
+            return Err(PgStoreError::ForbiddenSessionCarrier("LISTEN"));
+        }
+        if tok == "set" && next == Some("session") {
+            return Err(PgStoreError::ForbiddenSessionCarrier("SET SESSION"));
+        }
+        if tok == "with" && next == Some("hold") {
+            return Err(PgStoreError::ForbiddenSessionCarrier("WITH HOLD"));
+        }
+        if tok == "create" && matches!(next, Some("temp" | "temporary")) {
+            return Err(PgStoreError::ForbiddenSessionCarrier("TEMP TABLE"));
+        }
+        if matches!(
+            tok.as_str(),
+            "pg_advisory_lock"
+                | "pg_advisory_lock_shared"
+                | "pg_try_advisory_lock"
+                | "pg_try_advisory_lock_shared"
+                | "pg_advisory_unlock"
+                | "pg_advisory_unlock_shared"
+                | "pg_advisory_unlock_all"
+        ) || tok.ends_with(".pg_advisory_lock")
+            || tok.ends_with(".pg_try_advisory_lock")
+            || tok.ends_with(".pg_advisory_unlock")
+        {
+            return Err(PgStoreError::ForbiddenSessionCarrier(
+                "session advisory lock",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encode bytes to lowercase ASCII hex.
+#[must_use]
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+/// Compute the salted SHA-256 hex digest matching `munio.munio_guc_guard`:
+/// `sha256(guard_salt_hex || '|' || v0 || '|' || v1 || ... || '|' || v7)`.
+///
+/// # Errors
+///
+/// Returns [`PgStoreError::IncompleteContextBindings`] if `bindings` does not match
+/// [`ContextGucStatement::ALL`], or [`PgStoreError::Digest`] on FIPS length overflow.
+pub fn compute_salted_context_digest(
+    guard_salt_hex: &str,
+    bindings: &[(ContextGucStatement, String)],
+) -> Result<String, PgStoreError> {
+    if bindings.len() != ContextGucStatement::ALL.len() {
+        return Err(PgStoreError::IncompleteContextBindings);
+    }
+    let mut payload = String::from(guard_salt_hex);
+    for (idx, expected_stmt) in ContextGucStatement::ALL.iter().enumerate() {
+        let (stmt, val) = &bindings[idx];
+        if stmt != expected_stmt {
+            return Err(PgStoreError::IncompleteContextBindings);
+        }
+        payload.push('|');
+        payload.push_str(val);
+    }
+    let digest = try_sha256(payload.as_bytes())?;
+    Ok(digest.to_hex())
+}
+
+/// Compute a canonical length-framed salted SHA-256 hex digest over `(template_id, args)` for
+/// per-statement guard logging and journal reconciliation.
+///
+/// # Errors
+///
+/// Returns [`PgStoreError::Digest`] on FIPS length overflow.
+pub fn compute_salted_arg_digest(
+    guard_salt_hex: &str,
+    template_id: &str,
+    args: &[Option<&str>],
+) -> Result<String, PgStoreError> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(guard_salt_hex.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(template_id.as_bytes());
+    buf.push(0);
+    for arg in args {
+        match arg {
+            None => buf.push(0),
+            Some(v) => {
+                buf.push(1);
+                let len = u64::try_from(v.len()).unwrap_or(u64::MAX);
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.extend_from_slice(v.as_bytes());
+            }
+        }
+    }
+    let digest = try_sha256(&buf)?;
+    Ok(digest.to_hex())
+}
+
+/// Compute the post-rollback stack length if `target` is present in the active post-binding
+/// savepoint stack; returns `None` when `target` is absent (pre-binding or unknown savepoint).
+#[must_use]
+pub(crate) fn post_binding_rollback_new_len<T, U>(active: &[T], target: &U) -> Option<usize>
+where
+    T: PartialEq<U>,
+    U: ?Sized,
+{
+    active
+        .iter()
+        .rposition(|existing| existing == target)
+        .map(|pos| pos + 1)
+}
+
+/// Bounded post-binding savepoint stack tracker.
+///
+/// Only savepoints created strictly AFTER all 8 context GUCs are bound may ever be rolled back
+/// to or released; rolling back to any name absent from this stack is rejected as a potential
+/// pre-binding savepoint rollback that would erase transaction-local `set_config(..., true)` GUCs.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SavepointStack {
+    active: Vec<String>,
+}
+
+impl SavepointStack {
+    /// Push a validated post-binding savepoint name onto the active stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidSavepoint`] if `name` is not a canonical PostgreSQL
+    /// identifier, duplicates an active savepoint, or exceeds [`MAX_ACTIVE_SAVEPOINTS`].
+    pub fn push(&mut self, name: &str) -> Result<(), PgStoreError> {
+        if !is_canonical_pg_identifier(name) {
+            return Err(PgStoreError::InvalidSavepoint(name.to_owned()));
+        }
+        if self.active.len() >= MAX_ACTIVE_SAVEPOINTS {
+            return Err(PgStoreError::InvalidSavepoint(format!(
+                "savepoint stack depth limit ({MAX_ACTIVE_SAVEPOINTS}) exceeded"
+            )));
+        }
+        if self.active.iter().any(|existing| existing == name) {
+            return Err(PgStoreError::InvalidSavepoint(format!(
+                "duplicate active savepoint `{name}`"
+            )));
+        }
+        self.active.push(name.to_owned());
+        Ok(())
+    }
+
+    /// Roll back the tracked stack to `name` (keeping `name` active per PostgreSQL `ROLLBACK TO
+    /// SAVEPOINT` semantics). Fails closed with [`PgStoreError::PreBindingSavepointRollback`] if
+    /// `name` was never created after context binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::PreBindingSavepointRollback`] when `name` is not in the active
+    /// post-binding stack.
+    pub fn rollback_to(&mut self, name: &str) -> Result<(), PgStoreError> {
+        let Some(new_len) = post_binding_rollback_new_len(&self.active, name) else {
+            return Err(PgStoreError::PreBindingSavepointRollback);
+        };
+        self.active.truncate(new_len);
+        Ok(())
+    }
+
+    /// Release `name` and all nested savepoints created after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidSavepoint`] if `name` is not currently active.
+    pub fn release(&mut self, name: &str) -> Result<(), PgStoreError> {
+        let Some(pos) = self.active.iter().rposition(|existing| existing == name) else {
+            return Err(PgStoreError::InvalidSavepoint(format!(
+                "unknown savepoint `{name}`"
+            )));
+        };
+        self.active.truncate(pos);
+        Ok(())
+    }
+
+    /// Return the currently active post-binding savepoint names.
+    #[must_use]
+    pub fn active(&self) -> &[String] {
+        &self.active
+    }
+}
+
+/// Build the single SQL query that re-reads all 8 bound context GUCs in canonical
+/// [`ContextGucStatement::ALL`] order before `COMMIT`.
+#[must_use]
+pub fn pre_commit_guc_reread_sql() -> String {
+    let cols: Vec<String> = ContextGucStatement::ALL
+        .iter()
+        .map(|stmt| format!("COALESCE(current_setting('{}', true), '')", stmt.guc_name()))
+        .collect();
+    format!("SELECT {}", cols.join(", "))
+}
+
+/// Type-state PostgreSQL transaction bound to a verified [`ResolvedTenantContext`] and a specific
+/// [`RuntimeRole`].
+///
+/// Guarantees:
+/// 1. Session baseline `munio.tenant_id` is verified empty (`NULL` or `''`) before `BEGIN`.
+/// 2. All 8 canonical GUCs from [`ContextGucStatement::ALL`] are bound via fixed transaction-local
+///    `set_config(..., $1, true)` statements after enforcing `ResolvedTenantContext` scope.
+/// 3. Only closed [`QueryTemplate`] statements permitted for `role` may execute, each guarded
+///    in-band by `munio.munio_guc_guard` and recorded in the per-statement guard journal.
+/// 4. Only post-binding savepoints may be rolled back to.
+/// 5. [`Self::commit`] re-reads all 8 bound GUCs before issuing `COMMIT`, rolling back and
+///    poisoning the connection on any divergence.
+/// 6. Dropping an uncommitted/unrolled-back [`TenantTx`] rolls back best-effort and permanently
+///    poisons the underlying connection so cancelled or abandoned transactions never leak state.
+pub struct TenantTx<'conn, C: PgConnection + ?Sized> {
+    conn: &'conn mut C,
+    role: RuntimeRole,
+    tenant_id: TenantId,
+    bindings: Vec<(ContextGucStatement, String)>,
+    guard_salt_hex: String,
+    context_digest_hex: String,
+    virtual_xid: String,
+    sequence: u64,
+    savepoints: SavepointStack,
+    journal: Vec<GuardJournalEntry>,
+    finished: bool,
+}
+
+impl<'conn, C: PgConnection + ?Sized> TenantTx<'conn, C> {
+    /// Open a tenant-scoped PostgreSQL transaction bound to `context` for `(action, target_org_unit)`
+    /// under `role` and `isolation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`PgStoreError::ConnectionPoisoned`] if `conn` is already poisoned.
+    /// - [`PgStoreError::RoleOperationDenied`] if `role` is not a tenant runtime role.
+    /// - [`PgStoreError::InvalidGuardSalt`] if `guard_salt` is outside `16..=64` bytes or all zero.
+    /// - [`PgStoreError::TenancyScope`] if `context` does not authorize `(action, target_org_unit)`.
+    /// - [`PgStoreError::NonEmptySessionBaseline`] if `munio.tenant_id` is non-empty before `BEGIN`
+    ///   (poisons `conn`).
+    /// - [`PgStoreError::ServerError`] / [`PgStoreError::TransportIo`] / [`PgStoreError::WireProtocol`]
+    ///   if transaction startup or GUC binding fails (poisons `conn`).
+    pub fn begin(
+        conn: &'conn mut C,
+        role: RuntimeRole,
+        context: &ResolvedTenantContext,
+        action: &ActionScope,
+        target_org_unit: Option<&OrgUnitId>,
+        guard_salt: &[u8],
+        isolation: TxIsolation,
+    ) -> Result<Self, PgStoreError> {
+        if conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        if !role.is_tenant_runtime_role() {
+            return Err(PgStoreError::RoleOperationDenied {
+                role,
+                operation: "tenant_tx_begin",
+            });
+        }
+        if !(MIN_GUARD_SALT_LEN..=MAX_GUARD_SALT_LEN).contains(&guard_salt.len())
+            || guard_salt.iter().all(|&b| b == 0)
+        {
+            return Err(PgStoreError::InvalidGuardSalt);
+        }
+
+        let bindings = context.context_guc_bindings(action, target_org_unit)?;
+        if bindings.len() != ContextGucStatement::ALL.len() {
+            return Err(PgStoreError::IncompleteContextBindings);
+        }
+        for (idx, expected) in ContextGucStatement::ALL.iter().enumerate() {
+            if &bindings[idx].0 != expected {
+                return Err(PgStoreError::IncompleteContextBindings);
+            }
+        }
+        let tenant_id = TenantId::parse(&bindings[0].1)?;
+        let guard_salt_hex = encode_hex_lower(guard_salt);
+        let context_digest_hex = compute_salted_context_digest(&guard_salt_hex, &bindings)?;
+
+        // Baseline check BEFORE BEGIN: session must have NULL or empty munio.tenant_id.
+        let baseline =
+            conn.query_simple("SELECT COALESCE(current_setting('munio.tenant_id', true), '')")?;
+        let Some(row) = baseline.rows.first() else {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "session baseline check returned no rows".to_owned(),
+            ));
+        };
+        let baseline_val = row.get_opt_str(0)?.unwrap_or("");
+        if !baseline_val.is_empty() {
+            conn.mark_poisoned();
+            return Err(PgStoreError::NonEmptySessionBaseline {
+                observed_len: baseline_val.len(),
+            });
+        }
+
+        if let Err(err) = conn.query_simple(isolation.begin_sql()) {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+
+        let virtual_xid = match conn.query_simple("SELECT txid_current()::text") {
+            Ok(res) => match res.rows.first().and_then(|r| r.get_str(0).ok()) {
+                Some(xid) if !xid.is_empty() => xid.to_owned(),
+                _ => {
+                    let _ = conn.query_simple("ROLLBACK");
+                    conn.mark_poisoned();
+                    return Err(PgStoreError::WireProtocol(
+                        "txid_current() returned empty result".to_owned(),
+                    ));
+                }
+            },
+            Err(err) => {
+                let _ = conn.query_simple("ROLLBACK");
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+
+        for (stmt, val) in &bindings {
+            if let Err(err) = conn.query_params(stmt.sql(), &[Some(val.as_str())]) {
+                let _ = conn.query_simple("ROLLBACK");
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        }
+
+        Ok(Self {
+            conn,
+            role,
+            tenant_id,
+            bindings,
+            guard_salt_hex,
+            context_digest_hex,
+            virtual_xid,
+            sequence: 0,
+            savepoints: SavepointStack::default(),
+            journal: Vec::new(),
+            finished: false,
+        })
+    }
+
+    /// Return the bound canonical tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the authenticated runtime role governing this transaction.
+    #[must_use]
+    pub const fn role(&self) -> RuntimeRole {
+        self.role
+    }
+
+    /// Return the PostgreSQL transaction identifier (`txid_current`) for journal correlation.
+    #[must_use]
+    pub fn virtual_xid(&self) -> &str {
+        &self.virtual_xid
+    }
+
+    /// Return the salted SHA-256 hex digest of the bound 8-GUC context.
+    #[must_use]
+    pub fn context_digest_hex(&self) -> &str {
+        &self.context_digest_hex
+    }
+
+    /// Return the guard journal entries recorded so far in this transaction.
+    #[must_use]
+    pub fn journal(&self) -> &[GuardJournalEntry] {
+        &self.journal
+    }
+
+    /// Execute a closed [`QueryTemplate`] guarded in-band by `munio.munio_guc_guard`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::RoleOperationDenied`],
+    /// [`PgStoreError::InvalidInput`], [`PgStoreError::InBandGuardMismatch`] (on SQLSTATE
+    /// `MU001`, poisoning the connection), [`PgStoreError::SerializationConflict`] (on `40001`),
+    /// or [`PgStoreError::ServerError`].
+    pub fn execute(
+        &mut self,
+        template: QueryTemplate,
+        args: &[Option<&str>],
+    ) -> Result<QueryResult, PgStoreError> {
+        if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        if !is_role_operation_admitted(self.role, template.table(), template.operation()) {
+            return Err(PgStoreError::RoleOperationDenied {
+                role: self.role,
+                operation: template.id(),
+            });
+        }
+        if args.len() != template.expected_arg_count() {
+            return Err(PgStoreError::InvalidInput(format!(
+                "template `{}` expects {} argument(s), got {}",
+                template.id(),
+                template.expected_arg_count(),
+                args.len()
+            )));
+        }
+        reject_forbidden_session_carrier(template.sql())?;
+
+        let next_seq = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| PgStoreError::InvalidInput("statement sequence overflow".to_owned()))?;
+        let seq_str = next_seq.to_string();
+        let arg_digest_hex = compute_salted_arg_digest(&self.guard_salt_hex, template.id(), args)?;
+
+        let mut params: Vec<Option<&str>> = Vec::with_capacity(args.len() + 4);
+        params.push(Some(self.context_digest_hex.as_str()));
+        params.push(Some(self.guard_salt_hex.as_str()));
+        params.push(Some(seq_str.as_str()));
+        params.push(Some(arg_digest_hex.as_str()));
+        params.extend_from_slice(args);
+
+        match self.conn.query_params(template.sql(), &params) {
+            Ok(res) => {
+                self.sequence = next_seq;
+                self.journal.push(GuardJournalEntry {
+                    backend_pid: self.conn.backend_pid(),
+                    virtual_xid: self.virtual_xid.clone(),
+                    sequence: next_seq,
+                    context_digest_hex: self.context_digest_hex.clone(),
+                    arg_digest_hex,
+                });
+                Ok(res)
+            }
+            Err(PgStoreError::ServerError { ref sqlstate, .. })
+                if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH =>
+            {
+                let _ = self.conn.query_simple("ROLLBACK");
+                self.conn.mark_poisoned();
+                self.finished = true;
+                Err(PgStoreError::InBandGuardMismatch {
+                    sequence: next_seq,
+                    template_id: template.id(),
+                })
+            }
+            Err(PgStoreError::ServerError { ref sqlstate, .. })
+                if sqlstate == SQLSTATE_SERIALIZATION_FAILURE =>
+            {
+                Err(PgStoreError::SerializationConflict)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Create a validated post-binding `SAVEPOINT "<name>"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::InvalidSavepoint`], or a
+    /// server/transport error.
+    pub fn savepoint(&mut self, name: &str) -> Result<(), PgStoreError> {
+        if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        self.savepoints.push(name)?;
+        let sql = format!("SAVEPOINT \"{name}\"");
+        if let Err(err) = self.conn.query_simple(&sql) {
+            let _ = self.savepoints.release(name);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Roll back to a savepoint previously created after context GUC binding.
+    ///
+    /// Any attempt to roll back to an unknown or pre-binding savepoint aborts the transaction,
+    /// poisons the connection, and returns [`PgStoreError::PreBindingSavepointRollback`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::PreBindingSavepointRollback`],
+    /// or a server/transport error.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), PgStoreError> {
+        if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        if let Err(err) = self.savepoints.rollback_to(name) {
+            let _ = self.conn.query_simple("ROLLBACK");
+            self.conn.mark_poisoned();
+            self.finished = true;
+            return Err(err);
+        }
+        let sql = format!("ROLLBACK TO SAVEPOINT \"{name}\"");
+        self.conn.query_simple(&sql)?;
+        Ok(())
+    }
+
+    /// Release an active post-binding savepoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::InvalidSavepoint`], or a
+    /// server/transport error.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), PgStoreError> {
+        if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        self.savepoints.release(name)?;
+        let sql = format!("RELEASE SAVEPOINT \"{name}\"");
+        self.conn.query_simple(&sql)?;
+        Ok(())
+    }
+
+    /// Re-verify all 8 bound context GUCs against their expected values and issue `COMMIT`.
+    ///
+    /// If ANY bound GUC diverged during the transaction, rolls back, poisons the connection, and
+    /// returns [`PgStoreError::GucRebindDetected`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::GucRebindDetected`],
+    /// [`PgStoreError::SerializationConflict`], or a server/transport error.
+    pub fn commit(mut self) -> Result<Vec<GuardJournalEntry>, PgStoreError> {
+        if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        let reread_sql = pre_commit_guc_reread_sql();
+        let reread = match self.conn.query_simple(&reread_sql) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = self.conn.query_simple("ROLLBACK");
+                self.conn.mark_poisoned();
+                self.finished = true;
+                return Err(err);
+            }
+        };
+        let Some(row) = reread.rows.first() else {
+            let _ = self.conn.query_simple("ROLLBACK");
+            self.conn.mark_poisoned();
+            self.finished = true;
+            return Err(PgStoreError::WireProtocol(
+                "pre-commit GUC re-read returned no rows".to_owned(),
+            ));
+        };
+
+        let mut mismatched: Vec<&'static str> = Vec::new();
+        for (idx, (stmt, expected_val)) in self.bindings.iter().enumerate() {
+            let observed = row.get_opt_str(idx).ok().flatten().unwrap_or("");
+            if observed != expected_val.as_str() {
+                mismatched.push(stmt.guc_name());
+            }
+        }
+        if !mismatched.is_empty() {
+            let _ = self.conn.query_simple("ROLLBACK");
+            self.conn.mark_poisoned();
+            self.finished = true;
+            return Err(PgStoreError::GucRebindDetected(GucRebindAlert::new(
+                self.conn.backend_pid(),
+                self.virtual_xid.clone(),
+                mismatched,
+            )));
+        }
+
+        match self.conn.query_simple("COMMIT") {
+            Ok(_) => {
+                self.finished = true;
+                Ok(core::mem::take(&mut self.journal))
+            }
+            Err(PgStoreError::ServerError { ref sqlstate, .. })
+                if sqlstate == SQLSTATE_SERIALIZATION_FAILURE =>
+            {
+                self.finished = true;
+                Err(PgStoreError::SerializationConflict)
+            }
+            Err(err) => {
+                self.conn.mark_poisoned();
+                self.finished = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Explicitly roll back this transaction cleanly without poisoning the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] or a transport/server error (poisons on
+    /// failed rollback).
+    pub fn rollback(mut self) -> Result<Vec<GuardJournalEntry>, PgStoreError> {
+        if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        match self.conn.query_simple("ROLLBACK") {
+            Ok(_) => {
+                self.finished = true;
+                Ok(core::mem::take(&mut self.journal))
+            }
+            Err(err) => {
+                self.conn.mark_poisoned();
+                self.finished = true;
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<C: PgConnection + ?Sized> Drop for TenantTx<'_, C> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.conn.query_simple("ROLLBACK");
+            self.conn.mark_poisoned();
+            self.finished = true;
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn kani_savepoint_stack_rejects_pre_binding_rollback() {
+        const SP_PRE_BINDING: u8 = 0;
+        const SP_POST_1: u8 = 1;
+        const SP_POST_2: u8 = 2;
+
+        let create_sp1: bool = kani::any();
+        let create_sp2: bool = kani::any();
+        let target: u8 = kani::any();
+        kani::assume(target <= SP_POST_2);
+
+        let mut stack_buf = [0_u8; 2];
+        let mut len = 0_usize;
+        if create_sp1 {
+            stack_buf[len] = SP_POST_1;
+            len += 1;
+        }
+        if create_sp2 {
+            stack_buf[len] = SP_POST_2;
+            len += 1;
+        }
+
+        let new_len = post_binding_rollback_new_len(&stack_buf[..len], &target);
+        if target == SP_PRE_BINDING {
+            assert!(new_len.is_none());
+        } else if target == SP_POST_1 {
+            assert_eq!(new_len.is_some(), create_sp1);
+            if create_sp1 {
+                assert_eq!(new_len, Some(1));
+            }
+        } else {
+            assert_eq!(new_len.is_some(), create_sp2);
+            if create_sp2 {
+                assert_eq!(new_len, Some(len));
+            }
+        }
+        kani::cover!(new_len.is_some());
+        kani::cover!(new_len.is_none());
+        kani::cover!(create_sp1 && create_sp2 && new_len == Some(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{CanonicalPgSchema, validate_schema_admission};
+
+    #[test]
+    fn all_query_templates_pass_schema_guard_and_carrier_admission() -> Result<(), PgStoreError> {
+        let schema = CanonicalPgSchema::build()?;
+        let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+        let templates: Vec<&str> = QueryTemplate::ALL.iter().map(|t| t.sql()).collect();
+        validate_schema_admission(
+            schema.full_ddl(),
+            &tables,
+            RuntimeRole::TENANT_RUNTIME_ROLES,
+            &[],
+            &templates,
+        )?;
+        assert_eq!(
+            TxIsolation::ReadCommitted.begin_sql(),
+            "BEGIN ISOLATION LEVEL READ COMMITTED"
+        );
+        assert_eq!(
+            TxIsolation::Serializable.begin_sql(),
+            "BEGIN ISOLATION LEVEL SERIALIZABLE"
+        );
+        assert_eq!(
+            QueryTemplate::SelectLatestTrustFloor.id(),
+            "select_latest_trust_floor"
+        );
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for &tpl in QueryTemplate::ALL {
+            reject_forbidden_session_carrier(tpl.sql())?;
+            assert!(!tpl.id().is_empty());
+            assert!(seen_ids.insert(tpl.id()));
+            assert!(tpl.expected_arg_count() >= 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forbidden_session_carriers_are_rejected_and_xact_locks_allowed() {
+        for forbidden in [
+            "LISTEN",
+            "SELECT 1; LISTEN",
+            "LISTEN tenant_events",
+            "SET SESSION work_mem = '8MB'",
+            "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+            "CREATE TEMP TABLE scratch (id int)",
+            "CREATE TEMPORARY TABLE scratch (id int)",
+            "SELECT pg_advisory_lock(42)",
+            "SELECT pg_advisory_lock_shared(42)",
+            "SELECT pg_try_advisory_lock(42)",
+            "SELECT pg_try_advisory_lock_shared(42)",
+            "SELECT pg_advisory_unlock(42)",
+            "SELECT pg_advisory_unlock_shared(42)",
+            "SELECT pg_advisory_unlock_all()",
+            "SELECT pg_catalog.pg_advisory_lock(42)",
+            "SELECT pg_catalog.pg_try_advisory_lock(42)",
+            "SELECT pg_catalog.pg_advisory_unlock(42)",
+        ] {
+            assert!(
+                matches!(
+                    reject_forbidden_session_carrier(forbidden),
+                    Err(PgStoreError::ForbiddenSessionCarrier(_))
+                ),
+                "expected rejection for `{forbidden}`"
+            );
+        }
+
+        // Transaction-scoped advisory locks, SET LOCAL, non-temp CREATE, and benign `temp` are allowed.
+        assert!(reject_forbidden_session_carrier("SELECT pg_advisory_xact_lock(42)").is_ok());
+        assert!(reject_forbidden_session_carrier("SELECT 1").is_ok());
+        assert!(
+            reject_forbidden_session_carrier("CREATE INDEX idx ON munio.tenants (tenant_id)")
+                .is_ok()
+        );
+        assert!(reject_forbidden_session_carrier("SELECT temp FROM munio.tenants").is_ok());
+    }
+
+    #[test]
+    fn savepoint_stack_enforces_post_binding_nesting_and_bounds() -> Result<(), PgStoreError> {
+        let mut stack = SavepointStack::default();
+        assert_eq!(
+            stack.rollback_to("sp_before_bind"),
+            Err(PgStoreError::PreBindingSavepointRollback)
+        );
+        assert!(stack.push("Bad-Name").is_err());
+
+        stack.push("sp1")?;
+        assert!(stack.push("sp1").is_err());
+        stack.push("sp2")?;
+        stack.push("sp3")?;
+        assert_eq!(stack.active(), &["sp1", "sp2", "sp3"]);
+
+        stack.rollback_to("sp2")?;
+        assert_eq!(stack.active(), &["sp1", "sp2"]);
+
+        stack.release("sp2")?;
+        assert_eq!(stack.active(), &["sp1"]);
+        assert!(stack.release("sp_missing").is_err());
+
+        for i in 1..MAX_ACTIVE_SAVEPOINTS {
+            stack.push(&format!("s_{i}"))?;
+        }
+        assert!(stack.push("s_overflow").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn salted_context_and_arg_digests_are_deterministic_and_domain_separated()
+    -> Result<(), PgStoreError> {
+        let salt_hex = encode_hex_lower(&[0xAB; 16]);
+        assert_eq!(salt_hex.len(), 32);
+
+        let bindings: Vec<(ContextGucStatement, String)> = ContextGucStatement::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, format!("v{i}")))
+            .collect();
+        let d1 = compute_salted_context_digest(&salt_hex, &bindings)?;
+        let d2 = compute_salted_context_digest(&salt_hex, &bindings)?;
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 64);
+
+        let mut reordered = bindings.clone();
+        reordered.swap(0, 1);
+        assert_eq!(
+            compute_salted_context_digest(&salt_hex, &reordered),
+            Err(PgStoreError::IncompleteContextBindings)
+        );
+        assert_eq!(
+            compute_salted_context_digest(&salt_hex, &bindings[..3]),
+            Err(PgStoreError::IncompleteContextBindings)
+        );
+
+        let a1 = compute_salted_arg_digest(&salt_hex, "tpl_a", &[Some("ab"), Some("c")])?;
+        let a2 = compute_salted_arg_digest(&salt_hex, "tpl_a", &[Some("a"), Some("bc")])?;
+        let a3 = compute_salted_arg_digest(&salt_hex, "tpl_a", &[Some("ab"), None])?;
+        assert_ne!(a1, a2);
+        assert_ne!(a1, a3);
+        Ok(())
+    }
+
+    struct ScriptConn {
+        health: ConnectionHealth,
+        reject_poisoned_wire_calls: bool,
+        simple: Vec<Result<QueryResult, PgStoreError>>,
+        params: Vec<Result<QueryResult, PgStoreError>>,
+    }
+
+    impl ScriptConn {
+        fn new(
+            simple: Vec<Result<QueryResult, PgStoreError>>,
+            params: Vec<Result<QueryResult, PgStoreError>>,
+        ) -> Self {
+            Self {
+                health: ConnectionHealth::Healthy,
+                reject_poisoned_wire_calls: true,
+                simple,
+                params,
+            }
+        }
+    }
+
+    impl PgConnection for ScriptConn {
+        fn health(&self) -> ConnectionHealth {
+            self.health
+        }
+
+        fn mark_poisoned(&mut self) {
+            self.health = ConnectionHealth::Poisoned;
+        }
+
+        fn query_simple(&mut self, _sql: &str) -> Result<QueryResult, PgStoreError> {
+            if self.health == ConnectionHealth::Poisoned {
+                return if self.reject_poisoned_wire_calls {
+                    Err(PgStoreError::ConnectionPoisoned)
+                } else {
+                    Err(PgStoreError::TransportIo(
+                        "unexpected wire call on poisoned connection".to_owned(),
+                    ))
+                };
+            }
+            if self.simple.is_empty() {
+                return Ok(QueryResult::default());
+            }
+            self.simple.remove(0)
+        }
+
+        fn query_params(
+            &mut self,
+            _sql: &str,
+            _params: &[Option<&str>],
+        ) -> Result<QueryResult, PgStoreError> {
+            if self.health == ConnectionHealth::Poisoned {
+                return if self.reject_poisoned_wire_calls {
+                    Err(PgStoreError::ConnectionPoisoned)
+                } else {
+                    Err(PgStoreError::TransportIo(
+                        "unexpected wire call on poisoned connection".to_owned(),
+                    ))
+                };
+            }
+            if self.params.is_empty() {
+                return Ok(QueryResult::default());
+            }
+            self.params.remove(0)
+        }
+
+        fn backend_pid(&self) -> u32 {
+            707
+        }
+
+        fn server_version(&self) -> Option<crate::wire::PgServerVersion> {
+            Some(crate::wire::PgServerVersion {
+                major: 17,
+                minor: 12,
+            })
+        }
+    }
+
+    fn single_col_result(val: Option<&str>) -> Result<QueryResult, PgStoreError> {
+        Ok(QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![val.map(str::to_owned)])],
+            command_tag: "SELECT 1".to_owned(),
+        })
+    }
+
+    fn sample_resolved_context() -> Result<(ResolvedTenantContext, ActionScope), PgStoreError> {
+        use munio_contracts::digest::Sha256Digest;
+        use munio_contracts::ids::{PrincipalId, TenantId};
+        use munio_tenancy::error::TenancyError;
+        use munio_tenancy::identity::{
+            AuthAssurance, IdentityVerifier, IssuerId, OrgScope, PrincipalBinding, PrincipalKind,
+            RequestId, SubjectId, TenantResolutionRequest, VerifiedClaims, resolve_tenant_context,
+            verify_identity,
+        };
+        use munio_tenancy::tenant::{
+            CanonicalSlug, DataResidencyPolicy, RegionId, Tenant, TenantQuotas,
+        };
+
+        struct StubVerifier;
+        impl IdentityVerifier for StubVerifier {
+            type Credential = VerifiedClaims;
+
+            fn verify_credential(
+                &self,
+                cred: &Self::Credential,
+            ) -> Result<VerifiedClaims, TenancyError> {
+                Ok(cred.clone())
+            }
+        }
+
+        let tenant_id = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789cc")?;
+        let region = RegionId::parse("eu-west-1")?;
+        let residency = DataResidencyPolicy::new(region.clone(), vec![region], false)?;
+        let mut tenant = Tenant::new_provisioning(
+            tenant_id.clone(),
+            CanonicalSlug::parse("tenant-unit-1")?,
+            "Unit Tenant",
+            None,
+            residency,
+            TenantQuotas::new(10, 10, 4, 4)?,
+        )?;
+        tenant.activate()?;
+
+        let principal_id = PrincipalId::parse("operator-unit-1")
+            .map_err(|e| PgStoreError::InvalidInput(e.to_string()))?;
+        let issuer = IssuerId::parse("https://idp.munio.example")?;
+        let subject = SubjectId::parse("sub-unit-1")?;
+        let claims = VerifiedClaims {
+            principal_id: principal_id.clone(),
+            kind: PrincipalKind::Human,
+            issuer: issuer.clone(),
+            subject: subject.clone(),
+            assurance: AuthAssurance::PhishingResistantMfa,
+        };
+        let identity = verify_identity(&StubVerifier, &claims)?;
+        let binding = PrincipalBinding::new(
+            tenant_id,
+            principal_id,
+            PrincipalKind::Human,
+            issuer,
+            subject,
+            true,
+            OrgScope::whole_tenant(),
+        )?;
+        let action = ActionScope::parse("fleet.write")?;
+        let req = TenantResolutionRequest {
+            identity,
+            action: action.clone(),
+            target_org_unit: None,
+            request_id: RequestId::parse("req-unit-1")?,
+            policy_revision: Sha256Digest::from_bytes([0x22; 32]),
+            recovery_generation: 0,
+            now_unix_secs: 1_700_000_100,
+            allow_ai_assistant: false,
+        };
+        let resolved = resolve_tenant_context(&req, &tenant, Some(&binding), None, None)?;
+        Ok((resolved, action))
+    }
+
+    #[test]
+    fn tenant_tx_covers_begin_execute_savepoint_commit_and_rollback_error_paths()
+    -> Result<(), PgStoreError> {
+        let (resolved, action) = sample_resolved_context()?;
+        let tenant_str = resolved.tenant_id().as_str().to_owned();
+        let good_salt = [0x5Au8; 16];
+
+        // 1. Poisoned connection refused.
+        let mut poisoned = ScriptConn::new(vec![], vec![]);
+        poisoned.mark_poisoned();
+        assert!(matches!(
+            TenantTx::begin(
+                &mut poisoned,
+                RuntimeRole::App,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+
+        // 2. Non-tenant role refused.
+        let mut c = ScriptConn::new(vec![], vec![]);
+        assert!(matches!(
+            TenantTx::begin(
+                &mut c,
+                RuntimeRole::Resolver,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::RoleOperationDenied { .. })
+        ));
+
+        // 3. Short, long, and all-zero salts refused.
+        for bad_salt in [&[1u8; 15][..], &[1u8; 65][..], &[0u8; 16][..]] {
+            assert!(matches!(
+                TenantTx::begin(
+                    &mut c,
+                    RuntimeRole::App,
+                    &resolved,
+                    &action,
+                    None,
+                    bad_salt,
+                    TxIsolation::ReadCommitted,
+                ),
+                Err(PgStoreError::InvalidGuardSalt)
+            ));
+        }
+
+        // 4. Baseline returning zero rows poisons connection.
+        let mut no_baseline_rows = ScriptConn::new(vec![Ok(QueryResult::default())], vec![]);
+        assert!(matches!(
+            TenantTx::begin(
+                &mut no_baseline_rows,
+                RuntimeRole::App,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(no_baseline_rows.health(), ConnectionHealth::Poisoned);
+
+        // 5. BEGIN failure poisons connection.
+        let mut begin_err = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Err(PgStoreError::TransportIo("begin fail".to_owned())),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            TenantTx::begin(
+                &mut begin_err,
+                RuntimeRole::App,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        assert_eq!(begin_err.health(), ConnectionHealth::Poisoned);
+
+        // 6. txid_current() empty or error poisons connection.
+        let mut empty_xid = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("")),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            TenantTx::begin(
+                &mut empty_xid,
+                RuntimeRole::App,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(empty_xid.health(), ConnectionHealth::Poisoned);
+
+        let mut err_xid = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                Err(PgStoreError::TransportIo("xid fail".to_owned())),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            TenantTx::begin(
+                &mut err_xid,
+                RuntimeRole::App,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        assert_eq!(err_xid.health(), ConnectionHealth::Poisoned);
+
+        // 7. GUC binding failure rolls back & poisons connection.
+        let mut guc_err = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("12345")),
+            ],
+            vec![Err(PgStoreError::TransportIo("set_config fail".to_owned()))],
+        );
+        assert!(matches!(
+            TenantTx::begin(
+                &mut guc_err,
+                RuntimeRole::App,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        assert_eq!(guc_err.health(), ConnectionHealth::Poisoned);
+
+        // 8. Execute wrong arg count, generic server error, savepoint SQL failure, accessors, and clean rollback.
+        let mut exec_conn = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("7777")),
+                Err(PgStoreError::TransportIo("sp fail".to_owned())),
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
+            vec![
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Err(PgStoreError::ServerError {
+                    sqlstate: "22P02".to_owned(),
+                    message: "bad syntax".to_owned(),
+                }),
+                Ok(QueryResult::default()),
+            ],
+        );
+        let mut tx = TenantTx::begin(
+            &mut exec_conn,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        assert_eq!(tx.tenant_id().as_str(), tenant_str);
+        assert_eq!(tx.role(), RuntimeRole::App);
+        assert_eq!(tx.virtual_xid(), "7777");
+        assert_eq!(tx.context_digest_hex().len(), 64);
+        assert!(tx.journal().is_empty());
+
+        assert!(matches!(
+            tx.execute(QueryTemplate::SelectLatestTrustFloor, &[]),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tx.execute(
+                QueryTemplate::SelectLatestTrustFloor,
+                &[Some(tenant_str.as_str())]
+            ),
+            Err(PgStoreError::ServerError { ref sqlstate, .. }) if sqlstate == "22P02"
+        ));
+        let _ = tx.execute(
+            QueryTemplate::SelectLatestTrustFloor,
+            &[Some(tenant_str.as_str())],
+        )?;
+        assert_eq!(tx.journal().len(), 1);
+        assert!(matches!(
+            tx.savepoint("sp_fail"),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        let entries = tx.rollback()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(exec_conn.health(), ConnectionHealth::Healthy);
+
+        // 9. Commit reread error, reread empty rows, commit 40001, commit generic error, rollback error.
+        let mut commit_reread_err = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8001")),
+                Err(PgStoreError::TransportIo("reread fail".to_owned())),
+            ],
+            vec![],
+        );
+        let tx = TenantTx::begin(
+            &mut commit_reread_err,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        assert!(matches!(tx.commit(), Err(PgStoreError::TransportIo(_))));
+        assert_eq!(commit_reread_err.health(), ConnectionHealth::Poisoned);
+
+        let mut commit_reread_empty = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8002")),
+                Ok(QueryResult::default()),
+            ],
+            vec![],
+        );
+        let tx = TenantTx::begin(
+            &mut commit_reread_empty,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        assert!(matches!(tx.commit(), Err(PgStoreError::WireProtocol(_))));
+        assert_eq!(commit_reread_empty.health(), ConnectionHealth::Poisoned);
+
+        let bindings = resolved.context_guc_bindings(&action, None)?;
+        let matching_row =
+            crate::wire::PgRow::new(bindings.iter().map(|(_, v)| Some(v.clone())).collect());
+        let mut commit_40001 = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8003")),
+                Ok(QueryResult {
+                    rows: vec![matching_row.clone()],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Err(PgStoreError::ServerError {
+                    sqlstate: "40001".to_owned(),
+                    message: "serialization".to_owned(),
+                }),
+            ],
+            vec![],
+        );
+        let tx = TenantTx::begin(
+            &mut commit_40001,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::Serializable,
+        )?;
+        assert_eq!(tx.commit(), Err(PgStoreError::SerializationConflict));
+
+        let mut commit_non_40001 = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8003b")),
+                Ok(QueryResult {
+                    rows: vec![matching_row.clone()],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Err(PgStoreError::ServerError {
+                    sqlstate: "23505".to_owned(),
+                    message: "unique_violation".to_owned(),
+                }),
+            ],
+            vec![],
+        );
+        let tx = TenantTx::begin(
+            &mut commit_non_40001,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::Serializable,
+        )?;
+        assert!(matches!(
+            tx.commit(),
+            Err(PgStoreError::ServerError { ref sqlstate, .. }) if sqlstate == "23505"
+        ));
+        assert_eq!(commit_non_40001.health(), ConnectionHealth::Poisoned);
+
+        let mut commit_gen_err = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8004")),
+                Ok(QueryResult {
+                    rows: vec![matching_row],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Err(PgStoreError::TransportIo("commit io".to_owned())),
+            ],
+            vec![],
+        );
+        let tx = TenantTx::begin(
+            &mut commit_gen_err,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::Serializable,
+        )?;
+        assert!(matches!(tx.commit(), Err(PgStoreError::TransportIo(_))));
+        assert_eq!(commit_gen_err.health(), ConnectionHealth::Poisoned);
+
+        let mut rb_err_conn = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8005")),
+                Err(PgStoreError::TransportIo("rb io".to_owned())),
+            ],
+            vec![],
+        );
+        let tx = TenantTx::begin(
+            &mut rb_err_conn,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        assert!(matches!(tx.rollback(), Err(PgStoreError::TransportIo(_))));
+        assert_eq!(rb_err_conn.health(), ConnectionHealth::Poisoned);
+
+        // 10. Poisoned mid-tx rejects execute / savepoint / rollback_to / release / commit / rollback
+        //     at the TenantTx guard BEFORE reaching the wire.
+        let mut mid_poison = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8006")),
+            ],
+            vec![],
+        );
+        mid_poison.reject_poisoned_wire_calls = false;
+        let mut tx = TenantTx::begin(
+            &mut mid_poison,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        tx.conn.mark_poisoned();
+        assert!(matches!(
+            tx.execute(
+                QueryTemplate::SelectLatestTrustFloor,
+                &[Some(tenant_str.as_str())]
+            ),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+        assert_eq!(tx.savepoint("sp1"), Err(PgStoreError::ConnectionPoisoned));
+        assert_eq!(
+            tx.rollback_to_savepoint("sp1"),
+            Err(PgStoreError::ConnectionPoisoned)
+        );
+        assert_eq!(
+            tx.release_savepoint("sp1"),
+            Err(PgStoreError::ConnectionPoisoned)
+        );
+        assert_eq!(tx.commit(), Err(PgStoreError::ConnectionPoisoned));
+        assert_eq!(mid_poison.backend_pid(), 707);
+        assert!(mid_poison.server_version().is_some());
+
+        let mut mid_poison_rb = ScriptConn::new(
+            vec![
+                single_col_result(Some("")),
+                Ok(QueryResult::default()),
+                single_col_result(Some("8007")),
+            ],
+            vec![],
+        );
+        mid_poison_rb.reject_poisoned_wire_calls = false;
+        let tx_rb = TenantTx::begin(
+            &mut mid_poison_rb,
+            RuntimeRole::App,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        tx_rb.conn.mark_poisoned();
+        assert_eq!(tx_rb.rollback(), Err(PgStoreError::ConnectionPoisoned));
+        Ok(())
+    }
+}

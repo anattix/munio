@@ -1,0 +1,474 @@
+//! Typed fail-closed error taxonomy for `munio-store-pg`.
+
+use core::fmt;
+
+use munio_contracts::ids::TenantIdError;
+use munio_contracts::tenancy::RlsDdlError;
+use munio_crypto::digest::DigestError;
+use munio_tenancy::error::TenancyError;
+
+use crate::guc_audit::GucRebindAlert;
+use crate::roles::RuntimeRole;
+use crate::schema::SchemaAdmissionViolation;
+
+/// SQLSTATE raised in-band by `munio_guc_guard` when effective transaction GUCs diverge from the
+/// bound context digest.
+pub const SQLSTATE_GUC_GUARD_MISMATCH: &str = "MU001";
+
+/// PostgreSQL serialization failure SQLSTATE (`40001`).
+pub const SQLSTATE_SERIALIZATION_FAILURE: &str = "40001";
+
+/// PostgreSQL unique violation SQLSTATE (`23505`).
+pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
+
+/// PostgreSQL insufficient privilege SQLSTATE (`42501`).
+pub const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+
+/// Fail-closed error returned by `munio-store-pg` operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PgStoreError {
+    /// Wire-protocol framing or encoding failure.
+    WireProtocol(String),
+    /// Transport-level I/O failure or unexpected EOF.
+    TransportIo(String),
+    /// PostgreSQL server returned an error response with SQLSTATE and message.
+    ServerError {
+        /// Five-character PostgreSQL SQLSTATE code.
+        sqlstate: String,
+        /// Server diagnostic message.
+        message: String,
+    },
+    /// PostgreSQL server version is below the minimum supported security floor.
+    UnsupportedServerVersion {
+        /// Reported server major version.
+        major: u32,
+        /// Reported server minor version.
+        minor: u32,
+        /// Human-readable minimum supported floor for this release line.
+        minimum_floor: &'static str,
+    },
+    /// Connection pooler routes statements independently across backends (statement pooling).
+    StatementPoolingRefused,
+    /// Pooler or connection is already poisoned and must be discarded instead of reused.
+    ConnectionPoisoned,
+    /// Session baseline before binding contained a non-empty `munio.tenant_id` GUC value.
+    NonEmptySessionBaseline {
+        /// Observed unexpected baseline value length (never logs raw tenant identifiers).
+        observed_len: usize,
+    },
+    /// Canonical tenant identifier validation failed before any SQL statement was issued.
+    InvalidTenantId(TenantIdError),
+    /// Tenancy context scope authorization failed before binding transaction GUCs.
+    TenancyScope(TenancyError),
+    /// Guard salt was empty or exceeded bounds.
+    InvalidGuardSalt,
+    /// Context GUC binding count or ordering did not match `ContextGucStatement::ALL`.
+    IncompleteContextBindings,
+    /// Cryptographic digest computation failed.
+    Digest(DigestError),
+    /// Role identity or privilege posture failed verification.
+    RolePostureViolation {
+        /// Expected authenticated runtime role.
+        expected_role: RuntimeRole,
+        /// Specific posture invariant that failed.
+        reason: String,
+    },
+    /// Active runtime role is not admitted to execute the requested template or operation.
+    RoleOperationDenied {
+        /// Active runtime role on the transaction.
+        role: RuntimeRole,
+        /// Template or operation identifier that was refused.
+        operation: &'static str,
+    },
+    /// Caller attempted to execute a forbidden session-state carrier (session `SET`, `LISTEN`,
+    /// `WITH HOLD`, `TEMP`, or session advisory lock).
+    ForbiddenSessionCarrier(&'static str),
+    /// Invalid savepoint identifier or unknown savepoint name.
+    InvalidSavepoint(String),
+    /// Caller attempted to roll back to a savepoint created before GUC binding or to continue
+    /// executing statements after an invalid savepoint rollback.
+    PreBindingSavepointRollback,
+    /// Pre-commit GUC verification detected that one or more bound context GUCs changed inside the
+    /// transaction; the transaction was rolled back and the connection poisoned.
+    GucRebindDetected(GucRebindAlert),
+    /// Per-statement `munio_guc_guard` raised `MU001` in-band; the transaction was aborted and the
+    /// connection poisoned.
+    InBandGuardMismatch {
+        /// Statement sequence number within the transaction.
+        sequence: u64,
+        /// Guarded template identifier.
+        template_id: &'static str,
+    },
+    /// Static schema admission rejected a DDL script or query template.
+    SchemaAdmissionFailed(Vec<SchemaAdmissionViolation>),
+    /// RLS DDL construction failed validation.
+    RlsDdl(RlsDdlError),
+    /// Transaction encountered a serialization conflict (`40001`) and must be retried by caller.
+    SerializationConflict,
+    /// Direct floor advance refused because anchor-first two-phase verification is mandatory.
+    AnchorAcknowledgementRequired,
+    /// Trust-floor advance was rejected as non-monotonic, conflicting, mismatched, or uncertain.
+    TrustFloorRejected(String),
+    /// Store is execution-fenced after restore admission refusal and requires anchored replay.
+    ExecutionFenced(String),
+    /// Receipt or idempotency record conflicted with an already persisted digest for the same key.
+    ConflictingDuplicate {
+        /// Logical resource kind (`receipt`, `idempotency`, or `outbox`).
+        kind: &'static str,
+        /// Resource identifier within the tenant.
+        key: String,
+    },
+    /// Invalid input identifier, payload bound, or wire decoding mismatch.
+    InvalidInput(String),
+}
+
+impl PgStoreError {
+    /// Returns `true` when the underlying PostgreSQL connection must be discarded and never
+    /// returned to a connection pool.
+    #[must_use]
+    pub const fn is_connection_poisoning(&self) -> bool {
+        matches!(
+            self,
+            Self::WireProtocol(_)
+                | Self::TransportIo(_)
+                | Self::StatementPoolingRefused
+                | Self::ConnectionPoisoned
+                | Self::NonEmptySessionBaseline { .. }
+                | Self::RolePostureViolation { .. }
+                | Self::PreBindingSavepointRollback
+                | Self::GucRebindDetected(_)
+                | Self::InBandGuardMismatch { .. }
+        )
+    }
+
+    /// Returns `true` when this error represents a security isolation or integrity violation.
+    #[must_use]
+    pub const fn is_security_violation(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedServerVersion { .. }
+                | Self::StatementPoolingRefused
+                | Self::NonEmptySessionBaseline { .. }
+                | Self::RolePostureViolation { .. }
+                | Self::RoleOperationDenied { .. }
+                | Self::ForbiddenSessionCarrier(_)
+                | Self::PreBindingSavepointRollback
+                | Self::GucRebindDetected(_)
+                | Self::InBandGuardMismatch { .. }
+                | Self::SchemaAdmissionFailed(_)
+                | Self::AnchorAcknowledgementRequired
+                | Self::ExecutionFenced(_)
+        )
+    }
+}
+
+impl fmt::Display for PgStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WireProtocol(msg) => write!(f, "postgresql wire protocol error: {msg}"),
+            Self::TransportIo(msg) => write!(f, "postgresql transport error: {msg}"),
+            Self::ServerError { sqlstate, message } => {
+                write!(f, "postgresql server error ({sqlstate}): {message}")
+            }
+            Self::UnsupportedServerVersion {
+                major,
+                minor,
+                minimum_floor,
+            } => write!(
+                f,
+                "postgresql server {major}.{minor} is below required security floor {minimum_floor}"
+            ),
+            Self::StatementPoolingRefused => {
+                f.write_str("connection pooler statement pooling mode is refused")
+            }
+            Self::ConnectionPoisoned => {
+                f.write_str("postgresql connection is poisoned and must be discarded")
+            }
+            Self::NonEmptySessionBaseline { observed_len } => write!(
+                f,
+                "non-empty munio.tenant_id session baseline before transaction binding (len={observed_len})"
+            ),
+            Self::InvalidTenantId(err) => write!(f, "invalid canonical tenant id: {err}"),
+            Self::TenancyScope(err) => write!(f, "tenancy scope authorization failed: {err}"),
+            Self::InvalidGuardSalt => {
+                f.write_str("context guard salt must be 16..=64 non-zero bytes")
+            }
+            Self::IncompleteContextBindings => {
+                f.write_str("context GUC bindings do not match ContextGucStatement::ALL")
+            }
+            Self::Digest(err) => write!(f, "digest error: {err}"),
+            Self::RolePostureViolation {
+                expected_role,
+                reason,
+            } => write!(
+                f,
+                "runtime role posture violation for `{}`: {reason}",
+                expected_role.as_str()
+            ),
+            Self::RoleOperationDenied { role, operation } => write!(
+                f,
+                "runtime role `{}` is not permitted to execute `{operation}`",
+                role.as_str()
+            ),
+            Self::ForbiddenSessionCarrier(carrier) => {
+                write!(f, "forbidden session-state carrier refused: {carrier}")
+            }
+            Self::InvalidSavepoint(name) => write!(f, "invalid savepoint: {name}"),
+            Self::PreBindingSavepointRollback => {
+                f.write_str("rollback to savepoint predating context GUC binding is refused")
+            }
+            Self::GucRebindDetected(alert) => write!(
+                f,
+                "pre-commit GUC rebind detected ({}): {} mismatched setting(s)",
+                alert.event_name(),
+                alert.mismatched_gucs().len()
+            ),
+            Self::InBandGuardMismatch {
+                sequence,
+                template_id,
+            } => write!(
+                f,
+                "in-band munio_guc_guard mismatch ({SQLSTATE_GUC_GUARD_MISMATCH}) at seq={sequence} template={template_id}"
+            ),
+            Self::SchemaAdmissionFailed(violations) => write!(
+                f,
+                "static schema admission failed with {} violation(s)",
+                violations.len()
+            ),
+            Self::RlsDdl(err) => write!(f, "RLS DDL validation error: {err}"),
+            Self::SerializationConflict => f.write_str("postgresql serialization conflict (40001)"),
+            Self::AnchorAcknowledgementRequired => {
+                f.write_str("direct trust-floor advance requires verified anchor acknowledgement")
+            }
+            Self::TrustFloorRejected(msg) => write!(f, "trust-floor advance rejected: {msg}"),
+            Self::ExecutionFenced(msg) => write!(f, "store is execution-fenced: {msg}"),
+            Self::ConflictingDuplicate { kind, key } => {
+                write!(f, "conflicting duplicate {kind} for key `{key}`")
+            }
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PgStoreError {}
+
+impl From<TenantIdError> for PgStoreError {
+    fn from(value: TenantIdError) -> Self {
+        Self::InvalidTenantId(value)
+    }
+}
+
+impl From<TenancyError> for PgStoreError {
+    fn from(value: TenancyError) -> Self {
+        Self::TenancyScope(value)
+    }
+}
+
+impl From<DigestError> for PgStoreError {
+    fn from(value: DigestError) -> Self {
+        Self::Digest(value)
+    }
+}
+
+impl From<RlsDdlError> for PgStoreError {
+    fn from(value: RlsDdlError) -> Self {
+        Self::RlsDdl(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guc_audit::GucRebindAlert;
+    use crate::schema::SchemaAdmissionViolation;
+
+    #[test]
+    fn error_classification_and_display_cover_all_variants() {
+        let alert = GucRebindAlert::new(42, "3/17".to_owned(), vec!["munio.tenant_id"]);
+        let cases: Vec<(PgStoreError, bool, bool, &str)> = vec![
+            (
+                PgStoreError::WireProtocol("bad frame".to_owned()),
+                true,
+                false,
+                "wire protocol",
+            ),
+            (
+                PgStoreError::TransportIo("eof".to_owned()),
+                true,
+                false,
+                "transport error",
+            ),
+            (
+                PgStoreError::ServerError {
+                    sqlstate: "42P01".to_owned(),
+                    message: "missing table".to_owned(),
+                },
+                false,
+                false,
+                "42P01",
+            ),
+            (
+                PgStoreError::UnsupportedServerVersion {
+                    major: 15,
+                    minor: 19,
+                    minimum_floor: "15.20",
+                },
+                false,
+                true,
+                "15.19",
+            ),
+            (
+                PgStoreError::StatementPoolingRefused,
+                true,
+                true,
+                "statement pooling",
+            ),
+            (PgStoreError::ConnectionPoisoned, true, false, "poisoned"),
+            (
+                PgStoreError::NonEmptySessionBaseline { observed_len: 36 },
+                true,
+                true,
+                "len=36",
+            ),
+            (
+                PgStoreError::from(TenantIdError::InvalidFormat),
+                false,
+                false,
+                "tenant id",
+            ),
+            (
+                PgStoreError::from(TenancyError::DelegationScopeMismatch),
+                false,
+                false,
+                "tenancy scope",
+            ),
+            (PgStoreError::InvalidGuardSalt, false, false, "16..=64"),
+            (
+                PgStoreError::IncompleteContextBindings,
+                false,
+                false,
+                "ContextGucStatement::ALL",
+            ),
+            (
+                PgStoreError::from(DigestError::InputTooLong),
+                false,
+                false,
+                "digest error",
+            ),
+            (
+                PgStoreError::RolePostureViolation {
+                    expected_role: RuntimeRole::App,
+                    reason: "rolbypassrls=true".to_owned(),
+                },
+                true,
+                true,
+                "munio_app",
+            ),
+            (
+                PgStoreError::RoleOperationDenied {
+                    role: RuntimeRole::ReadonlyReporting,
+                    operation: "insert_receipt",
+                },
+                false,
+                true,
+                "munio_readonly_reporting",
+            ),
+            (
+                PgStoreError::ForbiddenSessionCarrier("LISTEN"),
+                false,
+                true,
+                "LISTEN",
+            ),
+            (
+                PgStoreError::InvalidSavepoint("bad-sp".to_owned()),
+                false,
+                false,
+                "bad-sp",
+            ),
+            (
+                PgStoreError::PreBindingSavepointRollback,
+                true,
+                true,
+                "predating",
+            ),
+            (
+                PgStoreError::GucRebindDetected(alert),
+                true,
+                true,
+                "security.rls.guc_rebind_detected",
+            ),
+            (
+                PgStoreError::InBandGuardMismatch {
+                    sequence: 3,
+                    template_id: "floor_select",
+                },
+                true,
+                true,
+                SQLSTATE_GUC_GUARD_MISMATCH,
+            ),
+            (
+                PgStoreError::SchemaAdmissionFailed(vec![
+                    SchemaAdmissionViolation::MissingForceRls("tenants".to_owned()),
+                ]),
+                false,
+                true,
+                "1 violation",
+            ),
+            (
+                PgStoreError::from(RlsDdlError::ReservedRoleName),
+                false,
+                false,
+                "RLS DDL",
+            ),
+            (PgStoreError::SerializationConflict, false, false, "40001"),
+            (
+                PgStoreError::AnchorAcknowledgementRequired,
+                false,
+                true,
+                "anchor acknowledgement",
+            ),
+            (
+                PgStoreError::TrustFloorRejected("rollback".to_owned()),
+                false,
+                false,
+                "rollback",
+            ),
+            (
+                PgStoreError::ExecutionFenced("stale backup".to_owned()),
+                false,
+                true,
+                "stale backup",
+            ),
+            (
+                PgStoreError::ConflictingDuplicate {
+                    kind: "receipt",
+                    key: "r-1".to_owned(),
+                },
+                false,
+                false,
+                "r-1",
+            ),
+            (
+                PgStoreError::InvalidInput("empty".to_owned()),
+                false,
+                false,
+                "empty",
+            ),
+        ];
+
+        for (err, expected_poison, expected_sec, needle) in cases {
+            assert_eq!(err.is_connection_poisoning(), expected_poison, "{err}");
+            assert_eq!(err.is_security_violation(), expected_sec, "{err}");
+            assert!(
+                err.to_string().contains(needle),
+                "expected `{needle}` in `{err}`"
+            );
+        }
+
+        assert_eq!(SQLSTATE_GUC_GUARD_MISMATCH, "MU001");
+        assert_eq!(SQLSTATE_SERIALIZATION_FAILURE, "40001");
+        assert_eq!(SQLSTATE_UNIQUE_VIOLATION, "23505");
+        assert_eq!(SQLSTATE_INSUFFICIENT_PRIVILEGE, "42501");
+    }
+}

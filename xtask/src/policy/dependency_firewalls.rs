@@ -30,12 +30,10 @@ const TEST_SUPPORT_CRATE: &str = "munio-test-support";
 ///
 /// Once a planned crate lands in the workspace, it MUST be removed from this list so stale
 /// reservations fail closed under [`validate_firewall_crate_names`]:
-/// - `munio-store-pg`: PostgreSQL management-plane store (must remain isolated from
-///   `munio-trust-anchor`).
 /// - `munio-app`: management-plane application orchestration crate (must never reach approver
 ///   crates).
 /// - `munio-api`: management-plane HTTP/gRPC API surface crate (must never reach approver crates).
-const RESERVED_PLANNED_CRATES: [&str; 3] = ["munio-store-pg", "munio-app", "munio-api"];
+const RESERVED_PLANNED_CRATES: [&str; 2] = ["munio-app", "munio-api"];
 
 /// Pure foundation crates permitted in `xtask`'s resolved workspace closure for offline hashing
 /// and contract validation (no custody, store, anchor, approver, or runtime surfaces).
@@ -982,6 +980,14 @@ mod tests {
                     ],
                 ),
                 (
+                    "munio-store-pg",
+                    &[
+                        ("munio-contracts", None),
+                        ("munio-crypto", None),
+                        ("munio-kernel", None),
+                    ],
+                ),
+                (
                     "munio-trust-anchor",
                     &[
                         ("munio-contracts", None),
@@ -1033,6 +1039,10 @@ mod tests {
                 (
                     "munio-store-local",
                     &["munio-contracts", "munio-kernel", "munio-test-support"],
+                ),
+                (
+                    "munio-store-pg",
+                    &["munio-contracts", "munio-crypto", "munio-kernel"],
                 ),
                 (
                     "munio-trust-anchor",
@@ -1093,6 +1103,7 @@ mod tests {
             "munio-custody",
             "munio-test-support",
             "munio-store-local",
+            "munio-store-pg",
             "munio-trust-anchor",
             "munio-approver-verify",
             "munio-approver",
@@ -1117,11 +1128,11 @@ mod tests {
             Err("firewall-unknown-crate-name".to_owned())
         );
         // Stale reservation once a planned crate lands in the workspace fails closed.
-        let mut workspace_with_pg = workspace.clone();
-        workspace_with_pg.insert("munio-store-pg");
+        let mut workspace_with_api = workspace.clone();
+        workspace_with_api.insert("munio-api");
         assert_eq!(
             validate_firewall_crate_names(
-                &workspace_with_pg,
+                &workspace_with_api,
                 &referenced,
                 &RESERVED_PLANNED_CRATES,
                 true,
@@ -1133,7 +1144,7 @@ mod tests {
             validate_firewall_crate_names(
                 &workspace,
                 &referenced,
-                &["munio-store-pg", "munio-store-pg"],
+                &["munio-api", "munio-api"],
                 true,
             ),
             Err("firewall-duplicate-reserved-planned-crate".to_owned())
@@ -1162,8 +1173,8 @@ mod tests {
             Ok(())
         );
         let stale_synthetic = make_metadata(
-            &[("munio-contracts", &[]), ("munio-store-pg", &[])],
-            &[("munio-contracts", &[]), ("munio-store-pg", &[])],
+            &[("munio-contracts", &[]), ("munio-api", &[])],
+            &[("munio-contracts", &[]), ("munio-api", &[])],
         );
         assert_eq!(
             validate_workspace_dependency_firewalls(&stale_synthetic),
