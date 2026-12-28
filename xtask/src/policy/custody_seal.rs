@@ -21,6 +21,7 @@ fn parse_custody_seal_crate_list(
     invalid_err: &str,
 ) -> Result<BTreeSet<String>, String> {
     let array_body = extract_toml_array(gates_toml, "gates.custody_seal_gate", key)
+        .map_err(|_| invalid_err.to_owned())?
         .ok_or_else(|| missing_err.to_owned())?;
     let trimmed = array_body.trim();
     if trimmed.is_empty() {

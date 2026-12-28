@@ -15,6 +15,7 @@ use super::{extract_toml_array, unquote_toml_string};
 
 fn parse_unsafe_boundary_admitted_crates(ownership_toml: &str) -> Result<BTreeSet<String>, String> {
     let array_body = extract_toml_array(ownership_toml, "unsafe_boundary", "admitted_crates")
+        .map_err(|_| "invalid-unsafe-boundary-admitted-crates".to_owned())?
         .ok_or_else(|| "missing-unsafe-boundary-policy".to_owned())?;
     let trimmed = array_body.trim();
     if trimmed.is_empty() {
@@ -137,6 +138,7 @@ fn parse_negative_unsafe_fixtures(
     workspace_root: &Path,
 ) -> Result<BTreeSet<std::path::PathBuf>, String> {
     let array_body = extract_toml_array(inventory_toml, "fixtures", "files")
+        .map_err(|_| "invalid-inventory-fixtures".to_owned())?
         .ok_or_else(|| "missing-inventory-fixtures".to_owned())?;
     let trimmed = array_body.trim();
     if trimmed.is_empty() {

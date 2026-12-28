@@ -5,10 +5,55 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     PR_HYGIENE_BASE_REVISION_SOURCE, PR_HYGIENE_BINARY_PLACEHOLDER, PR_HYGIENE_RULES_PATH_MODE,
     PR_HYGIENE_RULES_PLACEHOLDER, PR_HYGIENE_WORKSPACE_PLACEHOLDER,
-    PR_METADATA_NEUTRALITY_GATE_SPEC, PR_TREE_NEUTRALITY_GATE_SPEC, extract_toml_array,
-    extract_toml_string, parse_string_list, require_ruleset_status_check,
+    PR_METADATA_NEUTRALITY_GATE_SPEC, PR_TREE_NEUTRALITY_GATE_SPEC, decode_hex_scalar,
+    extract_toml_array, extract_toml_string, parse_string_list, require_ruleset_status_check,
     validate_ruleset_invariants,
 };
+
+/// Workflow trigger events unconditionally forbidden across all repository workflows.
+const FORBIDDEN_WORKFLOW_TRIGGERS: &[&str] = &[
+    "pull_request_target",
+    "workflow_run",
+    "issue_comment",
+    "issues",
+    "discussion",
+    "discussion_comment",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "repository_dispatch",
+    "fork",
+    "watch",
+    "release",
+    "workflow_call",
+];
+
+/// Workflow trigger events forbidden on any workflow owning a required status check context.
+const REQUIRED_CONTEXT_FORBIDDEN_TRIGGERS: &[&str] = &["workflow_dispatch"];
+
+/// Allowed trigger events for `.github/workflows/ci.yml`.
+const CI_ALLOWED_TRIGGERS: &[&str] = &["pull_request", "push", "schedule"];
+
+/// Allowed trigger events for `.github/workflows/pr-metadata.yml`.
+const PR_METADATA_ALLOWED_TRIGGERS: &[&str] = &["pull_request"];
+
+/// Allowed trigger events for `.github/workflows/scheduled.yml`.
+const SCHEDULED_ALLOWED_TRIGGERS: &[&str] = &["schedule", "workflow_dispatch"];
+
+/// Closed table of admitted repository workflow files and their permitted trigger events.
+/// Any `.github/workflows/*.yml` or `*.yaml` file absent from this table fails closed.
+const ADMITTED_WORKFLOW_TRIGGERS: &[(&str, &[&str])] = &[
+    ("ci.yml", CI_ALLOWED_TRIGGERS),
+    ("pr-metadata.yml", PR_METADATA_ALLOWED_TRIGGERS),
+    ("scheduled.yml", SCHEDULED_ALLOWED_TRIGGERS),
+];
+
+/// Pinned `ci.yml` concurrency group expression: groups pull requests by PR number so superseded
+/// PR runs cancel while isolating every `main` push and scheduled run by commit SHA so pending
+/// `main` runs are never dropped.
+const CI_CONCURRENCY_GROUP: &str = "ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}";
+
+/// Required `cancel-in-progress` expression for `ci.yml` (cancels PRs only, never `main`).
+const CI_CONCURRENCY_CANCEL_IN_PROGRESS: &str = "${{ github.event_name == 'pull_request' }}";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct WorkflowTriggers {
@@ -16,6 +61,28 @@ struct WorkflowTriggers {
     pr_types: Option<Vec<String>>,
     has_push: bool,
     push_branches: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WorkflowTopLevel {
+    triggers: WorkflowTriggers,
+    events: BTreeSet<String>,
+    has_permissions: bool,
+    permissions_empty_map: bool,
+    permissions_scalar: Option<String>,
+    permissions: BTreeMap<String, String>,
+    has_concurrency: bool,
+    concurrency_scalar: Option<String>,
+    concurrency: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopLevelSection {
+    None,
+    On,
+    Permissions,
+    Concurrency,
+    Jobs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,15 +151,64 @@ fn unquote_yaml_scalar_strict(val: &str) -> Result<String, String> {
         let Some(inner) = rest.strip_suffix('"') else {
             return Err("malformed-workflow-yaml".to_owned());
         };
-        return Ok(inner.to_owned());
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            if ch == '\\' {
+                let decoded = match chars.next() {
+                    Some('"') => '"',
+                    Some('\\') => '\\',
+                    Some('/') => '/',
+                    Some('0') => '\0',
+                    Some('b') => '\x08',
+                    Some('t') => '\t',
+                    Some('n') => '\n',
+                    Some('f') => '\x0c',
+                    Some('r') => '\r',
+                    Some(' ') => ' ',
+                    Some('x') => decode_hex_scalar(&mut chars, 2)
+                        .ok_or_else(|| "malformed-workflow-yaml".to_owned())?,
+                    Some('u') => decode_hex_scalar(&mut chars, 4)
+                        .ok_or_else(|| "malformed-workflow-yaml".to_owned())?,
+                    Some('U') => decode_hex_scalar(&mut chars, 8)
+                        .ok_or_else(|| "malformed-workflow-yaml".to_owned())?,
+                    _ => return Err("malformed-workflow-yaml".to_owned()),
+                };
+                out.push(decoded);
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
     }
     if let Some(rest) = trimmed.strip_prefix('\'') {
         let Some(inner) = rest.strip_suffix('\'') else {
             return Err("malformed-workflow-yaml".to_owned());
         };
-        return Ok(inner.to_owned());
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.next() != Some('\'') {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                out.push('\'');
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
     }
     Ok(trimmed.to_owned())
+}
+
+fn is_empty_yaml_flow_mapping(val: &str) -> bool {
+    val.strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .is_some_and(|inner| inner.trim().is_empty())
 }
 
 fn parse_yaml_kv_strict(text: &str) -> Result<Option<(String, &str)>, String> {
@@ -140,7 +256,9 @@ fn parse_yaml_kv_strict(text: &str) -> Result<Option<(String, &str)>, String> {
     };
     let key = canonicalize_yaml_key(&trimmed[..colon_idx])?;
     let val = trimmed[colon_idx + 1..].trim();
-    if val.starts_with(['&', '*', '!', '{']) {
+    if val.starts_with(['&', '*', '!'])
+        || (val.starts_with('{') && !(key == "permissions" && is_empty_yaml_flow_mapping(val)))
+    {
         return Err("unsupported-workflow-yaml".to_owned());
     }
     Ok(Some((key, val)))
@@ -173,15 +291,27 @@ fn parse_yaml_flow_string_list(val: &str) -> Result<Vec<String>, String> {
     Ok(items)
 }
 
-fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers, String> {
+fn inline_trigger_contains_forbidden_event(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.starts_with('[')
+        && let Ok(items) = parse_yaml_flow_string_list(trimmed)
+    {
+        return items
+            .iter()
+            .any(|ev| FORBIDDEN_WORKFLOW_TRIGGERS.contains(&ev.as_str()));
+    }
+    unquote_yaml_scalar_strict(trimmed)
+        .is_ok_and(|ev| FORBIDDEN_WORKFLOW_TRIGGERS.contains(&ev.as_str()))
+}
+
+fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
     let mut seen_top_keys = BTreeSet::new();
-    let mut seen_on_keys = BTreeSet::new();
     let mut seen_pr_keys = BTreeSet::new();
     let mut seen_push_keys = BTreeSet::new();
-    let mut in_on = false;
+    let mut top_section = TopLevelSection::None;
     let mut active_section: Option<(TriggerSection, usize)> = None;
     let mut active_seq: Option<(TriggerSeqField, usize)> = None;
-    let mut trigger = WorkflowTriggers::default();
+    let mut top = WorkflowTopLevel::default();
 
     for raw_line in yaml.lines() {
         reject_yaml_line_hazards(raw_line)?;
@@ -192,7 +322,7 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
             continue;
         }
         if indent == 0 {
-            in_on = false;
+            top_section = TopLevelSection::None;
             active_section = None;
             active_seq = None;
             let Some((key, val)) = parse_yaml_kv_strict(trimmed)? else {
@@ -207,18 +337,79 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
             ) {
                 return Err("unsupported-workflow-property".to_owned());
             }
-            if key == "on" {
+            if key == "name" {
+                let name = unquote_yaml_scalar_strict(val)?;
+                if name.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+            } else if key == "on" {
                 if !val.is_empty() {
+                    if inline_trigger_contains_forbidden_event(val) {
+                        return Err("forbidden-workflow-trigger".to_owned());
+                    }
                     return Err("invalid-workflow-trigger".to_owned());
                 }
-                in_on = true;
-            } else if key == "jobs" && !val.is_empty() {
-                return Err("malformed-workflow-yaml".to_owned());
+                top_section = TopLevelSection::On;
+            } else if key == "permissions" {
+                top.has_permissions = true;
+                if is_empty_yaml_flow_mapping(val) {
+                    top.permissions_empty_map = true;
+                } else if !val.is_empty() {
+                    top.permissions_scalar = Some(unquote_yaml_scalar_strict(val)?);
+                } else {
+                    top_section = TopLevelSection::Permissions;
+                }
+            } else if key == "concurrency" {
+                top.has_concurrency = true;
+                if !val.is_empty() {
+                    top.concurrency_scalar = Some(unquote_yaml_scalar_strict(val)?);
+                } else {
+                    top_section = TopLevelSection::Concurrency;
+                }
+            } else if key == "jobs" {
+                if !val.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                top_section = TopLevelSection::Jobs;
             }
             continue;
         }
-        if !in_on {
-            continue;
+        match top_section {
+            TopLevelSection::None => return Err("malformed-workflow-yaml".to_owned()),
+            TopLevelSection::Jobs => continue,
+            TopLevelSection::Permissions => {
+                if indent != 2 {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                let Some((perm_key, perm_val)) = parse_yaml_kv_strict(trimmed)? else {
+                    return Err("malformed-workflow-yaml".to_owned());
+                };
+                let perm_level = unquote_yaml_scalar_strict(perm_val)?;
+                if perm_level.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                if top.permissions.insert(perm_key, perm_level).is_some() {
+                    return Err("duplicate-workflow-yaml-key".to_owned());
+                }
+                continue;
+            }
+            TopLevelSection::Concurrency => {
+                if indent != 2 {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                let Some((conc_key, conc_val)) = parse_yaml_kv_strict(trimmed)? else {
+                    return Err("malformed-workflow-yaml".to_owned());
+                };
+                let conc_value = unquote_yaml_scalar_strict(conc_val)?;
+                if conc_value.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                if top.concurrency.insert(conc_key, conc_value).is_some() {
+                    return Err("duplicate-workflow-yaml-key".to_owned());
+                }
+                continue;
+            }
+            TopLevelSection::On => {}
         }
         if let Some((field, seq_indent)) = active_seq {
             if indent > seq_indent {
@@ -233,10 +424,12 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
                     return Err("malformed-workflow-yaml".to_owned());
                 }
                 let target = match field {
-                    TriggerSeqField::PrBranches => trigger.pr_branches.get_or_insert_with(Vec::new),
-                    TriggerSeqField::PrTypes => trigger.pr_types.get_or_insert_with(Vec::new),
+                    TriggerSeqField::PrBranches => {
+                        top.triggers.pr_branches.get_or_insert_with(Vec::new)
+                    }
+                    TriggerSeqField::PrTypes => top.triggers.pr_types.get_or_insert_with(Vec::new),
                     TriggerSeqField::PushBranches => {
-                        trigger.push_branches.get_or_insert_with(Vec::new)
+                        top.triggers.push_branches.get_or_insert_with(Vec::new)
                     }
                 };
                 target.push(scalar);
@@ -251,10 +444,18 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
         }
         let Some((section, _)) = active_section else {
             if indent == 2 {
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    if let Ok(ev) = unquote_yaml_scalar_strict(rest)
+                        && FORBIDDEN_WORKFLOW_TRIGGERS.contains(&ev.as_str())
+                    {
+                        return Err("forbidden-workflow-trigger".to_owned());
+                    }
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
                 let Some((ev_key, ev_val)) = parse_yaml_kv_strict(trimmed)? else {
                     return Err("malformed-workflow-yaml".to_owned());
                 };
-                if !seen_on_keys.insert(ev_key.clone()) {
+                if !top.events.insert(ev_key.clone()) {
                     return Err("duplicate-workflow-yaml-key".to_owned());
                 }
                 if ev_key == "pull_request" {
@@ -266,9 +467,11 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
                     if !ev_val.is_empty() {
                         return Err("invalid-workflow-trigger".to_owned());
                     }
-                    trigger.has_push = true;
+                    top.triggers.has_push = true;
                     active_section = Some((TriggerSection::Push, indent));
                 }
+            } else if top.events.is_empty() || indent == 1 {
+                return Err("malformed-workflow-yaml".to_owned());
             }
             continue;
         };
@@ -283,18 +486,19 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
                 match field_key.as_str() {
                     "branches" => {
                         if field_val.is_empty() {
-                            trigger.pr_branches = Some(Vec::new());
+                            top.triggers.pr_branches = Some(Vec::new());
                             active_seq = Some((TriggerSeqField::PrBranches, indent));
                         } else {
-                            trigger.pr_branches = Some(parse_yaml_flow_string_list(field_val)?);
+                            top.triggers.pr_branches =
+                                Some(parse_yaml_flow_string_list(field_val)?);
                         }
                     }
                     "types" => {
                         if field_val.is_empty() {
-                            trigger.pr_types = Some(Vec::new());
+                            top.triggers.pr_types = Some(Vec::new());
                             active_seq = Some((TriggerSeqField::PrTypes, indent));
                         } else {
-                            trigger.pr_types = Some(parse_yaml_flow_string_list(field_val)?);
+                            top.triggers.pr_types = Some(parse_yaml_flow_string_list(field_val)?);
                         }
                     }
                     _ => return Err("unsupported-pr-trigger-property".to_owned()),
@@ -307,10 +511,11 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
                 match field_key.as_str() {
                     "branches" => {
                         if field_val.is_empty() {
-                            trigger.push_branches = Some(Vec::new());
+                            top.triggers.push_branches = Some(Vec::new());
                             active_seq = Some((TriggerSeqField::PushBranches, indent));
                         } else {
-                            trigger.push_branches = Some(parse_yaml_flow_string_list(field_val)?);
+                            top.triggers.push_branches =
+                                Some(parse_yaml_flow_string_list(field_val)?);
                         }
                     }
                     _ => return Err("unsupported-push-trigger-property".to_owned()),
@@ -318,10 +523,7 @@ fn parse_workflow_top_level_and_triggers(yaml: &str) -> Result<WorkflowTriggers,
             }
         }
     }
-    if !seen_on_keys.contains("pull_request") {
-        return Err("missing-pr-trigger".to_owned());
-    }
-    Ok(trigger)
+    Ok(top)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -342,6 +544,8 @@ pub(super) struct WorkflowJob {
     pub(super) name: Option<String>,
     pub(super) runs_on: Option<String>,
     pub(super) timeout_minutes: Option<u32>,
+    pub(super) has_permissions: bool,
+    pub(super) permissions_empty_map: bool,
     pub(super) permissions_scalar: Option<String>,
     pub(super) permissions: BTreeMap<String, String>,
     pub(super) if_expr: Option<String>,
@@ -357,8 +561,14 @@ pub(super) struct WorkflowJob {
 }
 
 pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
+    if job.permissions_empty_map {
+        return true;
+    }
+    if job.has_permissions && job.permissions_scalar.is_none() && job.permissions.is_empty() {
+        return false;
+    }
     if let Some(scalar) = job.permissions_scalar.as_deref()
-        && !matches!(scalar, "read-all" | "{}")
+        && scalar != "read-all"
     {
         return false;
     }
@@ -370,9 +580,16 @@ pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
 pub(super) fn strip_comment_outside_quotes(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let mut prev_space = true;
     for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_space = false;
+            continue;
+        }
         match ch {
+            '\\' if in_double => escaped = true,
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double && prev_space => return &line[..idx],
@@ -411,6 +628,112 @@ enum JobNestedSection {
     Container,
     Services,
     Steps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerSubSection {
+    None,
+    Credentials,
+    Env,
+    List,
+}
+
+fn parse_container_object_line(
+    indent: usize,
+    field_indent: usize,
+    trimmed: &str,
+    sub_section: &mut ContainerSubSection,
+    seen_fields: &mut BTreeSet<String>,
+    seen_sub_keys: &mut BTreeSet<String>,
+    container_images: &mut Vec<String>,
+) -> Result<(), String> {
+    if indent == field_indent {
+        *sub_section = ContainerSubSection::None;
+        seen_sub_keys.clear();
+        let Some((k, v)) = parse_yaml_kv_strict(trimmed)? else {
+            return Err("malformed-workflow-yaml".to_owned());
+        };
+        if !seen_fields.insert(k.clone()) {
+            return Err("duplicate-workflow-yaml-key".to_owned());
+        }
+        match k.as_str() {
+            "image" => {
+                let image = unquote_yaml_scalar_strict(v)?;
+                if image.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                container_images.push(image);
+            }
+            "options" => {
+                let opts = unquote_yaml_scalar_strict(v)?;
+                if opts.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+            }
+            "credentials" => {
+                if !v.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                *sub_section = ContainerSubSection::Credentials;
+            }
+            "env" => {
+                if !v.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                *sub_section = ContainerSubSection::Env;
+            }
+            "ports" | "volumes" => {
+                if !v.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
+                *sub_section = ContainerSubSection::List;
+            }
+            _ => return Err("unsupported-workflow-yaml".to_owned()),
+        }
+        return Ok(());
+    }
+    if indent != field_indent + 2 {
+        return Err("malformed-workflow-yaml".to_owned());
+    }
+    match *sub_section {
+        ContainerSubSection::None => Err("malformed-workflow-yaml".to_owned()),
+        ContainerSubSection::Credentials => {
+            let Some((k, v)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if !matches!(k.as_str(), "username" | "password") {
+                return Err("unsupported-workflow-yaml".to_owned());
+            }
+            if !seen_sub_keys.insert(k) {
+                return Err("duplicate-workflow-yaml-key".to_owned());
+            }
+            let val = unquote_yaml_scalar_strict(v)?;
+            if val.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            Ok(())
+        }
+        ContainerSubSection::Env => {
+            let Some((k, v)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if !seen_sub_keys.insert(k) {
+                return Err("duplicate-workflow-yaml-key".to_owned());
+            }
+            unquote_yaml_scalar_strict(v)?;
+            Ok(())
+        }
+        ContainerSubSection::List => {
+            let Some(rest) = trimmed.strip_prefix("- ") else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            let item = unquote_yaml_scalar_strict(rest)?;
+            if item.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -458,10 +781,16 @@ pub(super) fn parse_workflow_jobs_raw(
     let mut in_jobs = false;
     let mut seen_job_ids = BTreeSet::new();
     let mut seen_job_keys = BTreeSet::new();
+    let mut seen_output_keys = BTreeSet::new();
     let mut seen_matrix_keys = BTreeSet::new();
+    let mut seen_service_ids = BTreeSet::new();
+    let mut seen_container_keys = BTreeSet::new();
+    let mut seen_container_sub_keys = BTreeSet::new();
     let mut seen_step_keys = BTreeSet::new();
     let mut in_job = false;
+    let mut in_service = false;
     let mut job_section = JobNestedSection::None;
+    let mut container_sub = ContainerSubSection::None;
     let mut step_section = StepNestedSection::None;
     let mut in_step_run_block = false;
     let mut run_block_base_indent: Option<usize> = None;
@@ -527,9 +856,12 @@ pub(super) fn parse_workflow_jobs_raw(
         }
         if !in_jobs {
             if indent == 0
-                && let Ok(Some((key, _))) = parse_yaml_kv_strict(trimmed)
+                && let Some((key, val)) = parse_yaml_kv_strict(trimmed)?
                 && key == "jobs"
             {
+                if !val.is_empty() {
+                    return Err("malformed-workflow-yaml".to_owned());
+                }
                 in_jobs = true;
             }
             continue;
@@ -546,9 +878,15 @@ pub(super) fn parse_workflow_jobs_raw(
                 &mut jobs_out,
             );
             job_section = JobNestedSection::None;
+            container_sub = ContainerSubSection::None;
             step_section = StepNestedSection::None;
+            in_service = false;
             seen_job_keys.clear();
+            seen_output_keys.clear();
             seen_matrix_keys.clear();
+            seen_service_ids.clear();
+            seen_container_keys.clear();
+            seen_container_sub_keys.clear();
             seen_step_keys.clear();
             let Some((job_id, job_val)) = parse_yaml_kv_strict(trimmed)? else {
                 return Err("malformed-workflow-yaml".to_owned());
@@ -564,11 +902,15 @@ pub(super) fn parse_workflow_jobs_raw(
             continue;
         }
         if !in_job {
-            continue;
+            return Err("malformed-workflow-yaml".to_owned());
         }
         if indent == 4 {
             job_section = JobNestedSection::None;
+            container_sub = ContainerSubSection::None;
             step_section = StepNestedSection::None;
+            in_service = false;
+            seen_container_keys.clear();
+            seen_container_sub_keys.clear();
             let parsed = match parse_yaml_kv_strict(trimmed) {
                 Ok(Some(kv)) => kv,
                 Ok(None) => {
@@ -610,7 +952,10 @@ pub(super) fn parse_workflow_jobs_raw(
                     Err(err) => record_err(&mut current_job_err, &err),
                 },
                 "permissions" => {
-                    if !val.is_empty() {
+                    current_job.has_permissions = true;
+                    if is_empty_yaml_flow_mapping(val) {
+                        current_job.permissions_empty_map = true;
+                    } else if !val.is_empty() {
                         match unquote_yaml_scalar_strict(val) {
                             Ok(scalar) => current_job.permissions_scalar = Some(scalar),
                             Err(err) => record_err(&mut current_job_err, &err),
@@ -703,11 +1048,27 @@ pub(super) fn parse_workflow_jobs_raw(
                 }
                 continue;
             }
+            JobNestedSection::None => {
+                record_err(&mut current_job_err, "malformed-workflow-yaml");
+                continue;
+            }
             JobNestedSection::Outputs => {
                 if indent != 6 {
                     record_err(&mut current_job_err, "malformed-workflow-yaml");
-                } else if let Err(err) = parse_yaml_kv_strict(trimmed) {
-                    record_err(&mut current_job_err, &err);
+                    continue;
+                }
+                match parse_yaml_kv_strict(trimmed) {
+                    Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
+                        Ok(val) if !val.is_empty() => {
+                            if !seen_output_keys.insert(k) {
+                                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                            }
+                        }
+                        Ok(_) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                        Err(err) => record_err(&mut current_job_err, &err),
+                    },
+                    Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
+                    Err(err) => record_err(&mut current_job_err, &err),
                 }
                 continue;
             }
@@ -850,33 +1211,54 @@ pub(super) fn parse_workflow_jobs_raw(
                 continue;
             }
             JobNestedSection::Container => {
-                if indent == 6 {
-                    match parse_yaml_kv_strict(trimmed) {
-                        Ok(Some((k, v))) if k == "image" => match unquote_yaml_scalar_strict(v) {
-                            Ok(image) => current_job.container_images.push(image),
-                            Err(err) => record_err(&mut current_job_err, &err),
-                        },
-                        Ok(Some(_)) => {}
-                        Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
-                        Err(err) => record_err(&mut current_job_err, &err),
-                    }
+                if let Err(err) = parse_container_object_line(
+                    indent,
+                    6,
+                    trimmed,
+                    &mut container_sub,
+                    &mut seen_container_keys,
+                    &mut seen_container_sub_keys,
+                    &mut current_job.container_images,
+                ) {
+                    record_err(&mut current_job_err, &err);
                 }
                 continue;
             }
             JobNestedSection::Services => {
-                if indent == 8
-                    && let Ok(Some((k, v))) = parse_yaml_kv_strict(trimmed)
-                    && k == "image"
-                {
-                    match unquote_yaml_scalar_strict(v) {
-                        Ok(image) => current_job.container_images.push(image),
+                if indent == 6 {
+                    in_service = false;
+                    container_sub = ContainerSubSection::None;
+                    seen_container_keys.clear();
+                    seen_container_sub_keys.clear();
+                    match parse_yaml_kv_strict(trimmed) {
+                        Ok(Some((svc_id, val))) => {
+                            if !val.is_empty() {
+                                record_err(&mut current_job_err, "malformed-workflow-yaml");
+                            } else if !seen_service_ids.insert(svc_id) {
+                                record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                            } else {
+                                in_service = true;
+                            }
+                        }
+                        Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
                         Err(err) => record_err(&mut current_job_err, &err),
                     }
+                } else if !in_service {
+                    record_err(&mut current_job_err, "malformed-workflow-yaml");
+                } else if let Err(err) = parse_container_object_line(
+                    indent,
+                    8,
+                    trimmed,
+                    &mut container_sub,
+                    &mut seen_container_keys,
+                    &mut seen_container_sub_keys,
+                    &mut current_job.container_images,
+                ) {
+                    record_err(&mut current_job_err, &err);
                 }
                 continue;
             }
             JobNestedSection::Steps => {}
-            _ => continue,
         }
         let (eff_indent, body) = if indent == 6 && trimmed == "-" {
             current_job.steps.push(WorkflowStep::default());
@@ -2937,6 +3319,203 @@ pub(crate) fn validate_workflow_container_image_pinning(yaml: &str) -> Result<()
     Ok(())
 }
 
+fn validate_forbidden_workflow_triggers(events: &BTreeSet<String>) -> Result<(), String> {
+    if events
+        .iter()
+        .any(|ev| FORBIDDEN_WORKFLOW_TRIGGERS.contains(&ev.as_str()))
+    {
+        return Err("forbidden-workflow-trigger".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_trigger_allowlist(
+    events: &BTreeSet<String>,
+    allowed: &[&str],
+    owns_required_context: bool,
+) -> Result<(), String> {
+    if events.is_empty() {
+        return Err("unsupported-workflow-trigger".to_owned());
+    }
+    validate_forbidden_workflow_triggers(events)?;
+    if owns_required_context
+        && events
+            .iter()
+            .any(|ev| REQUIRED_CONTEXT_FORBIDDEN_TRIGGERS.contains(&ev.as_str()))
+    {
+        return Err("required-context-workflow-trigger".to_owned());
+    }
+    if events.iter().any(|ev| !allowed.contains(&ev.as_str())) {
+        return Err("unsupported-workflow-trigger".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_ci_concurrency_contract(top: &WorkflowTopLevel) -> Result<(), String> {
+    if !top.has_concurrency || top.concurrency_scalar.is_some() || top.concurrency.len() != 2 {
+        return Err("ci-concurrency-contract".to_owned());
+    }
+    let Some(group) = top.concurrency.get("group").map(String::as_str) else {
+        return Err("ci-concurrency-contract".to_owned());
+    };
+    let Some(cancel) = top
+        .concurrency
+        .get("cancel-in-progress")
+        .map(String::as_str)
+    else {
+        return Err("ci-concurrency-contract".to_owned());
+    };
+    if group != CI_CONCURRENCY_GROUP || cancel != CI_CONCURRENCY_CANCEL_IN_PROGRESS {
+        return Err("ci-concurrency-contract".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_top_level_readonly_permissions(top: &WorkflowTopLevel) -> Result<(), String> {
+    if !top.has_permissions {
+        return Err("missing-readonly-permissions".to_owned());
+    }
+    if top.permissions_empty_map {
+        return Ok(());
+    }
+    if let Some(scalar) = top.permissions_scalar.as_deref() {
+        if scalar != "read-all" {
+            return Err("missing-readonly-permissions".to_owned());
+        }
+        return Ok(());
+    }
+    if top.permissions.is_empty()
+        || !top
+            .permissions
+            .values()
+            .all(|level| matches!(level.as_str(), "read" | "none"))
+    {
+        return Err("missing-readonly-permissions".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_workflow_job_permissions(yaml: &str) -> Result<(), String> {
+    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        if !job_has_read_only_permissions(&job) {
+            return Err("forbidden-job-permission".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Reject empty, blank, whitespace-padded, control-character, non-single-space, or dynamic
+/// expression (`${{ ... }}`) job/check context names so ownership and uniqueness comparisons
+/// operate exclusively on statically literal context identities.
+fn validate_static_literal_context_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.contains("${{")
+        || name.contains("}}")
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || (ch.is_whitespace() && ch != ' '))
+        || name.contains("  ")
+    {
+        return Err("non-literal-workflow-job-name".to_owned());
+    }
+    Ok(())
+}
+
+/// Parse and strictly validate `[ci_admission].required_contexts` from `governance/gatekeeper.toml`.
+pub(crate) fn parse_gatekeeper_required_contexts(
+    gatekeeper_toml: &str,
+) -> Result<BTreeSet<String>, String> {
+    let array_body = extract_toml_array(gatekeeper_toml, "ci_admission", "required_contexts")
+        .map_err(|_| "invalid-gatekeeper-ci-admission-context".to_owned())?
+        .ok_or_else(|| "missing-gatekeeper-ci-admission-contexts".to_owned())?;
+    let configured = parse_string_list(&array_body)
+        .map_err(|_| "invalid-gatekeeper-ci-admission-context".to_owned())?;
+    if configured.is_empty() {
+        return Err("missing-gatekeeper-ci-admission-contexts".to_owned());
+    }
+    let mut configured_set = BTreeSet::new();
+    for ctx in configured {
+        if validate_static_literal_context_name(&ctx).is_err() || !configured_set.insert(ctx) {
+            return Err("invalid-gatekeeper-ci-admission-context".to_owned());
+        }
+    }
+    Ok(configured_set)
+}
+
+fn extract_workflow_job_contexts(yaml: &str, include_unnamed: bool) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for (job_id, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        match job.name {
+            Some(name) => {
+                validate_static_literal_context_name(&name)?;
+                names.push(name);
+            }
+            None if include_unnamed => {
+                validate_static_literal_context_name(&job_id)?;
+                names.push(job_id);
+            }
+            None => {}
+        }
+    }
+    Ok(names)
+}
+
+/// Enforce repository-wide hygiene invariants across every workflow file in `.github/workflows/`:
+/// closed admitted workflow allowlist, pinned third-party actions, digest-pinned container images,
+/// closed per-workflow trigger allowlists and forbidden trigger denylists, read-only top-level
+/// permissions, read-only job-level permissions, required-context trigger bans, and global
+/// uniqueness of statically literal required status-check context names.
+pub(crate) fn validate_all_workflow_documents(
+    workflows: &[(&str, &str)],
+    required_contexts: &BTreeSet<String>,
+) -> Result<(), String> {
+    if required_contexts.is_empty() {
+        return Err("missing-gatekeeper-ci-admission-contexts".to_owned());
+    }
+    for ctx in required_contexts {
+        if validate_static_literal_context_name(ctx).is_err() {
+            return Err("invalid-gatekeeper-ci-admission-context".to_owned());
+        }
+    }
+    let mut seen_required_contexts: BTreeSet<String> = BTreeSet::new();
+    for &(file_name, content) in workflows {
+        validate_workflow_action_pinning(content).map_err(|err| format!("{file_name}: {err}"))?;
+        validate_workflow_container_image_pinning(content)
+            .map_err(|err| format!("{file_name}: {err}"))?;
+        let top = parse_workflow_top_level(content).map_err(|err| format!("{file_name}: {err}"))?;
+        validate_top_level_readonly_permissions(&top)
+            .map_err(|err| format!("{file_name}: {err}"))?;
+        validate_workflow_job_permissions(content).map_err(|err| format!("{file_name}: {err}"))?;
+        let job_names = extract_workflow_job_contexts(content, true)
+            .map_err(|err| format!("{file_name}: {err}"))?;
+        let Some(&(_, allowed_triggers)) = ADMITTED_WORKFLOW_TRIGGERS
+            .iter()
+            .find(|&&(name, _)| name == file_name)
+        else {
+            return Err(format!("{file_name}: unadmitted-workflow-file"));
+        };
+        let owns_required_context = matches!(file_name, "ci.yml" | "pr-metadata.yml")
+            || job_names
+                .iter()
+                .any(|name| required_contexts.contains(name));
+        validate_trigger_allowlist(&top.events, allowed_triggers, owns_required_context)
+            .map_err(|err| format!("{file_name}: {err}"))?;
+        for name in job_names {
+            if required_contexts.contains(&name) && !seen_required_contexts.insert(name) {
+                return Err(format!("{file_name}: required-context-name-duplicate"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn render_custody_seal_shell_invoke(
     command_template: &[String],
     binary_placeholder: &str,
@@ -3057,12 +3636,10 @@ fn parse_pr_tree_neutrality_contract(gates_toml: &str) -> Result<PrTreeNeutralit
             .map_err(|_| INVALID.to_owned())?
             .ok_or_else(|| MISSING.to_owned())?;
     let build_cmd = extract_toml_array(gates_toml, SPEC.section, "build_command")
+        .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let build_joined = render_xtask_build_command(
-        &parse_string_list(&build_cmd),
-        &target_dir_placeholder,
-        INVALID,
-    )?;
+    let build_tokens = parse_string_list(&build_cmd).map_err(|_| INVALID.to_owned())?;
+    let build_joined = render_xtask_build_command(&build_tokens, &target_dir_placeholder, INVALID)?;
     let binary_placeholder = extract_toml_string(gates_toml, SPEC.section, "binary_placeholder")
         .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
@@ -3080,16 +3657,20 @@ fn parse_pr_tree_neutrality_contract(gates_toml: &str) -> Result<PrTreeNeutralit
         return Err(INVALID.to_owned());
     }
     let tree_cmd = extract_toml_array(gates_toml, SPEC.section, "tree_command")
+        .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
+    let tree_tokens = parse_string_list(&tree_cmd).map_err(|_| INVALID.to_owned())?;
     if SPEC
         .expected_tree_cmd
-        .is_none_or(|expected| parse_string_list(&tree_cmd) != expected)
+        .is_none_or(|expected| tree_tokens != expected)
     {
         return Err(INVALID.to_owned());
     }
     let range_cmd = extract_toml_array(gates_toml, SPEC.section, "command")
+        .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    if parse_string_list(&range_cmd) != SPEC.expected_cmd {
+    let range_tokens = parse_string_list(&range_cmd).map_err(|_| INVALID.to_owned())?;
+    if range_tokens != SPEC.expected_cmd {
         return Err(INVALID.to_owned());
     }
     let neutral_dir = extract_toml_string(gates_toml, SPEC.section, "neutral_working_directory")
@@ -3144,12 +3725,10 @@ fn parse_pr_metadata_neutrality_contract(
             .map_err(|_| INVALID.to_owned())?
             .ok_or_else(|| MISSING.to_owned())?;
     let build_cmd = extract_toml_array(gates_toml, SPEC.section, "build_command")
+        .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let build_joined = render_xtask_build_command(
-        &parse_string_list(&build_cmd),
-        &target_dir_placeholder,
-        INVALID,
-    )?;
+    let build_tokens = parse_string_list(&build_cmd).map_err(|_| INVALID.to_owned())?;
+    let build_joined = render_xtask_build_command(&build_tokens, &target_dir_placeholder, INVALID)?;
     let binary_placeholder = extract_toml_string(gates_toml, SPEC.section, "binary_placeholder")
         .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
@@ -3162,8 +3741,10 @@ fn parse_pr_metadata_neutrality_contract(
         return Err(INVALID.to_owned());
     }
     let meta_cmd = extract_toml_array(gates_toml, SPEC.section, "command")
+        .map_err(|_| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    if parse_string_list(&meta_cmd) != SPEC.expected_cmd {
+    let meta_tokens = parse_string_list(&meta_cmd).map_err(|_| INVALID.to_owned())?;
+    if meta_tokens != SPEC.expected_cmd {
         return Err(INVALID.to_owned());
     }
     let neutral_dir = extract_toml_string(gates_toml, SPEC.section, "neutral_working_directory")
@@ -3217,8 +3798,10 @@ pub(super) fn parse_custody_seal_gate_contract(
     .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
     let custody_build_cmd =
         extract_toml_array(gates_toml, "gates.custody_seal_gate", "build_command")
+            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
             .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let build_tokens = parse_string_list(&custody_build_cmd);
+    let build_tokens = parse_string_list(&custody_build_cmd)
+        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?;
     let build_joined = render_xtask_build_command(
         &build_tokens,
         &target_dir_placeholder,
@@ -3236,8 +3819,10 @@ pub(super) fn parse_custody_seal_gate_contract(
     .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
     .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
     let custody_cmd = extract_toml_array(gates_toml, "gates.custody_seal_gate", "command")
+        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
         .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let custody_cmd_tokens = parse_string_list(&custody_cmd);
+    let custody_cmd_tokens = parse_string_list(&custody_cmd)
+        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?;
     let shell_invoke = render_custody_seal_shell_invoke(
         &custody_cmd_tokens,
         &binary_placeholder,
@@ -3355,7 +3940,14 @@ pub(crate) fn validate_ci_workflow_bindings(
     let meta_contract = parse_pr_metadata_neutrality_contract(gates_toml)?;
     let contract = parse_custody_seal_gate_contract(gates_toml)?;
 
-    let ci_trigger = parse_workflow_top_level_and_triggers(ci_yml)?;
+    let ci_top = parse_workflow_top_level(ci_yml)?;
+    validate_trigger_allowlist(&ci_top.events, CI_ALLOWED_TRIGGERS, true)?;
+    if !ci_top.events.contains("pull_request") {
+        return Err("missing-pr-trigger".to_owned());
+    }
+    validate_top_level_readonly_permissions(&ci_top)?;
+    validate_ci_concurrency_contract(&ci_top)?;
+    let ci_trigger = ci_top.triggers;
     if ci_trigger.pr_branches.as_deref() != Some(&["main".to_owned()][..]) {
         return Err("invalid-ci-pr-branch-filter".to_owned());
     }
@@ -3433,7 +4025,13 @@ pub(crate) fn validate_ci_workflow_bindings(
         return Err("ci-custody-seal-job-drift".to_owned());
     }
 
-    let meta_trigger = parse_workflow_top_level_and_triggers(pr_metadata_yml)?;
+    let meta_top = parse_workflow_top_level(pr_metadata_yml)?;
+    validate_trigger_allowlist(&meta_top.events, PR_METADATA_ALLOWED_TRIGGERS, true)?;
+    if !meta_top.events.contains("pull_request") {
+        return Err("missing-pr-trigger".to_owned());
+    }
+    validate_top_level_readonly_permissions(&meta_top)?;
+    let meta_trigger = meta_top.triggers;
     if meta_trigger.pr_branches.as_deref() != Some(&["main".to_owned()][..]) {
         return Err("invalid-pr-metadata-branch-filter".to_owned());
     }
@@ -3459,10 +4057,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     validate_workflow_jobs_env(ci_yml)?;
     validate_workflow_jobs_env(pr_metadata_yml)?;
-    validate_workflow_action_pinning(ci_yml)?;
-    validate_workflow_action_pinning(pr_metadata_yml)?;
-    validate_workflow_container_image_pinning(ci_yml)?;
-    validate_workflow_container_image_pinning(pr_metadata_yml)?;
+    validate_workflow_job_permissions(ci_yml)?;
+    validate_workflow_job_permissions(pr_metadata_yml)?;
     Ok(())
 }
 
@@ -3476,50 +4072,12 @@ pub(crate) fn validate_scheduled_workflow_bindings(
 ) -> Result<(), String> {
     let contract = parse_custody_seal_gate_contract(gates_toml)?;
 
-    let mut seen_top_keys = BTreeSet::new();
-    let mut in_on = false;
-    let mut has_schedule = false;
-    for raw_line in scheduled_yml.lines() {
-        reject_yaml_line_hazards(raw_line)?;
-        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
-        let trimmed = strip_comment_outside_quotes(raw_line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if indent == 0 {
-            in_on = false;
-            let Some((key, val)) = parse_yaml_kv_strict(trimmed)? else {
-                return Err("malformed-workflow-yaml".to_owned());
-            };
-            if !seen_top_keys.insert(key.clone()) {
-                return Err("duplicate-workflow-yaml-key".to_owned());
-            }
-            if !matches!(
-                key.as_str(),
-                "name" | "on" | "permissions" | "concurrency" | "jobs"
-            ) {
-                return Err("unsupported-workflow-property".to_owned());
-            }
-            if key == "on" {
-                if !val.is_empty() {
-                    return Err("invalid-workflow-trigger".to_owned());
-                }
-                in_on = true;
-            } else if key == "jobs" && !val.is_empty() {
-                return Err("malformed-workflow-yaml".to_owned());
-            }
-        } else if in_on && indent == 2 {
-            let Some((ev_key, _)) = parse_yaml_kv_strict(trimmed)? else {
-                return Err("malformed-workflow-yaml".to_owned());
-            };
-            if ev_key == "schedule" {
-                has_schedule = true;
-            }
-        }
-    }
-    if !has_schedule {
+    let sched_top = parse_workflow_top_level(scheduled_yml)?;
+    validate_trigger_allowlist(&sched_top.events, SCHEDULED_ALLOWED_TRIGGERS, false)?;
+    if !sched_top.events.contains("schedule") {
         return Err("missing-scheduled-trigger".to_owned());
     }
+    validate_top_level_readonly_permissions(&sched_top)?;
 
     let jobs = parse_workflow_jobs_raw(scheduled_yml, JobParseMode::ScheduledStrict)?;
     let mut saw_governance_job = false;
@@ -3571,49 +4129,8 @@ pub(crate) fn validate_scheduled_workflow_bindings(
     if !saw_governance_job {
         return Err("missing-scheduled-governance-job".to_owned());
     }
-    validate_workflow_action_pinning(scheduled_yml)?;
-    validate_workflow_container_image_pinning(scheduled_yml)?;
+    validate_workflow_job_permissions(scheduled_yml)?;
     Ok(())
-}
-
-/// Extract all top-level job `name:` display contexts declared under `jobs:` in a GitHub Actions
-/// workflow YAML document using canonicalized YAML keys.
-fn extract_workflow_job_names(yaml: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut in_jobs = false;
-    let mut in_job = false;
-    for raw_line in yaml.lines() {
-        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
-        let cleaned = strip_comment_outside_quotes(raw_line).trim();
-        if cleaned.is_empty() {
-            continue;
-        }
-        if indent == 0 {
-            in_jobs = matches!(
-                parse_yaml_kv_strict(cleaned),
-                Ok(Some((ref k, _))) if k == "jobs"
-            );
-            in_job = false;
-            continue;
-        }
-        if !in_jobs {
-            continue;
-        }
-        if indent == 2 {
-            in_job = matches!(parse_yaml_kv_strict(cleaned), Ok(Some((_, ""))));
-            continue;
-        }
-        if in_job
-            && indent == 4
-            && let Ok(Some((key, val))) = parse_yaml_kv_strict(cleaned)
-            && key == "name"
-            && let Ok(name) = unquote_yaml_scalar_strict(val)
-            && !name.is_empty()
-        {
-            names.insert(name);
-        }
-    }
-    names
 }
 
 /// Validate that `governance/gatekeeper.toml`'s `[ci_admission].required_contexts` matches the
@@ -3628,23 +4145,18 @@ pub(crate) fn validate_gatekeeper_ci_admission(
     gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
 ) -> Result<(), String> {
     const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
-    let Some(array_body) = extract_toml_array(gatekeeper_toml, "ci_admission", "required_contexts")
-    else {
-        return Err("missing-gatekeeper-ci-admission-contexts".to_owned());
-    };
-    let configured = parse_string_list(&array_body);
-    if configured.is_empty() {
-        return Err("missing-gatekeeper-ci-admission-contexts".to_owned());
-    }
-    let mut configured_set = BTreeSet::new();
-    for ctx in configured {
-        let trimmed = ctx.trim();
-        if trimmed.is_empty() || !configured_set.insert(trimmed.to_owned()) {
-            return Err("invalid-gatekeeper-ci-admission-context".to_owned());
+    let configured_set = parse_gatekeeper_required_contexts(gatekeeper_toml)?;
+    let mut expected_set = BTreeSet::new();
+    for name in extract_workflow_job_contexts(ci_yml, false)? {
+        if !expected_set.insert(name) {
+            return Err("required-context-name-duplicate".to_owned());
         }
     }
-    let mut expected_set = extract_workflow_job_names(ci_yml);
-    expected_set.extend(extract_workflow_job_names(pr_metadata_yml));
+    for name in extract_workflow_job_contexts(pr_metadata_yml, false)? {
+        if !expected_set.insert(name) {
+            return Err("required-context-name-duplicate".to_owned());
+        }
+    }
     if configured_set != expected_set {
         return Err("gatekeeper-ci-admission-drift".to_owned());
     }
@@ -3801,6 +4313,11 @@ on:
     types: [opened, synchronize, reopened]
   push:
     branches: [\"main\"]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
 
   rust-governance-linux:
@@ -3911,6 +4428,8 @@ on:
   pull_request:
     branches: [\"main\"]
     types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
 jobs:
   pr-metadata-neutrality:
     name: Pull Request Metadata Neutrality
@@ -4177,17 +4696,52 @@ jobs:
             Ok("single".to_owned())
         );
         assert_eq!(
+            unquote_yaml_scalar_strict("'it''s ok'"),
+            Ok("it's ok".to_owned())
+        );
+        assert_eq!(
             unquote_yaml_scalar_strict("\"double\""),
             Ok("double".to_owned())
         );
         assert_eq!(
-            unquote_yaml_scalar_strict("'unclosed"),
-            Err("malformed-workflow-yaml".to_owned())
+            unquote_yaml_scalar_strict(r#""\" \\ \/ \0 \b \t \n \f \r \  \x41 \u0043 \U00000044""#),
+            Ok("\" \\ / \0 \x08 \t \n \x0c \r   A C D".to_owned())
         );
         assert_eq!(
-            unquote_yaml_scalar_strict("\"unclosed"),
-            Err("malformed-workflow-yaml".to_owned())
+            strip_comment_outside_quotes(r#"name: "foo \" # not comment" # trailing"#),
+            r#"name: "foo \" # not comment" "#
         );
+        assert_eq!(
+            strip_comment_outside_quotes(r#"name: "foo \\" # trailing"#),
+            r#"name: "foo \\" "#
+        );
+        assert_eq!(
+            strip_comment_outside_quotes(r#"name: 'foo\' # trailing"#),
+            r#"name: 'foo\' "#
+        );
+        assert_eq!(
+            strip_comment_outside_quotes(r#"name: a\ "" # trailing"#),
+            r#"name: a\ "" "#
+        );
+        for bad_scalar in [
+            "'unclosed",
+            "\"unclosed",
+            "'bad' 'split'",
+            "\"bad\" \"split\"",
+            r#""bad\q""#,
+            r#""trailing\"#,
+            r#""bad\x4""#,
+            r#""bad\u004""#,
+            r#""bad\u+041""#,
+            r#""bad\uD800""#,
+            r#""bad\U00110000""#,
+        ] {
+            assert_eq!(
+                unquote_yaml_scalar_strict(bad_scalar),
+                Err("malformed-workflow-yaml".to_owned()),
+                "expected malformed-workflow-yaml for {bad_scalar:?}"
+            );
+        }
         assert_eq!(
             unquote_yaml_scalar_strict("&anchor"),
             Err("unsupported-workflow-yaml".to_owned())
@@ -4236,7 +4790,7 @@ jobs:
             Ok(())
         );
         let block_seq_yaml = "on:\n  pull_request:\n    branches:\n      - \"main\"\n    types:\n      - opened\n      - \"synchronize\"\n  push:\n    branches: [main]\n";
-        let parsed_pr = parse_workflow_top_level_and_triggers(block_seq_yaml);
+        let parsed_pr = parse_workflow_top_level(block_seq_yaml).map(|top| top.triggers);
         assert_eq!(
             parsed_pr,
             Ok(WorkflowTriggers {
@@ -4452,12 +5006,18 @@ jobs:
             Err("pr-metadata-hygiene-job-drift".to_owned())
         );
 
-        // Gatekeeper CI admission context parity and gate network declarations.
+        // Gatekeeper CI admission context parity and strict job-name extraction.
+        let sample_jobs_yaml = "jobs:\n  unnamed:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n  real:\n    name: \"Real \\u004Aob\"\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n";
         assert_eq!(
-            extract_workflow_job_names(
-                "jobs:\n  not-a-job\n    name: Ghost\n  real:\n    name: Real Job\n"
-            ),
-            BTreeSet::from(["Real Job".to_owned()])
+            extract_workflow_job_contexts(sample_jobs_yaml, true),
+            Ok(vec!["unnamed".to_owned(), "Real Job".to_owned()])
+        );
+        assert_eq!(
+            extract_workflow_job_contexts(sample_jobs_yaml, false),
+            Ok(vec!["Real Job".to_owned()])
+        );
+        assert!(
+            extract_workflow_job_contexts("jobs:\n  not-a-job\n    name: Ghost\n", false).is_err()
         );
         let gk_policy = sample_gatekeeper_policy();
         let valid_ruleset = r#"{
@@ -4471,7 +5031,8 @@ jobs:
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "required_signatures" },
-    { "type": "pull_request", "parameters": { "dismiss_stale_reviews_on_push": true, "require_code_owner_review": true } },
+    { "type": "required_linear_history" },
+    { "type": "pull_request", "parameters": { "dismiss_stale_reviews_on_push": true, "require_code_owner_review": true, "required_review_thread_resolution": true } },
     { "type": "required_status_checks", "parameters": { "strict_required_status_checks_policy": true, "required_status_checks": [
       { "context": "munio/gatekeeper", "integration_id": 5978459 },
       { "context": "Governance & Rust Checks", "integration_id": 15368 },
@@ -4492,6 +5053,87 @@ jobs:
             ),
             Ok(())
         );
+        // Semantic equivalence across YAML/TOML quoting and Unicode escapes.
+        let escaped_gk = "[ci_admission]\nrequired_contexts = [\n  'Governance & Rust Checks',\n  \"Pull Request \\u004Eeutrality\",\n  \"Other Job\",\n  \"Pull Request Metadata Neutrality\",\n]\n";
+        let escaped_ci = valid_ci.replace(
+            "name: Pull Request Neutrality",
+            "name: \"Pull Request \\u004Eeutrality\"",
+        );
+        assert_eq!(
+            validate_gatekeeper_ci_admission(
+                escaped_gk,
+                &escaped_ci,
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
+            ),
+            Ok(())
+        );
+        // Duplicate context across ci.yml and pr-metadata.yml fails closed.
+        let dup_meta =
+            valid_meta.replace("name: Pull Request Metadata Neutrality", "name: Other Job");
+        assert_eq!(
+            validate_gatekeeper_ci_admission(
+                valid_gk,
+                valid_ci,
+                &dup_meta,
+                valid_ruleset,
+                &gk_policy
+            ),
+            Err("required-context-name-duplicate".to_owned())
+        );
+        let dup_ci = valid_ci.replace("name: Other Job", "name: Pull Request Neutrality");
+        assert_eq!(
+            validate_gatekeeper_ci_admission(
+                valid_gk,
+                &dup_ci,
+                valid_meta,
+                valid_ruleset,
+                &gk_policy
+            ),
+            Err("required-context-name-duplicate".to_owned())
+        );
+        // Encoded prohibited characters or malformed escapes in YAML job names or TOML contexts fail closed.
+        for bad_toml_ctx in [
+            r#""Pull Request\nNeutrality""#,
+            r#""Pull Request\tNeutrality""#,
+            r#""Pull Request\u0000Neutrality""#,
+            r#""Pull Request \u0024{{ x }}""#,
+            r#""Pull Request\qNeutrality""#,
+        ] {
+            let bad_gk = valid_gk.replace("\"Pull Request Neutrality\"", bad_toml_ctx);
+            assert_eq!(
+                validate_gatekeeper_ci_admission(
+                    &bad_gk,
+                    valid_ci,
+                    valid_meta,
+                    valid_ruleset,
+                    &gk_policy
+                ),
+                Err("invalid-gatekeeper-ci-admission-context".to_owned()),
+                "expected invalid-gatekeeper-ci-admission-context for {bad_toml_ctx}"
+            );
+        }
+        for (bad_yaml_name, expected_err) in [
+            (r#""Other\nJob""#, "non-literal-workflow-job-name"),
+            (r#""Other\tJob""#, "non-literal-workflow-job-name"),
+            (r#""Other\0Job""#, "non-literal-workflow-job-name"),
+            (r#""Other \u0024{{ x }}""#, "non-literal-workflow-job-name"),
+            (r#""Other\qJob""#, "malformed-workflow-yaml"),
+        ] {
+            let bad_ci = valid_ci.replace("name: Other Job", &format!("name: {bad_yaml_name}"));
+            assert_eq!(
+                validate_gatekeeper_ci_admission(
+                    valid_gk,
+                    &bad_ci,
+                    valid_meta,
+                    valid_ruleset,
+                    &gk_policy
+                ),
+                Err(expected_err.to_owned()),
+                "expected {expected_err} for {bad_yaml_name}"
+            );
+        }
         assert_eq!(
             validate_gatekeeper_ci_admission("", valid_ci, valid_meta, valid_ruleset, &gk_policy),
             Err("missing-gatekeeper-ci-admission-contexts".to_owned())
@@ -4630,11 +5272,13 @@ jobs:
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "required_signatures" },
+    { "type": "required_linear_history" },
     {
       "type": "pull_request",
       "parameters": {
         "dismiss_stale_reviews_on_push": true,
-        "require_code_owner_review": true
+        "require_code_owner_review": true,
+        "required_review_thread_resolution": true
       }
     },
     {
@@ -4837,7 +5481,7 @@ jobs:
             );
         }
 
-        // parse_workflow_top_level_and_pull_request edge cases.
+        // parse_workflow_top_level edge cases.
         let valid_flow_pr = concat!(
             "name: CI\n",
             "on:\n",
@@ -4846,8 +5490,12 @@ jobs:
             "    types: [opened, synchronize, reopened]\n",
             "jobs:\n",
         );
-        let parsed_flow = parse_workflow_top_level_and_triggers(valid_flow_pr);
-        assert!(parsed_flow.is_ok());
+        let parsed_flow = parse_workflow_top_level(valid_flow_pr);
+        assert!(
+            parsed_flow
+                .as_ref()
+                .is_ok_and(|top| top.events.contains("pull_request"))
+        );
         for (bad_doc, expected) in [
             ("just-a-scalar\n", "malformed-workflow-yaml"),
             ("name: A\nname: B\n", "duplicate-workflow-yaml-key"),
@@ -4882,14 +5530,19 @@ jobs:
                 "on:\n  pull_request:\n    branches: [main]\n    branches: [main]\n",
                 "duplicate-workflow-yaml-key",
             ),
-            ("on:\n  push:\n    branches: [main]\n", "missing-pr-trigger"),
         ] {
             assert_eq!(
-                parse_workflow_top_level_and_triggers(bad_doc),
+                parse_workflow_top_level(bad_doc),
                 Err(expected.to_owned()),
-                "parse_workflow_top_level_and_triggers({bad_doc:?})"
+                "parse_workflow_top_level({bad_doc:?})"
             );
         }
+        let push_only = parse_workflow_top_level("on:\n  push:\n    branches: [main]\n");
+        assert!(
+            push_only
+                .as_ref()
+                .is_ok_and(|top| !top.events.contains("pull_request"))
+        );
 
         // Job-level permissions (inline and block) and nested env/with indentation checks.
         let inline_perm_job = concat!(
@@ -5743,6 +6396,11 @@ on:
     types: [opened, synchronize, reopened]
   push:
     branches: [\"main\"]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   rust-governance-linux:
     runs-on: ubuntu-24.04
@@ -5854,6 +6512,8 @@ on:
   pull_request:
     branches: [\"main\"]
     types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
 jobs:
   pr-metadata-neutrality:
     name: Pull Request Metadata Neutrality
@@ -7806,10 +8466,17 @@ jobs:
             "rust-governance-linux",
             "native-platform-tests"
         ));
-        let mut with_empty_perms_scalar = make_valid_job("GOV_RES", "MATRIX_RES");
-        with_empty_perms_scalar.permissions_scalar = Some("{}".to_owned());
+        let mut with_empty_perms_map = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_empty_perms_map.permissions_empty_map = true;
         assert!(validate_governance_aggregate_job(
-            &with_empty_perms_scalar,
+            &with_empty_perms_map,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+        let mut with_quoted_empty_perms_scalar = make_valid_job("GOV_RES", "MATRIX_RES");
+        with_quoted_empty_perms_scalar.permissions_scalar = Some("{}".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &with_quoted_empty_perms_scalar,
             "rust-governance-linux",
             "native-platform-tests"
         ));
@@ -9053,6 +9720,1230 @@ jobs:
             },
         ] {
             assert!(!step_is_allowed_cache_miss_save_condition(&bad_cond));
+        }
+    }
+
+    #[test]
+    fn workflow_triggers_concurrency_permissions_and_context_uniqueness_fail_closed() {
+        // Inline forbidden trigger forms fail closed as `forbidden-workflow-trigger`.
+        assert!(inline_trigger_contains_forbidden_event(
+            "pull_request_target"
+        ));
+        assert!(inline_trigger_contains_forbidden_event("'workflow_run'"));
+        assert!(inline_trigger_contains_forbidden_event(
+            "[push, issue_comment]"
+        ));
+        assert!(!inline_trigger_contains_forbidden_event("push"));
+        assert!(!inline_trigger_contains_forbidden_event("[push, schedule]"));
+        assert!(!inline_trigger_contains_forbidden_event("[unclosed"));
+
+        for inline_forbidden in [
+            "name: Bad\non: pull_request_target\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo x\n",
+            "name: Bad\non: [push, workflow_run]\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo x\n",
+            "name: Bad\non:\n  - issue_comment\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo x\n",
+        ] {
+            assert_eq!(
+                parse_workflow_top_level(inline_forbidden),
+                Err("forbidden-workflow-trigger".to_owned())
+            );
+        }
+        assert_eq!(
+            parse_workflow_top_level(
+                "name: Bad\non:\n  - push\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo x\n"
+            ),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_workflow_top_level(
+                "name: Bad\non:\n   pull_request:\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo x\n"
+            ),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_workflow_top_level(
+                "name: Bad\non:\n  push:\n    branches: [main]\n  pull_request:\n permissions:\n  contents: read\n"
+            ),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+
+        // Top-level permissions & concurrency YAML parsing error branches.
+        for bad_top in [
+            "name: P\npermissions:\n    contents: read\n",
+            "name: P\npermissions:\n  - contents\n",
+            "name: P\npermissions:\n  contents:\n",
+            "name: P\npermissions:\n  contents: read\n  contents: none\n",
+            "name: C\nconcurrency:\n    group: g\n",
+            "name: C\nconcurrency:\n  - group\n",
+            "name: C\nconcurrency:\n  group:\n",
+            "name: C\nconcurrency:\n  group: a\n  group: b\n",
+        ] {
+            assert!(
+                parse_workflow_top_level(bad_top).is_err(),
+                "expected top-level parse error for:\n{bad_top}"
+            );
+        }
+
+        // Trigger allowlist, denylist, and required-context trigger ban.
+        let mk_events = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+        assert_eq!(
+            validate_trigger_allowlist(
+                &mk_events(&["pull_request", "push", "schedule"]),
+                CI_ALLOWED_TRIGGERS,
+                true
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_trigger_allowlist(
+                &mk_events(&["schedule", "workflow_dispatch"]),
+                SCHEDULED_ALLOWED_TRIGGERS,
+                false
+            ),
+            Ok(())
+        );
+        for forbidden in FORBIDDEN_WORKFLOW_TRIGGERS {
+            assert_eq!(
+                validate_trigger_allowlist(
+                    &mk_events(&["pull_request", forbidden]),
+                    CI_ALLOWED_TRIGGERS,
+                    true
+                ),
+                Err("forbidden-workflow-trigger".to_owned())
+            );
+        }
+        for req_forbidden in REQUIRED_CONTEXT_FORBIDDEN_TRIGGERS {
+            assert_eq!(
+                validate_trigger_allowlist(
+                    &mk_events(&["pull_request", req_forbidden]),
+                    CI_ALLOWED_TRIGGERS,
+                    true
+                ),
+                Err("required-context-workflow-trigger".to_owned())
+            );
+        }
+        assert_eq!(
+            validate_trigger_allowlist(
+                &mk_events(&["pull_request", "push"]),
+                PR_METADATA_ALLOWED_TRIGGERS,
+                true
+            ),
+            Err("unsupported-workflow-trigger".to_owned())
+        );
+        assert_eq!(
+            validate_trigger_allowlist(&BTreeSet::new(), CI_ALLOWED_TRIGGERS, true),
+            Err("unsupported-workflow-trigger".to_owned())
+        );
+        assert_eq!(
+            validate_trigger_allowlist(
+                &mk_events(&["schedule", "push"]),
+                SCHEDULED_ALLOWED_TRIGGERS,
+                false
+            ),
+            Err("unsupported-workflow-trigger".to_owned())
+        );
+
+        // Concurrency contract accepts the single pinned expression only (PR number || SHA).
+        let valid_conc_top = WorkflowTopLevel {
+            has_concurrency: true,
+            concurrency: BTreeMap::from([
+                ("group".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                (
+                    "cancel-in-progress".to_owned(),
+                    CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                ),
+            ]),
+            ..WorkflowTopLevel::default()
+        };
+        assert_eq!(validate_ci_concurrency_contract(&valid_conc_top), Ok(()));
+        for bad_top in [
+            WorkflowTopLevel::default(),
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency_scalar: Some("ci-group".to_owned()),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency: BTreeMap::from([
+                    ("group".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                    ("cancel-in-progress".to_owned(), "true".to_owned()),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency: BTreeMap::from([
+                    (
+                        "group".to_owned(),
+                        "ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+                            .to_owned(),
+                    ),
+                    (
+                        "cancel-in-progress".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency: BTreeMap::from([
+                    (
+                        "group".to_owned(),
+                        "ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.sha }}"
+                            .to_owned(),
+                    ),
+                    (
+                        "cancel-in-progress".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency: BTreeMap::from([
+                    ("group".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                    (
+                        "cancel-in-progress".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                    ("extra".to_owned(), "1".to_owned()),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency: BTreeMap::from([
+                    ("other".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                    (
+                        "cancel-in-progress".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: false,
+                concurrency: BTreeMap::from([
+                    ("group".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                    (
+                        "cancel-in-progress".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency_scalar: Some("ci".to_owned()),
+                concurrency: BTreeMap::from([
+                    ("group".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                    (
+                        "cancel-in-progress".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_concurrency: true,
+                concurrency: BTreeMap::from([
+                    ("group".to_owned(), CI_CONCURRENCY_GROUP.to_owned()),
+                    (
+                        "other".to_owned(),
+                        CI_CONCURRENCY_CANCEL_IN_PROGRESS.to_owned(),
+                    ),
+                ]),
+                ..WorkflowTopLevel::default()
+            },
+        ] {
+            assert_eq!(
+                validate_ci_concurrency_contract(&bad_top),
+                Err("ci-concurrency-contract".to_owned())
+            );
+        }
+        // Single-space indentation under `on:` after an event is malformed YAML.
+        assert_eq!(
+            parse_workflow_top_level(
+                "name: Bad\non:\n  schedule:\n - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n"
+            ),
+            Err("malformed-workflow-yaml".to_owned())
+        );
+
+        // Top-level read-only permissions contract (including explicit empty mapping `{}`).
+        assert_eq!(
+            validate_top_level_readonly_permissions(&WorkflowTopLevel {
+                has_permissions: true,
+                permissions_empty_map: true,
+                ..WorkflowTopLevel::default()
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_top_level_readonly_permissions(&WorkflowTopLevel {
+                has_permissions: true,
+                permissions_scalar: Some("read-all".to_owned()),
+                ..WorkflowTopLevel::default()
+            }),
+            Ok(())
+        );
+        for valid_empty_map in ["permissions: {}\n", "permissions: { }\n"] {
+            let doc = format!(
+                "name: E\non:\n  schedule:\n    - cron: '0 4 * * 1'\n{valid_empty_map}jobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n"
+            );
+            let parsed_top = parse_workflow_top_level(&doc);
+            assert!(
+                parsed_top
+                    .as_ref()
+                    .is_ok_and(|top| top.permissions_empty_map
+                        && validate_top_level_readonly_permissions(top).is_ok()),
+                "expected top-level `{valid_empty_map}` to be accepted"
+            );
+        }
+        // Quoted `"{}"` is a string scalar, not an empty YAML mapping, and must fail closed.
+        let quoted_empty_top = parse_workflow_top_level(
+            "name: E\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions: \"{}\"\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+        );
+        assert!(
+            quoted_empty_top
+                .as_ref()
+                .is_ok_and(|top| !top.permissions_empty_map
+                    && validate_top_level_readonly_permissions(top)
+                        == Err("missing-readonly-permissions".to_owned()))
+        );
+        // Non-empty flow mapping and `{}` on non-permissions keys still fail closed.
+        assert_eq!(
+            parse_workflow_top_level("name: E\npermissions: { contents: read }\n"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_workflow_top_level("name: {}\npermissions: {}\n"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            parse_workflow_top_level("name: E\nconcurrency: {}\npermissions: {}\n"),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert_eq!(
+            validate_top_level_readonly_permissions(&WorkflowTopLevel {
+                has_permissions: true,
+                permissions: BTreeMap::from([
+                    ("contents".to_owned(), "read".to_owned()),
+                    ("packages".to_owned(), "none".to_owned()),
+                ]),
+                ..WorkflowTopLevel::default()
+            }),
+            Ok(())
+        );
+        for bad_perm in [
+            WorkflowTopLevel::default(),
+            WorkflowTopLevel {
+                has_permissions: true,
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_permissions: true,
+                permissions_scalar: Some("write-all".to_owned()),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_permissions: true,
+                permissions: BTreeMap::from([("contents".to_owned(), "write".to_owned())]),
+                ..WorkflowTopLevel::default()
+            },
+            WorkflowTopLevel {
+                has_permissions: true,
+                permissions: BTreeMap::from([("contents".to_owned(), "admin".to_owned())]),
+                ..WorkflowTopLevel::default()
+            },
+        ] {
+            assert_eq!(
+                validate_top_level_readonly_permissions(&bad_perm),
+                Err("missing-readonly-permissions".to_owned())
+            );
+        }
+
+        // Inherited permissions, explicit read/none mappings, `read-all`, and `{}` are accepted
+        // identically by both `job_has_read_only_permissions` and `validate_workflow_job_permissions`.
+        for valid_job_doc in [
+            "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+            "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      actions: none\n    steps:\n      - run: echo ok\n",
+            "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions: read-all\n    steps:\n      - run: echo ok\n",
+        ] {
+            assert_eq!(validate_workflow_job_permissions(valid_job_doc), Ok(()));
+            let parsed_jobs = parse_workflow_jobs_raw(valid_job_doc, JobParseMode::AllJobsEnvAudit);
+            assert!(
+                parsed_jobs
+                    .as_ref()
+                    .is_ok_and(|jobs| jobs.len() == 1 && job_has_read_only_permissions(&jobs[0].1))
+            );
+        }
+        for empty_job_perm in ["permissions: {}", "permissions: { }"] {
+            let doc = format!(
+                "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions: {{}}\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    {empty_job_perm}\n    steps:\n      - run: echo ok\n"
+            );
+            assert_eq!(validate_workflow_job_permissions(&doc), Ok(()));
+            let parsed_jobs = parse_workflow_jobs_raw(&doc, JobParseMode::AllJobsEnvAudit);
+            assert!(parsed_jobs.as_ref().is_ok_and(|jobs| jobs.len() == 1
+                && jobs[0].1.permissions_empty_map
+                && job_has_read_only_permissions(&jobs[0].1)));
+        }
+        for bad_job_perm in [
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions: write-all\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions: \"{}\"\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      security-events: write\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      id-token: write\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      checks: write\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: write\n    steps:\n      - run: echo ok\n",
+            "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: unknown\n    steps:\n      - run: echo ok\n",
+        ] {
+            assert_eq!(
+                validate_workflow_job_permissions(bad_job_perm),
+                Err("forbidden-job-permission".to_owned())
+            );
+            let parsed_jobs = parse_workflow_jobs_raw(bad_job_perm, JobParseMode::AllJobsEnvAudit);
+            assert!(
+                parsed_jobs
+                    .as_ref()
+                    .is_ok_and(|jobs| jobs.len() == 1 && !job_has_read_only_permissions(&jobs[0].1))
+            );
+        }
+        assert_eq!(
+            validate_workflow_job_permissions(
+                "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions: { contents: read }\n    steps:\n      - run: echo ok\n"
+            ),
+            Err("unsupported-workflow-yaml".to_owned())
+        );
+        assert!(
+            validate_workflow_job_permissions(
+                "name: S\njobs:\n  scan:\n    bad-prop: 1\n    steps:\n      - run: echo ok\n"
+            )
+            .is_err()
+        );
+
+        // `validate_all_workflow_documents` checks admitted workflow list, pinning, closed triggers,
+        // permissions, and context uniqueness.
+        let required = BTreeSet::from(["Supply-Chain Gates".to_owned()]);
+        let valid_ci_doc = "\
+name: CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  supply-chain:
+    name: Supply-Chain Gates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        let valid_scheduled_doc = "\
+name: Scheduled
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  helper:
+    name: Helper Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        let valid_pr_meta_doc = "\
+name: PR Metadata
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  pr-meta:
+    name: Pull Request Metadata Neutrality
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[
+                    ("ci.yml", valid_ci_doc),
+                    ("pr-metadata.yml", valid_pr_meta_doc),
+                    ("scheduled.yml", valid_scheduled_doc),
+                ],
+                &required
+            ),
+            Ok(())
+        );
+
+        // Unadmitted workflow files fail closed even when otherwise well-formed.
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("ci.yml", valid_ci_doc), ("extra.yml", valid_scheduled_doc)],
+                &required
+            ),
+            Err("extra.yml: unadmitted-workflow-file".to_owned())
+        );
+
+        // Unallowed trigger on an admitted workflow fails closed.
+        let scheduled_with_push =
+            valid_scheduled_doc.replace("workflow_dispatch:", "push:\n    branches: [main]");
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &scheduled_with_push)], &required),
+            Err("scheduled.yml: unsupported-workflow-trigger".to_owned())
+        );
+
+        // Duplicate required context across two admitted files (including job-id fallback) fails closed.
+        let dup_scheduled = valid_scheduled_doc.replace("Helper Audit", "Supply-Chain Gates");
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("ci.yml", valid_ci_doc), ("scheduled.yml", &dup_scheduled)],
+                &required
+            ),
+            Err("scheduled.yml: required-context-workflow-trigger".to_owned())
+        );
+        let dup_scheduled_cron =
+            dup_scheduled.replace("workflow_dispatch:", "schedule:\n    - cron: '0 4 * * 1'");
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[
+                    ("ci.yml", valid_ci_doc),
+                    ("scheduled.yml", &dup_scheduled_cron)
+                ],
+                &required
+            ),
+            Err("scheduled.yml: required-context-name-duplicate".to_owned())
+        );
+        let dup_by_job_id = "\
+name: Scheduled
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+permissions:
+  contents: read
+jobs:
+  \"Supply-Chain Gates\":
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("ci.yml", valid_ci_doc), ("scheduled.yml", dup_by_job_id)],
+                &required
+            ),
+            Err("scheduled.yml: required-context-name-duplicate".to_owned())
+        );
+
+        // Intra-file duplicate required context fails closed.
+        let intra_dup = format!(
+            "{valid_ci_doc}  supply-chain-dup:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+        );
+        assert_eq!(
+            validate_all_workflow_documents(&[("ci.yml", &intra_dup)], &required),
+            Err("ci.yml: required-context-name-duplicate".to_owned())
+        );
+
+        // `ci.yml` and `pr-metadata.yml` with `workflow_dispatch` fail closed even when `required`
+        // contains an unrelated context.
+        let ci_dispatch = valid_ci_doc.replace("  push:", "  workflow_dispatch:\n  push:");
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("ci.yml", &ci_dispatch)],
+                &BTreeSet::from(["Unrelated Context".to_owned()])
+            ),
+            Err("ci.yml: required-context-workflow-trigger".to_owned())
+        );
+        let pr_meta_dispatch =
+            valid_pr_meta_doc.replace("  pull_request:", "  workflow_dispatch:\n  pull_request:");
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("pr-metadata.yml", &pr_meta_dispatch)],
+                &BTreeSet::from(["Unrelated Context".to_owned()])
+            ),
+            Err("pr-metadata.yml: required-context-workflow-trigger".to_owned())
+        );
+
+        // Missing or non-literal required contexts fail closed at point of use.
+        assert_eq!(
+            validate_all_workflow_documents(&[("ci.yml", valid_ci_doc)], &BTreeSet::new()),
+            Err("missing-gatekeeper-ci-admission-contexts".to_owned())
+        );
+        for bad_req in [
+            " Supply-Chain Gates",
+            "Supply-Chain Gates ",
+            "Supply-Chain  Gates",
+            "Supply-Chain\tGates",
+            "Supply-Chain\x07Gates",
+            "Supply-Chain\u{00A0}Gates",
+            "${{ inputs.ctx }}",
+            "Check }}",
+        ] {
+            assert_eq!(
+                validate_all_workflow_documents(
+                    &[("ci.yml", valid_ci_doc)],
+                    &BTreeSet::from([bad_req.to_owned()])
+                ),
+                Err("invalid-gatekeeper-ci-admission-context".to_owned()),
+                "expected invalid-gatekeeper-ci-admission-context for {bad_req:?}"
+            );
+            assert_eq!(
+                parse_gatekeeper_required_contexts(&format!(
+                    "[ci_admission]\nrequired_contexts = [\"{bad_req}\"]\n"
+                )),
+                Err("invalid-gatekeeper-ci-admission-context".to_owned())
+            );
+        }
+
+        // Dynamic, empty, whitespace-padded, or non-literal job names and job IDs fail closed.
+        for bad_job_name in [
+            "\"\"",
+            "\"   \"",
+            "\" Supply-Chain Gates\"",
+            "\"Supply-Chain Gates \"",
+            "\"Supply-Chain  Gates\"",
+            "\"Supply-Chain\tGates\"",
+            "\"Build (${{ matrix.os }})\"",
+            "\"${{ inputs.context }}\"",
+            "\"Check }}\"",
+        ] {
+            let dyn_doc =
+                valid_scheduled_doc.replace("name: Helper Audit", &format!("name: {bad_job_name}"));
+            assert_eq!(
+                validate_all_workflow_documents(
+                    &[("ci.yml", valid_ci_doc), ("scheduled.yml", &dyn_doc)],
+                    &required
+                ),
+                Err("scheduled.yml: non-literal-workflow-job-name".to_owned()),
+                "expected non-literal-workflow-job-name for {bad_job_name}"
+            );
+        }
+        let dyn_job_id_doc = "\
+name: Scheduled
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+permissions: {}
+jobs:
+  \"${{ matrix.job }}\":
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("ci.yml", valid_ci_doc), ("scheduled.yml", dyn_job_id_doc)],
+                &required
+            ),
+            Err("scheduled.yml: non-literal-workflow-job-name".to_owned())
+        );
+
+        // Workflow with `permissions: {}` at top-level and job-level passes full document validation.
+        let empty_perm_scheduled = valid_scheduled_doc
+            .replace("permissions:\n  contents: read", "permissions: {}")
+            .replace(
+                "runs-on: ubuntu-24.04\n",
+                "runs-on: ubuntu-24.04\n    permissions: {}\n",
+            );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[
+                    ("ci.yml", valid_ci_doc),
+                    ("scheduled.yml", &empty_perm_scheduled)
+                ],
+                &required
+            ),
+            Ok(())
+        );
+
+        // Unpinned container image, forbidden triggers, missing permissions, and forbidden job permission.
+        let unpinned_container = valid_scheduled_doc.replace(
+            "runs-on: ubuntu-24.04\n",
+            "runs-on: ubuntu-24.04\n    container: alpine:latest\n",
+        );
+        assert!(
+            validate_all_workflow_documents(&[("scheduled.yml", &unpinned_container)], &required)
+                .is_err_and(|e| e.contains("unpinned-workflow-container-image"))
+        );
+        for forbidden in FORBIDDEN_WORKFLOW_TRIGGERS {
+            let forbidden_trigger_doc =
+                valid_scheduled_doc.replace("workflow_dispatch:", &format!("{forbidden}:"));
+            assert_eq!(
+                validate_all_workflow_documents(
+                    &[("scheduled.yml", &forbidden_trigger_doc)],
+                    &required
+                ),
+                Err("scheduled.yml: forbidden-workflow-trigger".to_owned()),
+                "expected forbidden-workflow-trigger for {forbidden}"
+            );
+        }
+        let missing_perm_doc = valid_scheduled_doc.replace("permissions:\n  contents: read\n", "");
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &missing_perm_doc)], &required),
+            Err("scheduled.yml: missing-readonly-permissions".to_owned())
+        );
+        let job_write_doc = valid_scheduled_doc.replace(
+            "runs-on: ubuntu-24.04\n",
+            "runs-on: ubuntu-24.04\n    permissions:\n      checks: write\n",
+        );
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &job_write_doc)], &required),
+            Err("scheduled.yml: forbidden-job-permission".to_owned())
+        );
+
+        // Escaped YAML context names decode identically to required contexts and trigger both
+        // required-context trigger bans and duplicate-context rejection.
+        let escaped_dispatch_doc =
+            valid_scheduled_doc.replace("name: Helper Audit", "name: \"Supply-\\u0043hain Gates\"");
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[
+                    ("ci.yml", valid_ci_doc),
+                    ("scheduled.yml", &escaped_dispatch_doc)
+                ],
+                &required
+            ),
+            Err("scheduled.yml: required-context-workflow-trigger".to_owned())
+        );
+        let escaped_dup_doc = escaped_dispatch_doc.replace(
+            "  workflow_dispatch:\n",
+            "  schedule:\n    - cron: '0 4 * * 1'\n",
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[
+                    ("ci.yml", valid_ci_doc),
+                    ("scheduled.yml", &escaped_dup_doc)
+                ],
+                &required
+            ),
+            Err("scheduled.yml: required-context-name-duplicate".to_owned())
+        );
+        let encoded_nl_doc =
+            valid_scheduled_doc.replace("name: Helper Audit", "name: \"Helper\\nAudit\"");
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &encoded_nl_doc)], &required),
+            Err("scheduled.yml: non-literal-workflow-job-name".to_owned())
+        );
+
+        // Unsupported/malformed YAML structure (stray lines before first job, nested blocks under
+        // scalar fields like `name:` / `runs-on:` / top-level `name:`, malformed `outputs:` /
+        // `container:` / `services:`) fails closed BEFORE required-context ownership is evaluated.
+        let pinned_img =
+            "postgres@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for (bad_doc, expected) in [
+            (
+                valid_scheduled_doc.replace("name: Scheduled\n", "name:\n  Continuation\n"),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace("name: Scheduled\n", "name: Scheduled\n  extra\n"),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace("jobs:\n", "jobs:\n    stray: value\n"),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace("jobs:\n", "jobs: inline\n"),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    name: Helper Audit\n",
+                    "    name: Helper Audit\n      continued\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on:\n      - ubuntu-24.04\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    outputs:\n      - bare-list-item\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    outputs:\n      k:\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    outputs:\n      k: \"bad\\q\"\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    outputs:\n      k: v1\n      k: v2\n",
+                ),
+                "scheduled.yml: duplicate-workflow-yaml-key",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      unknown_field: x\n"),
+                ),
+                "scheduled.yml: unsupported-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      image: {pinned_img}\n"),
+                ),
+                "scheduled.yml: duplicate-workflow-yaml-key",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    container:\n      image:\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      options:\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      options: \"bad\\q\"\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      credentials: inline\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      env: inline\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      ports: inline\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      volumes: inline\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n        nested: stray\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n          too_deep: stray\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      credentials:\n        - not-a-kv\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      credentials:\n        token: nope\n"),
+                ),
+                "scheduled.yml: unsupported-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      credentials:\n        username: u1\n        username: u2\n"),
+                ),
+                "scheduled.yml: duplicate-workflow-yaml-key",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      credentials:\n        username:\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      env:\n        - not-a-kv\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      env:\n        A: 1\n        A: 2\n"),
+                ),
+                "scheduled.yml: duplicate-workflow-yaml-key",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      env:\n        A: \"bad\\q\"\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      ports:\n        not-a-list\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    container:\n      image: {pinned_img}\n      ports:\n        - \"\"\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    services:\n      - not-a-service\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    services:\n      \"unclosed_svc:\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    "    runs-on: ubuntu-24.04\n    services:\n      db: inline\n",
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    services:\n        image: {pinned_img}\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    services:\n      db:\n        image: {pinned_img}\n      db:\n        image: {pinned_img}\n"),
+                ),
+                "scheduled.yml: duplicate-workflow-yaml-key",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    services:\n      db:\n        image: {pinned_img}\n        bogus: 1\n"),
+                ),
+                "scheduled.yml: unsupported-workflow-yaml",
+            ),
+            (
+                valid_scheduled_doc.replace(
+                    "    runs-on: ubuntu-24.04\n",
+                    &format!("    runs-on: ubuntu-24.04\n    services:\n      db:\n        image: {pinned_img}\n        volumes:\n          not-a-list\n"),
+                ),
+                "scheduled.yml: malformed-workflow-yaml",
+            ),
+        ] {
+            assert_eq!(
+                validate_all_workflow_documents(&[("scheduled.yml", &bad_doc)], &required),
+                Err(expected.to_owned()),
+                "expected `{expected}` for:\n{bad_doc}"
+            );
+        }
+
+        // Valid multi-job workflow exercising full `outputs`, `container`, and `services` schemas
+        // (including `credentials`, `env`, `ports`, `volumes`, `options`, and repeated keys across
+        // sibling services and jobs) passes cleanly.
+        let valid_full_container_doc = format!(
+            "name: Scheduled\n\
+             on:\n  workflow_dispatch:\n\
+             permissions:\n  contents: read\n\
+             jobs:\n  job_a:\n    name: Helper A\n    runs-on: ubuntu-24.04\n    outputs:\n      res: ${{{{ steps.s.outputs.res }}}}\n    container:\n      image: {pinned_img}\n      options: --cpus 1\n      credentials:\n        username: user_a\n        password: secret_a\n      env:\n        K1: V1\n      ports:\n        - 8080:80\n      volumes:\n        - /tmp:/data\n    services:\n      db:\n        image: {pinned_img}\n        credentials:\n          username: db_user\n          password: db_pass\n        env:\n          K1: V2\n        ports:\n          - 5432:5432\n        volumes:\n          - /tmp:/var/lib/pg\n      cache:\n        image: {pinned_img}\n        env:\n          K1: V3\n    steps:\n      - id: s\n        run: echo ok\n  job_b:\n    name: Helper B\n    runs-on: ubuntu-24.04\n    outputs:\n      res: ${{{{ steps.s.outputs.res }}}}\n    services:\n      db:\n        image: {pinned_img}\n    steps:\n      - id: s\n        run: echo ok\n"
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("scheduled.yml", &valid_full_container_doc)],
+                &required
+            ),
+            Ok(())
+        );
+
+        // Malformed TOML escapes in gate command arrays fail closed across all contract parsers.
+        for bad_gates in [
+            SAMPLE_VALID_GATES.replacen(
+                "build_command = [\"cargo\",",
+                "build_command = [\"cargo\\q\",",
+                1,
+            ),
+            SAMPLE_VALID_GATES.replacen(
+                "tree_command = [\"${xtask_bin}\",",
+                "tree_command = [\"${xtask_bin}\\q\",",
+                1,
+            ),
+            SAMPLE_VALID_GATES.replacen(
+                "command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]",
+                "command = [\"${xtask_bin}\\q\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]",
+                1,
+            ),
+        ] {
+            assert_ne!(bad_gates, SAMPLE_VALID_GATES);
+            assert_eq!(
+                parse_pr_tree_neutrality_contract(&bad_gates),
+                Err("invalid-pr-hygiene-input-contract".to_owned())
+            );
+        }
+        for bad_meta in [
+            SAMPLE_VALID_GATES.replacen(
+                "[gates.pr_metadata_neutrality]\nbase_revision_source = \"github.event.pull_request.base.sha\"\ncheckout_mode = \"base-only-no-credentials\"\ntarget_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\",",
+                "[gates.pr_metadata_neutrality]\nbase_revision_source = \"github.event.pull_request.base.sha\"\ncheckout_mode = \"base-only-no-credentials\"\ntarget_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\\q\",",
+                1,
+            ),
+            SAMPLE_VALID_GATES.replacen(
+                "command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]",
+                "command = [\"${xtask_bin}\\q\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]",
+                1,
+            ),
+        ] {
+            assert_ne!(bad_meta, SAMPLE_VALID_GATES);
+            assert_eq!(
+                parse_pr_metadata_neutrality_contract(&bad_meta),
+                Err("invalid-pr-hygiene-input-contract".to_owned())
+            );
+        }
+        for bad_custody in [
+            SAMPLE_VALID_GATES.replacen(
+                "target_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\nbinary_placeholder = \"${xtask_bin}\"\nworkspace_placeholder = \"${GITHUB_WORKSPACE}\"\ncommand = [\"${xtask_bin}\", \"policy-check\",",
+                "target_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\\q\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]\nbinary_placeholder = \"${xtask_bin}\"\nworkspace_placeholder = \"${GITHUB_WORKSPACE}\"\ncommand = [\"${xtask_bin}\", \"policy-check\",",
+                1,
+            ),
+            SAMPLE_VALID_GATES.replacen(
+                "command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]",
+                "command = [\"${xtask_bin}\\q\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]",
+                1,
+            ),
+        ] {
+            assert_ne!(bad_custody, SAMPLE_VALID_GATES);
+            assert_eq!(
+                parse_custody_seal_gate_contract(&bad_custody).err(),
+                Some("invalid-custody-seal-gate-contract".to_owned())
+            );
+        }
+
+        // Single-line and multiline trailing-token rejection + valid trailing-comment controls
+        // for `build_command` and `command` across all three gate contract parsers.
+        let meta_build_line = "[gates.pr_metadata_neutrality]\nbase_revision_source = \"github.event.pull_request.base.sha\"\ncheckout_mode = \"base-only-no-credentials\"\ntarget_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]";
+        let meta_cmd_line = "command = [\"${xtask_bin}\", \"hygiene\", \"--rules-file\", \"${base_rules}\", \"--check-text-stdin\"]";
+        let tree_build_line = "[gates.pr_tree_and_commits_neutrality]\nbase_revision_source = \"github.event.pull_request.base.sha\"\ncheckout_mode = \"base-first-then-candidate-data\"\ntarget_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]";
+        let tree_cmd_line = "command = [\"${xtask_bin}\", \"hygiene\", \"--root\", \"${GITHUB_WORKSPACE}\", \"--rules-file\", \"${base_rules}\", \"--check-git-range\"]";
+        let custody_build_line = "pre_cargo_action = \"./.github/actions/verify-cargo-config\"\ntarget_dir_placeholder = \"${xtask_target_dir}\"\nbuild_command = [\"cargo\", \"build\", \"--locked\", \"--profile\", \"dev\", \"--target-dir\", \"${xtask_target_dir}\", \"--package\", \"xtask\", \"--bin\", \"xtask\"]";
+        let custody_cmd_line =
+            "command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]";
+
+        for (good_meta, bad_metas) in [
+            (
+                SAMPLE_VALID_GATES.replacen(
+                    meta_build_line,
+                    &format!("{meta_build_line} # trailing comment"),
+                    1,
+                ),
+                [
+                    SAMPLE_VALID_GATES.replacen(
+                        meta_build_line,
+                        &format!("{meta_build_line} trailing"),
+                        1,
+                    ),
+                    SAMPLE_VALID_GATES.replacen(
+                        meta_build_line,
+                        &format!(
+                            "{}\n] trailing # comment",
+                            meta_build_line.trim_end_matches(']')
+                        ),
+                        1,
+                    ),
+                ],
+            ),
+            (
+                SAMPLE_VALID_GATES.replacen(
+                    meta_cmd_line,
+                    &format!(
+                        "{}\n] # multiline trailing comment",
+                        meta_cmd_line.trim_end_matches(']')
+                    ),
+                    1,
+                ),
+                [
+                    SAMPLE_VALID_GATES.replacen(
+                        meta_cmd_line,
+                        &format!("{meta_cmd_line} trailing"),
+                        1,
+                    ),
+                    SAMPLE_VALID_GATES.replacen(
+                        meta_cmd_line,
+                        &format!("{}\n] trailing", meta_cmd_line.trim_end_matches(']')),
+                        1,
+                    ),
+                ],
+            ),
+        ] {
+            assert_ne!(good_meta, SAMPLE_VALID_GATES);
+            assert!(parse_pr_metadata_neutrality_contract(&good_meta).is_ok());
+            for bad_meta in bad_metas {
+                assert_ne!(bad_meta, SAMPLE_VALID_GATES);
+                assert_eq!(
+                    parse_pr_metadata_neutrality_contract(&bad_meta),
+                    Err("invalid-pr-hygiene-input-contract".to_owned())
+                );
+            }
+        }
+        for (good_tree, bad_trees) in [
+            (
+                SAMPLE_VALID_GATES.replacen(
+                    tree_build_line,
+                    &format!("{tree_build_line} # trailing comment"),
+                    1,
+                ),
+                [
+                    SAMPLE_VALID_GATES.replacen(
+                        tree_build_line,
+                        &format!("{tree_build_line} trailing"),
+                        1,
+                    ),
+                    SAMPLE_VALID_GATES.replacen(
+                        tree_build_line,
+                        &format!("{}\n] trailing", tree_build_line.trim_end_matches(']')),
+                        1,
+                    ),
+                ],
+            ),
+            (
+                SAMPLE_VALID_GATES.replacen(
+                    tree_cmd_line,
+                    &format!(
+                        "{}\n] # multiline trailing comment",
+                        tree_cmd_line.trim_end_matches(']')
+                    ),
+                    1,
+                ),
+                [
+                    SAMPLE_VALID_GATES.replacen(
+                        tree_cmd_line,
+                        &format!("{tree_cmd_line} trailing"),
+                        1,
+                    ),
+                    SAMPLE_VALID_GATES.replacen(
+                        tree_cmd_line,
+                        &format!("{}\n] trailing", tree_cmd_line.trim_end_matches(']')),
+                        1,
+                    ),
+                ],
+            ),
+        ] {
+            assert_ne!(good_tree, SAMPLE_VALID_GATES);
+            assert!(parse_pr_tree_neutrality_contract(&good_tree).is_ok());
+            for bad_tree in bad_trees {
+                assert_ne!(bad_tree, SAMPLE_VALID_GATES);
+                assert_eq!(
+                    parse_pr_tree_neutrality_contract(&bad_tree),
+                    Err("invalid-pr-hygiene-input-contract".to_owned())
+                );
+            }
+        }
+        for (good_custody, bad_custodies) in [
+            (
+                SAMPLE_VALID_GATES.replacen(
+                    custody_build_line,
+                    &format!("{custody_build_line} # trailing comment"),
+                    1,
+                ),
+                [
+                    SAMPLE_VALID_GATES.replacen(
+                        custody_build_line,
+                        &format!("{custody_build_line} trailing"),
+                        1,
+                    ),
+                    SAMPLE_VALID_GATES.replacen(
+                        custody_build_line,
+                        &format!("{}\n] trailing", custody_build_line.trim_end_matches(']')),
+                        1,
+                    ),
+                ],
+            ),
+            (
+                SAMPLE_VALID_GATES.replacen(
+                    custody_cmd_line,
+                    &format!(
+                        "{}\n] # multiline trailing comment",
+                        custody_cmd_line.trim_end_matches(']')
+                    ),
+                    1,
+                ),
+                [
+                    SAMPLE_VALID_GATES.replacen(
+                        custody_cmd_line,
+                        &format!("{custody_cmd_line} trailing"),
+                        1,
+                    ),
+                    SAMPLE_VALID_GATES.replacen(
+                        custody_cmd_line,
+                        &format!("{}\n] trailing", custody_cmd_line.trim_end_matches(']')),
+                        1,
+                    ),
+                ],
+            ),
+        ] {
+            assert_ne!(good_custody, SAMPLE_VALID_GATES);
+            assert!(parse_custody_seal_gate_contract(&good_custody).is_ok());
+            for bad_custody in bad_custodies {
+                assert_ne!(bad_custody, SAMPLE_VALID_GATES);
+                assert_eq!(
+                    parse_custody_seal_gate_contract(&bad_custody).err(),
+                    Some("invalid-custody-seal-gate-contract".to_owned())
+                );
+            }
         }
     }
 }

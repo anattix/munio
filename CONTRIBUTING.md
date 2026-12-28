@@ -79,6 +79,10 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
        `munio/gatekeeper` controller (see item 7 for current `governance/gatekeeper.toml`
        activation status).
    - `cargo xtask hygiene`
+   - `cargo xtask ruleset-drift --target <branch|tag> --expected <path> --observed <path>`
+     (operator-run live verification comparing repository-tracked `.github/rulesets/branches.json`
+     or `.github/rulesets/tags.json` against a live GitHub ruleset API snapshot; `--target` is
+     mandatory)
    - `cargo deny --all-features check`
    - `cargo vet`
 5. **External Imports & Compliance Content:** Never copy third-party benchmark prose or

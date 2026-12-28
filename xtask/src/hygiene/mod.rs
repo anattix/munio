@@ -81,8 +81,10 @@ pub(crate) fn run_hygiene_with_policy(
     validate_cooldown_projection(&cargo_config, &gates_toml)?;
     validate_codeowners_drift(&ownership_toml, &codeowners)?;
     let glue_array = crate::policy::extract_toml_array(&gates_toml, "coverage.xtask_glue", "paths")
+        .map_err(|err| format!("invalid-xtask-glue-paths: {err}"))?
         .ok_or_else(|| "missing-xtask-glue-paths".to_owned())?;
-    let glue_paths = crate::policy::parse_string_list(&glue_array);
+    let glue_paths = crate::policy::parse_string_list(&glue_array)
+        .map_err(|err| format!("invalid-xtask-glue-paths: {err}"))?;
     if glue_paths.is_empty() {
         return Err("missing-xtask-glue-paths".to_owned());
     }

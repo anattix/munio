@@ -15,6 +15,25 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
+  - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
+    per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,
+    `workflow_run`, `issue_comment`, `issues`, `discussion`, `discussion_comment`,
+    `pull_request_review`, `pull_request_review_comment`, `repository_dispatch`, `fork`, `watch`,
+    `release`, `workflow_call`), required-context trigger bans (`workflow_dispatch`), a single
+    pinned `ci.yml` concurrency contract (`ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}`
+    with pull-request-only `cancel-in-progress` so superseded PR runs cancel while every `main`
+    push runs in its own per-SHA group), top-level read-only `permissions`, read-only job
+    `permissions` (explicit mappings restricted to `read`/`none`, `read-all`, or `{}`; omitted job
+    `permissions` inherit the validated read-only top-level `permissions`), strict fail-closed
+    YAML/TOML string-list escape decoding across `xtask`, and global uniqueness of statically
+    literal required status-check context names across `.github/workflows/`.
+  - Added `.github/rulesets/tags.json` release-tag protection validation (`refs/tags/v*` and
+    `refs/tags/sdk-*`, active enforcement, zero bypass actors, deletion/non-fast-forward/update/
+    required-signatures rules), extended `xtask ruleset-drift` with mandatory
+    `--target <branch|tag>` for operator-run live branch/tag ruleset drift verification, enforced
+    `required_linear_history` and `required_review_thread_resolution: true` as mandatory
+    branch-ruleset invariants, and enabled both in `.github/rulesets/branches.json`.
 - **Pinned NIST OSCAL 1.2.3 released-schema conformance harness (`munio-policy`):**
   - Vendored the verbatim released NIST OSCAL `v1.2.3` Draft-07 JSON Schemas (`assessment-results`
     and `assessment-plan`) with pinned SHA-256 provenance metadata under
