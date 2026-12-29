@@ -602,6 +602,8 @@ mod kani_proofs {
 
         let res =
             check_cert_validity_window(valid_after, valid_before, max_validity, now, uncertainty);
+        kani::cover!(res.is_ok(), "host cert validity window reaches acceptance");
+        kani::cover!(res.is_err(), "host cert validity window reaches rejection");
         if res.is_ok() {
             assert!(valid_before > valid_after);
             assert!(valid_before - valid_after <= max_validity);

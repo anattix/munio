@@ -847,6 +847,8 @@ mod kani_proofs {
                 && (0x21..=0x7E).contains(&b1)
                 && b1 != b',';
             assert!(valid == expected);
+            kani::cover!(valid, "ssh algorithm name reaches acceptance");
+            kani::cover!(!valid, "ssh algorithm name reaches rejection");
         }
     }
 
@@ -893,9 +895,10 @@ mod kani_proofs {
                 &["curve25519-sha256", "none", "arcfour"],
             );
             assert!(res.is_ok() == expect_ok);
+            res.is_ok()
         };
 
-        match (kex_idx, cipher_idx) {
+        let accepted = match (kex_idx, cipher_idx) {
             (0, 0) => check(SSH_PQ_KEX_PREFERRED, "aes256-gcm@openssh.com", true),
             (0, 1) => check(SSH_PQ_KEX_PREFERRED, "none", false),
             (0, _) => check(SSH_PQ_KEX_PREFERRED, "arcfour", false),
@@ -905,7 +908,12 @@ mod kani_proofs {
             (_, 0) => check(SSH_PQ_KEX_LATTICE_ONLY, "aes256-gcm@openssh.com", false),
             (_, 1) => check(SSH_PQ_KEX_LATTICE_ONLY, "none", false),
             (_, _) => check(SSH_PQ_KEX_LATTICE_ONLY, "arcfour", false),
-        }
+        };
+        kani::cover!(accepted, "pq kex with aead cipher reaches acceptance");
+        kani::cover!(
+            !accepted,
+            "unadmitted kex or forbidden cipher reaches rejection"
+        );
     }
 }
 

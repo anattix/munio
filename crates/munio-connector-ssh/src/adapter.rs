@@ -477,17 +477,20 @@ mod kani_proofs {
         let b4: u8 = kani::any();
         kani::assume(b1 < 0x80 && b2 < 0x80 && b3 < 0x80 && b4 < 0x80);
         let raw = [b'/', b'a', b'/', b1, b2, b3, b4];
-        if let Ok(path) = std::str::from_utf8(&raw)
-            && validate_unix_adapter_path(path).is_ok()
-        {
-            for &b in &raw {
-                assert!(is_safe_unix_path_byte(b));
-                assert!(b != b' ' && b != b';' && b != b'|' && b != b'&' && b != b'$');
-                assert!(b != b'`' && b != b'\'' && b != b'"' && b != b'\\' && b != b'\n');
-            }
-            assert!(!path.ends_with('/'));
-            for seg in raw[1..].split(|&b| b == b'/') {
-                assert!(!seg.is_empty() && seg != b"." && seg != b"..");
+        if let Ok(path) = std::str::from_utf8(&raw) {
+            let res = validate_unix_adapter_path(path);
+            kani::cover!(res.is_ok(), "valid unix adapter path reaches acceptance");
+            kani::cover!(res.is_err(), "invalid unix adapter path reaches rejection");
+            if res.is_ok() {
+                for &b in &raw {
+                    assert!(is_safe_unix_path_byte(b));
+                    assert!(b != b' ' && b != b';' && b != b'|' && b != b'&' && b != b'$');
+                    assert!(b != b'`' && b != b'\'' && b != b'"' && b != b'\\' && b != b'\n');
+                }
+                assert!(!path.ends_with('/'));
+                for seg in raw[1..].split(|&b| b == b'/') {
+                    assert!(!seg.is_empty() && seg != b"." && seg != b"..");
+                }
             }
         }
     }

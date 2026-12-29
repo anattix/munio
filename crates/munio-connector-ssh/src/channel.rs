@@ -366,6 +366,11 @@ mod kani_proofs {
             assert!(!trunc);
             assert!(buf.len() == len1 + len2);
         }
+        kani::cover!(trunc, "bounded accumulator reaches truncation latch");
+        kani::cover!(
+            !trunc && buf.len() == len1 + len2,
+            "bounded accumulator accepts without truncation"
+        );
     }
 }
 
