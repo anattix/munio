@@ -297,34 +297,31 @@ impl GrpcFrameDecoder {
             emitted += 1;
         }
 
-        loop {
-            if pos == incoming.len() {
-                break;
-            }
+        let mut rem = &incoming[pos..];
+        while !rem.is_empty() {
             if let Some(limit) = max_frames
                 && emitted >= limit
             {
                 break;
             }
-            let rem = &incoming[pos..];
-            if rem.len() < GRPC_FRAME_HEADER_BYTES {
+            let Some((_header, after_header)) = rem.split_at_checked(GRPC_FRAME_HEADER_BYTES)
+            else {
                 self.buffer.extend_from_slice(rem);
-                pos = incoming.len();
+                rem = &[];
                 break;
-            }
+            };
             let declared = parse_grpc_frame_header(rem, self.max_message_bytes)?;
-            let total = GRPC_FRAME_HEADER_BYTES + declared as usize;
-            if rem.len() < total {
+            let Some((payload, tail)) = after_header.split_at_checked(declared as usize) else {
                 self.buffer.extend_from_slice(rem);
-                pos = incoming.len();
+                rem = &[];
                 break;
-            }
-            on_frame(&rem[GRPC_FRAME_HEADER_BYTES..total])?;
-            pos += total;
+            };
+            on_frame(payload)?;
+            rem = tail;
             emitted += 1;
         }
 
-        Ok(pos)
+        Ok(incoming.len() - rem.len())
     }
 
     /// Verify that no truncated partial frame remains buffered when the transport stream ends.
