@@ -352,12 +352,12 @@ fn encode_tag(out: &mut Vec<u8>, field_number: u32, wire_type: u32) {
 }
 
 fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
+    for _ in 0..10 {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
         if value == 0 {
             out.push(byte);
-            break;
+            return;
         }
         out.push(byte + 0x80);
     }
@@ -396,7 +396,7 @@ fn encode_message_field(out: &mut Vec<u8>, field_number: u32, message_bytes: &[u
 mod tests {
     use super::{
         MAX_GRPC_PROTOBUF_MESSAGE_BYTES, decode_lower_hex_bytes, encode_log_record, encode_span,
-        frame_grpc_uncompressed,
+        encode_varint, frame_grpc_uncompressed,
     };
     use crate::model::{RecordClass, TelemetryRecord};
     use munio_contracts::mcj1::JsonValue;
@@ -451,6 +451,22 @@ mod tests {
         )?;
         let encoded = encode_log_record(&log_with_trace)?;
         assert!(!encoded.is_empty());
+
+        let mut v = Vec::new();
+        encode_varint(&mut v, 0);
+        assert_eq!(v, vec![0x00]);
+        v.clear();
+        encode_varint(&mut v, 127);
+        assert_eq!(v, vec![0x7f]);
+        v.clear();
+        encode_varint(&mut v, 128);
+        assert_eq!(v, vec![0x80, 0x01]);
+        v.clear();
+        encode_varint(&mut v, u64::MAX);
+        assert_eq!(
+            v,
+            vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+        );
         Ok(())
     }
 }
