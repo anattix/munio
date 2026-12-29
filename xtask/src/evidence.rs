@@ -4272,19 +4272,14 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
         declared_scalar_paths.insert(full_path);
 
         let table_names: Vec<String> = current_table.iter().map(|(name, _)| name.clone()).collect();
+        let table_refs: Vec<&str> = table_names.iter().map(String::as_str).collect();
         let val_raw = trim_toml_ws(rhs);
         let is_managed_array = matches!(
-            (table_names.as_slice(), key.as_str()),
-            ([sec], "registered") if sec == "reviewers" || sec == "security_authorizers"
-        ) || matches!(
-            (table_names.as_slice(), key.as_str()),
-            ([sec], "non_reviewers") if sec == "contributors"
-        ) || matches!(
-            (table_names.as_slice(), key.as_str()),
-            ([sec, app], "permissions") if sec == "apps" && app == "metadata_publisher"
-        ) || matches!(
-            table_names.as_slice(),
-            [sec, sub] if (sec == "reviewers" || sec == "security_authorizers") && sub == "aliases"
+            (table_refs.as_slice(), key.as_str()),
+            (["reviewers" | "security_authorizers"], "registered")
+                | (["contributors"], "non_reviewers")
+                | (["apps", "metadata_publisher"], "permissions")
+                | (["reviewers" | "security_authorizers", "aliases"], _)
         );
 
         if let Some(after_open) = val_raw.strip_prefix('[') {
