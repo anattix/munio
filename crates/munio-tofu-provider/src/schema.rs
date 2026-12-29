@@ -871,7 +871,7 @@ fn eq_ascii_lower(candidate: &[u8], expected_lower: &[u8]) -> bool {
     if candidate.len() != expected_lower.len() {
         return false;
     }
-    for i in 0..candidate.len() {
+    for i in 0..expected_lower.len() {
         if candidate[i].to_ascii_lowercase() != expected_lower[i] {
             return false;
         }
@@ -1100,40 +1100,50 @@ mod kani_proofs {
     #[kani::unwind(18)]
     #[kani::solver(cadical)]
     fn kani_credential_ref_requires_admitted_scheme_and_clean_target() {
-        let scheme_idx: usize = kani::any();
-        kani::assume(scheme_idx < 7);
+        let case_idx: u8 = kani::any();
+        kani::assume(case_idx < 7);
         let tail_byte: u8 = kani::any();
         kani::assume(tail_byte.is_ascii());
-        let empty_tail: bool = kani::any();
-
-        let prefix: &[u8] = match scheme_idx {
-            0 => b"env://",
-            1 => b"file://",
-            2 => b"openbao://",
-            3 => b"os-keyring://",
-            4 => b"spiffe://",
-            5 => b"raw://",
-            _ => b"Bearer ",
-        };
-
+        let clean_tail = !tail_byte.is_ascii_control() && !tail_byte.is_ascii_whitespace();
         let mut buf = [0u8; 16];
-        let mut len = 0usize;
-        while len < prefix.len() {
-            buf[len] = prefix[len];
-            len += 1;
-        }
-        if !empty_tail {
-            buf[len] = tail_byte;
-            len += 1;
-        }
-
-        let res = validate_credential_source_ref_bytes(&buf[..len]);
-        let scheme_admitted = scheme_idx < 5;
-        let clean_tail =
-            !empty_tail && !tail_byte.is_ascii_control() && !tail_byte.is_ascii_whitespace();
+        let (prefix_len, scheme_admitted): (usize, bool) = match case_idx {
+            0 => {
+                buf[..6].copy_from_slice(b"env://");
+                (6, true)
+            }
+            1 => {
+                buf[..7].copy_from_slice(b"file://");
+                (7, true)
+            }
+            2 => {
+                buf[..10].copy_from_slice(b"openbao://");
+                (10, true)
+            }
+            3 => {
+                buf[..13].copy_from_slice(b"os-keyring://");
+                (13, true)
+            }
+            4 => {
+                buf[..9].copy_from_slice(b"spiffe://");
+                (9, true)
+            }
+            5 => {
+                buf[..6].copy_from_slice(b"raw://");
+                (6, false)
+            }
+            _ => {
+                buf[..7].copy_from_slice(b"Bearer ");
+                (7, false)
+            }
+        };
         kani::cover!(scheme_admitted && clean_tail);
-        kani::cover!(!scheme_admitted);
         kani::cover!(scheme_admitted && !clean_tail);
+        kani::cover!(!scheme_admitted && clean_tail);
+
+        assert!(validate_credential_source_ref_bytes(&buf[..prefix_len]).is_err());
+
+        buf[prefix_len] = tail_byte;
+        let res = validate_credential_source_ref_bytes(&buf[..=prefix_len]);
         if scheme_admitted && clean_tail {
             assert!(res.is_ok());
         } else {
@@ -1142,42 +1152,88 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(26)]
+    #[kani::unwind(24)]
     #[kani::solver(cadical)]
     fn kani_forbidden_secret_key_classifier_is_case_insensitive() {
-        let idx: usize = kani::any();
-        kani::assume(idx < FORBIDDEN_SECRET_KEY_TOKENS.len());
+        let idx: u8 = kani::any();
+        kani::assume(idx < 13);
         let upper: bool = kani::any();
-        let prefixed: bool = kani::any();
-        let base = FORBIDDEN_SECRET_KEY_TOKENS[idx].as_bytes();
-        let mut buf = [0u8; 24];
-        let mut len = 0usize;
-        if prefixed {
-            let p = b"tenant_";
-            let mut i = 0usize;
-            while i < p.len() {
-                buf[len] = if upper {
-                    p[i].to_ascii_uppercase()
-                } else {
-                    p[i]
-                };
-                len += 1;
-                i += 1;
+        kani::cover!(upper);
+        kani::cover!(!upper);
+
+        let mut raw = [0u8; 16];
+        let len: usize = match idx {
+            0 => {
+                raw[..10].copy_from_slice(b"raw_secret");
+                10
             }
+            1 => {
+                raw[..12].copy_from_slice(b"recovery_key");
+                12
+            }
+            2 => {
+                raw[..11].copy_from_slice(b"private_key");
+                11
+            }
+            3 => {
+                raw[..11].copy_from_slice(b"signing_key");
+                11
+            }
+            4 => {
+                raw[..16].copy_from_slice(b"decrypted_secret");
+                16
+            }
+            5 => {
+                raw[..8].copy_from_slice(b"password");
+                8
+            }
+            6 => {
+                raw[..13].copy_from_slice(b"client_secret");
+                13
+            }
+            7 => {
+                raw[..12].copy_from_slice(b"access_token");
+                12
+            }
+            8 => {
+                raw[..13].copy_from_slice(b"refresh_token");
+                13
+            }
+            9 => {
+                raw[..12].copy_from_slice(b"bearer_token");
+                12
+            }
+            10 => {
+                raw[..9].copy_from_slice(b"api_token");
+                9
+            }
+            11 => {
+                raw[..7].copy_from_slice(b"api_key");
+                7
+            }
+            _ => {
+                raw[..12].copy_from_slice(b"secret_value");
+                12
+            }
+        };
+        let mut prefixed = [0u8; 24];
+        prefixed[..2].copy_from_slice(b"x_");
+        if upper {
+            prefixed[0] = b'X';
         }
         let mut j = 0usize;
-        while j < base.len() {
-            buf[len] = if upper {
-                base[j].to_ascii_uppercase()
+        while j < len {
+            let b = if upper {
+                raw[j].to_ascii_uppercase()
             } else {
-                base[j]
+                raw[j]
             };
-            len += 1;
+            raw[j] = b;
+            prefixed[2 + j] = b;
             j += 1;
         }
-        kani::cover!(upper && prefixed);
-        kani::cover!(!upper && !prefixed);
-        assert!(is_forbidden_secret_key_bytes(&buf[..len]));
+        assert!(is_forbidden_secret_key_bytes(&raw[..len]));
+        assert!(is_forbidden_secret_key_bytes(&prefixed[..2 + len]));
     }
 }
 
