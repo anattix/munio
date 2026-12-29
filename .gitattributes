@@ -1,4 +1,6 @@
 * text=auto eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf
 *.rs text eol=lf
 *.toml text eol=lf
 *.json text eol=lf

@@ -87,6 +87,20 @@ pub(crate) struct HygieneArgs<'a> {
     pub(crate) check_git_range: Option<&'a str>,
 }
 
+/// Operating mode for `xtask notice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeMode {
+    Check,
+    Write,
+}
+
+/// Parsed arguments for `xtask notice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoticeArgs {
+    pub(crate) root: PathBuf,
+    pub(crate) mode: NoticeMode,
+}
+
 /// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
 pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
     if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -760,6 +774,56 @@ pub(crate) fn parse_hygiene_args<'a>(
         check_text_file,
         check_text_stdin,
         check_git_range,
+    })
+}
+
+/// Parse arguments for `xtask notice` (`--root <dir>`, exactly one of `--check` or `--write`).
+pub(crate) fn parse_notice_args(
+    args: &[String],
+    default_root: &Path,
+) -> Result<NoticeArgs, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut check = false;
+    let mut write = false;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-notice-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--check" => {
+                if check {
+                    return Err("duplicate-notice-flag".to_owned());
+                }
+                check = true;
+            }
+            "--write" => {
+                if write {
+                    return Err("duplicate-notice-flag".to_owned());
+                }
+                write = true;
+            }
+            _ => return Err("unknown-notice-flag".to_owned()),
+        }
+    }
+
+    let mode = match (check, write) {
+        (true, false) => NoticeMode::Check,
+        (false, true) => NoticeMode::Write,
+        (true, true) => return Err("conflicting-notice-modes".to_owned()),
+        (false, false) => return Err("missing-notice-mode".to_owned()),
+    };
+
+    Ok(NoticeArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        mode,
     })
 }
 
@@ -1734,5 +1798,44 @@ mod tests {
         assert!(validate_tightening_override("KANI_T", Some("0"), 120).is_err());
         assert!(validate_tightening_override("KANI_T", Some("abc"), 120).is_err());
         assert!(validate_tightening_override("KANI_T", Some("121"), 120).is_err());
+    }
+
+    #[test]
+    fn parse_notice_args_enforces_exact_mode_and_flags() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_notice_args(&vec_s(&["--check"]), def),
+            Ok(NoticeArgs {
+                root: PathBuf::from("/default"),
+                mode: NoticeMode::Check,
+            })
+        );
+        assert_eq!(
+            parse_notice_args(&vec_s(&["--write", "--root", "/repo"]), def),
+            Ok(NoticeArgs {
+                root: PathBuf::from("/repo"),
+                mode: NoticeMode::Write,
+            })
+        );
+        for (args, expected) in [
+            (vec_s(&[]), "missing-notice-mode"),
+            (vec_s(&["--root", "/repo"]), "missing-notice-mode"),
+            (vec_s(&["--check", "--write"]), "conflicting-notice-modes"),
+            (vec_s(&["--check", "--check"]), "duplicate-notice-flag"),
+            (vec_s(&["--write", "--write"]), "duplicate-notice-flag"),
+            (
+                vec_s(&["--root", "/a", "--root", "/b", "--check"]),
+                "duplicate-notice-flag",
+            ),
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (vec_s(&["--root", "--check"]), "missing-root-argument"),
+            (vec_s(&["--bogus"]), "unknown-notice-flag"),
+        ] {
+            assert_eq!(
+                parse_notice_args(&args, def),
+                Err(expected.to_owned()),
+                "notice({args:?})"
+            );
+        }
     }
 }

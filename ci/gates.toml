@@ -13,6 +13,7 @@ paths = [
     "xtask/src/policy/dependency_firewalls.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/io_boundary.rs",
+    "xtask/src/policy/legal.rs",
     "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene/mod.rs",
     "xtask/src/hygiene/budget.rs",
@@ -284,8 +285,9 @@ missing_input_result = "blocked"
 # shared pre-Cargo baseline (`ci/cargo-baseline.toml`), pinned pre-Cargo verifier assets
 # (`ci/scripts/verify-cargo-config.py` and `.github/actions/verify-cargo-config/action.yml`),
 # resolved workspace feature graphs, unsafe-boundary rules, reviewed external macro providers
-# (`allowed_external_macro_providers`), and custody-seal source-usage invariants (see
-# `xtask/src/policy/`). Ambient developer Cargo tooling (mirror registries, `build.rustc-wrapper`,
+# (`allowed_external_macro_providers`), custody-seal source-usage invariants, canonical Apache-2.0
+# `LICENSE` text and `.gitattributes` LF rules (`license-text-drift`), and deterministic `NOTICE`
+# parity (`notice-drift`) (see `xtask/src/policy/`). Ambient developer Cargo tooling (mirror registries, `build.rustc-wrapper`,
 # `build.target-dir`, `[net]`, `[target.<cfg>].{linker,ar,runner}`, `[term]`, and benign env vars)
 # is allowed while graph-mutating and uninspected compiler-flag overrides (`[patch]`, `[replace]`,
 # `CARGO_PATHS`, `CARGO_PATCH_*`, `CARGO_UNSTABLE_*`, `CARGO_PROFILE_*_RUSTFLAGS`, local/git
