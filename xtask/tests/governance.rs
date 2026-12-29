@@ -11359,120 +11359,50 @@ fn provision_cargo_tool_script_e2e_verifies_kani_cache_and_schedule_cold_mode() 
     let fake_bin_dir = work.0.join("fake-bin");
     fs::create_dir_all(&fake_bin_dir).map_err(|e| format!("create fake bin dir: {e}"))?;
 
-    let kani_src = work.0.join("fake_kani.rs");
-    let cargo_src = work.0.join("fake_cargo.rs");
+    let driver_src = work.0.join("fake_kani_driver.rs");
+    let cargo_src = work.0.join("fake_cargo_forbidden.rs");
     let rustup_src = work.0.join("fake_rustup.rs");
-    let kani_bin = work.0.join("fake-cargo-kani");
+    let driver_bin = work.0.join("fake-kani-driver");
     let cargo_bin = fake_bin_dir.join("cargo");
     let rustup_bin = fake_bin_dir.join("rustup");
 
     fs::write(
-        &kani_src,
+        &driver_src,
         r#"
 use std::env;
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if let Ok(marker) = env::var("MUNIO_KANI_EXEC_MARKER") {
+        let _ = fs::write(marker, "KANI_DRIVER_EXECUTED\n");
+    }
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.as_slice() == ["--version"] || args.as_slice() == ["kani", "--version"] {
-        if let Ok(marker) = env::var("MUNIO_KANI_EXEC_MARKER") {
-            let _ = fs::write(marker, "KANI_EXECUTED\n");
-        }
-        println!("Kani Rust Verifier 0.68.0");
+    if args.as_slice() == ["--version"] {
+        println!("Kani Rust Verifier 0.68.0 (cargo plugin)");
         return ExitCode::SUCCESS;
     }
-    if args.len() == 3 && args[0] == "setup" && args[1] == "--use-local-bundle" {
-        let Ok(kani_home) = env::var("KANI_HOME") else {
-            eprintln!("missing KANI_HOME");
-            return ExitCode::from(2);
-        };
-        let Ok(rustup_home) = env::var("RUSTUP_HOME") else {
-            eprintln!("missing RUSTUP_HOME");
-            return ExitCode::from(3);
-        };
-        let bundle = PathBuf::from(&args[2]);
-        if !bundle.is_file() {
-            eprintln!("missing local bundle: {}", bundle.display());
-            return ExitCode::from(4);
-        }
-        let tc = "nightly-2026-04-01";
-        let tc_dir = PathBuf::from(&rustup_home).join("toolchains").join(tc);
-        if fs::create_dir_all(&tc_dir).is_err() {
-            return ExitCode::from(5);
-        }
-        let kani_root = PathBuf::from(&kani_home).join("kani-0.68.0");
-        if fs::create_dir_all(kani_root.join("lib")).is_err() {
-            return ExitCode::from(6);
-        }
-        if fs::write(kani_root.join("rust-toolchain-version"), format!("{tc}\n")).is_err() {
-            return ExitCode::from(7);
-        }
-        if fs::write(kani_root.join("lib/libkani.rlib"), "rlib-fixture\n").is_err() {
-            return ExitCode::from(8);
-        }
-        if symlink(&tc_dir, kani_root.join("toolchain")).is_err() {
-            return ExitCode::from(10);
-        }
-        return ExitCode::SUCCESS;
-    }
-    eprintln!("unexpected kani args: {args:?}");
+    eprintln!("unexpected kani-driver args: {args:?}");
     ExitCode::from(9)
 }
 "#,
     )
-    .map_err(|e| format!("write fake kani source: {e}"))?;
+    .map_err(|e| format!("write fake kani-driver source: {e}"))?;
 
+    // Regression guard: `cargo install kani-verifier` must never be invoked.
     fs::write(
         &cargo_src,
         r#"
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::fs;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() == 5
-        && args[0] == "install"
-        && args[1] == "--locked"
-        && args[2] == "--root"
-        && args[4] == "kani-verifier@0.68.0"
-    {
-        let Ok(template_bin) = env::var("MUNIO_FAKE_KANI_BIN") else {
-            eprintln!("missing MUNIO_FAKE_KANI_BIN");
-            return ExitCode::from(2);
-        };
-        let Ok(bytes) = fs::read(&template_bin) else {
-            eprintln!("failed to read template kani bin");
-            return ExitCode::from(3);
-        };
-        let bin_dir = PathBuf::from(&args[3]).join("bin");
-        if fs::create_dir_all(&bin_dir).is_err() {
-            return ExitCode::from(4);
-        }
-        for name in ["cargo-kani", "kani"] {
-            let dst = bin_dir.join(name);
-            let Ok(mut fh) = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o755)
-                .open(&dst)
-            else {
-                return ExitCode::from(5);
-            };
-            if fh.write_all(&bytes).is_err() {
-                return ExitCode::from(6);
-            }
-        }
-        return ExitCode::SUCCESS;
+    if let Ok(marker) = env::var("MUNIO_FORBIDDEN_CARGO_MARKER") {
+        let _ = fs::write(marker, "CARGO_INVOKED\n");
     }
-    eprintln!("unexpected cargo args: {args:?}");
-    ExitCode::from(9)
+    eprintln!("forbidden cargo invocation");
+    ExitCode::from(99)
 }
 "#,
     )
@@ -11520,7 +11450,7 @@ fn main() -> ExitCode {
 
     let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     for (src, out_bin) in [
-        (&kani_src, &kani_bin),
+        (&driver_src, &driver_bin),
         (&cargo_src, &cargo_bin),
         (&rustup_src, &rustup_bin),
     ] {
@@ -11541,36 +11471,68 @@ fn main() -> ExitCode {
 
     let kani_archive = work.0.join("kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz");
     let kani_lock = work.0.join("kani.lock.toml");
+    let bad_tree_lock = work.0.join("kani-bad-tree.lock.toml");
     let prep_script = r#"
-import hashlib, io, pathlib, sys, tarfile
+import hashlib, importlib.util, io, pathlib, sys, tarfile
 
-archive_path = pathlib.Path(sys.argv[1])
-lock_path = pathlib.Path(sys.argv[2])
+script_path = pathlib.Path(sys.argv[1])
+driver_path = pathlib.Path(sys.argv[2])
+archive_path = pathlib.Path(sys.argv[3])
+lock_path = pathlib.Path(sys.argv[4])
+bad_tree_lock_path = pathlib.Path(sys.argv[5])
+
+spec = importlib.util.spec_from_file_location("pct", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+driver_bytes = driver_path.read_bytes()
+entries = [
+    ("kani-0.68.0/bin/kani-driver", driver_bytes, 0o755),
+    ("kani-0.68.0/lib/libkani.rlib", b"rlib-fixture\n", 0o644),
+    ("kani-0.68.0/rust-toolchain-version", b"nightly-2026-04-01\n", 0o644),
+]
 
 with tarfile.open(archive_path, "w:gz") as tf:
-    data = b"nightly-2026-04-01\n"
-    info = tarfile.TarInfo(name="kani-0.68.0/rust-toolchain-version")
-    info.size = len(data)
-    info.mode = 0o644
-    tf.addfile(info, io.BytesIO(data))
+    for rel, data, mode in entries:
+        info = tarfile.TarInfo(name=rel)
+        info.size = len(data)
+        info.mode = mode
+        tf.addfile(info, io.BytesIO(data))
 
 archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-lock_path.write_text(
-    'schema_version = 1\n\n'
-    '[toolchain]\nchannel = "1.100.1"\n\n'
-    '[tool_cache]\ninstall_format = "pinned-release-archive-v1"\n\n'
-    '[tools.kani-verifier]\nversion = "0.68.0"\nactive = true\n\n'
-    '[tools.kani-verifier.artifacts.x86_64-unknown-linux-gnu]\n'
-    'url = "https://127.0.0.1:1/unreachable/kani-0.68.0.tar.gz"\n'
-    f'archive_sha256 = "{archive_sha}"\n'
-    'setup_toolchain = "nightly-2026-04-01"\n',
-    encoding="utf-8",
-)
+manifest = {
+    rel.split("/", 1)[1]: hashlib.sha256(data).hexdigest()
+    for rel, data, _ in entries
+}
+bundle_tree_sha = mod.compute_bundle_tree_sha256(manifest)
+cargo_kani_sha = hashlib.sha256(mod.render_kani_launcher("cargo-kani", "0.68.0")).hexdigest()
+kani_sha = hashlib.sha256(mod.render_kani_launcher("kani", "0.68.0")).hexdigest()
+
+def render_lock(tree_sha: str) -> str:
+    return (
+        'schema_version = 1\n\n'
+        '[toolchain]\nchannel = "1.100.1"\n\n'
+        '[tool_cache]\ninstall_format = "pinned-release-archive-v1"\n\n'
+        '[tools.kani-verifier]\nversion = "0.68.0"\nactive = true\n\n'
+        '[tools.kani-verifier.artifacts.x86_64-unknown-linux-gnu]\n'
+        'url = "https://127.0.0.1:1/unreachable/kani-0.68.0.tar.gz"\n'
+        f'archive_sha256 = "{archive_sha}"\n'
+        f'bundle_tree_sha256 = "{tree_sha}"\n'
+        f'cargo_kani_sha256 = "{cargo_kani_sha}"\n'
+        f'kani_sha256 = "{kani_sha}"\n'
+        'setup_toolchain = "nightly-2026-04-01"\n'
+    )
+
+lock_path.write_text(render_lock(bundle_tree_sha), encoding="utf-8")
+bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
 "#;
     let prep_out = Command::new(&python_bin)
         .args(["-B", "-c", prep_script])
+        .arg(&script_path)
+        .arg(&driver_bin)
         .arg(&kani_archive)
         .arg(&kani_lock)
+        .arg(&bad_tree_lock)
         .output()
         .map_err(|e| format!("spawn kani archive generator: {e}"))?;
     if !prep_out.status.success() {
@@ -11585,15 +11547,18 @@ lock_path.write_text(
     let rustup_home_dir = work.0.join("rustup-home");
     let cargo_bin_dir = work.0.join("cargo-bin");
     let rustup_state = work.0.join("rustup-state");
+    let rustup_log = rustup_state.join("invocations.log");
     let summary_path = work.0.join("step-summary.md");
     let kani_exec_marker = work.0.join("kani-exec.marker");
+    let forbidden_cargo_marker = work.0.join("forbidden-cargo.marker");
 
     let base_path = std::env::var_os("PATH").unwrap_or_default();
     let mut path_entries = vec![fake_bin_dir.clone()];
     path_entries.extend(std::env::split_paths(&base_path));
     let joined_path = std::env::join_paths(path_entries).map_err(|e| format!("join PATH: {e}"))?;
 
-    let run_kani = |cache_dir: &Path,
+    let run_kani = |lockfile: &Path,
+                    cache_dir: &Path,
                     kani_home: &Path,
                     archive: Option<&Path>,
                     extra_args: &[&str],
@@ -11619,7 +11584,7 @@ lock_path.write_text(
                 "pinned-release-archive-v1",
                 "--lockfile",
             ])
-            .arg(&kani_lock)
+            .arg(lockfile)
             .arg("--cache-dir")
             .arg(cache_dir)
             .arg("--kani-home")
@@ -11633,18 +11598,21 @@ lock_path.write_text(
         }
         cmd.args(extra_args)
             .env("PATH", &joined_path)
-            .env("MUNIO_FAKE_KANI_BIN", &kani_bin)
             .env("MUNIO_FAKE_RUSTUP_STATE", &rustup_state)
             .env("GITHUB_STEP_SUMMARY", &summary_path)
             .env("GITHUB_EVENT_NAME", event_name)
             .env("MUNIO_KANI_EXEC_MARKER", &kani_exec_marker)
+            .env("MUNIO_FORBIDDEN_CARGO_MARKER", &forbidden_cargo_marker)
             .output()
             .map_err(|e| format!("spawn kani provision-cargo-tool.py: {e}"))
     };
 
-    // 1. Cold provision runs fake cargo install + cargo-kani setup, writes `identity.json` with
-    //    complete tree manifest, and installs `cargo-kani` and `kani` into `--bin-dir`.
+    // 1. Cold provision extracts the pinned archive directly (never invokes `cargo`), verifies
+    //    `bundle_tree_sha256` and deterministic launcher digests, installs the pinned setup
+    //    toolchain via `rustup`, writes `identity.json`, and installs `cargo-kani` and `kani`
+    //    into `--bin-dir`.
     let cold_out = run_kani(
+        &kani_lock,
         &kani_cache_dir,
         &kani_home_dir,
         Some(&kani_archive),
@@ -11656,12 +11624,18 @@ lock_path.write_text(
         "cold kani provision failed: {}",
         String::from_utf8_lossy(&cold_out.stderr)
     );
+    assert!(
+        !forbidden_cargo_marker.exists(),
+        "cargo install must never be invoked during Kani provisioning"
+    );
     assert!(kani_cache_dir.join("identity.json").is_file());
     assert!(cargo_bin_dir.join("cargo-kani").is_file());
     assert!(cargo_bin_dir.join("kani").is_file());
 
-    // 2. `--verify-only` succeeds on valid cached bundle without network access.
+    // 2. `--verify-only` succeeds on valid cached bundle without network access or `rustup`.
+    let _ = fs::remove_file(&rustup_log);
     let verify_ok = run_kani(
+        &kani_lock,
         &kani_cache_dir,
         &kani_home_dir,
         None,
@@ -11673,13 +11647,43 @@ lock_path.write_text(
         "--verify-only on valid kani cache failed: {}",
         String::from_utf8_lossy(&verify_ok.stderr)
     );
+    assert!(
+        !rustup_log.exists(),
+        "--verify-only must not invoke rustup when toolchain is present"
+    );
 
-    // 3. Cache hit with missing nightly toolchain re-runs `rustup toolchain install` offline.
+    // 3. When the nightly setup toolchain is absent from `rustup_home`:
+    //    - `--verify-only` MUST remain strictly side-effect free (fails without invoking `rustup`).
+    //    - Normal cache hit authenticates launchers + bundle first, then invokes `rustup`.
     fs::remove_dir_all(rustup_home_dir.join("toolchains/nightly-2026-04-01"))
         .map_err(|e| format!("remove installed toolchain dir: {e}"))?;
     fs::remove_file(cargo_bin_dir.join("cargo-kani"))
         .map_err(|e| format!("remove installed cargo-kani: {e}"))?;
-    let hit_reinstall_tc = run_kani(&kani_cache_dir, &kani_home_dir, None, &[], "pull_request")?;
+    let _ = fs::remove_file(&rustup_log);
+    let verify_missing_tc = run_kani(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &["--verify-only"],
+        "pull_request",
+    )?;
+    assert!(
+        !verify_missing_tc.status.success(),
+        "--verify-only must fail when pinned setup toolchain is absent"
+    );
+    assert!(
+        !rustup_log.exists(),
+        "--verify-only must never invoke rustup"
+    );
+    let hit_reinstall_tc = run_kani(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &[],
+        "pull_request",
+    )?;
     assert!(
         hit_reinstall_tc.status.success(),
         "kani cache hit failed to ensure nightly toolchain: {}",
@@ -11696,6 +11700,7 @@ lock_path.write_text(
     // 4. `GITHUB_EVENT_NAME=schedule` fails closed if cache roots are pre-populated, and on clean
     //    roots forces cold provisioning from the pinned archive.
     let schedule_populated_fail = run_kani(
+        &kani_lock,
         &kani_cache_dir,
         &kani_home_dir,
         Some(&kani_archive),
@@ -11708,12 +11713,20 @@ lock_path.write_text(
     );
     let cold_cache_dir = work.0.join("schedule-cache");
     let cold_kani_home = work.0.join("schedule-kani-home");
-    let schedule_unreachable = run_kani(&cold_cache_dir, &cold_kani_home, None, &[], "schedule")?;
+    let schedule_unreachable = run_kani(
+        &kani_lock,
+        &cold_cache_dir,
+        &cold_kani_home,
+        None,
+        &[],
+        "schedule",
+    )?;
     assert!(
         !schedule_unreachable.status.success(),
         "schedule event must fail closed when cold download is unreachable"
     );
     let schedule_cold_ok = run_kani(
+        &kani_lock,
         &cold_cache_dir,
         &cold_kani_home,
         Some(&kani_archive),
@@ -11726,17 +11739,42 @@ lock_path.write_text(
         String::from_utf8_lossy(&schedule_cold_ok.stderr)
     );
 
-    // 5. Tampering a file inside the cached Kani bundle MUST fail `--verify-only` before executing
-    //    `cargo-kani`, append `cache-integrity-mismatch` to `$GITHUB_STEP_SUMMARY`, and recover
-    //    cleanly from the pinned archive.
+    // 5. Self-consistent cache tamper of a Kani bundle file (`lib/libkani.rlib` + rewritten
+    //    `identity.json` matching the tampered tree) MUST fail against `bundle_tree_sha256` from
+    //    the lockfile BEFORE executing `kani-driver` or `rustup`, report
+    //    `cache-integrity-mismatch`, and recover cleanly from the pinned archive.
     let _ = fs::remove_file(&kani_exec_marker);
     let _ = fs::remove_file(&summary_path);
+    let _ = fs::remove_file(&rustup_log);
+    fs::remove_dir_all(rustup_home_dir.join("toolchains/nightly-2026-04-01"))
+        .map_err(|e| format!("remove toolchain before bundle tamper test: {e}"))?;
     fs::write(
         kani_home_dir.join("kani-0.68.0/lib/libkani.rlib"),
         "tampered\n",
     )
     .map_err(|e| format!("tamper cached kani lib: {e}"))?;
-    let tamper_verify = run_kani(
+    let rewrite_bundle_meta = r#"
+import hashlib, importlib.util, json, pathlib, sys
+script_path, id_path, lib_path = map(pathlib.Path, sys.argv[1:4])
+spec = importlib.util.spec_from_file_location("pct", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+doc = json.loads(id_path.read_text(encoding="utf-8"))
+doc["kani_files"]["lib/libkani.rlib"] = hashlib.sha256(lib_path.read_bytes()).hexdigest()
+doc["bundle_tree_sha256"] = mod.compute_bundle_tree_sha256(doc["kani_files"])
+id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+"#;
+    let rw_bundle_out = Command::new(&python_bin)
+        .args(["-B", "-c", rewrite_bundle_meta])
+        .arg(&script_path)
+        .arg(kani_cache_dir.join("identity.json"))
+        .arg(kani_home_dir.join("kani-0.68.0/lib/libkani.rlib"))
+        .output()
+        .map_err(|e| format!("rewrite identity.json for bundle tamper: {e}"))?;
+    assert!(rw_bundle_out.status.success());
+
+    let tamper_bundle_verify = run_kani(
+        &kani_lock,
         &kani_cache_dir,
         &kani_home_dir,
         None,
@@ -11744,12 +11782,16 @@ lock_path.write_text(
         "pull_request",
     )?;
     assert!(
-        !tamper_verify.status.success(),
-        "tampered kani bundle must fail --verify-only"
+        !tamper_bundle_verify.status.success(),
+        "self-consistent tampered kani bundle must fail --verify-only"
     );
     assert!(
         !kani_exec_marker.exists(),
-        "tampered kani bundle must not be executed before tree digest verification"
+        "tampered kani bundle must not be executed before lockfile bundle_tree_sha256 verification"
+    );
+    assert!(
+        !rustup_log.exists(),
+        "tampered kani bundle must not invoke rustup before lockfile verification"
     );
     let summary_text =
         fs::read_to_string(&summary_path).map_err(|e| format!("read step summary: {e}"))?;
@@ -11757,7 +11799,8 @@ lock_path.write_text(
         summary_text.contains("cache-integrity-mismatch"),
         "expected cache-integrity-mismatch in step summary, got: {summary_text}"
     );
-    let tamper_recover = run_kani(
+    let tamper_bundle_recover = run_kani(
+        &kani_lock,
         &kani_cache_dir,
         &kani_home_dir,
         Some(&kani_archive),
@@ -11765,9 +11808,123 @@ lock_path.write_text(
         "pull_request",
     )?;
     assert!(
-        tamper_recover.status.success(),
-        "recovery from tampered kani bundle failed: {}",
-        String::from_utf8_lossy(&tamper_recover.stderr)
+        tamper_bundle_recover.status.success(),
+        "recovery from self-consistent tampered kani bundle failed: {}",
+        String::from_utf8_lossy(&tamper_bundle_recover.stderr)
+    );
+
+    // 6. Self-consistent cache tamper of cached launchers (`bin/cargo-kani` and `bin/kani` +
+    //    rewritten `identity.json`) MUST fail against `cargo_kani_sha256` / `kani_sha256` from the
+    //    lockfile BEFORE executing the tampered launcher or `rustup`, report
+    //    `cache-integrity-mismatch`, and recover cleanly.
+    for (launcher_name, digest_key) in
+        [("cargo-kani", "cargo_kani_sha256"), ("kani", "kani_sha256")]
+    {
+        let _ = fs::remove_file(&kani_exec_marker);
+        let _ = fs::remove_file(&summary_path);
+        let _ = fs::remove_file(&rustup_log);
+        let launcher_path = kani_cache_dir.join("bin").join(launcher_name);
+        let tampered_launcher = format!(
+            "#!/bin/sh\necho TAMPERED > \"{}\"\nexit 0\n",
+            kani_exec_marker.display()
+        );
+        fs::write(&launcher_path, tampered_launcher)
+            .map_err(|e| format!("tamper cached {launcher_name}: {e}"))?;
+        let rewrite_launcher_meta = r#"
+import hashlib, json, pathlib, sys
+id_path = pathlib.Path(sys.argv[1])
+launcher_path = pathlib.Path(sys.argv[2])
+rel_key = sys.argv[3]
+digest_key = sys.argv[4]
+doc = json.loads(id_path.read_text(encoding="utf-8"))
+new_sha = hashlib.sha256(launcher_path.read_bytes()).hexdigest()
+doc["cache_files"][rel_key] = new_sha
+doc[digest_key] = new_sha
+id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+"#;
+        let rw_out = Command::new(&python_bin)
+            .args(["-B", "-c", rewrite_launcher_meta])
+            .arg(kani_cache_dir.join("identity.json"))
+            .arg(&launcher_path)
+            .arg(format!("bin/{launcher_name}"))
+            .arg(digest_key)
+            .output()
+            .map_err(|e| format!("rewrite identity.json for {launcher_name} tamper: {e}"))?;
+        assert!(rw_out.status.success());
+
+        let tamper_launcher_verify = run_kani(
+            &kani_lock,
+            &kani_cache_dir,
+            &kani_home_dir,
+            None,
+            &["--verify-only"],
+            "pull_request",
+        )?;
+        assert!(
+            !tamper_launcher_verify.status.success(),
+            "self-consistent tampered {launcher_name} must fail --verify-only"
+        );
+        assert!(
+            !kani_exec_marker.exists(),
+            "tampered {launcher_name} must never be executed"
+        );
+        assert!(
+            !rustup_log.exists(),
+            "tampered {launcher_name} must never invoke rustup"
+        );
+        let summary_text =
+            fs::read_to_string(&summary_path).map_err(|e| format!("read step summary: {e}"))?;
+        assert!(
+            summary_text.contains("cache-integrity-mismatch"),
+            "expected cache-integrity-mismatch for {launcher_name}, got: {summary_text}"
+        );
+        let tamper_recover = run_kani(
+            &kani_lock,
+            &kani_cache_dir,
+            &kani_home_dir,
+            Some(&kani_archive),
+            &[],
+            "pull_request",
+        )?;
+        assert!(
+            tamper_recover.status.success(),
+            "recovery from tampered {launcher_name} failed: {}",
+            String::from_utf8_lossy(&tamper_recover.stderr)
+        );
+    }
+
+    // 7. Cold provision with an archive whose extracted `bundle_tree_sha256` mismatches the
+    //    lockfile MUST fail closed BEFORE invoking `kani-driver`, invoking `rustup`, or writing
+    //    `identity.json`.
+    let bad_cache_dir = work.0.join("bad-tree-cache");
+    let bad_kani_home = work.0.join("bad-tree-kani-home");
+    let _ = fs::remove_file(&kani_exec_marker);
+    let _ = fs::remove_file(&rustup_log);
+    fs::remove_dir_all(rustup_home_dir.join("toolchains/nightly-2026-04-01"))
+        .map_err(|e| format!("remove toolchain before bad-tree test: {e}"))?;
+    let bad_tree_out = run_kani(
+        &bad_tree_lock,
+        &bad_cache_dir,
+        &bad_kani_home,
+        Some(&kani_archive),
+        &[],
+        "push",
+    )?;
+    assert!(
+        !bad_tree_out.status.success(),
+        "archive with mismatched bundle_tree_sha256 must fail closed"
+    );
+    assert!(
+        !kani_exec_marker.exists(),
+        "mismatched bundle_tree_sha256 must not execute kani-driver"
+    );
+    assert!(
+        !rustup_log.exists(),
+        "mismatched bundle_tree_sha256 must not invoke rustup"
+    );
+    assert!(
+        !bad_cache_dir.join("identity.json").exists(),
+        "mismatched bundle_tree_sha256 must not write identity.json"
     );
 
     Ok(())

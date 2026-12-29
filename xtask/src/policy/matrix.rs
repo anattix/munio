@@ -30,7 +30,7 @@ const PYTHON_311_CHECK_CMD: &str =
     "python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'";
 /// Pinned LF-normalized SHA-256 digest of `ci/scripts/provision-cargo-tool.py`.
 pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
-    "d3019851b0c4068de79ce2440b6bc56a96e9f3907d482997baf466db835cf79d";
+    "eabe8f1d04443f3ed84274127ce5eff2ae18b319a2351ba21a75115992c14964";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
 const KANI_PROOFS_MATRIX_JOB: &str = "kani-proofs-matrix";
 const KANI_PROOFS_AGGREGATE_JOB: &str = "kani-proofs";
@@ -562,11 +562,23 @@ fn validate_pinned_kani_artifact(tools_lock_toml: &str, target: &str) -> Result<
     let archive_sha256 = extract_toml_string(tools_lock_toml, &section, "archive_sha256")
         .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
         .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let bundle_tree_sha256 = extract_toml_string(tools_lock_toml, &section, "bundle_tree_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let cargo_kani_sha256 = extract_toml_string(tools_lock_toml, &section, "cargo_kani_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let kani_sha256 = extract_toml_string(tools_lock_toml, &section, "kani_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
     let setup_toolchain = extract_toml_string(tools_lock_toml, &section, "setup_toolchain")
         .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
         .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
     if !is_valid_pinned_kani_archive_url(&url)
         || !is_lowercase_sha256_hex(&archive_sha256)
+        || !is_lowercase_sha256_hex(&bundle_tree_sha256)
+        || !is_lowercase_sha256_hex(&cargo_kani_sha256)
+        || !is_lowercase_sha256_hex(&kani_sha256)
         || !is_valid_setup_toolchain(&setup_toolchain)
     {
         return Err("invalid-ci-tool-artifact-pin".to_owned());
@@ -2131,6 +2143,9 @@ active = true
 [tools.kani-verifier.artifacts.x86_64-unknown-linux-gnu]
 url = \"https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz\"
 archive_sha256 = \"32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3\"
+bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"
+cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"
+kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"
 setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"
 ";
 
@@ -4782,6 +4797,27 @@ jobs:
             ),
             (
                 SAMPLE_TOOLS_LOCK.replace(
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
                     "kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz",
                     "kani-0.68.0-x86_64-unknown-linux-gnu.zip",
                 ),
@@ -4805,6 +4841,48 @@ jobs:
                 SAMPLE_TOOLS_LOCK.replace(
                     "archive_sha256 = \"32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3\"\n",
                     "archive_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                    "bundle_tree_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\nbundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                    "cargo_kani_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\ncargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                    "kani_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\nkani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
                 ),
                 "invalid-ci-tool-artifact-pin",
             ),

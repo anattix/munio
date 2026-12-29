@@ -10,13 +10,18 @@ Git-tracked `ci/tools.lock.toml`:
 3. Rejects symlinks (except the verified `kani-<version>/toolchain` symlink for `kani-verifier`),
    unexpected cache entries, unsafe POSIX ownership/permissions (group- or world-writable
    files/directories), oversized files, or mismatched `identity.json` fields.
-4. Compares cached file SHA-256 digests against `ci/tools.lock.toml` / `identity.json` BEFORE
-   executing any byte from the cache, then executes `--version` from a private `0o700` staging
-   directory (never executing directly from the cache path).
+4. Compares cached binary and Kani bundle tree SHA-256 digests directly against
+   `ci/tools.lock.toml` (never trusting cached `identity.json` as an authenticity anchor) BEFORE
+   executing any byte from the cache or running any toolchain install, then executes `--version`
+   from a private `0o700` staging directory (never executing directly from the cache path).
 5. On cache integrity mismatch (any non-`cache-miss` verification failure), records
    `cache-integrity-mismatch` on stderr and in `$GITHUB_STEP_SUMMARY` before discarding the
    corrupted cache state and re-provisioning cold from the pinned archive.
-6. Installs verified binaries atomically into `--bin-dir` (or `$CARGO_HOME/bin`, ignoring
+6. For `kani-verifier`, extracts the SHA-256-pinned release bundle directly (verifying canonical
+   `bundle_tree_sha256`), emits deterministic repo-reviewed `cargo-kani` and `kani` launcher
+   proxies verified against pinned `cargo_kani_sha256` and `kani_sha256`, and ensures the pinned
+   nightly setup toolchain via `rustup` only in an explicit post-authentication provisioning path.
+7. Installs verified binaries atomically into `--bin-dir` (or `$CARGO_HOME/bin`, ignoring
    `CARGO_INSTALL_ROOT`) without invoking `chmod(2)` (using `os.open(..., mode)` so sandboxed
    environments remain safe).
 """
@@ -93,6 +98,9 @@ EXPECTED_KANI_IDENTITY_KEYS = frozenset(
         "runner",
         "target",
         "archive_sha256",
+        "bundle_tree_sha256",
+        "cargo_kani_sha256",
+        "kani_sha256",
         "setup_toolchain",
         "cache_files",
         "kani_files",
@@ -814,6 +822,9 @@ def load_pinned_kani_artifact(
     art = artifacts[target]
     url = art.get("url")
     archive_sha256 = art.get("archive_sha256")
+    bundle_tree_sha256 = art.get("bundle_tree_sha256")
+    cargo_kani_sha256 = art.get("cargo_kani_sha256")
+    kani_sha256 = art.get("kani_sha256")
     setup_toolchain = art.get("setup_toolchain")
 
     if not isinstance(url, str):
@@ -828,14 +839,166 @@ def load_pinned_kani_artifact(
         raise SystemExit(f"provision-cargo-tool: kani artifact url must be https tarball: {url!r}")
     if not isinstance(archive_sha256, str) or not SHA256_RE.match(archive_sha256):
         raise SystemExit("provision-cargo-tool: invalid archive_sha256 in lockfile")
+    if not isinstance(bundle_tree_sha256, str) or not SHA256_RE.match(bundle_tree_sha256):
+        raise SystemExit("provision-cargo-tool: invalid bundle_tree_sha256 in lockfile")
+    if not isinstance(cargo_kani_sha256, str) or not SHA256_RE.match(cargo_kani_sha256):
+        raise SystemExit("provision-cargo-tool: invalid cargo_kani_sha256 in lockfile")
+    if not isinstance(kani_sha256, str) or not SHA256_RE.match(kani_sha256):
+        raise SystemExit("provision-cargo-tool: invalid kani_sha256 in lockfile")
     if not isinstance(setup_toolchain, str) or not VALUE_RE.match(setup_toolchain):
         raise SystemExit("provision-cargo-tool: invalid setup_toolchain in lockfile")
 
     return {
         "url": url,
         "archive_sha256": archive_sha256,
+        "bundle_tree_sha256": bundle_tree_sha256,
+        "cargo_kani_sha256": cargo_kani_sha256,
+        "kani_sha256": kani_sha256,
         "setup_toolchain": setup_toolchain,
     }
+
+
+def compute_bundle_tree_sha256(kani_files: dict[str, str]) -> str:
+    """Compute canonical SHA-256 over sorted `rel_path NUL sha256 LF` entries."""
+    hasher = hashlib.sha256()
+    for rel_path in sorted(kani_files):
+        hasher.update(rel_path.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(kani_files[rel_path].encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def render_kani_launcher(bin_name: str, version: str) -> bytes:
+    """Render a deterministic, repo-reviewed launcher proxy for `cargo-kani` or `kani`."""
+    script = f'''#!/usr/bin/env python3
+"""Pinned Kani launcher proxy for {bin_name} ({version})."""
+from __future__ import annotations
+
+import os
+import pathlib
+import sys
+
+BIN_NAME = {bin_name!r}
+KANI_VERSION = {version!r}
+
+
+def _unlike_toolchain_lib(entry: str) -> bool:
+    parts = pathlib.Path(entry).parts
+    return not (len(parts) >= 3 and parts[-1] == "lib" and parts[-3] == "toolchains")
+
+
+def main() -> int:
+    kani_home = os.environ.get("KANI_HOME")
+    base_dir = pathlib.Path(kani_home) if kani_home else (pathlib.Path.home() / ".kani")
+    kani_dir = base_dir / f"kani-{{KANI_VERSION}}"
+    driver = kani_dir / "bin" / "kani-driver"
+    if not driver.is_file():
+        print(f"{{BIN_NAME}}: missing kani-driver at {{driver}}", file=sys.stderr)
+        return 1
+    tc_file = kani_dir / "rust-toolchain-version"
+    try:
+        toolchain = tc_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(f"{{BIN_NAME}}: failed to read {{tc_file}}: {{exc}}", file=sys.stderr)
+        return 1
+    if not toolchain:
+        print(f"{{BIN_NAME}}: empty {{tc_file}}", file=sys.stderr)
+        return 1
+
+    env = dict(os.environ)
+    pyroot = kani_dir / "pyroot"
+    bin_kani = kani_dir / "bin"
+    bin_pyroot = pyroot / "bin"
+
+    existing_pypath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{{pyroot}}{{os.pathsep}}{{existing_pypath}}" if existing_pypath else str(pyroot)
+    )
+    existing_path = env.get("PATH")
+    prefix_path = os.pathsep.join((str(bin_kani), str(bin_pyroot)))
+    env["PATH"] = f"{{prefix_path}}{{os.pathsep}}{{existing_path}}" if existing_path else prefix_path
+
+    loader_var = "DYLD_FALLBACK_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+    loader_val = env.get(loader_var)
+    if loader_val is not None:
+        filtered = [p for p in loader_val.split(os.pathsep) if p and _unlike_toolchain_lib(p)]
+        env[loader_var] = os.pathsep.join(filtered)
+
+    env["RUSTUP_TOOLCHAIN"] = toolchain
+    os.execve(str(driver), [BIN_NAME, *sys.argv[1:]], env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+    return script.encode("utf-8")
+
+
+def extract_pinned_kani_bundle(
+    archive_bytes: bytes,
+    *,
+    version: str,
+    kani_root: pathlib.Path,
+) -> None:
+    """Safely extract a digest-verified Kani release tarball into `kani_root`."""
+    expected_root_name = f"kani-{version}"
+    expected_prefix = f"{expected_root_name}/"
+    ensure_safe_directory(kani_root)
+
+    seen_files: set[str] = set()
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name.rstrip("/")
+            if not raw_name:
+                continue
+            norm = normalize_archive_member(raw_name)
+            if norm == expected_root_name:
+                if not member.isdir() or member.issym() or member.islnk():
+                    raise ValueError(f"kani archive root must be a directory: {member.name!r}")
+                continue
+            if not norm.startswith(expected_prefix):
+                raise ValueError(
+                    f"kani archive member outside {expected_prefix!r}: {member.name!r}"
+                )
+            rel_posix = norm[len(expected_prefix) :]
+            if not rel_posix or rel_posix == "toolchain" or rel_posix.startswith("toolchain/"):
+                raise ValueError(f"kani archive member has forbidden path: {member.name!r}")
+            if member.issym() or member.islnk():
+                raise ValueError(f"kani archive symlink/hardlink rejected: {member.name!r}")
+
+            dst = kani_root / pathlib.PurePosixPath(rel_posix)
+            if member.isdir():
+                ensure_safe_directory(dst)
+                continue
+            if not member.isreg():
+                raise ValueError(f"kani archive non-regular member rejected: {member.name!r}")
+            if rel_posix in seen_files:
+                raise ValueError(f"duplicate kani archive member: {rel_posix!r}")
+            if len(seen_files) >= MAX_KANI_TOTAL_FILES:
+                raise ValueError("kani archive exceeds maximum file count")
+            if member.size < 0 or member.size > MAX_BINARY_BYTES:
+                raise ValueError(
+                    f"kani archive member size out of bounds ({member.size} bytes): {rel_posix!r}"
+                )
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"unable to extract kani archive member: {rel_posix!r}")
+            with extracted:
+                data = extracted.read(MAX_BINARY_BYTES + 1)
+            if len(data) > MAX_BINARY_BYTES:
+                raise ValueError(f"kani archive member exceeded {MAX_BINARY_BYTES} bytes")
+            ensure_safe_directory(dst.parent)
+            write_bytes_atomic(
+                dst,
+                data,
+                executable=bool(member.mode & 0o111),
+                private=False,
+            )
+            seen_files.add(rel_posix)
+
+    if not seen_files:
+        raise ValueError("kani archive contained no regular files")
 
 
 def verify_staged_kani_version(
@@ -843,15 +1006,21 @@ def verify_staged_kani_version(
     *,
     bin_name: str,
     version: str,
+    kani_home: pathlib.Path,
+    rustup_home: pathlib.Path,
 ) -> tuple[bool, str]:
     stage_parent = os.environ.get("MUNIO_TEST_TMPDIR") or None
     stage_dir = pathlib.Path(tempfile.mkdtemp(prefix="munio-kani-stage-", dir=stage_parent))
     try:
         staged_bin = stage_dir / bin_name
         write_bytes_atomic(staged_bin, binary_bytes, executable=True, private=True)
+        env = dict(os.environ)
+        env["KANI_HOME"] = str(kani_home)
+        env["RUSTUP_HOME"] = str(rustup_home)
         try:
             proc = subprocess.run(
                 [str(staged_bin), "--version"],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -979,12 +1148,11 @@ def scan_and_hash_kani_tree(
     return True, "ok", files
 
 
-def ensure_kani_setup_toolchain_installed(
+def check_kani_setup_toolchain_present(
     rustup_home: pathlib.Path,
     setup_toolchain: str,
-    *,
-    allow_install: bool,
 ) -> tuple[bool, str]:
+    """Read-only check whether the pinned Kani nightly setup toolchain is installed."""
     tc_dir = rustup_home / "toolchains" / setup_toolchain
     try:
         st = os.lstat(tc_dir)
@@ -992,13 +1160,27 @@ def ensure_kani_setup_toolchain_installed(
             return True, "present"
         return False, "kani-setup-toolchain-not-directory"
     except FileNotFoundError:
-        pass
+        return False, "kani-setup-toolchain-missing"
     except OSError as exc:
         return False, f"kani-setup-toolchain-stat-error:{exc}"
 
-    if not allow_install:
-        return False, "kani-setup-toolchain-missing"
 
+def ensure_kani_setup_toolchain_installed(
+    rustup_home: pathlib.Path,
+    setup_toolchain: str,
+) -> tuple[bool, str]:
+    """Explicit post-authentication provisioning step for the pinned Kani nightly toolchain.
+
+    When absent from `rustup_home`, installs `setup_toolchain` via `rustup` (network-fetched from
+    the configured rustup distribution server). Never called during read-only cache verification.
+    """
+    present, detail = check_kani_setup_toolchain_present(rustup_home, setup_toolchain)
+    if present:
+        return True, "present"
+    if detail != "kani-setup-toolchain-missing":
+        return False, detail
+
+    tc_dir = rustup_home / "toolchains" / setup_toolchain
     env = dict(os.environ)
     env["RUSTUP_HOME"] = str(rustup_home)
     old_umask = os.umask(0o022) if os.name != "nt" else None
@@ -1040,9 +1222,14 @@ def verify_cached_kani_entry(
     target: str,
     install_format: str,
     expected_archive_sha256: str,
+    expected_bundle_tree_sha256: str,
+    expected_cargo_kani_sha256: str,
+    expected_kani_sha256: str,
     expected_setup_toolchain: str,
-    allow_toolchain_install: bool,
+    require_toolchain_present: bool,
+    run_version_check: bool,
 ) -> tuple[bool, str, dict[str, bytes] | None]:
+    """Side-effect-free verification of cached Kani launchers and bundle against `ci/tools.lock.toml`."""
     cache_state = check_cold_cache_root_empty(cache_dir, "cache-dir")
     kani_state = check_cold_cache_root_empty(kani_home, "kani-home")
     if cache_state is None and kani_state is None:
@@ -1138,6 +1325,9 @@ def verify_cached_kani_entry(
         "runner": runner,
         "target": target,
         "archive_sha256": expected_archive_sha256,
+        "bundle_tree_sha256": expected_bundle_tree_sha256,
+        "cargo_kani_sha256": expected_cargo_kani_sha256,
+        "kani_sha256": expected_kani_sha256,
         "setup_toolchain": expected_setup_toolchain,
     }
     for key, expected_val in expected_fields.items():
@@ -1145,14 +1335,23 @@ def verify_cached_kani_entry(
         if type(actual_val) is not type(expected_val) or actual_val != expected_val:
             return False, f"identity-field-mismatch:{key}", None
 
+    expected_launcher_digests = {
+        cargo_kani_name: expected_cargo_kani_sha256,
+        kani_name: expected_kani_sha256,
+    }
+    expected_cache_files = {
+        f"bin/{cargo_kani_name}": expected_cargo_kani_sha256,
+        f"bin/{kani_name}": expected_kani_sha256,
+    }
     cache_files = identity.get("cache_files")
-    expected_cache_file_keys = {f"bin/{cargo_kani_name}", f"bin/{kani_name}"}
     if (
         not isinstance(cache_files, dict)
-        or set(cache_files.keys()) != expected_cache_file_keys
+        or set(cache_files.keys()) != set(expected_cache_files.keys())
         or not all(isinstance(v, str) and SHA256_RE.match(v) for v in cache_files.values())
     ):
         return False, "invalid-identity-cache-files", None
+    if cache_files != expected_cache_files:
+        return False, "identity-cache-files-digest-mismatch", None
 
     kani_files = identity.get("kani_files")
     if (
@@ -1169,6 +1368,8 @@ def verify_cached_kani_entry(
         )
     ):
         return False, "invalid-identity-kani-files", None
+    if compute_bundle_tree_sha256(kani_files) != expected_bundle_tree_sha256:
+        return False, "identity-bundle-tree-sha256-mismatch", None
 
     staged_bins: dict[str, bytes] = {}
     for bin_name in (cargo_kani_name, kani_name):
@@ -1184,7 +1385,7 @@ def verify_cached_kani_entry(
         if not data:
             return False, f"cached-binary-empty:{bin_name}", None
         actual_sha = hashlib.sha256(data).hexdigest()
-        if actual_sha != cache_files[f"bin/{bin_name}"]:
+        if actual_sha != expected_launcher_digests[bin_name]:
             return False, f"cached-binary-sha256-mismatch:{bin_name}", None
         staged_bins[bin_name] = data
 
@@ -1195,26 +1396,33 @@ def verify_cached_kani_entry(
     )
     if not tree_ok:
         return False, tree_detail, None
+    actual_bundle_tree_sha256 = compute_bundle_tree_sha256(actual_kani_files)
+    if actual_bundle_tree_sha256 != expected_bundle_tree_sha256:
+        return False, "kani-bundle-tree-sha256-mismatch", None
     if actual_kani_files != kani_files:
         return False, "kani-files-manifest-mismatch", None
 
-    tc_ok, tc_detail = ensure_kani_setup_toolchain_installed(
-        rustup_home,
-        expected_setup_toolchain,
-        allow_install=allow_toolchain_install,
-    )
-    if not tc_ok:
-        return False, tc_detail, None
+    if require_toolchain_present:
+        tc_ok, tc_detail = check_kani_setup_toolchain_present(
+            rustup_home,
+            expected_setup_toolchain,
+        )
+        if not tc_ok:
+            return False, tc_detail, None
 
-    version_ok, version_detail = verify_staged_kani_version(
-        staged_bins[cargo_kani_name],
-        bin_name=cargo_kani_name,
-        version=version,
-    )
-    if not version_ok:
-        return False, f"cached-{version_detail}", None
+    if run_version_check:
+        version_ok, version_detail = verify_staged_kani_version(
+            staged_bins[cargo_kani_name],
+            bin_name=cargo_kani_name,
+            version=version,
+            kani_home=kani_home,
+            rustup_home=rustup_home,
+        )
+        if not version_ok:
+            return False, f"cached-{version_detail}", None
+        return True, version_detail, staged_bins
 
-    return True, version_detail, staged_bins
+    return True, "authenticated", staged_bins
 
 
 def provision_kani_tool(
@@ -1251,9 +1459,16 @@ def provision_kani_tool(
         install_format=install_format,
     )
     expected_archive_sha256 = artifact["archive_sha256"]
+    expected_bundle_tree_sha256 = artifact["bundle_tree_sha256"]
+    expected_cargo_kani_sha256 = artifact["cargo_kani_sha256"]
+    expected_kani_sha256 = artifact["kani_sha256"]
     expected_setup_toolchain = artifact["setup_toolchain"]
     cargo_kani_name = binary_filename("cargo-kani", target)
     kani_name = binary_filename("kani", target)
+    expected_launcher_digests = {
+        cargo_kani_name: expected_cargo_kani_sha256,
+        kani_name: expected_kani_sha256,
+    }
     installed_cargo_kani = bin_dir / cargo_kani_name
     installed_kani = bin_dir / kani_name
 
@@ -1289,33 +1504,64 @@ def provision_kani_tool(
         target=target,
         install_format=install_format,
         expected_archive_sha256=expected_archive_sha256,
+        expected_bundle_tree_sha256=expected_bundle_tree_sha256,
+        expected_cargo_kani_sha256=expected_cargo_kani_sha256,
+        expected_kani_sha256=expected_kani_sha256,
         expected_setup_toolchain=expected_setup_toolchain,
-        allow_toolchain_install=not args.verify_only,
+        require_toolchain_present=args.verify_only,
+        run_version_check=args.verify_only,
     )
     if cache_ok and cached_bins is not None:
         if args.verify_only:
             print(
                 f"provision-cargo-tool: verified cache hit for {tool}@{version} "
-                f"(archive_sha256={expected_archive_sha256}, version={cache_detail})"
+                f"(archive_sha256={expected_archive_sha256}, "
+                f"bundle_tree_sha256={expected_bundle_tree_sha256}, version={cache_detail})"
             )
             return 0
-        for bin_name, bin_bytes in cached_bins.items():
-            dst = bin_dir / bin_name
-            expected_sha = hashlib.sha256(bin_bytes).hexdigest()
-            write_bytes_atomic(dst, bin_bytes, executable=True, private=False)
-            actual_sha = hashlib.sha256(
-                read_regular_file_bounded(dst, MAX_BINARY_BYTES, enforce_posix_custody=True)
-            ).hexdigest()
-            if actual_sha != expected_sha:
-                remove_path_no_follow(dst)
-                raise SystemExit(
-                    f"provision-cargo-tool: installed binary digest drifted after write for {bin_name}"
-                )
-        print(
-            f"provision-cargo-tool: restored verified {tool}@{version} from cache "
-            f"(archive_sha256={expected_archive_sha256}, version={cache_detail})"
+
+        # Explicit post-authentication provisioning step: ensure the pinned nightly toolchain is
+        # present in rustup_home only after cached launchers and bundle digests passed lockfile
+        # authentication above.
+        tc_ok, tc_detail = ensure_kani_setup_toolchain_installed(
+            rustup_home,
+            expected_setup_toolchain,
         )
-        return 0
+        if not tc_ok:
+            print(
+                f"provision-cargo-tool: failed to ensure kani setup toolchain "
+                f"{expected_setup_toolchain} after cache authentication ({tc_detail})",
+                file=sys.stderr,
+            )
+            return 1
+
+        version_ok, version_detail = verify_staged_kani_version(
+            cached_bins[cargo_kani_name],
+            bin_name=cargo_kani_name,
+            version=version,
+            kani_home=kani_home,
+            rustup_home=rustup_home,
+        )
+        if version_ok:
+            for bin_name, bin_bytes in cached_bins.items():
+                dst = bin_dir / bin_name
+                expected_sha = expected_launcher_digests[bin_name]
+                write_bytes_atomic(dst, bin_bytes, executable=True, private=False)
+                actual_sha = hashlib.sha256(
+                    read_regular_file_bounded(dst, MAX_BINARY_BYTES, enforce_posix_custody=True)
+                ).hexdigest()
+                if actual_sha != expected_sha:
+                    remove_path_no_follow(dst)
+                    raise SystemExit(
+                        f"provision-cargo-tool: installed binary digest drifted after write for {bin_name}"
+                    )
+            print(
+                f"provision-cargo-tool: restored verified {tool}@{version} from cache "
+                f"(archive_sha256={expected_archive_sha256}, "
+                f"bundle_tree_sha256={expected_bundle_tree_sha256}, version={version_detail})"
+            )
+            return 0
+        cache_detail = f"cached-{version_detail}"
 
     if cache_detail != "cache-miss":
         report_cache_integrity_mismatch(tool, version, cache_detail)
@@ -1344,14 +1590,10 @@ def provision_kani_tool(
             archive_bytes = read_regular_file_bounded(
                 archive_src, MAX_KANI_ARCHIVE_BYTES, enforce_posix_custody=False
             )
-            bundle_name = archive_src.name
         else:
             archive_bytes = download_https_archive(
                 artifact["url"], max_bytes=MAX_KANI_ARCHIVE_BYTES
             )
-            bundle_name = pathlib.PurePosixPath(
-                urllib.parse.urlparse(artifact["url"]).path
-            ).name
     except (OSError, ValueError, RuntimeError) as exc:
         print(
             f"provision-cargo-tool: failed to acquire kani bundle for {tool}@{version}: {exc}",
@@ -1368,96 +1610,77 @@ def provision_kani_tool(
         )
         return 1
 
-    stage_parent = os.environ.get("MUNIO_TEST_TMPDIR") or None
-    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix="munio-kani-provision-", dir=stage_parent))
-    try:
-        staged_bundle = stage_dir / (bundle_name or f"kani-{version}-{target}.tar.gz")
-        write_bytes_atomic(staged_bundle, archive_bytes, executable=False, private=True)
-        install_root = stage_dir / "install-root"
-        ensure_safe_directory(install_root)
-        ensure_safe_directory(kani_home)
-
-        proc_env = dict(os.environ)
-        proc_env.pop("CARGO_INSTALL_ROOT", None)
-        proc_env["KANI_HOME"] = str(kani_home)
-        proc_env["RUSTUP_HOME"] = str(rustup_home)
-
-        old_umask = os.umask(0o022) if os.name != "nt" else None
-        try:
-            install_proc = subprocess.run(
-                [
-                    "cargo",
-                    "install",
-                    "--locked",
-                    "--root",
-                    str(install_root),
-                    f"{tool}@{version}",
-                ],
-                env=proc_env,
-                capture_output=True,
-                text=True,
-                timeout=900,
-                check=False,
-            )
-            if install_proc.returncode != 0:
-                print(
-                    f"provision-cargo-tool: cargo install {tool}@{version} failed "
-                    f"(exit {install_proc.returncode}): {install_proc.stderr.strip()}",
-                    file=sys.stderr,
-                )
-                return 1
-
-            staged_cargo_kani_path = install_root / "bin" / cargo_kani_name
-            staged_kani_path = install_root / "bin" / kani_name
-            setup_proc = subprocess.run(
-                [
-                    str(staged_cargo_kani_path),
-                    "setup",
-                    "--use-local-bundle",
-                    str(staged_bundle),
-                ],
-                env=proc_env,
-                capture_output=True,
-                text=True,
-                timeout=900,
-                check=False,
-            )
-            if setup_proc.returncode != 0:
-                print(
-                    f"provision-cargo-tool: cargo-kani setup failed "
-                    f"(exit {setup_proc.returncode}): {setup_proc.stderr.strip()}",
-                    file=sys.stderr,
-                )
-                return 1
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(
-                f"provision-cargo-tool: failed during kani provisioning: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        finally:
-            if old_umask is not None:
-                os.umask(old_umask)
-
-        try:
-            cargo_kani_bytes = read_regular_file_bounded(
-                staged_cargo_kani_path, MAX_BINARY_BYTES, enforce_posix_custody=True
-            )
-            kani_bytes = read_regular_file_bounded(
-                staged_kani_path, MAX_BINARY_BYTES, enforce_posix_custody=True
-            )
-        except (OSError, ValueError) as exc:
-            print(
-                f"provision-cargo-tool: failed to read installed kani binaries: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-
-    if not cargo_kani_bytes or not kani_bytes:
+    cargo_kani_bytes = render_kani_launcher("cargo-kani", version)
+    kani_bytes = render_kani_launcher("kani", version)
+    actual_cargo_kani_sha256 = hashlib.sha256(cargo_kani_bytes).hexdigest()
+    actual_kani_sha256 = hashlib.sha256(kani_bytes).hexdigest()
+    if actual_cargo_kani_sha256 != expected_cargo_kani_sha256:
         print(
-            f"provision-cargo-tool: installed kani binaries must be non-empty for {tool}@{version}",
+            f"provision-cargo-tool: cargo-kani launcher sha256 mismatch for {tool}@{version}: "
+            f"expected {expected_cargo_kani_sha256}, got {actual_cargo_kani_sha256}",
+            file=sys.stderr,
+        )
+        return 1
+    if actual_kani_sha256 != expected_kani_sha256:
+        print(
+            f"provision-cargo-tool: kani launcher sha256 mismatch for {tool}@{version}: "
+            f"expected {expected_kani_sha256}, got {actual_kani_sha256}",
+            file=sys.stderr,
+        )
+        return 1
+
+    kani_root = kani_home / f"kani-{version}"
+    try:
+        ensure_safe_directory(kani_home)
+        extract_pinned_kani_bundle(
+            archive_bytes,
+            version=version,
+            kani_root=kani_root,
+        )
+        expected_tc_target = os.path.normpath(
+            os.path.join(os.path.abspath(rustup_home), "toolchains", expected_setup_toolchain)
+        )
+        os.symlink(expected_tc_target, kani_root / "toolchain")
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        remove_path_no_follow(kani_home)
+        print(
+            f"provision-cargo-tool: failed to extract pinned kani bundle: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    tree_ok, tree_detail, kani_files = scan_and_hash_kani_tree(
+        kani_root,
+        rustup_home=rustup_home,
+        setup_toolchain=expected_setup_toolchain,
+    )
+    if not tree_ok:
+        remove_path_no_follow(kani_home)
+        print(
+            f"provision-cargo-tool: provisioned kani bundle tree failed verification ({tree_detail})",
+            file=sys.stderr,
+        )
+        return 1
+
+    actual_bundle_tree_sha256 = compute_bundle_tree_sha256(kani_files)
+    if actual_bundle_tree_sha256 != expected_bundle_tree_sha256:
+        remove_path_no_follow(kani_home)
+        print(
+            f"provision-cargo-tool: provisioned kani bundle_tree_sha256 mismatch for {tool}@{version}: "
+            f"expected {expected_bundle_tree_sha256}, got {actual_bundle_tree_sha256}",
+            file=sys.stderr,
+        )
+        return 1
+
+    tc_ok, tc_detail = ensure_kani_setup_toolchain_installed(
+        rustup_home,
+        expected_setup_toolchain,
+    )
+    if not tc_ok:
+        remove_path_no_follow(kani_home)
+        print(
+            f"provision-cargo-tool: failed to install kani setup toolchain "
+            f"{expected_setup_toolchain} ({tc_detail})",
             file=sys.stderr,
         )
         return 1
@@ -1466,24 +1689,13 @@ def provision_kani_tool(
         cargo_kani_bytes,
         bin_name=cargo_kani_name,
         version=version,
+        kani_home=kani_home,
+        rustup_home=rustup_home,
     )
     if not version_ok:
         print(
             f"provision-cargo-tool: provisioned {tool}@{version} failed --version check "
             f"({version_detail}); refusing to install or cache",
-            file=sys.stderr,
-        )
-        remove_path_no_follow(kani_home)
-        return 1
-
-    tree_ok, tree_detail, kani_files = scan_and_hash_kani_tree(
-        kani_home / f"kani-{version}",
-        rustup_home=rustup_home,
-        setup_toolchain=expected_setup_toolchain,
-    )
-    if not tree_ok:
-        print(
-            f"provision-cargo-tool: provisioned kani bundle tree failed verification ({tree_detail})",
             file=sys.stderr,
         )
         remove_path_no_follow(kani_home)
@@ -1496,8 +1708,8 @@ def provision_kani_tool(
     write_bytes_atomic(cache_dir / "bin" / kani_name, kani_bytes, executable=True, private=False)
 
     cache_files = {
-        f"bin/{cargo_kani_name}": hashlib.sha256(cargo_kani_bytes).hexdigest(),
-        f"bin/{kani_name}": hashlib.sha256(kani_bytes).hexdigest(),
+        f"bin/{cargo_kani_name}": expected_cargo_kani_sha256,
+        f"bin/{kani_name}": expected_kani_sha256,
     }
     identity_payload: dict[str, object] = {
         "schema_version": 2,
@@ -1509,6 +1721,9 @@ def provision_kani_tool(
         "runner": runner,
         "target": target,
         "archive_sha256": expected_archive_sha256,
+        "bundle_tree_sha256": expected_bundle_tree_sha256,
+        "cargo_kani_sha256": expected_cargo_kani_sha256,
+        "kani_sha256": expected_kani_sha256,
         "setup_toolchain": expected_setup_toolchain,
         "cache_files": cache_files,
         "kani_files": kani_files,
@@ -1527,8 +1742,12 @@ def provision_kani_tool(
         target=target,
         install_format=install_format,
         expected_archive_sha256=expected_archive_sha256,
+        expected_bundle_tree_sha256=expected_bundle_tree_sha256,
+        expected_cargo_kani_sha256=expected_cargo_kani_sha256,
+        expected_kani_sha256=expected_kani_sha256,
         expected_setup_toolchain=expected_setup_toolchain,
-        allow_toolchain_install=False,
+        require_toolchain_present=True,
+        run_version_check=True,
     )
     if not post_ok:
         remove_path_no_follow(cache_dir)
@@ -1544,7 +1763,7 @@ def provision_kani_tool(
         (kani_name, kani_bytes),
     ):
         dst = bin_dir / bin_name
-        expected_sha = cache_files[f"bin/{bin_name}"]
+        expected_sha = expected_launcher_digests[bin_name]
         write_bytes_atomic(dst, bin_bytes, executable=True, private=False)
         actual_sha = hashlib.sha256(
             read_regular_file_bounded(dst, MAX_BINARY_BYTES, enforce_posix_custody=True)
@@ -1559,7 +1778,8 @@ def provision_kani_tool(
 
     print(
         f"provision-cargo-tool: provisioned and cached verified {tool}@{version} "
-        f"(archive_sha256={expected_archive_sha256}, version={post_detail})"
+        f"(archive_sha256={expected_archive_sha256}, "
+        f"bundle_tree_sha256={expected_bundle_tree_sha256}, version={post_detail})"
     )
     return 0
 

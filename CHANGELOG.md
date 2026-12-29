@@ -113,9 +113,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `cache-mode: none` declarations on non-caching workflows (`pr-metadata.yml`, `scheduled.yml`)
     and non-caching jobs in `ci.yml` enforced by `cargo xtask policy-check`.
   - Added locked Cargo registry caching (`~/.cargo/registry/index`, `~/.cargo/registry/cache`,
-    `~/.cargo/git/db`, keyed on `Cargo.lock`) across primary Linux CI jobs and replaced online
-    `cargo install kani-verifier` with SHA-256-pinned offline Kani bundle provisioning plus tree
-    integrity verification and `cache-integrity-mismatch` step-summary reporting.
+    `~/.cargo/git/db`, keyed on `Cargo.lock`) across primary Linux CI jobs and replaced
+    `cargo install kani-verifier` with direct SHA-256-pinned Kani release archive extraction
+    (`archive_sha256` and canonical `bundle_tree_sha256`), deterministic repo-reviewed `cargo-kani`
+    and `kani` launcher proxies (`cargo_kani_sha256`, `kani_sha256`), lockfile-anchored cache
+    verification with `cache-integrity-mismatch` step-summary reporting, and explicit
+    post-authentication `rustup` installation of the pinned Kani setup toolchain
+    (`nightly-2026-08-21-x86_64-unknown-linux-gnu`) when absent from the runner.
 - **NIST OSCAL 1.2.3 export upgrade and calendar-boundary enforcement (`munio-policy`, `docs/decisions/0001-topology.md`):**
   - Upgraded `OSCAL_VERSION` from `"1.2.0"` to `"1.2.3"`, switched finding-to-observation linkage
     to the standard NIST OSCAL `1.2.3` `finding.related-observations` array
