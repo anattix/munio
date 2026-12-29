@@ -493,8 +493,17 @@ mod tests {
                                    crit: &[(&str, &[u8])],
                                    issuing_ca: &[u8]|
          -> Result<Vec<u8>, SshError> {
+            let mut state: u64 = 0x5553_4552_4345_5254 ^ u64::from(cert_type) ^ valid_after;
+            let mut cert_nonce = Vec::with_capacity(32);
+            while cert_nonce.len() < 32 {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                cert_nonce.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+            }
             OpenSshCertificate::encode_ed25519_cert_v01(
-                &[0xA5; 32],
+                &cert_nonce,
                 &[0x11; 32],
                 7,
                 cert_type,

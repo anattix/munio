@@ -1009,8 +1009,21 @@ mod tests {
         // acquire_auth_token (between post-connect check and pre-auth revalidation).
         let user_ca_key = b"ssh-ed25519-user-ca-key";
         let user_ca_pin = try_sha512(user_ca_key)?;
+        let derive_test_nonce = |seed: u64| -> [u8; 32] {
+            let mut state = seed;
+            let mut out = [0u8; 32];
+            for chunk in out.as_chunks_mut::<8>().0 {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                *chunk = (z ^ (z >> 31)).to_le_bytes();
+            }
+            out
+        };
+        let user_cert_nonce = derive_test_nonce(0x5553_4552_4144_5631);
         let user_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
-            &[0xA1; 32],
+            &user_cert_nonce,
             &[0x55; 32],
             11,
             OPENSSH_CERT_TYPE_USER,
@@ -1066,8 +1079,9 @@ mod tests {
         let host_ca_key = b"ssh-ed25519-host-ca-key";
         let host_ca_pin = try_sha512(host_ca_key)?;
         let host_subj_pk = [0x61; 32];
+        let host_cert_nonce = derive_test_nonce(0x484F_5354_4144_5632);
         let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
-            &[0xB2; 32],
+            &host_cert_nonce,
             &host_subj_pk,
             12,
             OPENSSH_CERT_TYPE_HOST,
