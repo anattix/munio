@@ -2532,4 +2532,62 @@ mod tests {
         engine_empty.release(sess_2);
         Ok(())
     }
+
+    #[test]
+    fn send_soap_checked_maps_401_and_403_to_auth_failed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let cfg = WinRmConnectorConfig::new(
+            ep,
+            krb,
+            JeaEndpointPolicy::default_powershell(),
+            1024,
+            4,
+            [0x42; 32],
+        )?;
+        let req_xml = b"<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Header><a:MessageID xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\">uuid:00000000-0000-0000-0000-000000000001</a:MessageID></s:Header><s:Body/></s:Envelope>";
+        let responses = vec![
+            crate::transport::WinRmHttpResponse {
+                status_code: 401,
+                www_authenticate: None,
+                content_type: None,
+                body: Vec::new(),
+            },
+            crate::transport::WinRmHttpResponse {
+                status_code: 403,
+                www_authenticate: None,
+                content_type: None,
+                body: Vec::new(),
+            },
+            crate::transport::WinRmHttpResponse {
+                status_code: 500,
+                www_authenticate: None,
+                content_type: None,
+                body: Vec::new(),
+            },
+        ];
+        let mut engine =
+            WinRmConnector::new(cfg, StubTransport::new(responses, pin), StubAuth::new())?;
+        let mut conn = ();
+        assert!(matches!(
+            engine.send_soap_checked(&mut conn, None, req_xml),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            engine.send_soap_checked(&mut conn, None, req_xml),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            engine.send_soap_checked(&mut conn, None, req_xml),
+            Err(WinRmError::WsMan(_))
+        ));
+        Ok(())
+    }
 }
