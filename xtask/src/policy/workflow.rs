@@ -11260,15 +11260,14 @@ jobs:
     name: Supply-Chain Gates
     runs-on: ubuntu-24.04
     steps:
-      - id: cache-registry
+      - id: cache-kani
         if: {PINNED_CACHE_RESTORE_IF}
         uses: {PINNED_CACHE_RESTORE_ACTION}
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1
+            ~/.munio-tool-cache/kani-verifier
+            ~/.kani
+          key: munio-tool-pinned-release-archive-v1-kani
 "
         );
         assert_eq!(
@@ -11289,13 +11288,13 @@ jobs:
             first_action
                 .and_then(|s| s.with.get("path"))
                 .map(String::as_str),
-            Some("~/.cargo/registry/index\n~/.cargo/registry/cache\n~/.cargo/git/db")
+            Some("~/.munio-tool-cache/kani-verifier\n~/.kani")
         );
         assert_eq!(
             first_action
                 .and_then(|s| s.with.get("key"))
                 .map(String::as_str),
-            Some("cargo-registry-v1")
+            Some("munio-tool-pinned-release-archive-v1-kani")
         );
         let ci_cache_with_explicit_mode = ci_with_cache_and_block_path.replace(
             "    runs-on: ubuntu-24.04\n",
@@ -11306,7 +11305,7 @@ jobs:
             Err("ci.yml: cache-mode-contract".to_owned())
         );
         let ci_cache_with_restore_keys =
-            format!("{ci_with_cache_and_block_path}          restore-keys: cargo-registry-\n");
+            format!("{ci_with_cache_and_block_path}          restore-keys: munio-tool-\n");
         assert_eq!(
             validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_restore_keys)], &required),
             Err("ci.yml: cache-mode-contract".to_owned())
@@ -11327,16 +11326,16 @@ jobs:
             .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
         );
         let ci_cache_with_tab_in_block = ci_with_cache_and_block_path.replace(
-            "            ~/.cargo/registry/index\n",
-            "\t~/.cargo/registry/index\n",
+            "            ~/.munio-tool-cache/kani-verifier\n",
+            "\t~/.munio-tool-cache/kani-verifier\n",
         );
         assert!(
             validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_tab_in_block)], &required)
                 .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
         );
         let ci_cache_with_indented_tab_in_block = ci_with_cache_and_block_path.replace(
-            "            ~/.cargo/registry/index\n",
-            "            \t~/.cargo/registry/index\n",
+            "            ~/.munio-tool-cache/kani-verifier\n",
+            "            \t~/.munio-tool-cache/kani-verifier\n",
         );
         assert!(
             validate_all_workflow_documents(
@@ -11345,9 +11344,8 @@ jobs:
             )
             .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
         );
-        let ci_cache_with_dup_block_key = format!(
-            "{ci_with_cache_and_block_path}          path: |\n            ~/.cargo/git/db\n"
-        );
+        let ci_cache_with_dup_block_key =
+            format!("{ci_with_cache_and_block_path}          path: |\n            ~/.kani\n");
         assert!(
             validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_dup_block_key)], &required)
                 .is_err_and(|e| e.contains("duplicate-workflow-yaml-key"))

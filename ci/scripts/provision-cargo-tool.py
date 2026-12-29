@@ -1453,6 +1453,37 @@ def verify_kani_bundle_tree_integrity(
     return True, "ok", kani_files
 
 
+def prepare_kani_home_for_provisioning(
+    kani_home: pathlib.Path,
+    expected_subdir: str,
+) -> str | None:
+    """Validate `kani_home` custody and clean only `expected_subdir` without touching siblings."""
+    try:
+        st = os.lstat(kani_home)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"kani-home-stat-error:{exc}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return "kani-home-not-directory"
+    custody_err = check_posix_file_custody(st)
+    if custody_err is not None:
+        return f"kani-home-{custody_err}"
+    ancestor_err = check_posix_ancestor_custody(kani_home)
+    if ancestor_err is not None:
+        return f"kani-home-{ancestor_err}"
+    try:
+        entries = set(os.listdir(kani_home))
+    except OSError as exc:
+        return f"kani-home-listdir-error:{exc}"
+    unexpected = sorted(e for e in entries if e != expected_subdir)
+    if unexpected:
+        return f"unexpected-kani-home-entries:{unexpected}"
+    if expected_subdir in entries:
+        remove_path_no_follow(kani_home / expected_subdir)
+    return None
+
+
 def provision_kani_tool(
     args: argparse.Namespace,
     *,
@@ -1618,8 +1649,18 @@ def provision_kani_tool(
         f"({cache_detail}); provisioning pinned kani bundle",
         file=sys.stderr,
     )
+    kani_subdir = f"kani-{version}"
+    kani_root = kani_home / kani_subdir
+    kani_prep_err = prepare_kani_home_for_provisioning(kani_home, kani_subdir)
+    if kani_prep_err is not None:
+        print(
+            f"provision-cargo-tool: refusing to modify kani home {kani_home} "
+            f"({kani_prep_err}); preserve existing entries and pass an isolated --kani-home",
+            file=sys.stderr,
+        )
+        return 1
+
     remove_path_no_follow(cache_dir)
-    remove_path_no_follow(kani_home)
     remove_path_no_follow(installed_cargo_kani)
     remove_path_no_follow(installed_kani)
     ensure_safe_directory(bin_dir)
@@ -1669,7 +1710,6 @@ def provision_kani_tool(
         )
         return 1
 
-    kani_root = kani_home / f"kani-{version}"
     try:
         ensure_safe_directory(kani_home)
         extract_pinned_kani_bundle(
@@ -1682,7 +1722,7 @@ def provision_kani_tool(
         )
         os.symlink(expected_tc_target, kani_root / "toolchain")
     except (OSError, ValueError, tarfile.TarError) as exc:
-        remove_path_no_follow(kani_home)
+        remove_path_no_follow(kani_root)
         print(
             f"provision-cargo-tool: failed to extract pinned kani bundle: {exc}",
             file=sys.stderr,
@@ -1696,7 +1736,7 @@ def provision_kani_tool(
         expected_bundle_tree_sha256=expected_bundle_tree_sha256,
     )
     if not tree_ok:
-        remove_path_no_follow(kani_home)
+        remove_path_no_follow(kani_root)
         print(
             f"provision-cargo-tool: provisioned kani bundle tree failed verification for {tool}@{version} ({tree_detail})",
             file=sys.stderr,
@@ -1708,7 +1748,7 @@ def provision_kani_tool(
         expected_setup_toolchain,
     )
     if not tc_ok:
-        remove_path_no_follow(kani_home)
+        remove_path_no_follow(kani_root)
         print(
             f"provision-cargo-tool: failed to install kani setup toolchain "
             f"{expected_setup_toolchain} ({tc_detail})",
@@ -1729,7 +1769,7 @@ def provision_kani_tool(
         report_cache_integrity_mismatch(
             tool, version, f"post-toolchain-kani-bundle-integrity:{post_tc_detail}"
         )
-        remove_path_no_follow(kani_home)
+        remove_path_no_follow(kani_root)
         return 1
 
     version_ok, version_detail = verify_staged_kani_version(
@@ -1745,7 +1785,7 @@ def provision_kani_tool(
             f"({version_detail}); refusing to install or cache",
             file=sys.stderr,
         )
-        remove_path_no_follow(kani_home)
+        remove_path_no_follow(kani_root)
         return 1
 
     ensure_safe_directory(cache_dir / "bin")
@@ -1798,7 +1838,7 @@ def provision_kani_tool(
     )
     if not post_ok:
         remove_path_no_follow(cache_dir)
-        remove_path_no_follow(kani_home)
+        remove_path_no_follow(kani_root)
         print(
             f"provision-cargo-tool: populated kani cache failed post-write verification ({post_detail})",
             file=sys.stderr,

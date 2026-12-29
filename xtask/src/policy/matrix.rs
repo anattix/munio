@@ -20,17 +20,16 @@ const SUPPLY_CHAIN_JOB_NAME: &str = "Supply-Chain Gates";
 const TOOL_CACHE_SCRIPT_PATH: &str = "ci/scripts/provision-cargo-tool.py";
 const PINNED_TOOL_CACHE_FORMAT: &str = "pinned-release-archive-v1";
 const REGISTRY_CACHE_STEP_ID: &str = "cache-registry";
-const REGISTRY_CACHE_PATH: &str =
-    "~/.cargo/registry/index\n~/.cargo/registry/cache\n~/.cargo/git/db";
+const REGISTRY_CACHE_PATH: &str = "~/.cargo/registry/index";
 const REGISTRY_CACHE_KEY: &str =
-    "cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}";
+    "cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}";
 const KANI_CACHE_STEP_ID: &str = "cache-kani";
 const KANI_CACHE_PATH: &str = "~/.munio-tool-cache/kani-verifier\n~/.kani";
 const PYTHON_311_CHECK_CMD: &str =
     "python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'";
 /// Pinned LF-normalized SHA-256 digest of `ci/scripts/provision-cargo-tool.py`.
 pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
-    "581c5a8ba6cefca82b5d388dec9c3f2527d68bad617b02aeb6eaeafdbf1e4ff0";
+    "60b0f54332416bc7486f7393f12903ba0fbc2e932d2b1be7277202262f6de683";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
 const KANI_PROOFS_MATRIX_JOB: &str = "kani-proofs-matrix";
 const KANI_PROOFS_AGGREGATE_JOB: &str = "kani-proofs";
@@ -2253,22 +2252,16 @@ jobs:
         if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Fetch locked dependencies for all targets
         run: cargo fetch --locked
       - name: Save locked registry cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
@@ -2378,11 +2371,8 @@ jobs:
         if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Provision locked dependencies and advisory database
         run: |
           cargo fetch --locked
@@ -2391,11 +2381,8 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Cargo deny check (offline)
         run: cargo deny --locked --offline --all-features check
       - name: Cargo vet check
@@ -2435,22 +2422,16 @@ jobs:
         if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Save locked registry cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Enforce per-file coverage floors
         run: |
           set -euo pipefail
@@ -2495,22 +2476,16 @@ jobs:
         if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Save locked registry cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
         env:
           CARGO_MUTANTS_JOBS: \"4\"
@@ -2553,22 +2528,16 @@ jobs:
         if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Save locked registry cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Restore pinned kani-verifier cache
         id: cache-kani
         if: github.event_name != 'schedule'
@@ -3706,8 +3675,18 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Save locked registry cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: |\n            ~/.cargo/registry/index\n            ~/.cargo/registry/cache\n            ~/.cargo/git/db\n          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
+                "      - name: Save locked registry cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.cargo/registry/index\n          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
                 "",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "          path: ~/.cargo/registry/index\n",
+                "          path: |\n            ~/.cargo/registry/index\n            ~/.cargo/registry/cache\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
+                "          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
                 1,
             ),
             SAMPLE_CI.replacen(

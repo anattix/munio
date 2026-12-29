@@ -12034,5 +12034,44 @@ id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
         "expected cold-path post-toolchain integrity mismatch in step summary, got: {cold_summary}"
     );
 
+    // 10. Cache rejection when `kani_home` contains an unrelated sibling installation MUST refuse
+    //     provisioning fail-closed WITHOUT deleting the sibling directory or its files.
+    let sibling_cache_dir = work.0.join("sibling-cache");
+    let sibling_kani_home = work.0.join("sibling-kani-home");
+    let sibling_install_dir = sibling_kani_home.join("kani-0.67.0");
+    let sibling_marker = sibling_install_dir.join("marker.txt");
+    let mut sibling_dir_builder = fs::DirBuilder::new();
+    sibling_dir_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        sibling_dir_builder.mode(0o755);
+    }
+    sibling_dir_builder
+        .create(&sibling_install_dir)
+        .map_err(|e| format!("create sibling kani dir: {e}"))?;
+    fs::write(&sibling_marker, "preserve-me\n")
+        .map_err(|e| format!("write sibling kani marker: {e}"))?;
+    let sibling_out = run_kani(
+        &kani_lock,
+        &sibling_cache_dir,
+        &sibling_kani_home,
+        Some(&kani_archive),
+        &[],
+        "pull_request",
+    )?;
+    assert!(
+        !sibling_out.status.success(),
+        "provisioning into a kani_home with unrelated sibling entries must fail closed"
+    );
+    let sibling_stderr = String::from_utf8_lossy(&sibling_out.stderr);
+    assert!(
+        sibling_stderr.contains("unexpected-kani-home-entries"),
+        "expected unexpected-kani-home-entries on stderr, got: {sibling_stderr}"
+    );
+    let preserved = fs::read_to_string(&sibling_marker)
+        .map_err(|e| format!("sibling marker must remain intact after cache rejection: {e}"))?;
+    assert_eq!(preserved, "preserve-me\n");
+
     Ok(())
 }
