@@ -158,7 +158,7 @@ impl fmt::Display for TelemetryError {
             Self::DuplicateDestinationId { destination_id } => {
                 write!(
                     f,
-                    "duplicate telemetry destination identifier: {destination_id}"
+                    "duplicate telemetry destination identifier: {destination_id:?}"
                 )
             }
             Self::TooManyDestinations { max } => {
@@ -222,7 +222,10 @@ impl fmt::Display for TelemetryError {
                 write!(f, "invalid Loki structured metadata key: {reason}")
             }
             Self::UntrustedTenantOverrideAttribute { key } => {
-                write!(f, "untrusted tenant-routing attribute key rejected: {key}")
+                write!(
+                    f,
+                    "untrusted tenant-routing attribute key rejected: {key:?}"
+                )
             }
             Self::InvalidField { field, reason } => {
                 write!(f, "invalid telemetry field {field}: {reason}")
@@ -239,13 +242,13 @@ impl fmt::Display for TelemetryError {
             Self::ForbiddenMetricLabelKey { key } => {
                 write!(
                     f,
-                    "high-cardinality or identity metric label key is forbidden: {key}"
+                    "high-cardinality or identity metric label key is forbidden: {key:?}"
                 )
             }
             Self::UnlistedMetricLabelKey { key } => {
                 write!(
                     f,
-                    "metric label key is outside the low-cardinality allowlist: {key}"
+                    "metric label key is outside the low-cardinality allowlist: {key:?}"
                 )
             }
             Self::TooManyMetricLabels { max } => {
@@ -272,7 +275,7 @@ impl fmt::Display for TelemetryError {
             Self::UnknownDestination { destination_id } => {
                 write!(
                     f,
-                    "unknown telemetry destination identifier: {destination_id}"
+                    "unknown telemetry destination identifier: {destination_id:?}"
                 )
             }
             Self::InvalidTransportAck { reason } => {

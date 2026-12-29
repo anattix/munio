@@ -9,6 +9,17 @@
 //! backlog/retry/drop/partial-reject metrics without ever erasing durable evidence or permitting
 //! unsafe work. When required local evidence storage reaches capacity,
 //! [`LocalEvidenceStorageQuota::evaluate_work_gate`] blocks new effectful work at a safe boundary.
+//!
+//! # Timed-Out Ambiguous Delivery Semantics
+//!
+//! When an [`ExportTransport::send`] call exceeds [`DestinationConfig::send_timeout`], the
+//! pipeline cancels its [`CancellationToken`] and retains ownership of the in-flight batch and
+//! worker thread handle as an in-doubt dispatch without re-queuing the batch while the transport
+//! call may still succeed remotely. Subsequent flushes reap the supervised worker once it exits:
+//! a late [`TransportAck::FullAck`] credits [`DestinationHealth::sent_items_total`] with zero
+//! duplicate delivery, whereas a late transient failure or worker panic recovers the batch under
+//! exponential backoff. Downstream collectors requiring strict idempotency across crash/network
+//! partition boundaries should deduplicate on the stamped `munio.event_id` attribute.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +29,8 @@ use std::time::{Duration, Instant};
 use munio_contracts::tenancy::TenantId;
 
 use crate::config::{
-    DestinationConfig, DestinationId, ExportProtocol, MAX_DESTINATIONS, SignalKind,
+    DestinationConfig, DestinationId, ExportProtocol, MAX_DESTINATIONS, MAX_RETRY_BACKOFF_MILLIS,
+    SignalKind,
 };
 use crate::encode::{
     EncodedPayload, OTLP_JSON_BATCH_MAX_NODES, OTLP_JSON_BATCH_MAX_STRING_BYTES,
@@ -29,9 +41,14 @@ use crate::encode::{
 };
 use crate::error::TelemetryError;
 use crate::metrics::{
-    DashboardMetric, MAX_SERIES_PER_METRIC, MetricCardinalityTracker, MetricSample,
+    DashboardMetric, MAX_SERIES_PER_METRIC, MetricCardinalityTracker, MetricKind, MetricSample,
 };
 use crate::model::{TelemetryRecord, evaluate_sampling};
+use crate::otlp_proto::{
+    MAX_GRPC_PROTOBUF_MESSAGE_BYTES, OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES,
+    estimate_grpc_log_record_bytes, estimate_grpc_metric_sample_bytes,
+    estimate_grpc_trace_record_bytes,
+};
 
 /// Maximum length in bytes of a sanitized collector warning message surfaced in
 /// [`FlushReport::collector_warning`].
@@ -364,6 +381,10 @@ pub fn validate_partial_reject_accounting(
 
 /// Sanitize and bound a free-form collector warning message for safe inclusion in
 /// [`FlushReport::collector_warning`].
+///
+/// Restricts output strictly to printable ASCII (`0x20..=0x7E`): ASCII control characters map to
+/// `' '`, while non-ASCII characters (including Unicode format and bidirectional override code
+/// points) are stripped before bounding to [`MAX_COLLECTOR_WARNING_BYTES`].
 fn sanitize_collector_warning(raw: Option<&str>) -> Option<String> {
     let text = raw?.trim();
     if text.is_empty() {
@@ -371,8 +392,14 @@ fn sanitize_collector_warning(raw: Option<&str>) -> Option<String> {
     }
     let mut out = String::new();
     for ch in text.chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        if out.len() + mapped.len_utf8() > MAX_COLLECTOR_WARNING_BYTES {
+        let mapped = if ch.is_ascii_graphic() || ch == ' ' {
+            ch
+        } else if ch.is_ascii_control() {
+            ' '
+        } else {
+            continue;
+        };
+        if out.len() >= MAX_COLLECTOR_WARNING_BYTES {
             break;
         }
         out.push(mapped);
@@ -522,6 +549,14 @@ pub enum EnqueueOutcome {
     DroppedCardinalityCap,
 }
 
+impl EnqueueOutcome {
+    /// Return `true` when the item was admitted into the destination queue.
+    #[must_use]
+    pub const fn is_enqueued(self) -> bool {
+        matches!(self, Self::Enqueued | Self::EnqueuedEvictedOperational)
+    }
+}
+
 /// Per-destination outcome produced by [`TelemetryPipeline::flush_destination`] and
 /// [`TelemetryPipeline::flush_all`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,6 +572,9 @@ pub struct FlushReport {
     /// Number of items dropped after exhausting retries, hitting a permanent transport error,
     /// OTLP partial rejection, or encoding isolation.
     pub dropped_count: usize,
+    /// Number of items currently held in an ambiguous timed-out transport dispatch awaiting
+    /// supervised worker completion (neither dropped nor double-dispatched).
+    pub in_doubt_count: usize,
     /// Number of items partially rejected by the collector in this flush.
     pub partial_rejected_count: usize,
     /// Sanitized bounded collector warning message from [`TransportAck::OtlpPartialSuccess`], if
@@ -553,6 +591,7 @@ impl FlushReport {
         destination_id: DestinationId,
         dispatched_count: usize,
         dropped_count: usize,
+        in_doubt_count: usize,
         degraded: bool,
     ) -> Self {
         Self {
@@ -561,6 +600,7 @@ impl FlushReport {
             accepted_count: 0,
             retried_count: 0,
             dropped_count,
+            in_doubt_count,
             partial_rejected_count: 0,
             collector_warning: None,
             durable_compliance_retention_proved: false,
@@ -580,6 +620,8 @@ pub struct DestinationHealth {
     pub protocol: ExportProtocol,
     /// Current number of items queued in this destination's bounded buffer.
     pub backlog_len: usize,
+    /// Current number of items held in a timed-out in-flight transport worker awaiting completion.
+    pub in_doubt_len: usize,
     /// Current estimated queued payload memory in bytes for this destination.
     pub queued_bytes: usize,
     /// Age in seconds of the oldest currently queued item (`0` when backlog is empty).
@@ -589,6 +631,10 @@ pub struct DestinationHealth {
     /// Cumulative drop count (queue pressure, retry exhaustion, permanent transport failure,
     /// non-retried OTLP partial rejections, or isolated projection failures).
     pub drops_total: u64,
+    /// Cumulative count of protected records (`Audit`, `Authorization`, `ClinicalSafety`,
+    /// `SignedEvidence`) dropped due to queue capacity exhaustion, permanent transport error,
+    /// encoding isolation, or conservative OTLP partial-success attribution.
+    pub protected_drops_total: u64,
     /// Cumulative partial-rejection count reported by the collector.
     pub partial_rejects_total: u64,
     /// Cumulative OCSF or payload projection error count for this destination.
@@ -597,6 +643,9 @@ pub struct DestinationHealth {
     pub sent_items_total: u64,
     /// Consecutive transport/ack failures since the last clean full acknowledgement.
     pub consecutive_failures: u64,
+    /// Pipeline start timestamp in Unix nanoseconds attached as `start_timestamp_unix_nanos` on
+    /// cumulative counter samples emitted by [`Self::to_dashboard_metrics`].
+    pub started_at_unix_nanos: u64,
     /// True whenever the destination has experienced an unrecovered outage, partial rejection,
     /// drop, collector warning, or projection error.
     pub degraded: bool,
@@ -605,9 +654,13 @@ pub struct DestinationHealth {
 impl DestinationHealth {
     /// Materialize the required export-health [`DashboardMetric`] samples for this destination.
     ///
+    /// Every cumulative [`MetricKind::Counter`] sample receives
+    /// `start_timestamp_unix_nanos = Some(self.started_at_unix_nanos)`.
+    ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError::InvalidField`] if any counter exceeds the MCJ-1 safe integer ceiling.
+    /// Returns [`TelemetryError::InvalidField`] if any counter exceeds the MCJ-1 safe integer
+    /// ceiling or if `now_unix_nanos < self.started_at_unix_nanos`.
     pub fn to_dashboard_metrics(
         &self,
         now_unix_nanos: u64,
@@ -672,12 +725,11 @@ impl DestinationHealth {
 
         let mut out = Vec::with_capacity(pairs.len());
         for (metric, value) in pairs {
-            out.push(MetricSample::new(
-                metric,
-                now_unix_nanos,
-                value,
-                base_labels.clone(),
-            )?);
+            let mut sample = MetricSample::new(metric, now_unix_nanos, value, base_labels.clone())?;
+            if matches!(metric.kind(), MetricKind::Counter) {
+                sample = sample.with_start_timestamp(self.started_at_unix_nanos)?;
+            }
+            out.push(sample);
         }
         Ok(out)
     }
@@ -720,17 +772,97 @@ struct QueuedItem {
     estimated_bytes: usize,
     enqueued_at_unix_nanos: u64,
     attempts: u8,
+    next_retry_at: Option<Instant>,
+}
+
+/// Compute bounded exponential retry backoff (`base * 2^(attempt - 1)`, capped at
+/// [`MAX_RETRY_BACKOFF_MILLIS`]).
+pub(crate) fn compute_retry_backoff(base: Duration, attempt: u8) -> Duration {
+    let shift = u32::from(attempt.saturating_sub(1)).min(16);
+    let factor = 1u32 << shift;
+    let max_backoff = Duration::from_millis(MAX_RETRY_BACKOFF_MILLIS);
+    base.saturating_mul(factor).min(max_backoff)
+}
+
+#[derive(Debug)]
+struct WorkerOutcomeSlot {
+    result: Mutex<Option<Result<TransportAck, TransportError>>>,
+    terminated: AtomicBool,
+}
+
+impl WorkerOutcomeSlot {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            terminated: AtomicBool::new(false),
+        }
+    }
+
+    fn store(&self, outcome: Result<TransportAck, TransportError>) {
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(outcome);
+    }
+
+    fn take(&self) -> Option<Result<TransportAck, TransportError>> {
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    }
+
+    fn mark_terminated(&self) {
+        self.terminated.store(true, Ordering::Release);
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+struct PendingWorker {
+    handle: Option<std::thread::JoinHandle<()>>,
+    batch: Vec<QueuedItem>,
+    quarantined_during_encode: usize,
+    cancel: CancellationToken,
+    outcome: Arc<WorkerOutcomeSlot>,
+}
+
+impl PendingWorker {
+    fn join_if_finished(&mut self) {
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PendingWorker {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.join_if_finished();
+    }
 }
 
 #[derive(Debug)]
 struct DestinationState {
     config: DestinationConfig,
+    started_at_unix_nanos: u64,
     queue: VecDeque<QueuedItem>,
     queued_bytes: usize,
     cardinality: MetricCardinalityTracker,
-    in_flight: Arc<AtomicBool>,
+    pending_worker: Option<PendingWorker>,
     retries_total: u64,
     drops_total: u64,
+    protected_drops_total: u64,
     partial_rejects_total: u64,
     projection_errors_total: u64,
     sent_items_total: u64,
@@ -742,16 +874,19 @@ impl DestinationState {
     fn new(
         config: DestinationConfig,
         max_series_per_metric: usize,
+        started_at_unix_nanos: u64,
     ) -> Result<Self, TelemetryError> {
         let cardinality = MetricCardinalityTracker::new(max_series_per_metric)?;
         Ok(Self {
             config,
+            started_at_unix_nanos,
             queue: VecDeque::new(),
             queued_bytes: 0,
             cardinality,
-            in_flight: Arc::new(AtomicBool::new(false)),
+            pending_worker: None,
             retries_total: 0,
             drops_total: 0,
+            protected_drops_total: 0,
             partial_rejects_total: 0,
             projection_errors_total: 0,
             sent_items_total: 0,
@@ -795,6 +930,7 @@ impl DestinationState {
 
             if projected_len >= cap || projected_bytes.saturating_add(item_bytes) > max_bytes {
                 self.drops_total = self.drops_total.saturating_add(1);
+                self.protected_drops_total = self.protected_drops_total.saturating_add(1);
                 self.degraded = true;
                 return EnqueueOutcome::DroppedQueueFull;
             }
@@ -815,6 +951,7 @@ impl DestinationState {
             estimated_bytes: item_bytes,
             enqueued_at_unix_nanos: now_unix_nanos,
             attempts: 0,
+            next_retry_at: None,
         });
         if evicted_operational {
             EnqueueOutcome::EnqueuedEvictedOperational
@@ -847,23 +984,27 @@ impl DestinationState {
             tenant_id: self.config.tenant_id().clone(),
             protocol: self.config.protocol(),
             backlog_len: self.queue.len(),
+            in_doubt_len: self.pending_worker.as_ref().map_or(0, |w| w.batch.len()),
             queued_bytes: self.queued_bytes,
             oldest_queued_age_seconds: self.oldest_age_seconds(now_unix_nanos),
             retries_total: self.retries_total,
             drops_total: self.drops_total,
+            protected_drops_total: self.protected_drops_total,
             partial_rejects_total: self.partial_rejects_total,
             projection_errors_total: self.projection_errors_total,
             sent_items_total: self.sent_items_total,
             consecutive_failures: self.consecutive_failures,
+            started_at_unix_nanos: self.started_at_unix_nanos,
             degraded: self.degraded,
         }
     }
 }
 
 /// Multi-destination telemetry export pipeline with strictly independent per-destination bounded
-/// queues (count + byte caps), MCJ-1-budget-aware batching, concurrent per-destination dispatch
-/// with bounded send timeouts, deterministic trace sampling (with zero sampling of protected
-/// classes), and degraded observability tracking.
+/// queues (count + byte caps), MCJ-1 and protobuf budget-aware batching, concurrent
+/// per-destination dispatch with bounded send timeouts and supervised worker reaping,
+/// deterministic trace sampling (with zero sampling of protected classes), and degraded
+/// observability tracking.
 #[derive(Debug)]
 pub struct TelemetryPipeline {
     destinations: BTreeMap<DestinationId, DestinationState>,
@@ -871,6 +1012,9 @@ pub struct TelemetryPipeline {
 
 impl TelemetryPipeline {
     /// Build a telemetry pipeline with independent bounded queues for each validated destination.
+    ///
+    /// `started_at_unix_nanos` is stamped as the cumulative `start_timestamp_unix_nanos` on all
+    /// monotonic counter samples emitted by [`DestinationHealth::to_dashboard_metrics`].
     ///
     /// # Errors
     ///
@@ -880,6 +1024,7 @@ impl TelemetryPipeline {
     pub fn new(
         destinations: Vec<DestinationConfig>,
         max_series_per_metric: usize,
+        started_at_unix_nanos: u64,
     ) -> Result<Self, TelemetryError> {
         if destinations.len() > MAX_DESTINATIONS {
             return Err(TelemetryError::TooManyDestinations {
@@ -894,7 +1039,7 @@ impl TelemetryPipeline {
                     destination_id: id.as_str().to_owned(),
                 });
             }
-            let state = DestinationState::new(cfg, max_series_per_metric)?;
+            let state = DestinationState::new(cfg, max_series_per_metric, started_at_unix_nanos)?;
             map.insert(id, state);
         }
         Ok(Self { destinations: map })
@@ -908,8 +1053,9 @@ impl TelemetryPipeline {
     /// Returns [`TelemetryError`] on destination validation or duplicate-ID failures.
     pub fn with_default_cardinality_cap(
         destinations: Vec<DestinationConfig>,
+        started_at_unix_nanos: u64,
     ) -> Result<Self, TelemetryError> {
-        Self::new(destinations, MAX_SERIES_PER_METRIC)
+        Self::new(destinations, MAX_SERIES_PER_METRIC, started_at_unix_nanos)
     }
 
     /// Return the number of configured destinations.
@@ -972,6 +1118,9 @@ impl TelemetryPipeline {
     /// Route a low-cardinality [`MetricSample`] to every metric-capable destination bound to
     /// `tenant_id`, enforcing each destination's independent cardinality tracker and bounded queue.
     ///
+    /// Cardinality slots are committed only after the sample is actually admitted into the queue,
+    /// so queue-full rejections never permanently consume cardinality budget.
+    ///
     /// # Caller Precondition
     ///
     /// Callers MUST derive `tenant_id` from an authenticated principal/session context.
@@ -988,7 +1137,7 @@ impl TelemetryPipeline {
             {
                 continue;
             }
-            if state.cardinality.admit(sample).is_err() {
+            if state.cardinality.check_admit(sample).is_err() {
                 state.drops_total = state.drops_total.saturating_add(1);
                 state.degraded = true;
                 outcomes.insert(id.clone(), EnqueueOutcome::DroppedCardinalityCap);
@@ -996,6 +1145,9 @@ impl TelemetryPipeline {
             }
             let outcome =
                 state.enqueue_payload(QueuedPayload::Metric(sample.clone()), now_unix_nanos);
+            if outcome.is_enqueued() {
+                let _ = state.cardinality.admit(sample);
+            }
             outcomes.insert(id.clone(), outcome);
         }
         outcomes
@@ -1022,12 +1174,12 @@ impl TelemetryPipeline {
     }
 
     /// Flush up to one homogeneous, budget-bounded signal batch from `destination_id` via
-    /// `transport`, enforcing the destination's configured [`DestinationConfig::send_timeout`] and
-    /// cooperative [`CancellationToken`].
+    /// `transport`, enforcing retry backoff, [`DestinationConfig::send_timeout`], and cooperative
+    /// [`CancellationToken`] cancellation.
     ///
     /// Never touches any other destination's queue or health state. If a prior timed-out worker
-    /// for this destination is still unwinding in flight, returns an empty degraded report without
-    /// double-dispatching.
+    /// for this destination has completed, its late outcome is reaped cleanly; if it is still
+    /// running, returns an in-doubt degraded report without double-dispatching.
     ///
     /// # Errors
     ///
@@ -1036,6 +1188,21 @@ impl TelemetryPipeline {
         &mut self,
         destination_id: &DestinationId,
         transport: &Arc<dyn ExportTransport>,
+    ) -> Result<FlushReport, TelemetryError> {
+        self.flush_destination_at(destination_id, transport, Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::flush_destination`] evaluating retry
+    /// backoff deadlines against `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::UnknownDestination`] if `destination_id` is not registered.
+    pub fn flush_destination_at(
+        &mut self,
+        destination_id: &DestinationId,
+        transport: &Arc<dyn ExportTransport>,
+        now: Instant,
     ) -> Result<FlushReport, TelemetryError> {
         if !self.destinations.contains_key(destination_id) {
             return Err(TelemetryError::UnknownDestination {
@@ -1046,10 +1213,11 @@ impl TelemetryPipeline {
             &mut self.destinations,
             std::slice::from_ref(destination_id),
             transport,
+            now,
         );
         Ok(reports
             .pop()
-            .unwrap_or_else(|| FlushReport::unsubmitted(destination_id.clone(), 0, 0, true)))
+            .unwrap_or_else(|| FlushReport::unsubmitted(destination_id.clone(), 0, 0, 0, true)))
     }
 
     /// Concurrently flush up to one homogeneous, budget-bounded signal batch from every registered
@@ -1060,8 +1228,18 @@ impl TelemetryPipeline {
     /// healthy destinations dispatch and complete concurrently without waiting on the stalled
     /// destination.
     pub fn flush_all(&mut self, transport: &Arc<dyn ExportTransport>) -> Vec<FlushReport> {
+        self.flush_all_at(transport, Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::flush_all`] evaluating retry backoff
+    /// deadlines against `now`.
+    pub fn flush_all_at(
+        &mut self,
+        transport: &Arc<dyn ExportTransport>,
+        now: Instant,
+    ) -> Vec<FlushReport> {
         let ids: Vec<DestinationId> = self.destinations.keys().cloned().collect();
-        dispatch_selected_destinations(&mut self.destinations, &ids, transport)
+        dispatch_selected_destinations(&mut self.destinations, &ids, transport, now)
     }
 
     /// Return health snapshots for all configured destinations in deterministic ID order.
@@ -1080,53 +1258,79 @@ impl TelemetryPipeline {
     }
 }
 
-struct InFlightGuard {
-    flag: Arc<AtomicBool>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-    }
-}
-
-struct CompletionHub {
-    results: Mutex<Vec<Option<Result<TransportAck, TransportError>>>>,
+struct WakeHub {
+    seq: Mutex<u64>,
     ready: Condvar,
 }
 
-impl CompletionHub {
-    fn new(slots: usize) -> Self {
+impl WakeHub {
+    fn new() -> Self {
         Self {
-            results: Mutex::new(vec![None; slots]),
+            seq: Mutex::new(0),
             ready: Condvar::new(),
         }
     }
 
-    fn complete(&self, slot: usize, outcome: Result<TransportAck, TransportError>) {
+    fn current_seq(&self) -> u64 {
+        *self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
         let mut guard = self
-            .results
+            .seq
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.get_mut(slot) {
-            *entry = Some(outcome);
-        }
+        *guard = guard.wrapping_add(1);
         self.ready.notify_all();
+    }
+
+    fn wait_until(&self, seen_seq: u64, deadline: Instant) {
+        let guard = self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard != seen_seq {
+            return;
+        }
+        let wait_for = deadline.saturating_duration_since(Instant::now());
+        if wait_for.is_zero() {
+            return;
+        }
+        let (_guard, _timeout) = self
+            .ready
+            .wait_timeout(guard, wait_for)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }
 
-struct DispatchedJob {
+struct WakeOnDrop {
+    hub: Arc<WakeHub>,
+    outcome: Arc<WorkerOutcomeSlot>,
+}
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.outcome.mark_terminated();
+        self.hub.notify();
+    }
+}
+
+struct ActiveDispatch {
     dest_id: DestinationId,
-    slot: usize,
+    handle: std::thread::JoinHandle<()>,
     batch: Vec<QueuedItem>,
     quarantined_during_encode: usize,
     deadline: Instant,
     cancel: CancellationToken,
+    outcome: Arc<WorkerOutcomeSlot>,
 }
 
 enum BatchPrep {
     Empty,
-    InFlightBusy,
+    BackoffActive,
     OnlyQuarantined {
         quarantined: usize,
     },
@@ -1143,13 +1347,71 @@ struct PreparedDestinationDispatch {
     batch: Vec<QueuedItem>,
     payload: EncodedPayload,
     quarantined: usize,
-    in_flight: Arc<AtomicBool>,
+}
+
+fn reap_pending_worker(state: &mut DestinationState, now: Instant) -> Option<FlushReport> {
+    let worker = state.pending_worker.as_mut()?;
+
+    if let Some(late_outcome) = worker.outcome.take() {
+        let mut completed = state.pending_worker.take()?;
+        if let Some(handle) = completed.handle.take() {
+            let _ = handle.join();
+        }
+        let batch = std::mem::take(&mut completed.batch);
+        return Some(apply_transport_outcome(
+            state,
+            batch,
+            completed.quarantined_during_encode,
+            late_outcome,
+            now,
+        ));
+    }
+
+    if worker.outcome.is_terminated() {
+        let mut finished = state.pending_worker.take()?;
+        if let Some(handle) = finished.handle.take() {
+            let _ = handle.join();
+        }
+        let batch = std::mem::take(&mut finished.batch);
+        return Some(apply_worker_panic_recovery(
+            state,
+            batch,
+            finished.quarantined_during_encode,
+            now,
+        ));
+    }
+
+    worker.cancel.cancel();
+    let in_doubt = worker.batch.len();
+    state.degraded = true;
+    Some(FlushReport::unsubmitted(
+        state.config.id().clone(),
+        0,
+        0,
+        in_doubt,
+        true,
+    ))
+}
+
+fn apply_worker_panic_recovery(
+    state: &mut DestinationState,
+    batch: Vec<QueuedItem>,
+    quarantined_during_encode: usize,
+    now: Instant,
+) -> FlushReport {
+    let mut rep = requeue_all_transient(state, batch, now);
+    rep.dispatched_count = rep
+        .dispatched_count
+        .saturating_add(quarantined_during_encode);
+    rep.dropped_count = rep.dropped_count.saturating_add(quarantined_during_encode);
+    rep
 }
 
 fn dispatch_selected_destinations(
     destinations: &mut BTreeMap<DestinationId, DestinationState>,
     ids: &[DestinationId],
     transport: &Arc<dyn ExportTransport>,
+    now: Instant,
 ) -> Vec<FlushReport> {
     let mut immediate_reports: BTreeMap<DestinationId, FlushReport> = BTreeMap::new();
     let mut prepared: Vec<PreparedDestinationDispatch> = Vec::new();
@@ -1158,22 +1420,21 @@ fn dispatch_selected_destinations(
         let Some(state) = destinations.get_mut(id) else {
             continue;
         };
-        match prepare_destination_batch(state) {
-            BatchPrep::Empty => {
+        if let Some(reaped) = reap_pending_worker(state, now) {
+            immediate_reports.insert(id.clone(), reaped);
+            continue;
+        }
+        match prepare_destination_batch(state, now) {
+            BatchPrep::Empty | BatchPrep::BackoffActive => {
                 immediate_reports.insert(
                     id.clone(),
-                    FlushReport::unsubmitted(id.clone(), 0, 0, state.degraded),
+                    FlushReport::unsubmitted(id.clone(), 0, 0, 0, state.degraded),
                 );
-            }
-            BatchPrep::InFlightBusy => {
-                state.degraded = true;
-                immediate_reports
-                    .insert(id.clone(), FlushReport::unsubmitted(id.clone(), 0, 0, true));
             }
             BatchPrep::OnlyQuarantined { quarantined } => {
                 immediate_reports.insert(
                     id.clone(),
-                    FlushReport::unsubmitted(id.clone(), quarantined, quarantined, true),
+                    FlushReport::unsubmitted(id.clone(), quarantined, quarantined, 0, true),
                 );
             }
             BatchPrep::Ready {
@@ -1187,46 +1448,28 @@ fn dispatch_selected_destinations(
                     batch,
                     payload,
                     quarantined,
-                    in_flight: Arc::clone(&state.in_flight),
                 });
             }
         }
     }
 
     if !prepared.is_empty() {
-        let hub = Arc::new(CompletionHub::new(prepared.len()));
-        let mut active_jobs: Vec<DispatchedJob> = Vec::with_capacity(prepared.len());
+        let hub = Arc::new(WakeHub::new());
+        let mut active_jobs: Vec<ActiveDispatch> = Vec::with_capacity(prepared.len());
 
-        for (
-            slot,
-            PreparedDestinationDispatch {
-                dest_id,
-                config,
-                batch,
-                payload,
-                quarantined,
-                in_flight,
-            },
-        ) in prepared.into_iter().enumerate()
+        for PreparedDestinationDispatch {
+            dest_id,
+            config,
+            batch,
+            payload,
+            quarantined,
+        } in prepared
         {
-            if in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                if let Some(state) = destinations.get_mut(&dest_id) {
-                    let _ = requeue_front_fifo(state, batch);
-                    state.degraded = true;
-                    immediate_reports.insert(
-                        dest_id.clone(),
-                        FlushReport::unsubmitted(dest_id, quarantined, quarantined, true),
-                    );
-                }
-                continue;
-            }
-
             let cancel = CancellationToken::new();
             let send_ctx = SendContext::new(config.send_timeout(), cancel.clone());
             let deadline = send_ctx.deadline();
+            let outcome = Arc::new(WorkerOutcomeSlot::new());
+            let outcome_clone = Arc::clone(&outcome);
             let transport_clone = Arc::clone(transport);
             let hub_clone = Arc::clone(&hub);
             let thread_name = format!("munio-telem-{}", dest_id.as_str());
@@ -1234,30 +1477,29 @@ fn dispatch_selected_destinations(
             let spawn_res = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn(move || {
-                    let res = {
-                        let _guard = InFlightGuard { flag: in_flight };
-                        transport_clone.send(&config, &payload, &send_ctx)
+                    let _wake = WakeOnDrop {
+                        hub: hub_clone,
+                        outcome: Arc::clone(&outcome_clone),
                     };
-                    hub_clone.complete(slot, res);
+                    let res = transport_clone.send(&config, &payload, &send_ctx);
+                    outcome_clone.store(res);
                 });
 
             match spawn_res {
-                Ok(_handle) => {
-                    active_jobs.push(DispatchedJob {
+                Ok(handle) => {
+                    active_jobs.push(ActiveDispatch {
                         dest_id,
-                        slot,
+                        handle,
                         batch,
                         quarantined_during_encode: quarantined,
                         deadline,
                         cancel,
+                        outcome,
                     });
                 }
                 Err(_) => {
                     if let Some(state) = destinations.get_mut(&dest_id) {
-                        state.in_flight.store(false, Ordering::Release);
-                        let mut rep = requeue_all_transient(state, batch);
-                        rep.dispatched_count = rep.dispatched_count.saturating_add(quarantined);
-                        rep.dropped_count = rep.dropped_count.saturating_add(quarantined);
+                        let rep = apply_worker_panic_recovery(state, batch, quarantined, now);
                         immediate_reports.insert(dest_id, rep);
                     }
                 }
@@ -1265,61 +1507,82 @@ fn dispatch_selected_destinations(
         }
 
         // Wait concurrently across all active destination workers up to each worker's own
-        // bounded deadline. Completed healthy destinations finalize immediately when ready while
-        // slow/stalled destinations are cancelled upon deadline expiration without blocking others.
+        // bounded deadline. Completed healthy destinations join and finalize immediately while
+        // slow/stalled destinations are cancelled and retained under supervised ownership without
+        // blocking siblings or re-queuing in-doubt batches.
         let mut remaining = active_jobs;
         while !remaining.is_empty() {
-            let now = Instant::now();
+            let seen_seq = hub.current_seq();
+            let wall_now = Instant::now();
             let mut next_remaining = Vec::with_capacity(remaining.len());
             let mut earliest_deadline: Option<Instant> = None;
 
-            {
-                let mut guard = hub
-                    .results
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for job in remaining {
-                    if let Some(outcome) = guard.get_mut(job.slot).and_then(Option::take) {
-                        if let Some(state) = destinations.get_mut(&job.dest_id) {
-                            let rep = apply_transport_outcome(
-                                state,
-                                job.batch,
-                                job.quarantined_during_encode,
-                                outcome,
-                            );
-                            immediate_reports.insert(job.dest_id, rep);
-                        }
-                    } else if now >= job.deadline {
-                        job.cancel.cancel();
-                        if let Some(state) = destinations.get_mut(&job.dest_id) {
-                            let rep = apply_transport_outcome(
-                                state,
-                                job.batch,
-                                job.quarantined_during_encode,
-                                Err(TransportError::Transient {
-                                    code: "send_timeout".to_owned(),
-                                }),
-                            );
-                            immediate_reports.insert(job.dest_id, rep);
-                        }
-                    } else {
-                        earliest_deadline = Some(match earliest_deadline {
-                            Some(curr) => curr.min(job.deadline),
-                            None => job.deadline,
-                        });
-                        next_remaining.push(job);
+            for job in remaining {
+                if let Some(res) = job.outcome.take() {
+                    let _ = job.handle.join();
+                    if let Some(state) = destinations.get_mut(&job.dest_id) {
+                        let rep = apply_transport_outcome(
+                            state,
+                            job.batch,
+                            job.quarantined_during_encode,
+                            res,
+                            now,
+                        );
+                        immediate_reports.insert(job.dest_id, rep);
                     }
-                }
-
-                if let Some(deadline) = earliest_deadline {
-                    let wait_for = deadline.saturating_duration_since(Instant::now());
-                    let (_guard, _timeout) = hub
-                        .ready
-                        .wait_timeout(guard, wait_for)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                } else if job.outcome.is_terminated() {
+                    let _ = job.handle.join();
+                    if let Some(state) = destinations.get_mut(&job.dest_id) {
+                        let rep = apply_worker_panic_recovery(
+                            state,
+                            job.batch,
+                            job.quarantined_during_encode,
+                            now,
+                        );
+                        immediate_reports.insert(job.dest_id, rep);
+                    }
+                } else if wall_now >= job.deadline {
+                    job.cancel.cancel();
+                    if let Some(state) = destinations.get_mut(&job.dest_id) {
+                        let in_doubt = job.batch.len();
+                        let quarantined = job.quarantined_during_encode;
+                        state.pending_worker = Some(PendingWorker {
+                            handle: Some(job.handle),
+                            batch: job.batch,
+                            quarantined_during_encode: quarantined,
+                            cancel: job.cancel,
+                            outcome: job.outcome,
+                        });
+                        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                        state.degraded = true;
+                        immediate_reports.insert(
+                            job.dest_id,
+                            FlushReport {
+                                destination_id: state.config.id().clone(),
+                                dispatched_count: in_doubt.saturating_add(quarantined),
+                                accepted_count: 0,
+                                retried_count: 0,
+                                dropped_count: quarantined,
+                                in_doubt_count: in_doubt,
+                                partial_rejected_count: 0,
+                                collector_warning: None,
+                                durable_compliance_retention_proved: false,
+                                degraded: true,
+                            },
+                        );
+                    }
+                } else {
+                    earliest_deadline = Some(match earliest_deadline {
+                        Some(curr) => curr.min(job.deadline),
+                        None => job.deadline,
+                    });
+                    next_remaining.push(job);
                 }
             }
 
+            if let Some(deadline) = earliest_deadline {
+                hub.wait_until(seen_seq, deadline);
+            }
             remaining = next_remaining;
         }
     }
@@ -1329,15 +1592,16 @@ fn dispatch_selected_destinations(
         .collect()
 }
 
-fn prepare_destination_batch(state: &mut DestinationState) -> BatchPrep {
-    if state.in_flight.load(Ordering::Acquire) {
-        return BatchPrep::InFlightBusy;
-    }
-    let Some(first_signal) = state.queue.front().map(|item| item.payload.signal_kind()) else {
+fn prepare_destination_batch(state: &mut DestinationState, now: Instant) -> BatchPrep {
+    let Some(front) = state.queue.front() else {
         return BatchPrep::Empty;
     };
+    if front.next_retry_at.is_some_and(|retry_at| now < retry_at) {
+        return BatchPrep::BackoffActive;
+    }
+    let first_signal = front.payload.signal_kind();
 
-    let batch = pack_homogeneous_budget_batch(state, first_signal);
+    let batch = pack_homogeneous_budget_batch(state, first_signal, now);
     if batch.is_empty() {
         return BatchPrep::Empty;
     }
@@ -1364,6 +1628,9 @@ fn prepare_destination_batch(state: &mut DestinationState) -> BatchPrep {
             quarantined += 1;
             state.projection_errors_total = state.projection_errors_total.saturating_add(1);
             state.drops_total = state.drops_total.saturating_add(1);
+            if item.payload.is_protected() {
+                state.protected_drops_total = state.protected_drops_total.saturating_add(1);
+            }
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.degraded = true;
         }
@@ -1375,15 +1642,26 @@ fn prepare_destination_batch(state: &mut DestinationState) -> BatchPrep {
 
     // Shrink the valid prefix until it encodes cleanly within wire/MCJ-1 limits, re-queuing
     // any tail overflow at the front of the destination queue in strict FIFO order.
+    let config = state.config.clone();
+    shrink_valid_batch_to_fit(state, valid_items, quarantined, |items| {
+        encode_batch_for_destination(&config, first_signal, items)
+    })
+}
+
+fn shrink_valid_batch_to_fit<F>(
+    state: &mut DestinationState,
+    mut valid_items: Vec<QueuedItem>,
+    quarantined: usize,
+    mut encode: F,
+) -> BatchPrep
+where
+    F: FnMut(&[QueuedItem]) -> Result<EncodedPayload, TelemetryError>,
+{
     let mut send_len = valid_items.len();
     loop {
-        if let Ok(payload) =
-            encode_batch_for_destination(&state.config, first_signal, &valid_items[..send_len])
-        {
+        if let Ok(payload) = encode(&valid_items[..send_len]) {
             let overflow = valid_items.split_off(send_len);
-            if !overflow.is_empty() {
-                let _ = requeue_front_fifo(state, overflow);
-            }
+            let _ = requeue_front_fifo(state, overflow);
             return BatchPrep::Ready {
                 batch: valid_items,
                 payload,
@@ -1402,34 +1680,44 @@ fn prepare_destination_batch(state: &mut DestinationState) -> BatchPrep {
 fn pack_homogeneous_budget_batch(
     state: &mut DestinationState,
     first_signal: SignalKind,
+    now: Instant,
 ) -> Vec<QueuedItem> {
     pack_homogeneous_budget_batch_with_limits(
         state,
         first_signal,
+        now,
         OTLP_JSON_BATCH_MAX_NODES,
         OTLP_JSON_BATCH_MAX_STRING_BYTES,
+        MAX_GRPC_PROTOBUF_MESSAGE_BYTES,
     )
 }
 
 fn pack_homogeneous_budget_batch_with_limits(
     state: &mut DestinationState,
     first_signal: SignalKind,
+    now: Instant,
     max_nodes: usize,
     max_string_bytes: usize,
+    max_grpc_bytes: usize,
 ) -> Vec<QueuedItem> {
     let max_batch = state.config.max_batch_size();
     let enforce_otlp_json_budget =
         state.config.protocol().is_otlp() && state.config.protocol() != ExportProtocol::OtlpGrpc;
+    let enforce_otlp_grpc_budget = state.config.protocol() == ExportProtocol::OtlpGrpc;
 
     let mut batch = Vec::with_capacity(max_batch.min(state.queue.len()));
     let mut used_nodes = OTLP_JSON_ENVELOPE_OVERHEAD_NODES;
     let mut used_string_bytes = OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES;
+    let mut used_grpc_bytes = OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES;
 
     while batch.len() < max_batch {
         let Some(front) = state.queue.front() else {
             break;
         };
         if front.payload.signal_kind() != first_signal {
+            break;
+        }
+        if front.next_retry_at.is_some_and(|retry_at| now < retry_at) {
             break;
         }
         if enforce_otlp_json_budget {
@@ -1442,6 +1730,13 @@ fn pack_homogeneous_budget_batch_with_limits(
             }
             used_nodes = next_nodes;
             used_string_bytes = next_str_bytes;
+        } else if enforce_otlp_grpc_budget {
+            let item_grpc_bytes = estimate_queued_item_grpc_bytes(&front.payload);
+            let next_grpc_bytes = used_grpc_bytes.saturating_add(item_grpc_bytes);
+            if !batch.is_empty() && next_grpc_bytes > max_grpc_bytes {
+                break;
+            }
+            used_grpc_bytes = next_grpc_bytes;
         }
         let Some(item) = state.pop_front_item() else {
             break;
@@ -1463,11 +1758,20 @@ fn estimate_queued_item_otlp_mcj1_cost(
     }
 }
 
+fn estimate_queued_item_grpc_bytes(payload: &QueuedPayload) -> usize {
+    match payload {
+        QueuedPayload::Log(rec) => estimate_grpc_log_record_bytes(rec),
+        QueuedPayload::Metric(sample) => estimate_grpc_metric_sample_bytes(sample),
+        QueuedPayload::Trace(rec) => estimate_grpc_trace_record_bytes(rec),
+    }
+}
+
 fn apply_transport_outcome(
     state: &mut DestinationState,
     batch: Vec<QueuedItem>,
     quarantined_during_encode: usize,
     outcome: Result<TransportAck, TransportError>,
+    now: Instant,
 ) -> FlushReport {
     let sent_count = batch.len();
     let total_dispatched = sent_count.saturating_add(quarantined_during_encode);
@@ -1491,6 +1795,7 @@ fn apply_transport_outcome(
                             accepted_count: validated.accepted_count,
                             retried_count: 0,
                             dropped_count: 0,
+                            in_doubt_count: 0,
                             partial_rejected_count: 0,
                             collector_warning: None,
                             durable_compliance_retention_proved: retention_proved,
@@ -1503,6 +1808,9 @@ fn apply_transport_outcome(
                     } => {
                         // Per OTLP 1.12.0, PartialSuccess MUST NOT be retried.
                         let warning = sanitize_collector_warning(error_message.as_deref());
+                        let protected_in_batch =
+                            batch.iter().filter(|i| i.payload.is_protected()).count();
+                        let protected_rejected = rejected_count.min(protected_in_batch);
                         state.sent_items_total = state
                             .sent_items_total
                             .saturating_add(validated.accepted_count as u64);
@@ -1510,6 +1818,9 @@ fn apply_transport_outcome(
                             .partial_rejects_total
                             .saturating_add(rejected_count as u64);
                         state.drops_total = state.drops_total.saturating_add(rejected_count as u64);
+                        state.protected_drops_total = state
+                            .protected_drops_total
+                            .saturating_add(protected_rejected as u64);
                         state.degraded = true;
                         FlushReport {
                             destination_id: state.config.id().clone(),
@@ -1517,6 +1828,7 @@ fn apply_transport_outcome(
                             accepted_count: validated.accepted_count,
                             retried_count: 0,
                             dropped_count: rejected_count,
+                            in_doubt_count: 0,
                             partial_rejected_count: rejected_count,
                             collector_warning: warning,
                             durable_compliance_retention_proved: retention_proved,
@@ -1534,6 +1846,8 @@ fn apply_transport_outcome(
                             .saturating_add(validated.rejected_count as u64);
                         state.degraded = true;
 
+                        let backoff_base = state.config.retry_backoff_base();
+                        let max_retries = state.config.max_retries();
                         let mut to_retry = Vec::with_capacity(rejected_indices.len());
                         let mut dropped_count = 0usize;
                         let mut rejected_cursor = 0usize;
@@ -1542,8 +1856,15 @@ fn apply_transport_outcome(
                                 && rejected_indices[rejected_cursor] == idx
                             {
                                 rejected_cursor += 1;
-                                if item.attempts < state.config.max_retries() {
+                                if item.payload.is_protected() {
+                                    item.attempts = item.attempts.saturating_add(1);
+                                    let delay = compute_retry_backoff(backoff_base, item.attempts);
+                                    item.next_retry_at = now.checked_add(delay);
+                                    to_retry.push(item);
+                                } else if item.attempts < max_retries {
                                     item.attempts += 1;
+                                    let delay = compute_retry_backoff(backoff_base, item.attempts);
+                                    item.next_retry_at = now.checked_add(delay);
                                     to_retry.push(item);
                                 } else {
                                     dropped_count += 1;
@@ -1561,6 +1882,7 @@ fn apply_transport_outcome(
                             accepted_count: validated.accepted_count,
                             retried_count,
                             dropped_count,
+                            in_doubt_count: 0,
                             partial_rejected_count: validated.rejected_count,
                             collector_warning: None,
                             durable_compliance_retention_proved: retention_proved,
@@ -1571,14 +1893,18 @@ fn apply_transport_outcome(
                 Err(_) => {
                     // Fail closed on malformed or protocol-mismatched transport acknowledgements:
                     // treat as degraded transient failure and retry within bounded retry limits.
-                    requeue_all_transient(state, batch)
+                    requeue_all_transient(state, batch, now)
                 }
             }
         }
-        Err(TransportError::Transient { .. }) => requeue_all_transient(state, batch),
+        Err(TransportError::Transient { .. }) => requeue_all_transient(state, batch, now),
         Err(TransportError::Permanent { .. }) => {
+            let protected_dropped = batch.iter().filter(|i| i.payload.is_protected()).count();
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.drops_total = state.drops_total.saturating_add(sent_count as u64);
+            state.protected_drops_total = state
+                .protected_drops_total
+                .saturating_add(protected_dropped as u64);
             state.degraded = true;
             FlushReport {
                 destination_id: state.config.id().clone(),
@@ -1586,6 +1912,7 @@ fn apply_transport_outcome(
                 accepted_count: 0,
                 retried_count: 0,
                 dropped_count: sent_count,
+                in_doubt_count: 0,
                 partial_rejected_count: 0,
                 collector_warning: None,
                 durable_compliance_retention_proved: false,
@@ -1605,16 +1932,29 @@ fn apply_transport_outcome(
     report
 }
 
-fn requeue_all_transient(state: &mut DestinationState, batch: Vec<QueuedItem>) -> FlushReport {
+fn requeue_all_transient(
+    state: &mut DestinationState,
+    batch: Vec<QueuedItem>,
+    now: Instant,
+) -> FlushReport {
     let dispatched_count = batch.len();
     state.consecutive_failures = state.consecutive_failures.saturating_add(1);
     state.degraded = true;
 
+    let backoff_base = state.config.retry_backoff_base();
+    let max_retries = state.config.max_retries();
     let mut to_retry = Vec::with_capacity(batch.len());
     let mut dropped_count = 0usize;
     for mut item in batch {
-        if item.attempts < state.config.max_retries() {
+        if item.payload.is_protected() {
+            item.attempts = item.attempts.saturating_add(1);
+            let delay = compute_retry_backoff(backoff_base, item.attempts);
+            item.next_retry_at = now.checked_add(delay);
+            to_retry.push(item);
+        } else if item.attempts < max_retries {
             item.attempts += 1;
+            let delay = compute_retry_backoff(backoff_base, item.attempts);
+            item.next_retry_at = now.checked_add(delay);
             to_retry.push(item);
         } else {
             dropped_count += 1;
@@ -1630,6 +1970,7 @@ fn requeue_all_transient(state: &mut DestinationState, batch: Vec<QueuedItem>) -
         accepted_count: 0,
         retried_count,
         dropped_count,
+        in_doubt_count: 0,
         partial_rejected_count: 0,
         collector_warning: None,
         durable_compliance_retention_proved: false,
@@ -1893,21 +2234,28 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::{
-        BatchPrep, DestinationState, ExportTransport, MAX_COLLECTOR_WARNING_BYTES, QueuedItem,
-        QueuedPayload, SendContext, TransportAck, TransportError, dispatch_selected_destinations,
-        estimate_queued_item_otlp_mcj1_cost, prepare_destination_batch, sanitize_collector_warning,
+        BatchPrep, DestinationState, EnqueueOutcome, ExportTransport, MAX_COLLECTOR_WARNING_BYTES,
+        OTLP_JSON_ENVELOPE_OVERHEAD_NODES, OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES, QueuedItem,
+        QueuedPayload, SendContext, SignalKind, TransportAck, TransportError,
+        compute_retry_backoff, dispatch_selected_destinations, estimate_queued_item_grpc_bytes,
+        estimate_queued_item_otlp_mcj1_cost, pack_homogeneous_budget_batch_with_limits,
+        prepare_destination_batch, sanitize_collector_warning,
     };
     use crate::config::{
-        DestinationConfig, DestinationId, ExportProtocol, ProtocolOptions, TokenSecretRef,
+        DestinationConfig, DestinationId, ExportProtocol, MAX_RETRY_BACKOFF_MILLIS,
+        ProtocolOptions, TokenSecretRef,
     };
     use crate::encode::EncodedPayload;
     use crate::metrics::{DashboardMetric, MetricSample};
     use crate::model::{AttributeValue, RecordClass, TelemetryRecord};
+    use crate::otlp_proto::OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES;
     use munio_contracts::mcj1::JsonValue;
     use munio_contracts::tenancy::TenantId;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const TEST_STARTED_AT_NANOS: u64 = 1_699_000_000_000_000_000;
 
     struct AlwaysFullAck;
     impl ExportTransport for AlwaysFullAck {
@@ -1963,61 +2311,115 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_collector_warning_handles_empty_control_only_and_oversized_messages() {
+    fn sanitize_collector_warning_handles_empty_control_unicode_bidi_and_oversized_messages() {
+        let bidi_rlo = char::from_u32(0x202E).unwrap_or('?');
+        let bidi_lri = char::from_u32(0x2066).unwrap_or('?');
+        let only_bidi = format!("{bidi_rlo}\u{200B}{bidi_lri}\u{0085}");
+        let warn_bidi = format!("warn:{bidi_rlo}ok\u{200B}!\né");
+        let alpha_bidi = format!("alpha\nbeta\t{bidi_rlo}gamma");
+
         assert_eq!(sanitize_collector_warning(None), None);
         assert_eq!(sanitize_collector_warning(Some("   \t\n  ")), None);
         assert_eq!(sanitize_collector_warning(Some("\x00\x07\x1b")), None);
+        assert_eq!(sanitize_collector_warning(Some(&only_bidi)), None);
+        assert_eq!(
+            sanitize_collector_warning(Some(&warn_bidi)),
+            Some("warn:ok! ".trim().to_owned())
+        );
+        assert_eq!(
+            sanitize_collector_warning(Some(&alpha_bidi)),
+            Some("alpha beta gamma".to_owned())
+        );
         let long_msg = format!("warn:\x07{}", "x".repeat(MAX_COLLECTOR_WARNING_BYTES + 32));
         let sanitized = sanitize_collector_warning(Some(&long_msg));
         assert!(sanitized.is_some());
         if let Some(text) = sanitized {
             assert_eq!(text.len(), MAX_COLLECTOR_WARNING_BYTES);
             assert!(text.starts_with("warn: "));
-            assert!(!text.chars().any(char::is_control));
+            assert!(text.bytes().all(|b| (0x20..=0x7e).contains(&b)));
         }
     }
 
     #[test]
-    fn prepare_and_dispatch_isolate_quarantined_items_busy_destinations_and_unknown_ids()
+    fn enqueue_outcome_and_retry_backoff_helper_boundaries() {
+        assert!(EnqueueOutcome::Enqueued.is_enqueued());
+        assert!(EnqueueOutcome::EnqueuedEvictedOperational.is_enqueued());
+        assert!(!EnqueueOutcome::DroppedBySampling.is_enqueued());
+        assert!(!EnqueueOutcome::DroppedQueueFull.is_enqueued());
+        assert!(!EnqueueOutcome::DroppedCardinalityCap.is_enqueued());
+
+        let base = Duration::from_millis(100);
+        assert_eq!(compute_retry_backoff(base, 0), Duration::from_millis(100));
+        assert_eq!(compute_retry_backoff(base, 1), Duration::from_millis(100));
+        assert_eq!(compute_retry_backoff(base, 2), Duration::from_millis(200));
+        assert_eq!(compute_retry_backoff(base, 3), Duration::from_millis(400));
+        assert_eq!(compute_retry_backoff(base, 4), Duration::from_millis(800));
+        assert_eq!(
+            compute_retry_backoff(base, 20),
+            Duration::from_millis(MAX_RETRY_BACKOFF_MILLIS)
+        );
+        assert_eq!(
+            compute_retry_backoff(Duration::from_millis(MAX_RETRY_BACKOFF_MILLIS), 5),
+            Duration::from_millis(MAX_RETRY_BACKOFF_MILLIS)
+        );
+    }
+
+    #[test]
+    fn prepare_and_dispatch_isolate_quarantined_items_backoff_unknown_ids_and_in_doubt_workers()
     -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
         let cfg = sample_config("trace-iso", ExportProtocol::OtlpHttp, 4)?;
-        let mut state = DestinationState::new(cfg.clone(), 64)?;
+        let mut state = DestinationState::new(cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
 
-        // Busy in-flight short-circuit
-        state.in_flight.store(true, Ordering::Release);
+        // Backoff active short-circuit when front item's next_retry_at > now
+        let deferred_log = sample_log("backoff-log")?;
+        state.push_front_item(QueuedItem {
+            estimated_bytes: deferred_log.estimated_queue_bytes(),
+            payload: QueuedPayload::Log(deferred_log),
+            enqueued_at_unix_nanos: 1,
+            attempts: 1,
+            next_retry_at: Some(now + Duration::from_secs(5)),
+        });
         assert!(matches!(
-            prepare_destination_batch(&mut state),
-            BatchPrep::InFlightBusy
+            prepare_destination_batch(&mut state, now),
+            BatchPrep::BackoffActive
         ));
+        // Clear deferred item
+        let _ = state.pop_front_item();
 
+        // Unknown destination IDs are ignored while known destinations dispatch cleanly
         let mut map = BTreeMap::new();
         map.insert(cfg.id().clone(), state);
         let missing = DestinationId::parse("missing-dest")?;
         let transport: Arc<dyn ExportTransport> = Arc::new(AlwaysFullAck);
-        let busy_reports =
-            dispatch_selected_destinations(&mut map, &[missing, cfg.id().clone()], &transport);
-        assert_eq!(busy_reports.len(), 1);
-        assert!(busy_reports[0].degraded);
-        assert_eq!(busy_reports[0].dispatched_count, 0);
+        let empty_reports =
+            dispatch_selected_destinations(&mut map, &[missing, cfg.id().clone()], &transport, now);
+        assert_eq!(empty_reports.len(), 1);
+        assert!(!empty_reports[0].degraded);
+        assert_eq!(empty_reports[0].dispatched_count, 0);
 
-        // Release in-flight and test OnlyQuarantined (QueuedPayload::Trace missing trace/span IDs)
+        // OnlyQuarantined (QueuedPayload::Trace missing trace/span IDs)
         let Some(state_mut) = map.get_mut(cfg.id()) else {
             return Err("missing destination".into());
         };
-        state_mut.in_flight.store(false, Ordering::Release);
         let bad_trace_as_log = sample_log("bad-trace-1")?;
         state_mut.push_front_item(QueuedItem {
             estimated_bytes: bad_trace_as_log.estimated_queue_bytes(),
             payload: QueuedPayload::Trace(bad_trace_as_log.clone()),
             enqueued_at_unix_nanos: 1,
             attempts: 0,
+            next_retry_at: None,
         });
-        let q_reports = dispatch_selected_destinations(&mut map, &[cfg.id().clone()], &transport);
+        let q_reports =
+            dispatch_selected_destinations(&mut map, &[cfg.id().clone()], &transport, now);
         assert_eq!(q_reports.len(), 1);
         assert_eq!(q_reports[0].dispatched_count, 1);
         assert_eq!(q_reports[0].dropped_count, 1);
         assert_eq!(q_reports[0].accepted_count, 0);
         assert!(q_reports[0].degraded);
+        if let Some(st) = map.get(cfg.id()) {
+            assert_eq!(st.protected_drops_total, 1);
+        }
 
         // Mixed [bad, valid] batch quarantines only the bad item and delivers the valid sibling.
         let valid_trace = TelemetryRecord::new(
@@ -2040,45 +2442,148 @@ mod tests {
             payload: QueuedPayload::Trace(valid_trace.clone()),
             enqueued_at_unix_nanos: 2,
             attempts: 0,
+            next_retry_at: None,
         });
         state_mut.push_front_item(QueuedItem {
             estimated_bytes: bad_trace_as_log.estimated_queue_bytes(),
             payload: QueuedPayload::Trace(bad_trace_as_log),
             enqueued_at_unix_nanos: 1,
             attempts: 0,
+            next_retry_at: None,
         });
         let mixed_reports =
-            dispatch_selected_destinations(&mut map, &[cfg.id().clone()], &transport);
+            dispatch_selected_destinations(&mut map, &[cfg.id().clone()], &transport, now);
         assert_eq!(mixed_reports.len(), 1);
         assert_eq!(mixed_reports[0].dispatched_count, 2);
         assert_eq!(mixed_reports[0].accepted_count, 1);
         assert_eq!(mixed_reports[0].dropped_count, 1);
         assert!(mixed_reports[0].degraded);
 
-        // Verify MCJ-1 cost estimator covers Log, Metric, and Trace variants
+        // Verify MCJ-1 and gRPC cost estimators cover Log, Metric, and Trace variants
         let sample = MetricSample::new(
             DashboardMetric::ExportBacklogItems,
             1_700_000_000_000_000_000,
             10,
             BTreeMap::from([("destination_id".to_owned(), "trace-iso".to_owned())]),
         )?;
-        let (mn, mb) = estimate_queued_item_otlp_mcj1_cost(&cfg, &QueuedPayload::Metric(sample));
+        let (mn, mb) =
+            estimate_queued_item_otlp_mcj1_cost(&cfg, &QueuedPayload::Metric(sample.clone()));
         assert!(mn > 0 && mb > 0);
         let (tn, tb) =
-            estimate_queued_item_otlp_mcj1_cost(&cfg, &QueuedPayload::Trace(valid_trace));
+            estimate_queued_item_otlp_mcj1_cost(&cfg, &QueuedPayload::Trace(valid_trace.clone()));
         assert!(tn > 0 && tb > 0);
+        assert!(estimate_queued_item_grpc_bytes(&QueuedPayload::Metric(sample)) > 0);
+        assert!(estimate_queued_item_grpc_bytes(&QueuedPayload::Trace(valid_trace)) > 0);
+
+        // Supervised in-doubt worker busy + late FullAck reaping
+        struct LateAckGate {
+            state: Mutex<(bool, bool)>, // (allow_finish, started)
+            cvar: Condvar,
+        }
+        impl ExportTransport for LateAckGate {
+            fn send(
+                &self,
+                _destination: &DestinationConfig,
+                payload: &EncodedPayload,
+                _context: &SendContext,
+            ) -> Result<TransportAck, TransportError> {
+                let Ok(mut guard) = self.state.lock() else {
+                    return Err(TransportError::Transient {
+                        code: "poisoned".to_owned(),
+                    });
+                };
+                guard.1 = true;
+                self.cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !guard.0 && Instant::now() < deadline {
+                    match self.cvar.wait_timeout(guard, Duration::from_millis(5)) {
+                        Ok((g, _)) => guard = g,
+                        Err(_) => {
+                            return Err(TransportError::Transient {
+                                code: "poisoned".to_owned(),
+                            });
+                        }
+                    }
+                }
+                Ok(TransportAck::FullAck {
+                    accepted_count: payload.item_count(),
+                })
+            }
+        }
+
+        let slow_cfg =
+            sample_config("in-doubt", ExportProtocol::OtlpHttp, 4)?.with_send_timeout_millis(30)?;
+        let mut slow_state = DestinationState::new(slow_cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        let _ = slow_state.enqueue_payload(QueuedPayload::Log(sample_log("late-1")?), 1);
+        let mut slow_map = BTreeMap::new();
+        slow_map.insert(slow_cfg.id().clone(), slow_state);
+
+        let gate = Arc::new(LateAckGate {
+            state: Mutex::new((false, false)),
+            cvar: Condvar::new(),
+        });
+        let gate_transport: Arc<dyn ExportTransport> = gate.clone();
+
+        // First dispatch times out -> batch stays in-doubt (NOT re-queued)
+        let r_timeout = dispatch_selected_destinations(
+            &mut slow_map,
+            std::slice::from_ref(slow_cfg.id()),
+            &gate_transport,
+            now,
+        );
+        assert_eq!(r_timeout[0].in_doubt_count, 1);
+        assert_eq!(r_timeout[0].retried_count, 0);
+        assert!(r_timeout[0].degraded);
+
+        // Second dispatch while worker still running returns in-doubt without double-sending
+        let r_still_busy = dispatch_selected_destinations(
+            &mut slow_map,
+            std::slice::from_ref(slow_cfg.id()),
+            &gate_transport,
+            now,
+        );
+        assert_eq!(r_still_busy[0].in_doubt_count, 1);
+        assert_eq!(r_still_busy[0].dispatched_count, 0);
+        assert!(r_still_busy[0].degraded);
+
+        // Release worker so it finishes with FullAck, wait until thread exits, then reap
+        if let Ok(mut guard) = gate.state.lock() {
+            guard.0 = true;
+            gate.cvar.notify_all();
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let done = slow_map
+                .get(slow_cfg.id())
+                .and_then(|s| s.pending_worker.as_ref())
+                .and_then(|w| w.handle.as_ref())
+                .is_some_and(std::thread::JoinHandle::is_finished);
+            if done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let r_reaped = dispatch_selected_destinations(
+            &mut slow_map,
+            std::slice::from_ref(slow_cfg.id()),
+            &gate_transport,
+            now,
+        );
+        assert_eq!(r_reaped[0].accepted_count, 1);
+        assert_eq!(r_reaped[0].in_doubt_count, 0);
+        assert!(!r_reaped[0].degraded);
+        if let Some(st) = slow_map.get(slow_cfg.id()) {
+            assert_eq!(st.sent_items_total, 1);
+            assert_eq!(st.retries_total, 0);
+            assert!(st.pending_worker.is_none());
+        }
         Ok(())
     }
 
     #[test]
-    fn enqueue_payload_and_budget_packer_enforce_exact_byte_and_mcj1_boundaries()
+    fn enqueue_payload_and_budget_packer_enforce_exact_byte_mcj1_and_grpc_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::{
-            EnqueueOutcome, OTLP_JSON_ENVELOPE_OVERHEAD_NODES,
-            OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES, SignalKind,
-            pack_homogeneous_budget_batch_with_limits,
-        };
-
+        let now = Instant::now();
         let op_rec = TelemetryRecord::new(
             "op-boundary-1",
             RecordClass::OperationalLog,
@@ -2125,7 +2630,7 @@ mod tests {
         // Configure queue_max_bytes == exact_bytes (exact boundary fit)
         let cfg = sample_config("byte-bound", ExportProtocol::OtlpHttp, 8)?
             .with_queue_max_bytes(exact_bytes)?;
-        let mut state = DestinationState::new(cfg, 64)?;
+        let mut state = DestinationState::new(cfg, 64, TEST_STARTED_AT_NANOS)?;
 
         // Exact fit on empty queue succeeds
         assert_eq!(
@@ -2138,6 +2643,7 @@ mod tests {
             EnqueueOutcome::DroppedQueueFull
         );
         assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.protected_drops_total, 1);
         // Protected item fitting at exact max_bytes after evicting operational item succeeds
         assert_eq!(
             state.enqueue_payload(QueuedPayload::Log(audit_exact), 3),
@@ -2153,15 +2659,21 @@ mod tests {
             estimate_queued_item_otlp_mcj1_cost(&pack_cfg, &QueuedPayload::Log(log.clone()));
 
         // Single oversized item still packs 1 item (!batch.is_empty() guard)
-        let mut s_single = DestinationState::new(pack_cfg.clone(), 64)?;
+        let mut s_single = DestinationState::new(pack_cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
         let _ = s_single.enqueue_payload(QueuedPayload::Log(log.clone()), 1);
         let _ = s_single.enqueue_payload(QueuedPayload::Log(log.clone()), 2);
-        let single_batch =
-            pack_homogeneous_budget_batch_with_limits(&mut s_single, SignalKind::Logs, 0, 0);
+        let single_batch = pack_homogeneous_budget_batch_with_limits(
+            &mut s_single,
+            SignalKind::Logs,
+            now,
+            0,
+            0,
+            usize::MAX,
+        );
         assert_eq!(single_batch.len(), 1);
 
         // Exact node boundary: 2 items fit at == max_nodes, 3rd splits (> max_nodes by > 1)
-        let mut s_nodes = DestinationState::new(pack_cfg.clone(), 64)?;
+        let mut s_nodes = DestinationState::new(pack_cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
         for _ in 0..3 {
             let _ = s_nodes.enqueue_payload(QueuedPayload::Log(log.clone()), 1);
         }
@@ -2169,14 +2681,16 @@ mod tests {
         let node_batch = pack_homogeneous_budget_batch_with_limits(
             &mut s_nodes,
             SignalKind::Logs,
+            now,
             exact_node_limit,
+            usize::MAX,
             usize::MAX,
         );
         assert_eq!(node_batch.len(), 2);
         assert_eq!(s_nodes.queue.len(), 1);
 
         // Exact string-byte boundary: 2 items fit at == max_string_bytes, 3rd splits
-        let mut s_str = DestinationState::new(pack_cfg, 64)?;
+        let mut s_str = DestinationState::new(pack_cfg, 64, TEST_STARTED_AT_NANOS)?;
         for _ in 0..3 {
             let _ = s_str.enqueue_payload(QueuedPayload::Log(log.clone()), 1);
         }
@@ -2184,11 +2698,514 @@ mod tests {
         let str_batch = pack_homogeneous_budget_batch_with_limits(
             &mut s_str,
             SignalKind::Logs,
+            now,
             usize::MAX,
             exact_str_limit,
+            usize::MAX,
         );
         assert_eq!(str_batch.len(), 2);
         assert_eq!(s_str.queue.len(), 1);
+
+        // Exact gRPC protobuf byte boundary: 2 items fit at == max_grpc_bytes, 3rd splits
+        let grpc_cfg = sample_config("grpc-bound", ExportProtocol::OtlpGrpc, 8)?;
+        let item_grpc = estimate_queued_item_grpc_bytes(&QueuedPayload::Log(log.clone()));
+        let mut s_grpc = DestinationState::new(grpc_cfg, 64, TEST_STARTED_AT_NANOS)?;
+        for _ in 0..3 {
+            let _ = s_grpc.enqueue_payload(QueuedPayload::Log(log.clone()), 1);
+        }
+        let exact_grpc_limit = OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + 2 * item_grpc;
+        let grpc_batch = pack_homogeneous_budget_batch_with_limits(
+            &mut s_grpc,
+            SignalKind::Logs,
+            now,
+            usize::MAX,
+            usize::MAX,
+            exact_grpc_limit,
+        );
+        assert_eq!(grpc_batch.len(), 2);
+        assert_eq!(s_grpc.queue.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_panic_recovery_and_protected_partial_reject_preserve_audit_items()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+
+        struct ImmediatePanicTransport;
+        impl ExportTransport for ImmediatePanicTransport {
+            fn send(
+                &self,
+                _destination: &DestinationConfig,
+                _payload: &EncodedPayload,
+                _context: &SendContext,
+            ) -> Result<TransportAck, TransportError> {
+                std::panic::resume_unwind(Box::new("simulated immediate worker panic"))
+            }
+        }
+
+        // 1. Immediate worker panic with 1 quarantined sibling + 1 valid item recovers via
+        //    dispatch_selected_destinations -> apply_worker_panic_recovery.
+        let cfg = sample_config("panic-now", ExportProtocol::OtlpHttp, 4)?
+            .with_send_timeout_millis(200)?;
+        let mut state = DestinationState::new(cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        let bad_trace = sample_log("panic-bad-trace")?;
+        let good_trace = TelemetryRecord::new(
+            "panic-good-trace",
+            RecordClass::OperationalTrace,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("span".to_owned()),
+            BTreeMap::new(),
+            Some("0123456789abcdef0123456789abcdef".to_owned()),
+            Some("0123456789abcdef".to_owned()),
+            None,
+        )?;
+        state.push_front_item(QueuedItem {
+            estimated_bytes: good_trace.estimated_queue_bytes(),
+            payload: QueuedPayload::Trace(good_trace.clone()),
+            enqueued_at_unix_nanos: 2,
+            attempts: 0,
+            next_retry_at: None,
+        });
+        state.push_front_item(QueuedItem {
+            estimated_bytes: bad_trace.estimated_queue_bytes(),
+            payload: QueuedPayload::Trace(bad_trace.clone()),
+            enqueued_at_unix_nanos: 1,
+            attempts: 0,
+            next_retry_at: None,
+        });
+        let mut map = BTreeMap::new();
+        map.insert(cfg.id().clone(), state);
+        let panic_transport: Arc<dyn ExportTransport> = Arc::new(ImmediatePanicTransport);
+        let imm_reports = dispatch_selected_destinations(
+            &mut map,
+            std::slice::from_ref(cfg.id()),
+            &panic_transport,
+            now,
+        );
+        assert_eq!(imm_reports.len(), 1);
+        assert_eq!(imm_reports[0].dispatched_count, 2);
+        assert_eq!(imm_reports[0].retried_count, 1);
+        assert_eq!(imm_reports[0].dropped_count, 1);
+        assert!(imm_reports[0].degraded);
+
+        // 2. Late pending worker panic reaped via reap_pending_worker recovers the batch
+        //    and preserves quarantined_during_encode accounting.
+        struct LatePanicGate {
+            allow_finish: Mutex<bool>,
+            cvar: Condvar,
+        }
+        impl ExportTransport for LatePanicGate {
+            fn send(
+                &self,
+                _destination: &DestinationConfig,
+                _payload: &EncodedPayload,
+                _context: &SendContext,
+            ) -> Result<TransportAck, TransportError> {
+                let Ok(mut guard) = self.allow_finish.lock() else {
+                    return Err(TransportError::Transient {
+                        code: "poisoned".to_owned(),
+                    });
+                };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !*guard && Instant::now() < deadline {
+                    match self.cvar.wait_timeout(guard, Duration::from_millis(5)) {
+                        Ok((g, _)) => guard = g,
+                        Err(_) => {
+                            return Err(TransportError::Transient {
+                                code: "poisoned".to_owned(),
+                            });
+                        }
+                    }
+                }
+                std::panic::resume_unwind(Box::new("simulated late worker panic"))
+            }
+        }
+
+        let late_cfg = sample_config("panic-late", ExportProtocol::OtlpHttp, 4)?
+            .with_send_timeout_millis(30)?;
+        let mut late_state = DestinationState::new(late_cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        late_state.push_front_item(QueuedItem {
+            estimated_bytes: good_trace.estimated_queue_bytes(),
+            payload: QueuedPayload::Trace(good_trace),
+            enqueued_at_unix_nanos: 2,
+            attempts: 0,
+            next_retry_at: None,
+        });
+        late_state.push_front_item(QueuedItem {
+            estimated_bytes: bad_trace.estimated_queue_bytes(),
+            payload: QueuedPayload::Trace(bad_trace),
+            enqueued_at_unix_nanos: 1,
+            attempts: 0,
+            next_retry_at: None,
+        });
+        let mut late_map = BTreeMap::new();
+        late_map.insert(late_cfg.id().clone(), late_state);
+        let late_gate = Arc::new(LatePanicGate {
+            allow_finish: Mutex::new(false),
+            cvar: Condvar::new(),
+        });
+        let late_transport: Arc<dyn ExportTransport> = late_gate.clone();
+
+        let timeout_rep = dispatch_selected_destinations(
+            &mut late_map,
+            std::slice::from_ref(late_cfg.id()),
+            &late_transport,
+            now,
+        );
+        assert_eq!(timeout_rep[0].in_doubt_count, 1);
+        assert_eq!(timeout_rep[0].dropped_count, 1);
+        assert!(timeout_rep[0].degraded);
+
+        if let Ok(mut guard) = late_gate.allow_finish.lock() {
+            *guard = true;
+            late_gate.cvar.notify_all();
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let done = late_map
+                .get(late_cfg.id())
+                .and_then(|s| s.pending_worker.as_ref())
+                .and_then(|w| w.handle.as_ref())
+                .is_some_and(std::thread::JoinHandle::is_finished);
+            if done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let reaped_rep = dispatch_selected_destinations(
+            &mut late_map,
+            std::slice::from_ref(late_cfg.id()),
+            &late_transport,
+            now,
+        );
+        assert_eq!(reaped_rep[0].retried_count, 1);
+        assert_eq!(reaped_rep[0].dropped_count, 1);
+        assert_eq!(reaped_rep[0].dispatched_count, 2);
+        assert!(reaped_rep[0].degraded);
+        if let Some(st) = late_map.get(late_cfg.id()) {
+            assert!(st.pending_worker.is_none());
+            assert_eq!(st.queue.len(), 1);
+        }
+
+        // 3. PartialReject on a protected Audit item retries even when attempts >= max_retries.
+        let pr_tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+        let pr_cfg = DestinationConfig::new(
+            DestinationId::parse("partial-audit")?,
+            pr_tenant,
+            ExportProtocol::SplunkHec,
+            "https://collector.example.net/services/collector/event",
+            Some(TokenSecretRef::parse("openbao://munio/telemetry/token")?),
+            64,
+            4,
+            2,
+            1_000,
+            ProtocolOptions::default(),
+        )?;
+        let mut pr_state = DestinationState::new(pr_cfg, 64, TEST_STARTED_AT_NANOS)?;
+        let audit_item = sample_log("audit-partial-1")?;
+        let op_item = TelemetryRecord::new(
+            "op-partial-2",
+            RecordClass::OperationalLog,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("op".to_owned()),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?;
+        let batch = vec![
+            QueuedItem {
+                estimated_bytes: audit_item.estimated_queue_bytes(),
+                payload: QueuedPayload::Log(audit_item),
+                enqueued_at_unix_nanos: 1,
+                attempts: 10,
+                next_retry_at: None,
+            },
+            QueuedItem {
+                estimated_bytes: op_item.estimated_queue_bytes(),
+                payload: QueuedPayload::Log(op_item),
+                enqueued_at_unix_nanos: 2,
+                attempts: 10,
+                next_retry_at: None,
+            },
+        ];
+        let pr_report = super::apply_transport_outcome(
+            &mut pr_state,
+            batch,
+            0,
+            Ok(TransportAck::PartialReject {
+                accepted_count: 0,
+                rejected_indices: vec![0, 1],
+                reason_code: "rate_limited".to_owned(),
+            }),
+            now,
+        );
+        assert_eq!(pr_report.retried_count, 1);
+        assert_eq!(pr_report.dropped_count, 1);
+        assert_eq!(pr_report.partial_rejected_count, 2);
+        assert!(pr_report.degraded);
+        assert_eq!(pr_state.queue.len(), 1);
+        if let Some(requeued) = pr_state.queue.front() {
+            assert!(requeued.payload.is_protected());
+            assert_eq!(requeued.attempts, 11);
+            assert!(requeued.next_retry_at.is_some());
+        }
+
+        // 4. PartialReject on an unprotected OperationalLog enforces exact max_retries boundary
+        //    and increments attempts monotonically (`0 -> 1 -> .. -> max_retries -> drop`).
+        let mut op_state =
+            DestinationState::new(pr_state.config.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        let max_retries = op_state.config.max_retries();
+        assert!(max_retries >= 2);
+        let fresh_op = TelemetryRecord::new(
+            "op-boundary-1",
+            RecordClass::OperationalLog,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("op-boundary".to_owned()),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?;
+        let mut item = QueuedItem {
+            estimated_bytes: fresh_op.estimated_queue_bytes(),
+            payload: QueuedPayload::Log(fresh_op),
+            enqueued_at_unix_nanos: 1,
+            attempts: 0,
+            next_retry_at: None,
+        };
+        for expected_attempts in 1..=max_retries {
+            let accepted_rec = sample_log("op-accepted-peer")?;
+            let accepted_item = QueuedItem {
+                estimated_bytes: accepted_rec.estimated_queue_bytes(),
+                payload: QueuedPayload::Log(accepted_rec),
+                enqueued_at_unix_nanos: 1,
+                attempts: 0,
+                next_retry_at: None,
+            };
+            let rep = super::apply_transport_outcome(
+                &mut op_state,
+                vec![accepted_item, item],
+                0,
+                Ok(TransportAck::PartialReject {
+                    accepted_count: 1,
+                    rejected_indices: vec![1],
+                    reason_code: "rate_limited".to_owned(),
+                }),
+                now,
+            );
+            assert_eq!(rep.accepted_count, 1);
+            assert_eq!(rep.partial_rejected_count, 1);
+            assert_eq!(rep.retried_count, 1);
+            assert_eq!(rep.dropped_count, 0);
+            item = op_state
+                .pop_front_item()
+                .ok_or("expected retried unprotected item")?;
+            assert_eq!(item.attempts, expected_attempts);
+        }
+        let accepted_rec = sample_log("op-accepted-final")?;
+        let accepted_item = QueuedItem {
+            estimated_bytes: accepted_rec.estimated_queue_bytes(),
+            payload: QueuedPayload::Log(accepted_rec),
+            enqueued_at_unix_nanos: 1,
+            attempts: 0,
+            next_retry_at: None,
+        };
+        let exhausted_rep = super::apply_transport_outcome(
+            &mut op_state,
+            vec![accepted_item, item],
+            0,
+            Ok(TransportAck::PartialReject {
+                accepted_count: 1,
+                rejected_indices: vec![1],
+                reason_code: "rate_limited".to_owned(),
+            }),
+            now,
+        );
+        assert_eq!(exhausted_rep.accepted_count, 1);
+        assert_eq!(exhausted_rep.partial_rejected_count, 1);
+        assert_eq!(exhausted_rep.retried_count, 0);
+        assert_eq!(exhausted_rep.dropped_count, 1);
+        assert!(op_state.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_worker_wake_hub_and_batch_shrink_boundaries_are_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. PendingWorker::join_if_finished joins a completed handle and clears it.
+        let handle = std::thread::spawn(|| {});
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(handle.is_finished());
+        let mut pending = super::PendingWorker {
+            handle: Some(handle),
+            batch: Vec::new(),
+            quarantined_during_encode: 0,
+            cancel: super::CancellationToken::new(),
+            outcome: Arc::new(super::WorkerOutcomeSlot::new()),
+        };
+        pending.join_if_finished();
+        assert!(pending.handle.is_none());
+
+        // 2. WakeHub tracks monotonic sequence numbers and wakes waiters promptly.
+        let hub = Arc::new(super::WakeHub::new());
+        assert_eq!(hub.current_seq(), 0);
+        hub.notify();
+        assert_eq!(hub.current_seq(), 1);
+        hub.notify();
+        assert_eq!(hub.current_seq(), 2);
+
+        let fast_start = Instant::now();
+        hub.wait_until(0, fast_start + Duration::from_secs(5));
+        assert!(fast_start.elapsed() < Duration::from_secs(1));
+
+        let seq_before = hub.current_seq();
+        let notified = Arc::new(AtomicBool::new(false));
+        let wait_elapsed = std::thread::scope(|scope| {
+            let hub_bg = Arc::clone(&hub);
+            let notified_bg = Arc::clone(&notified);
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                notified_bg.store(true, Ordering::Release);
+                hub_bg.notify();
+            });
+            let start = Instant::now();
+            hub.wait_until(seq_before, start + Duration::from_secs(3));
+            start.elapsed()
+        });
+        assert!(notified.load(Ordering::Acquire));
+        assert_eq!(hub.current_seq(), seq_before + 1);
+        assert!(wait_elapsed < Duration::from_millis(1_500));
+
+        // 3. prepare_destination_batch & pack_homogeneous_budget_batch_with_limits admit exact
+        //    `now == retry_at` and stop at `now < future_retry_at`.
+        let now = Instant::now();
+        let cfg = sample_config("retry-exact", ExportProtocol::OtlpHttp, 4)?;
+        let mut exact_state = DestinationState::new(cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        let rec0 = sample_log("retry-exact-0")?;
+        exact_state.push_front_item(QueuedItem {
+            estimated_bytes: rec0.estimated_queue_bytes(),
+            payload: QueuedPayload::Log(rec0),
+            enqueued_at_unix_nanos: 1,
+            attempts: 1,
+            next_retry_at: Some(now),
+        });
+        assert!(matches!(
+            prepare_destination_batch(&mut exact_state, now),
+            BatchPrep::Ready { ref batch, .. } if batch.len() == 1
+        ));
+
+        let mut pack_state = DestinationState::new(cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        for (idx, retry_at) in [
+            ("pack-0", None),
+            ("pack-1", Some(now)),
+            ("pack-2", Some(now + Duration::from_secs(1))),
+        ] {
+            let rec = sample_log(idx)?;
+            let item = QueuedItem {
+                estimated_bytes: rec.estimated_queue_bytes(),
+                payload: QueuedPayload::Log(rec),
+                enqueued_at_unix_nanos: 1,
+                attempts: 0,
+                next_retry_at: retry_at,
+            };
+            pack_state.queued_bytes = pack_state.queued_bytes.saturating_add(item.estimated_bytes);
+            pack_state.queue.push_back(item);
+        }
+        let packed = pack_homogeneous_budget_batch_with_limits(
+            &mut pack_state,
+            SignalKind::Logs,
+            now,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+        );
+        assert_eq!(packed.len(), 2);
+        assert_eq!(pack_state.queue.len(), 1);
+
+        // 4. shrink_valid_batch_to_fit halves batch size (`4 -> 2`), requeues overflow in FIFO
+        //    order, and fails closed (`OnlyQuarantined`) when even 1 item cannot encode.
+        let mut shrink_state = DestinationState::new(cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        let mut four_items = Vec::new();
+        for name in ["s0", "s1", "s2", "s3"] {
+            let rec = sample_log(name)?;
+            four_items.push(QueuedItem {
+                estimated_bytes: rec.estimated_queue_bytes(),
+                payload: QueuedPayload::Log(rec),
+                enqueued_at_unix_nanos: 1,
+                attempts: 0,
+                next_retry_at: None,
+            });
+        }
+        let shrink_ok =
+            super::shrink_valid_batch_to_fit(&mut shrink_state, four_items, 1, |items| {
+                assert!(!items.is_empty());
+                if items.len() <= 2 {
+                    super::encode_batch_for_destination(&cfg, SignalKind::Logs, items)
+                } else {
+                    Err(crate::error::TelemetryError::InvalidField {
+                        field: "batch",
+                        reason: "oversized",
+                    })
+                }
+            });
+        match shrink_ok {
+            BatchPrep::Ready {
+                batch, quarantined, ..
+            } => {
+                assert_eq!(batch.len(), 2);
+                assert_eq!(quarantined, 1);
+            }
+            _ => {
+                return Err("expected BatchPrep::Ready".into());
+            }
+        }
+        assert_eq!(shrink_state.queue.len(), 2);
+        let overflow_first = shrink_state
+            .pop_front_item()
+            .ok_or("expected first overflow item")?;
+        assert!(matches!(
+            overflow_first.payload,
+            QueuedPayload::Log(ref rec) if rec.event_id() == "s2"
+        ));
+
+        let mut fail_state = DestinationState::new(cfg, 64, TEST_STARTED_AT_NANOS)?;
+        let mut two_items = Vec::new();
+        for name in ["f0", "f1"] {
+            let rec = sample_log(name)?;
+            two_items.push(QueuedItem {
+                estimated_bytes: rec.estimated_queue_bytes(),
+                payload: QueuedPayload::Log(rec),
+                enqueued_at_unix_nanos: 1,
+                attempts: 0,
+                next_retry_at: None,
+            });
+        }
+        let shrink_fail =
+            super::shrink_valid_batch_to_fit(&mut fail_state, two_items, 2, |items| {
+                assert!(!items.is_empty());
+                Err(crate::error::TelemetryError::InvalidField {
+                    field: "batch",
+                    reason: "always-fail",
+                })
+            });
+        assert!(matches!(
+            shrink_fail,
+            BatchPrep::OnlyQuarantined { quarantined: 2 }
+        ));
+        assert_eq!(fail_state.queue.len(), 2);
         Ok(())
     }
 }

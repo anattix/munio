@@ -13,11 +13,12 @@ use munio_evidence::verifier::{
     verify_evidence_authenticated,
 };
 use munio_telemetry::config::{
-    DEFAULT_QUEUE_MAX_BYTES, DEFAULT_SEND_TIMEOUT_MILLIS, DestinationConfig, DestinationId,
-    EndpointUrl, ExportProtocol, MAX_BATCH_SIZE, MAX_DESTINATION_ID_BYTES, MAX_DESTINATIONS,
-    MAX_ENDPOINT_URL_BYTES, MAX_OPTION_TOKEN_BYTES, MAX_QUEUE_CAPACITY, MAX_QUEUE_MAX_BYTES,
-    MAX_RETRY_ATTEMPTS, MAX_SECRET_REF_BYTES, MAX_SEND_TIMEOUT_MILLIS,
-    MAX_STRUCTURED_METADATA_KEYS, MIN_QUEUE_MAX_BYTES, OTLP_SPEC_VERSION, ProtocolOptions,
+    DEFAULT_QUEUE_MAX_BYTES, DEFAULT_RETRY_BACKOFF_BASE_MILLIS, DEFAULT_SEND_TIMEOUT_MILLIS,
+    DestinationConfig, DestinationId, EndpointUrl, ExportProtocol, MAX_BATCH_SIZE,
+    MAX_DESTINATION_ID_BYTES, MAX_DESTINATIONS, MAX_ENDPOINT_URL_BYTES, MAX_OPTION_TOKEN_BYTES,
+    MAX_QUEUE_CAPACITY, MAX_QUEUE_MAX_BYTES, MAX_RETRY_ATTEMPTS, MAX_RETRY_BACKOFF_MILLIS,
+    MAX_SECRET_REF_BYTES, MAX_SEND_TIMEOUT_MILLIS, MAX_STRUCTURED_METADATA_KEYS,
+    MIN_QUEUE_MAX_BYTES, MIN_RETRY_BACKOFF_BASE_MILLIS, OTLP_SPEC_VERSION, ProtocolOptions,
     SignalKind, TokenSecretRef,
 };
 use munio_telemetry::encode::{
@@ -30,16 +31,17 @@ use munio_telemetry::encode::{
 };
 use munio_telemetry::error::TelemetryError;
 use munio_telemetry::metrics::{
-    ALLOWED_METRIC_LABEL_KEYS, DashboardMetric, FORBIDDEN_METRIC_LABEL_KEYS, MAX_LABEL_VALUE_BYTES,
-    MAX_LABELS_PER_SAMPLE, MAX_SERIES_PER_METRIC, MetricCardinalityTracker, MetricKind,
-    MetricSample, is_allowed_metric_label_key, is_forbidden_metric_label_key_exact,
+    ALLOWED_METRIC_LABEL_KEYS, DashboardMetric, FORBIDDEN_METRIC_LABEL_KEYS, MAX_LABEL_KEY_BYTES,
+    MAX_LABEL_VALUE_BYTES, MAX_LABELS_PER_SAMPLE, MAX_SERIES_PER_METRIC, MetricCardinalityTracker,
+    MetricKind, MetricSample, is_allowed_metric_label_key, is_forbidden_metric_label_key_exact,
     validate_metric_label_key,
 };
 use munio_telemetry::model::{
-    ApiActivityAuditRecord, AttributeValue, MAX_ATTRIBUTE_KEY_BYTES, MAX_ATTRIBUTE_VALUE_BYTES,
-    MAX_BODY_OTLP_DEPTH, MAX_BODY_OTLP_NODES, MAX_BODY_OTLP_STRING_BYTES, MAX_EVENT_ID_BYTES,
-    MAX_OBSERVATION_FIELD_BYTES, MAX_RECORD_ATTRIBUTES, MAX_SPAN_NAME_BYTES, ProcessAction,
-    ProcessObservationRecord, RecordClass, SamplingDecision, TelemetryRecord,
+    ApiActivityAuditRecord, ApiActivityStatus, AttributeValue, MAX_ATTRIBUTE_KEY_BYTES,
+    MAX_ATTRIBUTE_VALUE_BYTES, MAX_BODY_OTLP_DEPTH, MAX_BODY_OTLP_NODES,
+    MAX_BODY_OTLP_STRING_BYTES, MAX_EVENT_ID_BYTES, MAX_GRPC_STATUS_CODE, MAX_HTTP_STATUS_CODE,
+    MAX_OBSERVATION_FIELD_BYTES, MAX_RECORD_ATTRIBUTES, MAX_SPAN_NAME_BYTES, MIN_HTTP_STATUS_CODE,
+    ProcessAction, ProcessObservationRecord, RecordClass, SamplingDecision, TelemetryRecord,
     UNTRUSTED_TENANT_ATTRIBUTE_KEYS, evaluate_sampling, is_reserved_system_attribute_key,
     is_untrusted_tenant_attribute_key, measure_otlp_any_value_budget, sampling_decision_for_bucket,
 };
@@ -349,6 +351,35 @@ fn error_display_covers_all_variants() -> TestResult {
             rendered.contains(expected_substr),
             "display `{rendered}` missing `{expected_substr}`"
         );
+    }
+
+    // Control characters and Unicode bidi overrides in caller-supplied strings must be escaped.
+    let bidi_rlo = char::from_u32(0x202E).unwrap_or('?');
+    let hostile = format!("bad\r\nforged\x1b[31m{bidi_rlo}rtl");
+    for err in [
+        TelemetryError::DuplicateDestinationId {
+            destination_id: hostile.clone(),
+        },
+        TelemetryError::UnknownDestination {
+            destination_id: hostile.clone(),
+        },
+        TelemetryError::UntrustedTenantOverrideAttribute {
+            key: hostile.clone(),
+        },
+        TelemetryError::ForbiddenMetricLabelKey {
+            key: hostile.clone(),
+        },
+        TelemetryError::UnlistedMetricLabelKey { key: hostile },
+    ] {
+        let rendered = err.to_string();
+        assert!(!rendered.contains('\n'), "unescaped LF in `{rendered}`");
+        assert!(!rendered.contains('\r'), "unescaped CR in `{rendered}`");
+        assert!(!rendered.contains('\x1b'), "unescaped ESC in `{rendered}`");
+        assert!(
+            !rendered.contains(bidi_rlo),
+            "unescaped bidi override in `{rendered}`"
+        );
+        assert!(rendered.contains("\\r\\n"));
     }
     Ok(())
 }
@@ -817,24 +848,42 @@ fn destination_config_bounds_and_protocol_options_fail_closed() -> TestResult {
         exact_max.send_timeout(),
         Duration::from_millis(DEFAULT_SEND_TIMEOUT_MILLIS)
     );
+    assert_eq!(
+        exact_max.retry_backoff_base_millis(),
+        DEFAULT_RETRY_BACKOFF_BASE_MILLIS
+    );
+    assert_eq!(
+        exact_max.retry_backoff_base(),
+        Duration::from_millis(DEFAULT_RETRY_BACKOFF_BASE_MILLIS)
+    );
     assert_eq!(exact_max.trace_sampling_permille(), 1_000);
     assert!(exact_max.loki_structured_metadata_keys().is_empty());
     assert_eq!(exact_max.splunk_index(), None);
     assert_eq!(exact_max.splunk_sourcetype(), None);
 
-    // Queue byte budget and send timeout builder boundaries
+    // Queue byte budget, send timeout, and retry backoff base builder boundaries
     let tuned = exact_max
         .clone()
         .with_queue_max_bytes(MIN_QUEUE_MAX_BYTES)?
-        .with_send_timeout_millis(1)?;
+        .with_send_timeout_millis(1)?
+        .with_retry_backoff_base_millis(MIN_RETRY_BACKOFF_BASE_MILLIS)?;
     assert_eq!(tuned.queue_max_bytes(), MIN_QUEUE_MAX_BYTES);
     assert_eq!(tuned.send_timeout_millis(), 1);
+    assert_eq!(
+        tuned.retry_backoff_base_millis(),
+        MIN_RETRY_BACKOFF_BASE_MILLIS
+    );
     let tuned_max = exact_max
         .clone()
         .with_queue_max_bytes(MAX_QUEUE_MAX_BYTES)?
-        .with_send_timeout_millis(MAX_SEND_TIMEOUT_MILLIS)?;
+        .with_send_timeout_millis(MAX_SEND_TIMEOUT_MILLIS)?
+        .with_retry_backoff_base_millis(MAX_RETRY_BACKOFF_MILLIS)?;
     assert_eq!(tuned_max.queue_max_bytes(), MAX_QUEUE_MAX_BYTES);
     assert_eq!(tuned_max.send_timeout_millis(), MAX_SEND_TIMEOUT_MILLIS);
+    assert_eq!(
+        tuned_max.retry_backoff_base_millis(),
+        MAX_RETRY_BACKOFF_MILLIS
+    );
     assert!(
         exact_max
             .clone()
@@ -850,7 +899,14 @@ fn destination_config_bounds_and_protocol_options_fail_closed() -> TestResult {
     assert!(exact_max.clone().with_send_timeout_millis(0).is_err());
     assert!(
         exact_max
+            .clone()
             .with_send_timeout_millis(MAX_SEND_TIMEOUT_MILLIS + 1)
+            .is_err()
+    );
+    assert!(exact_max.clone().with_retry_backoff_base_millis(0).is_err());
+    assert!(
+        exact_max
+            .with_retry_backoff_base_millis(MAX_RETRY_BACKOFF_MILLIS + 1)
             .is_err()
     );
 
@@ -1700,7 +1756,7 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
         "plan.create",
         "allowed",
         "human_admin",
-        201,
+        ApiActivityStatus::http(201)?,
     )?;
     assert_eq!(api_rec.event_id(), "api-1");
     assert_eq!(api_rec.observed_at_unix_millis(), 1_700_000_000_500);
@@ -1708,12 +1764,51 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
     assert_eq!(api_rec.outcome(), "allowed");
     assert_eq!(api_rec.actor_class(), "human_admin");
     assert_eq!(api_rec.status_code(), 201);
+    assert_eq!(api_rec.transport(), "http");
+    assert!(api_rec.status().is_http());
+    assert!(!api_rec.status().is_grpc());
 
-    assert!(ApiActivityAuditRecord::new("a", -1, "op", "ok", "svc", 200).is_err());
-    assert!(ApiActivityAuditRecord::new("a", 0, "op", "ok", "svc", 0).is_err());
-    assert!(ApiActivityAuditRecord::new("a", 0, "", "ok", "svc", 200).is_err());
-    assert!(ApiActivityAuditRecord::new("a", 0, "op", "", "svc", 200).is_err());
-    assert!(ApiActivityAuditRecord::new("a", 0, "op", "ok", "", 200).is_err());
+    // Transport-tagged HTTP and gRPC status code boundaries (gRPC 0 = OK is valid!)
+    assert_eq!(ApiActivityStatus::http(MIN_HTTP_STATUS_CODE)?.code(), 100);
+    assert_eq!(ApiActivityStatus::http(MAX_HTTP_STATUS_CODE)?.code(), 599);
+    assert!(ApiActivityStatus::http(MIN_HTTP_STATUS_CODE - 1).is_err());
+    assert!(ApiActivityStatus::http(0).is_err());
+    assert!(ApiActivityStatus::http(MAX_HTTP_STATUS_CODE + 1).is_err());
+
+    let grpc_ok = ApiActivityStatus::grpc(0)?;
+    assert_eq!(grpc_ok.code(), 0);
+    assert_eq!(grpc_ok.transport(), "grpc");
+    assert!(grpc_ok.is_grpc());
+    assert!(!grpc_ok.is_http());
+    assert_eq!(ApiActivityStatus::grpc(MAX_GRPC_STATUS_CODE)?.code(), 16);
+    assert!(ApiActivityStatus::grpc(MAX_GRPC_STATUS_CODE + 1).is_err());
+
+    let grpc_api_rec = ApiActivityAuditRecord::new(
+        "api-grpc-0",
+        1_700_000_000_500,
+        "plan.stream",
+        "allowed",
+        "agent",
+        grpc_ok,
+    )?;
+    assert_eq!(grpc_api_rec.status_code(), 0);
+    assert_eq!(grpc_api_rec.transport(), "grpc");
+
+    assert!(
+        ApiActivityAuditRecord::new("a", -1, "op", "ok", "svc", ApiActivityStatus::http(200)?)
+            .is_err()
+    );
+    assert!(
+        ApiActivityAuditRecord::new("a", 0, "", "ok", "svc", ApiActivityStatus::http(200)?)
+            .is_err()
+    );
+    assert!(
+        ApiActivityAuditRecord::new("a", 0, "op", "", "svc", ApiActivityStatus::http(200)?)
+            .is_err()
+    );
+    assert!(
+        ApiActivityAuditRecord::new("a", 0, "op", "ok", "", ApiActivityStatus::http(200)?).is_err()
+    );
     Ok(())
 }
 
@@ -1896,6 +1991,29 @@ fn metric_catalog_allowlist_denylist_and_cardinality_guard() -> TestResult {
             key: "unlisted_dim".to_owned()
         })
     );
+    // Upfront key length and charset bounds reject malformed keys before echoing them into errors
+    let oversized_key = "k".repeat(MAX_LABEL_KEY_BYTES + 1);
+    let bidi_rlo = char::from_u32(0x202E).unwrap_or('?');
+    let bidi_key = format!("bad{bidi_rlo}key");
+    for bad_key in [
+        "",
+        oversized_key.as_str(),
+        "bad\nkey",
+        bidi_key.as_str(),
+        "bad/key",
+        "bad space",
+    ] {
+        assert!(
+            matches!(
+                validate_metric_label_key(bad_key),
+                Err(TelemetryError::InvalidField {
+                    field: "label_key",
+                    ..
+                })
+            ),
+            "expected InvalidField(label_key) for `{bad_key:?}`"
+        );
+    }
 
     // MetricSample bounds
     assert!(matches!(
@@ -1982,10 +2100,19 @@ fn metric_catalog_allowlist_denylist_and_cardinality_guard() -> TestResult {
         44,
         BTreeMap::from([("operating_mode".to_owned(), "self".to_owned())]),
     )?;
+    tracker.check_admit(&s1)?;
+    assert_eq!(tracker.series_count(DashboardMetric::PlanLatencyMillis), 0);
     tracker.admit(&s1)?;
     tracker.admit(&s1)?; // Re-admission of existing series succeeds
     tracker.admit(&s2)?;
     assert_eq!(tracker.series_count(DashboardMetric::PlanLatencyMillis), 2);
+    assert_eq!(
+        tracker.check_admit(&s3),
+        Err(TelemetryError::MetricCardinalityLimitExceeded {
+            metric: "munio.plan.latency_ms",
+            max_series: 2,
+        })
+    );
     assert_eq!(
         tracker.admit(&s3),
         Err(TelemetryError::MetricCardinalityLimitExceeded {
@@ -2480,14 +2607,22 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         "tenant.list",
         "allowed",
         "human_admin",
-        200,
+        ApiActivityStatus::http(200)?,
     )?;
     let native_rec = encode_api_activity_native_record(&api_rec)?;
     assert_eq!(native_rec.record_class(), RecordClass::Audit);
     assert_eq!(native_rec.timestamp_unix_nanos(), 1_700_000_001_000_000_000);
+    assert_eq!(
+        native_rec.attributes().get("munio.api_transport"),
+        Some(&AttributeValue::String("http".to_owned()))
+    );
     let JsonValue::Object(api_body) = native_rec.body() else {
         return Err("expected object body for native API activity record".into());
     };
+    assert_eq!(
+        api_body.get("status_transport"),
+        Some(&JsonValue::String("http".to_owned()))
+    );
     assert_eq!(api_body.get("ocsf_class_uid"), Some(&JsonValue::Null));
     assert_eq!(
         api_body.get("proposed_ocsf_class_uid"),
@@ -2498,8 +2633,38 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         Some(&JsonValue::String("pending".to_owned()))
     );
 
+    // gRPC status 0 (OK) encodes cleanly with explicit transport tag
+    let grpc_rec = ApiActivityAuditRecord::new(
+        "api-grpc-1",
+        1_700_000_001_500,
+        "agent.heartbeat",
+        "allowed",
+        "agent",
+        ApiActivityStatus::grpc(0)?,
+    )?;
+    let grpc_native = encode_api_activity_native_record(&grpc_rec)?;
+    assert_eq!(
+        grpc_native.attributes().get("munio.api_transport"),
+        Some(&AttributeValue::String("grpc".to_owned()))
+    );
+    let JsonValue::Object(grpc_body) = grpc_native.body() else {
+        return Err("expected object body for native gRPC API activity record".into());
+    };
+    assert_eq!(grpc_body.get("status_code"), Some(&JsonValue::Int(0)));
+    assert_eq!(
+        grpc_body.get("status_transport"),
+        Some(&JsonValue::String("grpc".to_owned()))
+    );
+
     // Timestamp overflow to Unix nanos fails closed
-    let overflow_api = ApiActivityAuditRecord::new("api-ovf", i64::MAX, "op", "ok", "svc", 200)?;
+    let overflow_api = ApiActivityAuditRecord::new(
+        "api-ovf",
+        i64::MAX,
+        "op",
+        "ok",
+        "svc",
+        ApiActivityStatus::http(200)?,
+    )?;
     assert!(matches!(
         encode_api_activity_native_record(&overflow_api),
         Err(TelemetryError::InvalidField {
@@ -2730,7 +2895,7 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         )?);
     }
     assert_eq!(
-        TelemetryPipeline::with_default_cardinality_cap(too_many).err(),
+        TelemetryPipeline::with_default_cardinality_cap(too_many, 1_000_000_000).err(),
         Some(TelemetryError::TooManyDestinations {
             max: MAX_DESTINATIONS
         })
@@ -2761,7 +2926,7 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         ProtocolOptions::default(),
     )?;
     assert_eq!(
-        TelemetryPipeline::with_default_cardinality_cap(vec![dup_a, dup_b]).err(),
+        TelemetryPipeline::with_default_cardinality_cap(vec![dup_a, dup_b], 1_000_000_000).err(),
         Some(TelemetryError::DuplicateDestinationId {
             destination_id: "dup-id".to_owned()
         })
@@ -2832,6 +2997,7 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     let mut pipeline = TelemetryPipeline::new(
         vec![dest_loki, dest_splunk, dest_mimir, dest_tempo, dest_b],
         1, // cardinality cap = 1 per metric per destination
+        1_000_000_000,
     )?;
     assert_eq!(pipeline.destination_count(), 5);
     assert!(!pipeline.is_observability_degraded());
@@ -2934,7 +3100,8 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         }),
     );
 
-    let reports = pipeline.flush_all(&transport);
+    let t0 = std::time::Instant::now();
+    let reports = pipeline.flush_all_at(&transport, t0);
     assert_eq!(reports.len(), 5);
     let by_id: BTreeMap<&str, _> = reports
         .iter()
@@ -2975,9 +3142,15 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     assert_eq!(b_rep.accepted_count, 1);
     assert!(!b_rep.degraded);
 
-    // 5. Splunk PartialReject retry exhaustion on a-splunk (max_retries = 1; item already used 1 retry)
+    // 5. Protected Audit record on a-splunk honors exponential backoff and is RETAINED across
+    //    PartialReject retry rounds (never dropped on retry exhaustion).
     let loki_id = DestinationId::parse("a-loki")?;
     let splunk_id = DestinationId::parse("a-splunk")?;
+    let splunk_backoff = pipeline.flush_destination_at(&splunk_id, &transport, t0)?;
+    assert_eq!(splunk_backoff.dispatched_count, 0);
+    assert!(splunk_backoff.degraded);
+
+    let t1 = t0 + Duration::from_millis(150);
     scripted.push(
         "a-splunk",
         Ok(TransportAck::PartialReject {
@@ -2986,25 +3159,26 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
             reason_code: "still_rejected".to_owned(),
         }),
     );
-    let splunk_rep2 = pipeline.flush_destination(&splunk_id, &transport)?;
+    let splunk_rep2 = pipeline.flush_destination_at(&splunk_id, &transport, t1)?;
     assert_eq!(splunk_rep2.dispatched_count, 1);
-    assert_eq!(splunk_rep2.retried_count, 0);
-    assert_eq!(splunk_rep2.dropped_count, 1);
+    assert_eq!(splunk_rep2.retried_count, 1);
+    assert_eq!(splunk_rep2.dropped_count, 0);
     assert_eq!(splunk_rep2.partial_rejected_count, 1);
 
-    // Permanent transport error drops batch cleanly without retries
+    // Permanent transport error drops batch cleanly without retries (including protected records)
     let perm_log = make_log("perm-1", RecordClass::Audit)?;
     let _ = pipeline.enqueue_record(&t_a, &perm_log, 18_000_000_000)?;
+    let t2 = t1 + Duration::from_millis(250);
     scripted.push(
         "a-splunk",
         Err(TransportError::Permanent {
             code: "invalid_token".to_owned(),
         }),
     );
-    let splunk_perm = pipeline.flush_destination(&splunk_id, &transport)?;
-    assert_eq!(splunk_perm.dispatched_count, 1);
+    let splunk_perm = pipeline.flush_destination_at(&splunk_id, &transport, t2)?;
+    assert_eq!(splunk_perm.dispatched_count, 2);
     assert_eq!(splunk_perm.accepted_count, 0);
-    assert_eq!(splunk_perm.dropped_count, 1);
+    assert_eq!(splunk_perm.dropped_count, 2);
     assert!(splunk_perm.degraded);
 
     // OTLP warning-only OtlpPartialSuccess (rejected_count == 0, non-empty warning over 256B)
@@ -3016,7 +3190,7 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
             error_message: Some(long_warn),
         }),
     );
-    let loki_warn_rep = pipeline.flush_destination(&loki_id, &transport)?;
+    let loki_warn_rep = pipeline.flush_destination_at(&loki_id, &transport, t2)?;
     assert_eq!(loki_warn_rep.dispatched_count, 1);
     assert_eq!(loki_warn_rep.accepted_count, 1);
     assert_eq!(loki_warn_rep.dropped_count, 0);
@@ -3052,13 +3226,16 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     assert_eq!(loki_health.tenant_id, t_a);
     assert_eq!(loki_health.protocol, ExportProtocol::GrafanaLokiOtlp);
     assert_eq!(loki_health.backlog_len, 0);
+    assert_eq!(loki_health.in_doubt_len, 0);
     assert_eq!(loki_health.queued_bytes, 0);
     assert_eq!(loki_health.oldest_queued_age_seconds, 0);
     assert_eq!(loki_health.retries_total, 0);
     assert_eq!(loki_health.drops_total, 4); // 2 evicted + 1 full + 1 OTLP partial-rejected
+    assert_eq!(loki_health.protected_drops_total, 2); // 1 full + 1 OTLP partial-rejected
     assert_eq!(loki_health.partial_rejects_total, 1);
     assert_eq!(loki_health.projection_errors_total, 1);
     assert_eq!(loki_health.sent_items_total, 2);
+    assert_eq!(loki_health.started_at_unix_nanos, 1_000_000_000);
     assert!(loki_health.degraded);
 
     let health_metrics = loki_health.to_dashboard_metrics(20_000_000_000)?;
@@ -3067,25 +3244,43 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         health_metrics[0].metric(),
         DashboardMetric::ExportBacklogItems
     );
+    assert_eq!(health_metrics[0].start_timestamp_unix_nanos(), None);
     assert_eq!(
         health_metrics[1].metric(),
         DashboardMetric::ExportOldestAgeSeconds
     );
+    assert_eq!(health_metrics[1].start_timestamp_unix_nanos(), None);
     assert_eq!(
         health_metrics[2].metric(),
         DashboardMetric::ExportRetriesTotal
+    );
+    assert_eq!(
+        health_metrics[2].start_timestamp_unix_nanos(),
+        Some(1_000_000_000)
     );
     assert_eq!(
         health_metrics[3].metric(),
         DashboardMetric::ExportDropsTotal
     );
     assert_eq!(
+        health_metrics[3].start_timestamp_unix_nanos(),
+        Some(1_000_000_000)
+    );
+    assert_eq!(
         health_metrics[4].metric(),
         DashboardMetric::ExportPartialRejectsTotal
     );
     assert_eq!(
+        health_metrics[4].start_timestamp_unix_nanos(),
+        Some(1_000_000_000)
+    );
+    assert_eq!(
         health_metrics[5].metric(),
         DashboardMetric::ProjectionErrorsTotal
+    );
+    assert_eq!(
+        health_metrics[5].start_timestamp_unix_nanos(),
+        Some(1_000_000_000)
     );
     Ok(())
 }
@@ -3106,7 +3301,7 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
         ProtocolOptions::default(),
     )?;
     let dest_id = dest.id().clone();
-    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest])?;
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
 
     // Enqueue 2 logs + 1 trace: flush stops at signal boundary (dispatches only the 2 logs)
     let log1 = make_log("fifo-1", RecordClass::Audit)?;
@@ -3124,20 +3319,22 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
     // First flush hits Transient error -> both logs re-queued in FIFO order (fifo-1 before fifo-2)
     let scripted = ScriptedTransport::new();
     let transport: Arc<dyn ExportTransport> = scripted.clone();
+    let t0 = std::time::Instant::now();
     scripted.push(
         "otlp-mix",
         Err(TransportError::Transient {
             code: "timeout".to_owned(),
         }),
     );
-    let r1 = pipeline.flush_destination(&dest_id, &transport)?;
+    let r1 = pipeline.flush_destination_at(&dest_id, &transport, t0)?;
     assert_eq!(r1.dispatched_count, 2);
     assert_eq!(r1.retried_count, 2);
     assert_eq!(r1.dropped_count, 0);
     assert!(r1.degraded);
 
-    // Second flush succeeds -> verify FIFO order preserved (fifo-1 appears before fifo-2 in body)
-    let r2 = pipeline.flush_destination(&dest_id, &transport)?;
+    // Second flush after backoff succeeds -> verify FIFO order preserved (fifo-1 before fifo-2)
+    let t1 = t0 + Duration::from_millis(150);
+    let r2 = pipeline.flush_destination_at(&dest_id, &transport, t1)?;
     assert_eq!(r2.accepted_count, 2);
     assert!(!r2.degraded);
     let sent = scripted.sent_snapshot();
@@ -3149,14 +3346,15 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
     let pos2 = body2.find("fifo-2").ok_or("missing fifo-2")?;
     assert!(pos1 < pos2, "FIFO order violated on transient retry");
 
-    // Third flush dispatches the trace and hits malformed FullAck (wrong count) -> retries,
+    // Third flush dispatches the operational trace and hits malformed FullAck -> retries,
     // then hits protocol-mismatched PartialReject on OTLP -> drops after exhausting max_retries = 1
     scripted.push("otlp-mix", Ok(TransportAck::FullAck { accepted_count: 99 }));
-    let r3 = pipeline.flush_destination(&dest_id, &transport)?;
+    let r3 = pipeline.flush_destination_at(&dest_id, &transport, t1)?;
     assert_eq!(r3.retried_count, 1);
     assert_eq!(r3.dropped_count, 0);
     assert!(r3.degraded);
 
+    let t2 = t1 + Duration::from_millis(150);
     scripted.push(
         "otlp-mix",
         Ok(TransportAck::PartialReject {
@@ -3165,7 +3363,7 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
             reason_code: "not_allowed_on_otlp".to_owned(),
         }),
     );
-    let r4 = pipeline.flush_destination(&dest_id, &transport)?;
+    let r4 = pipeline.flush_destination_at(&dest_id, &transport, t2)?;
     assert_eq!(r4.retried_count, 0);
     assert_eq!(r4.dropped_count, 1);
     assert!(r4.degraded);
@@ -3214,14 +3412,17 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
         tenant_id: t_a,
         protocol: ExportProtocol::OtlpHttp,
         backlog_len: 0,
+        in_doubt_len: 0,
         queued_bytes: 0,
         oldest_queued_age_seconds: 0,
         retries_total: 0,
         drops_total: 0,
+        protected_drops_total: 0,
         partial_rejects_total: 0,
         projection_errors_total: 0,
         sent_items_total: 0,
         consecutive_failures: 0,
+        started_at_unix_nanos: 0,
         degraded: false,
     };
     let mut h_backlog = base_health.clone();
@@ -3289,7 +3490,7 @@ fn boundary_lengths_parent_pid_batch_cap_and_multi_partial_reject() -> TestResul
         "plan.create",
         "allowed",
         "human_admin",
-        200,
+        ApiActivityStatus::http(200)?,
     )?;
     assert_eq!(api_rec.event_id().len(), MAX_EVENT_ID_BYTES);
 
@@ -3324,7 +3525,8 @@ fn boundary_lengths_parent_pid_batch_cap_and_multi_partial_reject() -> TestResul
         ProtocolOptions::default(),
     )?;
     let cap_id = dest_cap.id().clone();
-    let mut pipeline_cap = TelemetryPipeline::with_default_cardinality_cap(vec![dest_cap])?;
+    let mut pipeline_cap =
+        TelemetryPipeline::with_default_cardinality_cap(vec![dest_cap], 1_000_000_000)?;
     for i in 1..=3 {
         let rec = make_log(&format!("cap-log-{i}"), RecordClass::Audit)?;
         pipeline_cap.enqueue_record(&t_a, &rec, 1_000_000_000 * i)?;
@@ -3352,11 +3554,13 @@ fn boundary_lengths_parent_pid_batch_cap_and_multi_partial_reject() -> TestResul
         ProtocolOptions::default(),
     )?;
     let multi_id = dest_multi.id().clone();
-    let mut pipeline_multi = TelemetryPipeline::with_default_cardinality_cap(vec![dest_multi])?;
+    let mut pipeline_multi =
+        TelemetryPipeline::with_default_cardinality_cap(vec![dest_multi], 1_000_000_000)?;
     for i in 1..=3 {
         let rec = make_log(&format!("multi-log-{i}"), RecordClass::Audit)?;
         pipeline_multi.enqueue_record(&t_a, &rec, 2_000_000_000 * i)?;
     }
+    let t0 = std::time::Instant::now();
     scripted.push(
         "multi-rej",
         Ok(TransportAck::PartialReject {
@@ -3365,14 +3569,18 @@ fn boundary_lengths_parent_pid_batch_cap_and_multi_partial_reject() -> TestResul
             reason_code: "partial_throttle".to_owned(),
         }),
     );
-    let r_multi = pipeline_multi.flush_destination(&multi_id, &transport)?;
+    let r_multi = pipeline_multi.flush_destination_at(&multi_id, &transport, t0)?;
     assert_eq!(r_multi.dispatched_count, 3);
     assert_eq!(r_multi.accepted_count, 1);
     assert_eq!(r_multi.retried_count, 2);
     assert_eq!(r_multi.dropped_count, 0);
     assert_eq!(r_multi.partial_rejected_count, 2);
-    // Next flush accepts the 2 re-queued items (multi-log-1 and multi-log-3 in FIFO order)
-    let r_retry = pipeline_multi.flush_destination(&multi_id, &transport)?;
+    // Next flush after backoff accepts the 2 re-queued items (multi-log-1 and multi-log-3 in FIFO order)
+    let r_retry = pipeline_multi.flush_destination_at(
+        &multi_id,
+        &transport,
+        t0 + Duration::from_millis(150),
+    )?;
     assert_eq!(r_retry.dispatched_count, 2);
     assert_eq!(r_retry.accepted_count, 2);
     let sent = scripted.sent_snapshot();
@@ -3863,7 +4071,7 @@ fn budget_aware_batch_packing_handles_max_1024_audit_batch_without_mcj1_overflow
         ProtocolOptions::default(),
     )?;
     let dest_id = dest.id().clone();
-    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest])?;
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
 
     for idx in 0..MAX_BATCH_SIZE {
         let mut attrs = BTreeMap::new();
@@ -3941,7 +4149,7 @@ fn queue_byte_cap_and_atomic_eviction_protect_audit_records_under_memory_pressur
     )?
     .with_queue_max_bytes(MIN_QUEUE_MAX_BYTES)?;
     let dest_id = dest.id().clone();
-    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest])?;
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
 
     // Fill queue near 4 KiB byte cap with operational logs (~1.5 KiB each -> 2 fit, 3rd drops)
     let make_sized = |id: &str, class: RecordClass, body_len: usize| {
@@ -4094,7 +4302,8 @@ fn concurrent_flush_all_isolates_stalled_destination_and_enforces_send_timeout_c
         ProtocolOptions::default(),
     )?
     .with_send_timeout_millis(1_000)?;
-    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![slow, fast])?;
+    let mut pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![slow, fast], 1_000_000_000)?;
     let rec = make_log("iso-1", RecordClass::Audit)?;
     pipeline.enqueue_record(&t_a, &rec, 1_700_000_000_000_000_000)?;
 
@@ -4118,7 +4327,8 @@ fn concurrent_flush_all_isolates_stalled_destination_and_enforces_send_timeout_c
     assert_eq!(fast_rep.accepted_count, 1);
     assert!(!fast_rep.degraded);
     assert_eq!(slow_rep.accepted_count, 0);
-    assert_eq!(slow_rep.retried_count, 1);
+    assert_eq!(slow_rep.retried_count, 0);
+    assert_eq!(slow_rep.in_doubt_count, 1);
     assert!(slow_rep.degraded);
 
     let guard = iso_transport.state.lock().map_err(|_| "lock poisoned")?;
@@ -4129,6 +4339,21 @@ fn concurrent_flush_all_isolates_stalled_destination_and_enforces_send_timeout_c
     assert!(guard.fast_completed);
     assert!(guard.slow_exited);
     assert!(guard.slow_saw_cancel);
+    drop(guard);
+
+    // Reap completed supervised worker: `slow_exited` fires inside `send()` right before the
+    // worker closure publishes its outcome into the slot, so poll briefly until reaped.
+    let slow_id = DestinationId::parse("slow-dest")?;
+    let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut reaped = pipeline.flush_destination(&slow_id, &transport)?;
+    while reaped.in_doubt_count == 1 && std::time::Instant::now() < reap_deadline {
+        std::thread::yield_now();
+        reaped = pipeline.flush_destination(&slow_id, &transport)?;
+    }
+    assert_eq!(reaped.in_doubt_count, 0);
+    assert_eq!(reaped.retried_count, 1);
+    assert_eq!(reaped.dropped_count, 0);
+    assert!(reaped.degraded);
     Ok(())
 }
 
@@ -4162,14 +4387,17 @@ fn trace_sampling_bucket_distribution_and_max_destination_id_metrics_are_sound()
         tenant_id: tenant_a()?,
         protocol: ExportProtocol::OtlpGrpc,
         backlog_len: 1,
+        in_doubt_len: 0,
         queued_bytes: 512,
         oldest_queued_age_seconds: 2,
         retries_total: 0,
         drops_total: 0,
+        protected_drops_total: 0,
         partial_rejects_total: 0,
         projection_errors_total: 0,
         sent_items_total: 10,
         consecutive_failures: 0,
+        started_at_unix_nanos: 1_000_000_000,
         degraded: false,
     };
     let samples = health.to_dashboard_metrics(1_700_000_000_000_000_000)?;
@@ -4368,7 +4596,8 @@ fn body_otlp_budget_loki_tempo_mcj1_cost_and_grpc_batch_shrink_work_end_to_end()
         1_000,
         ProtocolOptions::default(),
     )?;
-    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![loki, tempo])?;
+    let mut pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![loki, tempo], 1_000_000_000)?;
 
     let mut mixed_attrs = BTreeMap::new();
     mixed_attrs.insert("str_k".to_owned(), AttributeValue::String("v".to_owned()));
@@ -4440,7 +4669,8 @@ fn body_otlp_budget_loki_tempo_mcj1_cost_and_grpc_batch_shrink_work_end_to_end()
         ProtocolOptions::default(),
     )?
     .with_queue_max_bytes(16 * 1024 * 1024)?;
-    let mut grpc_pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![grpc])?;
+    let mut grpc_pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![grpc], 1_000_000_000)?;
     // Each log has a 7,500-byte string body; 600 logs > 4.5 MiB > 4 MiB gRPC frame limit.
     let big_body = JsonValue::String("b".repeat(7_500));
     for idx in 0..600usize {
@@ -4480,12 +4710,16 @@ fn body_otlp_budget_loki_tempo_mcj1_cost_and_grpc_batch_shrink_work_end_to_end()
     let dyn_ack: Arc<dyn ExportTransport> = Arc::new(DynamicFullAck);
     let first_flush =
         grpc_pipeline.flush_destination(&DestinationId::parse("grpc-shrink")?, &dyn_ack)?;
-    assert_eq!(first_flush.accepted_count, 300);
+    assert_eq!(first_flush.accepted_count, 544);
     assert_eq!(first_flush.dropped_count, 0);
     let second_flush =
         grpc_pipeline.flush_destination(&DestinationId::parse("grpc-shrink")?, &dyn_ack)?;
-    assert_eq!(second_flush.accepted_count, 300);
+    assert_eq!(second_flush.accepted_count, 56);
     assert_eq!(second_flush.dropped_count, 0);
+    assert_eq!(
+        first_flush.accepted_count + second_flush.accepted_count,
+        600
+    );
 
     // 4. Exercise OTLP/gRPC metric encoding with start_timestamp_unix_nanos populated.
     let metric_with_start = MetricSample::new(

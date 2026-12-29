@@ -1039,6 +1039,10 @@ pub fn encode_api_activity_native_record(
         JsonValue::String(rec.actor_class().to_owned()),
     );
     body.insert(
+        "status_transport".to_owned(),
+        JsonValue::String(rec.transport().to_owned()),
+    );
+    body.insert(
         "status_code".to_owned(),
         JsonValue::Int(i64::from(rec.status_code())),
     );
@@ -1056,6 +1060,10 @@ pub fn encode_api_activity_native_record(
     attrs.insert(
         "munio.api_operation".to_owned(),
         AttributeValue::String(rec.operation().to_owned()),
+    );
+    attrs.insert(
+        "munio.api_transport".to_owned(),
+        AttributeValue::String(rec.transport().to_owned()),
     );
     attrs.insert(
         "munio.ocsf_mapping_status".to_owned(),

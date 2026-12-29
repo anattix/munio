@@ -16,6 +16,9 @@ use crate::model::is_untrusted_tenant_attribute_key;
 /// Maximum labels permitted on a single [`MetricSample`].
 pub const MAX_LABELS_PER_SAMPLE: usize = 8;
 
+/// Maximum UTF-8 byte length of a metric label key.
+pub const MAX_LABEL_KEY_BYTES: usize = 64;
+
 /// Maximum UTF-8 byte length of a low-cardinality metric label value.
 pub const MAX_LABEL_VALUE_BYTES: usize = 64;
 
@@ -254,16 +257,33 @@ pub const fn is_forbidden_metric_label_key_exact(key: &str) -> bool {
     false
 }
 
-/// Validate a metric label key against the high-cardinality denylist and closed low-cardinality
-/// allowlist.
+/// Validate a metric label key against syntax bounds, the high-cardinality denylist, and the
+/// closed low-cardinality allowlist.
 ///
 /// # Errors
 ///
-/// Returns [`TelemetryError::ForbiddenMetricLabelKey`] if the key matches the identity/ID
-/// denylist, an untrusted tenant-routing attribute, or high-cardinality suffixes (`_uid`,
-/// `_uuid`, `_ip`, `_mac`). Returns [`TelemetryError::UnlistedMetricLabelKey`] for any key
+/// Returns [`TelemetryError::InvalidField`] if the key is empty, exceeds [`MAX_LABEL_KEY_BYTES`],
+/// or contains disallowed characters outside `[A-Za-z0-9._-]`. Returns
+/// [`TelemetryError::ForbiddenMetricLabelKey`] if the key matches the identity/ID denylist, an
+/// untrusted tenant-routing attribute, or high-cardinality suffixes (`_uid`, `_uuid`, `_ip`,
+/// `_mac`). Returns [`TelemetryError::UnlistedMetricLabelKey`] for any syntactically valid key
 /// outside [`ALLOWED_METRIC_LABEL_KEYS`].
 pub fn validate_metric_label_key(key: &str) -> Result<(), TelemetryError> {
+    if key.is_empty() || key.len() > MAX_LABEL_KEY_BYTES {
+        return Err(TelemetryError::InvalidField {
+            field: "label_key",
+            reason: "label key must be 1..=64 bytes",
+        });
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(TelemetryError::InvalidField {
+            field: "label_key",
+            reason: "label key must contain only ASCII alphanumeric, '.', '_', or '-'",
+        });
+    }
     let lower = key.to_ascii_lowercase();
     if is_forbidden_metric_label_key_exact(&lower)
         || is_untrusted_tenant_attribute_key(&lower)
@@ -450,6 +470,29 @@ impl MetricCardinalityTracker {
         })
     }
 
+    /// Check without mutating state whether `sample` can be admitted under the configured
+    /// per-metric series ceiling.
+    ///
+    /// Existing label sets are always admitted without consuming additional capacity; new label
+    /// sets are rejected fail-closed once `max_series_per_metric` distinct series exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::MetricCardinalityLimitExceeded`] when admitting a new label set
+    /// would exceed `max_series_per_metric`.
+    pub fn check_admit(&self, sample: &MetricSample) -> Result<(), TelemetryError> {
+        if let Some(entry) = self.series_by_metric.get(&sample.metric)
+            && !entry.contains(&sample.labels)
+            && entry.len() >= self.max_series_per_metric
+        {
+            return Err(TelemetryError::MetricCardinalityLimitExceeded {
+                metric: sample.metric.metric_name(),
+                max_series: self.max_series_per_metric,
+            });
+        }
+        Ok(())
+    }
+
     /// Admit a [`MetricSample`] into the bounded cardinality table.
     ///
     /// Existing label sets are always admitted without consuming additional capacity; new label
@@ -460,17 +503,11 @@ impl MetricCardinalityTracker {
     /// Returns [`TelemetryError::MetricCardinalityLimitExceeded`] when admitting a new label set
     /// would exceed `max_series_per_metric`.
     pub fn admit(&mut self, sample: &MetricSample) -> Result<(), TelemetryError> {
-        let entry = self.series_by_metric.entry(sample.metric).or_default();
-        if entry.contains(&sample.labels) {
-            return Ok(());
-        }
-        if entry.len() >= self.max_series_per_metric {
-            return Err(TelemetryError::MetricCardinalityLimitExceeded {
-                metric: sample.metric.metric_name(),
-                max_series: self.max_series_per_metric,
-            });
-        }
-        entry.insert(sample.labels.clone());
+        self.check_admit(sample)?;
+        self.series_by_metric
+            .entry(sample.metric)
+            .or_default()
+            .insert(sample.labels.clone());
         Ok(())
     }
 
@@ -498,6 +535,24 @@ mod tests {
         assert!(bytes_eq(b"protocol", b"protocol"));
         assert!(!bytes_eq(b"protocol", b"protocols"));
         assert!(!bytes_eq(b"protocol", b"protocoX"));
+    }
+
+    #[test]
+    fn validate_metric_label_key_enforces_exact_max_byte_boundary() {
+        let exact_max = "a".repeat(super::MAX_LABEL_KEY_BYTES);
+        assert!(matches!(
+            super::validate_metric_label_key(&exact_max),
+            Err(crate::error::TelemetryError::UnlistedMetricLabelKey { .. })
+        ));
+
+        let over_max = "a".repeat(super::MAX_LABEL_KEY_BYTES + 1);
+        assert!(matches!(
+            super::validate_metric_label_key(&over_max),
+            Err(crate::error::TelemetryError::InvalidField {
+                field: "label_key",
+                ..
+            })
+        ));
     }
 
     #[test]

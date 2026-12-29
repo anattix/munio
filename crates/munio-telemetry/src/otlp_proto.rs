@@ -34,6 +34,75 @@ pub(crate) const GRPC_TRACES_EXPORT_PATH: &str =
 /// Maximum uncompressed gRPC protobuf message payload size (`4 MiB`, matching standard gRPC default).
 pub(crate) const MAX_GRPC_PROTOBUF_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Conservative upper-bound protobuf byte overhead of the outer OTLP/gRPC request envelope
+/// (`Export*ServiceRequest`, `Resource*`, `Resource` attributes, and `InstrumentationScope`).
+pub(crate) const OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES: usize = 512;
+
+/// Estimate a conservative upper-bound encoded protobuf byte size for one log record inside an
+/// OTLP/gRPC `ExportLogsServiceRequest`.
+pub(crate) fn estimate_grpc_log_record_bytes(rec: &TelemetryRecord) -> usize {
+    let body = rec.body_otlp_budget();
+    let body_bytes = body
+        .string_bytes
+        .saturating_add(body.nodes.saturating_mul(16));
+    let mut bytes = 64usize
+        .saturating_add(rec.severity_text().len())
+        .saturating_add(body_bytes);
+    bytes = bytes.saturating_add(estimate_grpc_record_attributes_bytes(rec));
+    bytes
+}
+
+/// Estimate a conservative upper-bound encoded protobuf byte size for one metric sample inside an
+/// OTLP/gRPC `ExportMetricsServiceRequest`.
+pub(crate) fn estimate_grpc_metric_sample_bytes(sample: &MetricSample) -> usize {
+    let mut bytes = 96usize
+        .saturating_add(sample.metric().metric_name().len())
+        .saturating_add(sample.metric().unit().len());
+    for (k, v) in sample.labels() {
+        bytes = bytes
+            .saturating_add(24)
+            .saturating_add(k.len())
+            .saturating_add(v.len());
+    }
+    bytes
+}
+
+/// Estimate a conservative upper-bound encoded protobuf byte size for one trace span inside an
+/// OTLP/gRPC `ExportTraceServiceRequest`.
+pub(crate) fn estimate_grpc_trace_record_bytes(rec: &TelemetryRecord) -> usize {
+    let span_name_len = rec.span_name().map_or("munio.operation".len(), str::len);
+    let mut bytes = 80usize.saturating_add(span_name_len);
+    bytes = bytes.saturating_add(estimate_grpc_record_attributes_bytes(rec));
+    bytes
+}
+
+fn estimate_grpc_record_attributes_bytes(rec: &TelemetryRecord) -> usize {
+    let mut bytes = 24usize
+        .saturating_add("munio.event_id".len())
+        .saturating_add(rec.event_id().len())
+        .saturating_add(24)
+        .saturating_add("munio.record_class".len())
+        .saturating_add(rec.record_class().as_str().len());
+    if let Some(src_id) = rec.source_evidence_record_id() {
+        bytes = bytes
+            .saturating_add(24)
+            .saturating_add("munio.source_evidence_record_id".len())
+            .saturating_add(src_id.len());
+    }
+    for (k, v) in rec.attributes() {
+        let val_bytes = match v {
+            AttributeValue::String(s) => s.len(),
+            AttributeValue::Int(_) => 10,
+            AttributeValue::Bool(_) => 1,
+        };
+        bytes = bytes
+            .saturating_add(24)
+            .saturating_add(k.len())
+            .saturating_add(val_bytes);
+    }
+    bytes
+}
+
 const WIRE_VARINT: u32 = 0;
 const WIRE_FIXED64: u32 = 1;
 const WIRE_LEN: u32 = 2;
@@ -395,11 +464,19 @@ fn encode_message_field(out: &mut Vec<u8>, field_number: u32, message_bytes: &[u
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_GRPC_PROTOBUF_MESSAGE_BYTES, decode_lower_hex_bytes, encode_log_record, encode_span,
-        encode_varint, frame_grpc_uncompressed,
+        MAX_GRPC_PROTOBUF_MESSAGE_BYTES, OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES, decode_lower_hex_bytes,
+        encode_log_record, encode_logs_grpc_frame, encode_metrics_grpc_frame, encode_span,
+        encode_traces_grpc_frame, encode_varint, estimate_grpc_log_record_bytes,
+        estimate_grpc_metric_sample_bytes, estimate_grpc_trace_record_bytes,
+        frame_grpc_uncompressed,
     };
-    use crate::model::{RecordClass, TelemetryRecord};
+    use crate::config::{
+        DestinationConfig, DestinationId, ExportProtocol, ProtocolOptions, TokenSecretRef,
+    };
+    use crate::metrics::{DashboardMetric, MetricSample};
+    use crate::model::{AttributeValue, RecordClass, TelemetryRecord};
     use munio_contracts::mcj1::JsonValue;
+    use munio_contracts::tenancy::TenantId;
     use std::collections::BTreeMap;
 
     #[test]
@@ -467,6 +544,113 @@ mod tests {
             v,
             vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn grpc_protobuf_byte_estimators_conservatively_bound_actual_wire_sizes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+        let dest = DestinationConfig::new(
+            DestinationId::parse("grpc-est")?,
+            tenant,
+            ExportProtocol::OtlpGrpc,
+            "https://collector.example.net",
+            Some(TokenSecretRef::parse("openbao://munio/telemetry/grpc")?),
+            64,
+            16,
+            2,
+            1_000,
+            ProtocolOptions::default(),
+        )?;
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "k_str".to_owned(),
+            AttributeValue::String("hello".to_owned()),
+        );
+        attrs.insert("k_int".to_owned(), AttributeValue::Int(-1));
+        attrs.insert("k_bool".to_owned(), AttributeValue::Bool(true));
+
+        let mut body_obj = BTreeMap::new();
+        body_obj.insert("nested".to_owned(), JsonValue::String("payload".to_owned()));
+        body_obj.insert(
+            "items".to_owned(),
+            JsonValue::Array(vec![JsonValue::Int(-99), JsonValue::Bool(false)]),
+        );
+        let log = TelemetryRecord::new(
+            "evt-grpc-1",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Object(body_obj),
+            attrs.clone(),
+            Some("0123456789abcdef0123456789abcdef".to_owned()),
+            Some("0123456789abcdef".to_owned()),
+            Some("src-ev-1".to_owned()),
+        )?;
+        let expected_attrs_bytes = (24 + "munio.event_id".len() + "evt-grpc-1".len())
+            + (24 + "munio.record_class".len() + RecordClass::Audit.as_str().len())
+            + (24 + "munio.source_evidence_record_id".len() + "src-ev-1".len())
+            + (24 + "k_str".len() + "hello".len())
+            + (24 + "k_int".len() + 10)
+            + (24 + "k_bool".len() + 1);
+        let expected_log_est = 64
+            + "INFO".len()
+            + log.body_otlp_budget().string_bytes
+            + log.body_otlp_budget().nodes * 16
+            + expected_attrs_bytes;
+        assert_eq!(estimate_grpc_log_record_bytes(&log), expected_log_est);
+        let actual_log_proto = encode_logs_grpc_frame(&dest, std::slice::from_ref(&log))?.len() - 5;
+        assert!(OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + expected_log_est >= actual_log_proto);
+
+        let sample = MetricSample::new(
+            DashboardMetric::ExportDropsTotal,
+            1_700_000_000_000_000_000,
+            5,
+            BTreeMap::from([
+                ("destination_id".to_owned(), "grpc-est".to_owned()),
+                ("protocol".to_owned(), "otlp_grpc".to_owned()),
+            ]),
+        )?
+        .with_start_timestamp(1_699_999_000_000_000_000)?;
+        let expected_metric_est = 96
+            + DashboardMetric::ExportDropsTotal.metric_name().len()
+            + DashboardMetric::ExportDropsTotal.unit().len()
+            + (24 + "destination_id".len() + "grpc-est".len())
+            + (24 + "protocol".len() + "otlp_grpc".len());
+        assert_eq!(
+            estimate_grpc_metric_sample_bytes(&sample),
+            expected_metric_est
+        );
+        let actual_metric_proto =
+            encode_metrics_grpc_frame(&dest, std::slice::from_ref(&sample))?.len() - 5;
+        assert!(OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + expected_metric_est >= actual_metric_proto);
+
+        let trace = TelemetryRecord::new(
+            "evt-grpc-trace",
+            RecordClass::OperationalTrace,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            attrs,
+            Some("0123456789abcdef0123456789abcdef".to_owned()),
+            Some("0123456789abcdef".to_owned()),
+            None,
+        )?
+        .with_trace_span_metadata("plan.apply", 1_700_000_000_001_000_000)?;
+        let expected_trace_attrs = (24 + "munio.event_id".len() + "evt-grpc-trace".len())
+            + (24 + "munio.record_class".len() + RecordClass::OperationalTrace.as_str().len())
+            + (24 + "k_str".len() + "hello".len())
+            + (24 + "k_int".len() + 10)
+            + (24 + "k_bool".len() + 1);
+        let expected_trace_est = 80 + "plan.apply".len() + expected_trace_attrs;
+        assert_eq!(estimate_grpc_trace_record_bytes(&trace), expected_trace_est);
+        let actual_trace_proto =
+            encode_traces_grpc_frame(&dest, std::slice::from_ref(&trace))?.len() - 5;
+        assert!(OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + expected_trace_est >= actual_trace_proto);
         Ok(())
     }
 }

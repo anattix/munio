@@ -53,6 +53,15 @@ pub const DEFAULT_SEND_TIMEOUT_MILLIS: u64 = 5_000;
 /// Hard ceiling on per-destination transport send timeout (`300_000 ms` = 5 minutes).
 pub const MAX_SEND_TIMEOUT_MILLIS: u64 = 300_000;
 
+/// Minimum base exponential retry backoff delay (`1 ms`).
+pub const MIN_RETRY_BACKOFF_BASE_MILLIS: u64 = 1;
+
+/// Default base exponential retry backoff delay (`100 ms`).
+pub const DEFAULT_RETRY_BACKOFF_BASE_MILLIS: u64 = 100;
+
+/// Hard ceiling on per-item exponential retry backoff delay (`60_000 ms` = 60 seconds).
+pub const MAX_RETRY_BACKOFF_MILLIS: u64 = 60_000;
+
 /// Maximum RFC 1123 hostname length in bytes.
 const MAX_HOSTNAME_BYTES: usize = 253;
 
@@ -510,6 +519,7 @@ pub struct DestinationConfig {
     queue_max_bytes: usize,
     max_batch_size: usize,
     max_retries: u8,
+    retry_backoff_base_millis: u64,
     send_timeout_millis: u64,
     trace_sampling_permille: u16,
     loki_structured_metadata_keys: BTreeSet<String>,
@@ -633,6 +643,7 @@ impl DestinationConfig {
             queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
             max_batch_size,
             max_retries,
+            retry_backoff_base_millis: DEFAULT_RETRY_BACKOFF_BASE_MILLIS,
             send_timeout_millis: DEFAULT_SEND_TIMEOUT_MILLIS,
             trace_sampling_permille,
             loki_structured_metadata_keys: options.loki_structured_metadata_keys,
@@ -675,6 +686,29 @@ impl DestinationConfig {
             });
         }
         self.send_timeout_millis = send_timeout_millis;
+        Ok(self)
+    }
+
+    /// Override the base exponential retry backoff delay
+    /// (`MIN_RETRY_BACKOFF_BASE_MILLIS..=MAX_RETRY_BACKOFF_MILLIS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if `retry_backoff_base_millis` falls outside
+    /// `[MIN_RETRY_BACKOFF_BASE_MILLIS, MAX_RETRY_BACKOFF_MILLIS]`.
+    pub fn with_retry_backoff_base_millis(
+        mut self,
+        retry_backoff_base_millis: u64,
+    ) -> Result<Self, TelemetryError> {
+        if !(MIN_RETRY_BACKOFF_BASE_MILLIS..=MAX_RETRY_BACKOFF_MILLIS)
+            .contains(&retry_backoff_base_millis)
+        {
+            return Err(TelemetryError::InvalidField {
+                field: "retry_backoff_base_millis",
+                reason: "retry backoff base must be within 1..=60000 milliseconds",
+            });
+        }
+        self.retry_backoff_base_millis = retry_backoff_base_millis;
         Ok(self)
     }
 
@@ -726,10 +760,27 @@ impl DestinationConfig {
         self.max_batch_size
     }
 
-    /// Maximum retry attempts per item after transient failures or indexed partial rejections.
+    /// Maximum retry attempts per operational item after transient failures or indexed partial
+    /// rejections.
+    ///
+    /// Protected record classes (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`)
+    /// remain queued under exponential backoff rather than dropping on retry exhaustion, bounded
+    /// by queue count/byte capacity and permanent transport rejections.
     #[must_use]
     pub const fn max_retries(&self) -> u8 {
         self.max_retries
+    }
+
+    /// Base exponential retry backoff delay in milliseconds.
+    #[must_use]
+    pub const fn retry_backoff_base_millis(&self) -> u64 {
+        self.retry_backoff_base_millis
+    }
+
+    /// Base exponential retry backoff delay.
+    #[must_use]
+    pub const fn retry_backoff_base(&self) -> Duration {
+        Duration::from_millis(self.retry_backoff_base_millis)
     }
 
     /// Bounded send timeout for isolated per-destination transport dispatch in milliseconds.

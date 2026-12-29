@@ -76,7 +76,8 @@
 //!     0,
 //!     ProtocolOptions::default(),
 //! )?;
-//! let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest])?;
+//! let mut pipeline =
+//!     TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_700_000_000_000_000_000)?;
 //! let rec = TelemetryRecord::new(
 //!     "evt-1",
 //!     RecordClass::Audit,

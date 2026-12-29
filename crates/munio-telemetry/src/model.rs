@@ -939,6 +939,89 @@ impl ProcessObservationRecord {
     }
 }
 
+/// Minimum valid HTTP status code (`100`).
+pub const MIN_HTTP_STATUS_CODE: u16 = 100;
+
+/// Maximum valid HTTP status code (`599`).
+pub const MAX_HTTP_STATUS_CODE: u16 = 599;
+
+/// Maximum canonical gRPC status code (`16`, `UNAUTHENTICATED`).
+pub const MAX_GRPC_STATUS_CODE: u16 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ApiActivityStatusInner {
+    Http(u16),
+    Grpc(u16),
+}
+
+/// Validated, transport-tagged API status code for [`ApiActivityAuditRecord`].
+///
+/// Enforces exact protocol ranges (`100..=599` for HTTP and `0..=16` for gRPC, including
+/// `0 = OK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ApiActivityStatus(ApiActivityStatusInner);
+
+impl ApiActivityStatus {
+    /// Construct a validated HTTP status code (`100..=599`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if `code` falls outside `100..=599`.
+    pub const fn http(code: u16) -> Result<Self, TelemetryError> {
+        if code < MIN_HTTP_STATUS_CODE || code > MAX_HTTP_STATUS_CODE {
+            return Err(TelemetryError::InvalidField {
+                field: "status_code",
+                reason: "HTTP status code must be within 100..=599",
+            });
+        }
+        Ok(Self(ApiActivityStatusInner::Http(code)))
+    }
+
+    /// Construct a validated canonical gRPC status code (`0..=16`, where `0` is `OK`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if `code` exceeds `16`.
+    pub const fn grpc(code: u16) -> Result<Self, TelemetryError> {
+        if code > MAX_GRPC_STATUS_CODE {
+            return Err(TelemetryError::InvalidField {
+                field: "status_code",
+                reason: "gRPC status code must be within 0..=16",
+            });
+        }
+        Ok(Self(ApiActivityStatusInner::Grpc(code)))
+    }
+
+    /// Numeric status code (`100..=599` for HTTP, `0..=16` for gRPC).
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self.0 {
+            ApiActivityStatusInner::Http(code) | ApiActivityStatusInner::Grpc(code) => code,
+        }
+    }
+
+    /// Canonical transport protocol identifier (`"http"` or `"grpc"`).
+    #[must_use]
+    pub const fn transport(self) -> &'static str {
+        match self.0 {
+            ApiActivityStatusInner::Http(_) => "http",
+            ApiActivityStatusInner::Grpc(_) => "grpc",
+        }
+    }
+
+    /// Return `true` when this status represents an HTTP status code.
+    #[must_use]
+    pub const fn is_http(self) -> bool {
+        matches!(self.0, ApiActivityStatusInner::Http(_))
+    }
+
+    /// Return `true` when this status represents a gRPC status code.
+    #[must_use]
+    pub const fn is_grpc(self) -> bool {
+        matches!(self.0, ApiActivityStatusInner::Grpc(_))
+    }
+}
+
 /// Public API activity audit record kept strictly native-only until OCSF `6003` mapping is
 /// formally ratified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -948,7 +1031,7 @@ pub struct ApiActivityAuditRecord {
     operation: String,
     outcome: String,
     actor_class: String,
-    status_code: u16,
+    status: ApiActivityStatus,
 }
 
 impl ApiActivityAuditRecord {
@@ -956,15 +1039,15 @@ impl ApiActivityAuditRecord {
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError::InvalidField`] if identifiers, tokens, timestamps, or HTTP/gRPC
-    /// status codes fail validation.
+    /// Returns [`TelemetryError::InvalidField`] if identifiers, tokens, or timestamps fail
+    /// validation.
     pub fn new(
         event_id: impl Into<String>,
         observed_at_unix_millis: i64,
         operation: impl Into<String>,
         outcome: impl Into<String>,
         actor_class: impl Into<String>,
-        status_code: u16,
+        status: ApiActivityStatus,
     ) -> Result<Self, TelemetryError> {
         let event_id = event_id.into();
         validate_identifier_token(&event_id, "event_id", MAX_EVENT_ID_BYTES)?;
@@ -980,19 +1063,13 @@ impl ApiActivityAuditRecord {
         validate_identifier_token(&outcome, "outcome", MAX_EVENT_ID_BYTES)?;
         let actor_class = actor_class.into();
         validate_identifier_token(&actor_class, "actor_class", MAX_EVENT_ID_BYTES)?;
-        if status_code == 0 {
-            return Err(TelemetryError::InvalidField {
-                field: "status_code",
-                reason: "status_code must be non-zero",
-            });
-        }
         Ok(Self {
             event_id,
             observed_at_unix_millis,
             operation,
             outcome,
             actor_class,
-            status_code,
+            status,
         })
     }
 
@@ -1026,10 +1103,22 @@ impl ApiActivityAuditRecord {
         &self.actor_class
     }
 
-    /// Transport status code recorded for the API operation.
+    /// Validated transport-tagged status recorded for the API operation.
+    #[must_use]
+    pub const fn status(&self) -> ApiActivityStatus {
+        self.status
+    }
+
+    /// Numeric transport status code recorded for the API operation.
     #[must_use]
     pub const fn status_code(&self) -> u16 {
-        self.status_code
+        self.status.code()
+    }
+
+    /// Canonical transport protocol (`"http"` or `"grpc"`) for the API operation.
+    #[must_use]
+    pub const fn transport(&self) -> &'static str {
+        self.status.transport()
     }
 }
 
