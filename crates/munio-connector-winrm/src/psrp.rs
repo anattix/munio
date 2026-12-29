@@ -64,23 +64,8 @@ pub const PSRP_MSG_APPLICATION_PRIVATE_DATA: u32 = 0x0002_1009;
 /// `[MS-PSRP]` message type: `RUNSPACEPOOL_INIT_DATA` (reconnect/reattach lifecycle message).
 pub const PSRP_MSG_RUNSPACEPOOL_INIT_DATA: u32 = 0x0002_100B;
 
-/// `[MS-PSRP]` message type: `PROGRESS_RECORD`.
-pub const PSRP_MSG_PROGRESS_RECORD: u32 = 0x0002_1010;
-
-/// `[MS-PSRP]` message type: `VERBOSE_RECORD`.
-pub const PSRP_MSG_VERBOSE_RECORD: u32 = 0x0002_1011;
-
-/// `[MS-PSRP]` message type: `WARNING_RECORD`.
-pub const PSRP_MSG_WARNING_RECORD: u32 = 0x0002_1012;
-
-/// `[MS-PSRP]` message type: `DEBUG_RECORD`.
-pub const PSRP_MSG_DEBUG_RECORD: u32 = 0x0002_1013;
-
-/// `[MS-PSRP]` message type: `PIPELINE_HOST_CALL`.
-pub const PSRP_MSG_PIPELINE_HOST_CALL: u32 = 0x0002_1100;
-
 /// `[MS-PSRP]` message type: `RUNSPACEPOOL_HOST_CALL`.
-pub const PSRP_MSG_RUNSPACEPOOL_HOST_CALL: u32 = 0x0002_1101;
+pub const PSRP_MSG_RUNSPACEPOOL_HOST_CALL: u32 = 0x0002_1100;
 
 /// `[MS-PSRP]` message type: `PIPELINE_INPUT`.
 pub const PSRP_MSG_PIPELINE_INPUT: u32 = 0x0004_1002;
@@ -97,8 +82,23 @@ pub const PSRP_MSG_ERROR_RECORD: u32 = 0x0004_1005;
 /// `[MS-PSRP]` message type: `PIPELINE_STATE`.
 pub const PSRP_MSG_PIPELINE_STATE: u32 = 0x0004_1006;
 
+/// `[MS-PSRP]` message type: `DEBUG_RECORD`.
+pub const PSRP_MSG_DEBUG_RECORD: u32 = 0x0004_1007;
+
+/// `[MS-PSRP]` message type: `VERBOSE_RECORD`.
+pub const PSRP_MSG_VERBOSE_RECORD: u32 = 0x0004_1008;
+
+/// `[MS-PSRP]` message type: `WARNING_RECORD`.
+pub const PSRP_MSG_WARNING_RECORD: u32 = 0x0004_1009;
+
+/// `[MS-PSRP]` message type: `PROGRESS_RECORD`.
+pub const PSRP_MSG_PROGRESS_RECORD: u32 = 0x0004_1010;
+
 /// `[MS-PSRP]` message type: `INFORMATION_RECORD`.
 pub const PSRP_MSG_INFORMATION_RECORD: u32 = 0x0004_1011;
+
+/// `[MS-PSRP]` message type: `PIPELINE_HOST_CALL`.
+pub const PSRP_MSG_PIPELINE_HOST_CALL: u32 = 0x0004_1100;
 
 /// Maximum admitted byte length of `APPLICATION_PRIVATE_DATA` XML payload (`64 KiB`).
 pub const MAX_APPLICATION_PRIVATE_DATA_BYTES: usize = 64 * 1024;
@@ -764,53 +764,111 @@ impl PsrpReassembler {
     }
 }
 
-/// Decoded `[MS-PSRP]` message with its 40-byte little-endian header and UTF-8 CLIXML payload.
+/// Decoded `[MS-PSRP]` message with its validated 40-byte little-endian header and pre-parsed
+/// UTF-8 CLIXML payload.
+///
+/// Both [`PsrpMessage::new`] and [`PsrpMessage::decode`] validate header bounds and parse the
+/// hardened DTD-free CLIXML document once, storing the resulting [`XmlDocument`] so state machines
+/// inspect the parsed tree without reparsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PsrpMessage {
-    /// Destination (`1` = Client, `2` = Server).
-    pub destination: u32,
-    /// `[MS-PSRP]` message type identifier.
-    pub message_type: u32,
-    /// RunspacePool GUID (16 bytes).
-    pub rpid: [u8; 16],
-    /// Pipeline GUID (16 bytes; all-zero for RunspacePool-level messages).
-    pub pid: [u8; 16],
-    /// UTF-8 CLIXML payload text (without BOM).
-    pub data_xml: String,
+    destination: u32,
+    message_type: u32,
+    rpid: [u8; 16],
+    pid: [u8; 16],
+    data_xml: String,
+    xml: XmlDocument,
 }
 
 impl PsrpMessage {
-    /// Encode this PSRP message into raw binary wire bytes (40-byte LE header + UTF-8 XML).
+    /// Construct a validated [`PsrpMessage`], enforcing destination, byte-size, and hardened XML
+    /// invariants up front.
     ///
     /// # Errors
     ///
-    /// Returns [`WinRmError::Psrp`] if `destination` is invalid or total size exceeds
-    /// [`MAX_PSRP_MESSAGE_BYTES`].
-    pub fn encode(&self) -> Result<Vec<u8>, WinRmError> {
-        if self.destination != PSRP_DESTINATION_CLIENT
-            && self.destination != PSRP_DESTINATION_SERVER
-        {
+    /// Returns [`WinRmError::Psrp`] if `destination` is invalid or total wire size exceeds
+    /// [`MAX_PSRP_MESSAGE_BYTES`], or [`WinRmError::Xml`] if `data_xml` fails hardened parsing.
+    pub fn new(
+        destination: u32,
+        message_type: u32,
+        rpid: [u8; 16],
+        pid: [u8; 16],
+        data_xml: String,
+    ) -> Result<Self, WinRmError> {
+        if destination != PSRP_DESTINATION_CLIENT && destination != PSRP_DESTINATION_SERVER {
             return Err(WinRmError::Psrp("invalid psrp message destination"));
         }
         let total = PSRP_MESSAGE_HEADER_BYTES
-            .checked_add(self.data_xml.len())
+            .checked_add(data_xml.len())
             .ok_or(WinRmError::Psrp("psrp message size overflow"))?;
         if total > MAX_PSRP_MESSAGE_BYTES {
             return Err(WinRmError::Psrp(
                 "psrp message exceeds MAX_PSRP_MESSAGE_BYTES",
             ));
         }
+        let xml = parse_document(data_xml.as_bytes())?;
+        Ok(Self {
+            destination,
+            message_type,
+            rpid,
+            pid,
+            data_xml,
+            xml,
+        })
+    }
+
+    /// Destination (`1` = Client, `2` = Server).
+    #[must_use]
+    pub const fn destination(&self) -> u32 {
+        self.destination
+    }
+
+    /// `[MS-PSRP]` message type identifier.
+    #[must_use]
+    pub const fn message_type(&self) -> u32 {
+        self.message_type
+    }
+
+    /// RunspacePool GUID (16 bytes; all-zero for session-scoped `SESSION_CAPABILITY`).
+    #[must_use]
+    pub const fn rpid(&self) -> [u8; 16] {
+        self.rpid
+    }
+
+    /// Pipeline GUID (16 bytes; all-zero for RunspacePool-level and session-scoped messages).
+    #[must_use]
+    pub const fn pid(&self) -> [u8; 16] {
+        self.pid
+    }
+
+    /// UTF-8 CLIXML payload text (without BOM).
+    #[must_use]
+    pub fn data_xml(&self) -> &str {
+        &self.data_xml
+    }
+
+    /// Borrow the pre-parsed hardened [`XmlDocument`] for this message's CLIXML payload.
+    #[must_use]
+    pub const fn xml_document(&self) -> &XmlDocument {
+        &self.xml
+    }
+
+    /// Encode this validated PSRP message into raw binary wire bytes (40-byte LE header + UTF-8
+    /// XML).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let total = PSRP_MESSAGE_HEADER_BYTES.saturating_add(self.data_xml.len());
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&self.destination.to_le_bytes());
         out.extend_from_slice(&self.message_type.to_le_bytes());
         out.extend_from_slice(&self.rpid);
         out.extend_from_slice(&self.pid);
         out.extend_from_slice(self.data_xml.as_bytes());
-        Ok(out)
+        out
     }
 
-    /// Decode a reassembled PSRP message, stripping an optional UTF-8 BOM and validating that the
-    /// payload parses as hardened DTD-free XML.
+    /// Decode a reassembled PSRP message, stripping an optional UTF-8 BOM and parsing the payload
+    /// once as hardened DTD-free XML.
     ///
     /// # Errors
     ///
@@ -826,9 +884,6 @@ impl PsrpMessage {
             ));
         }
         let destination = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if destination != PSRP_DESTINATION_CLIENT && destination != PSRP_DESTINATION_SERVER {
-            return Err(WinRmError::Psrp("invalid psrp message destination"));
-        }
         let message_type = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let mut rpid = [0u8; 16];
         rpid.copy_from_slice(&bytes[8..24]);
@@ -840,24 +895,7 @@ impl PsrpMessage {
         let data_xml = std::str::from_utf8(stripped)
             .map_err(|_| WinRmError::Psrp("psrp message XML payload is not valid UTF-8"))?
             .to_owned();
-        // Validate XML structure immediately so DTD/ENTITY/malformed CLIXML never enters FSMs.
-        let _ = parse_document(data_xml.as_bytes())?;
-        Ok(Self {
-            destination,
-            message_type,
-            rpid,
-            pid,
-            data_xml,
-        })
-    }
-
-    /// Parse this message's validated CLIXML payload into an [`XmlDocument`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WinRmError::Xml`] if parsing fails.
-    pub fn parse_xml(&self) -> Result<XmlDocument, WinRmError> {
-        parse_document(self.data_xml.as_bytes())
+        Self::new(destination, message_type, rpid, pid, data_xml)
     }
 }
 
@@ -881,11 +919,11 @@ pub enum RunspacePoolState {
 /// Strict `[MS-PSRP]` RunspacePool state machine bound to a single `rpid`.
 ///
 /// Accepts the standard fresh-creation server sequence:
-/// `SESSION_CAPABILITY` -> optional `APPLICATION_PRIVATE_DATA` (`0x00021009`) ->
-/// `RUNSPACEPOOL_STATE(Opened)`.
+/// `SESSION_CAPABILITY` (`0x00010002`, with all-zero `rpid` per `[MS-PSRP]` §3.2.5.4.1.2) ->
+/// optional `APPLICATION_PRIVATE_DATA` (`0x00021009`) -> `RUNSPACEPOOL_STATE(Opened)`.
 ///
 /// Reconnect/reattach lifecycle messages (`RUNSPACEPOOL_INIT_DATA`, `0x0002100B`) and interactive
-/// host callbacks (`RUNSPACEPOOL_HOST_CALL`, `0x00021101`) are explicitly rejected with distinct
+/// host callbacks (`RUNSPACEPOOL_HOST_CALL`, `0x00021100`) are explicitly rejected with distinct
 /// errors because this connector creates fresh non-interactive runspace pools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunspacePoolFsm {
@@ -958,36 +996,39 @@ impl RunspacePoolFsm {
         Ok(())
     }
 
-    /// Process a server-to-client RunspacePool message (`pid` must be all-zero and `rpid` must
-    /// match).
+    /// Process a server-to-client RunspacePool message (`pid` must be all-zero; `SESSION_CAPABILITY`
+    /// requires all-zero `rpid` per `[MS-PSRP]` §3.2.5.4.1.2, while all pool-scoped messages must
+    /// match `self.rpid`).
     ///
     /// # Errors
     ///
     /// Returns [`WinRmError::Psrp`] if destination, `rpid`, `pid`, protocol version (`< 2.3`),
     /// payload ceiling, or state transition is invalid.
     pub fn apply_server_message(&mut self, msg: &PsrpMessage) -> Result<(), WinRmError> {
-        if msg.destination != PSRP_DESTINATION_CLIENT {
+        if msg.destination() != PSRP_DESTINATION_CLIENT {
             return Err(WinRmError::Psrp(
                 "expected client-bound psrp runspace pool message",
             ));
         }
-        if msg.rpid != self.rpid {
-            return Err(WinRmError::Psrp("psrp runspace pool rpid mismatch"));
-        }
-        if msg.pid != [0u8; 16] {
+        if msg.pid() != [0u8; 16] {
             return Err(WinRmError::Psrp(
                 "runspace pool message must carry all-zero pid",
             ));
         }
-        let doc = msg.parse_xml()?;
-        match msg.message_type {
+        let doc = msg.xml_document();
+        match msg.message_type() {
             PSRP_MSG_SESSION_CAPABILITY => {
-                if self.state != RunspacePoolState::Opening {
+                if msg.rpid() != [0u8; 16] {
                     return Err(WinRmError::Psrp(
-                        "unexpected SESSION_CAPABILITY outside Opening state",
+                        "SESSION_CAPABILITY must carry all-zero rpid",
                     ));
                 }
-                let ver_str = extract_clixml_property(&doc, "protocolversion").ok_or(
+                if self.state != RunspacePoolState::Opening || self.peer_capability_seen {
+                    return Err(WinRmError::Psrp(
+                        "unexpected SESSION_CAPABILITY outside initial Opening state",
+                    ));
+                }
+                let ver_str = extract_clixml_property(doc, "protocolversion").ok_or(
                     WinRmError::Psrp("SESSION_CAPABILITY missing protocolversion"),
                 )?;
                 let (major, minor) = parse_protocol_version(ver_str)?;
@@ -1001,70 +1042,79 @@ impl RunspacePoolFsm {
                 self.peer_protocol_version = Some((major, minor));
                 Ok(())
             }
-            PSRP_MSG_APPLICATION_PRIVATE_DATA => {
-                if self.state != RunspacePoolState::Opening || !self.peer_capability_seen {
-                    return Err(WinRmError::Psrp(
-                        "APPLICATION_PRIVATE_DATA received outside post-capability Opening state",
-                    ));
+            _ => {
+                if msg.rpid() != self.rpid {
+                    return Err(WinRmError::Psrp("psrp runspace pool rpid mismatch"));
                 }
-                if self.application_private_data_seen {
-                    return Err(WinRmError::Psrp(
-                        "duplicate APPLICATION_PRIVATE_DATA during runspace pool open",
-                    ));
-                }
-                if msg.data_xml.len() > MAX_APPLICATION_PRIVATE_DATA_BYTES {
-                    return Err(WinRmError::Psrp(
-                        "APPLICATION_PRIVATE_DATA exceeds MAX_APPLICATION_PRIVATE_DATA_BYTES",
-                    ));
-                }
-                self.application_private_data_seen = true;
-                self.application_private_data_xml = Some(msg.data_xml.clone());
-                Ok(())
-            }
-            PSRP_MSG_RUNSPACEPOOL_INIT_DATA => Err(WinRmError::Psrp(
-                "RUNSPACEPOOL_INIT_DATA is unsupported during fresh runspace pool creation",
-            )),
-            PSRP_MSG_RUNSPACEPOOL_HOST_CALL => Err(WinRmError::Psrp(
-                "unsupported RUNSPACEPOOL_HOST_CALL interactive host callback",
-            )),
-            PSRP_MSG_RUNSPACEPOOL_STATE => {
-                let raw_state = extract_clixml_property(&doc, "RunspaceState")
-                    .ok_or(WinRmError::Psrp("RUNSPACEPOOL_STATE missing RunspaceState"))?;
-                let code: u32 = raw_state
-                    .trim()
-                    .parse()
-                    .map_err(|_| WinRmError::Psrp("invalid RunspaceState integer"))?;
-                match code {
-                    2 => {
-                        // Opened
+                match msg.message_type() {
+                    PSRP_MSG_APPLICATION_PRIVATE_DATA => {
                         if self.state != RunspacePoolState::Opening || !self.peer_capability_seen {
                             return Err(WinRmError::Psrp(
-                                "RUNSPACEPOOL_STATE Opened received before SESSION_CAPABILITY",
+                                "APPLICATION_PRIVATE_DATA received outside post-capability Opening state",
                             ));
                         }
-                        self.state = RunspacePoolState::Opened;
+                        if self.application_private_data_seen {
+                            return Err(WinRmError::Psrp(
+                                "duplicate APPLICATION_PRIVATE_DATA during runspace pool open",
+                            ));
+                        }
+                        if msg.data_xml().len() > MAX_APPLICATION_PRIVATE_DATA_BYTES {
+                            return Err(WinRmError::Psrp(
+                                "APPLICATION_PRIVATE_DATA exceeds MAX_APPLICATION_PRIVATE_DATA_BYTES",
+                            ));
+                        }
+                        self.application_private_data_seen = true;
+                        self.application_private_data_xml = Some(msg.data_xml().to_owned());
                         Ok(())
                     }
-                    3 => {
-                        self.state = RunspacePoolState::Closed;
-                        Ok(())
+                    PSRP_MSG_RUNSPACEPOOL_INIT_DATA => Err(WinRmError::Psrp(
+                        "RUNSPACEPOOL_INIT_DATA is unsupported during fresh runspace pool creation",
+                    )),
+                    PSRP_MSG_RUNSPACEPOOL_HOST_CALL => Err(WinRmError::Psrp(
+                        "unsupported RUNSPACEPOOL_HOST_CALL interactive host callback",
+                    )),
+                    PSRP_MSG_RUNSPACEPOOL_STATE => {
+                        let raw_state = extract_clixml_property(doc, "RunspaceState")
+                            .ok_or(WinRmError::Psrp("RUNSPACEPOOL_STATE missing RunspaceState"))?;
+                        let code: u32 = raw_state
+                            .trim()
+                            .parse()
+                            .map_err(|_| WinRmError::Psrp("invalid RunspaceState integer"))?;
+                        match code {
+                            2 => {
+                                // Opened
+                                if self.state != RunspacePoolState::Opening
+                                    || !self.peer_capability_seen
+                                {
+                                    return Err(WinRmError::Psrp(
+                                        "RUNSPACEPOOL_STATE Opened received before SESSION_CAPABILITY",
+                                    ));
+                                }
+                                self.state = RunspacePoolState::Opened;
+                                Ok(())
+                            }
+                            3 => {
+                                self.state = RunspacePoolState::Closed;
+                                Ok(())
+                            }
+                            4 => {
+                                self.state = RunspacePoolState::Closing;
+                                Ok(())
+                            }
+                            5 => {
+                                self.state = RunspacePoolState::Broken;
+                                Err(WinRmError::Psrp(
+                                    "remote runspace pool transitioned to Broken",
+                                ))
+                            }
+                            _ => Err(WinRmError::Psrp("unsupported RunspaceState code")),
+                        }
                     }
-                    4 => {
-                        self.state = RunspacePoolState::Closing;
-                        Ok(())
-                    }
-                    5 => {
-                        self.state = RunspacePoolState::Broken;
-                        Err(WinRmError::Psrp(
-                            "remote runspace pool transitioned to Broken",
-                        ))
-                    }
-                    _ => Err(WinRmError::Psrp("unsupported RunspaceState code")),
+                    _ => Err(WinRmError::Psrp(
+                        "unexpected message_type for runspace pool",
+                    )),
                 }
             }
-            _ => Err(WinRmError::Psrp(
-                "unexpected message_type for runspace pool",
-            )),
         }
     }
 
@@ -1112,13 +1162,13 @@ impl PipelineState {
 /// Non-output informational stream kind emitted by a running `[MS-PSRP]` pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PipelineInfoStream {
-    /// `PROGRESS_RECORD` (`0x00021010`).
+    /// `PROGRESS_RECORD` (`0x00041010`).
     Progress,
-    /// `VERBOSE_RECORD` (`0x00021011`).
+    /// `VERBOSE_RECORD` (`0x00041008`).
     Verbose,
-    /// `WARNING_RECORD` (`0x00021012`).
+    /// `WARNING_RECORD` (`0x00041009`).
     Warning,
-    /// `DEBUG_RECORD` (`0x00021013`).
+    /// `DEBUG_RECORD` (`0x00041007`).
     Debug,
     /// `INFORMATION_RECORD` (`0x00041011`).
     Information,
@@ -1138,7 +1188,7 @@ pub struct PipelineInfoRecord {
 /// Accepts `PIPELINE_OUTPUT`, `ERROR_RECORD`, `PIPELINE_STATE`, and bounded informational streams
 /// (`PROGRESS_RECORD`, `VERBOSE_RECORD`, `WARNING_RECORD`, `DEBUG_RECORD`, `INFORMATION_RECORD`),
 /// applying `[MS-PSRP]` §2.2.5.3.1 string decoding to extracted text. Interactive
-/// `PIPELINE_HOST_CALL` (`0x00021100`) messages are rejected with a distinct documented error.
+/// `PIPELINE_HOST_CALL` (`0x00041100`) messages are rejected with a distinct documented error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineFsm {
     rpid: [u8; 16],
@@ -1272,12 +1322,12 @@ impl PipelineFsm {
     /// after terminal state, duplicate `PIPELINE_OUTPUT`, unsupported interactive host call, or
     /// malformed CLIXML state/string payload.
     pub fn apply_server_message(&mut self, msg: &PsrpMessage) -> Result<(), WinRmError> {
-        if msg.destination != PSRP_DESTINATION_CLIENT {
+        if msg.destination() != PSRP_DESTINATION_CLIENT {
             return Err(WinRmError::Psrp(
                 "expected client-bound psrp pipeline message",
             ));
         }
-        if msg.rpid != self.rpid || msg.pid != self.pid {
+        if msg.rpid() != self.rpid || msg.pid() != self.pid {
             return Err(WinRmError::Psrp("psrp pipeline (rpid, pid) mismatch"));
         }
         if self.state != PipelineState::Running {
@@ -1285,15 +1335,15 @@ impl PipelineFsm {
                 "received psrp pipeline message outside Running state",
             ));
         }
-        let doc = msg.parse_xml()?;
-        match msg.message_type {
+        let doc = msg.xml_document();
+        match msg.message_type() {
             PSRP_MSG_PIPELINE_OUTPUT => {
                 if !self.outputs.is_empty() {
                     return Err(WinRmError::Psrp(
                         "duplicate PIPELINE_OUTPUT message for single-output typed pipeline",
                     ));
                 }
-                if let Some(val) = extract_clixml_string(&doc) {
+                if let Some(val) = extract_clixml_string(doc) {
                     self.outputs.push(decode_psrp_string(val)?);
                 } else {
                     return Err(WinRmError::Psrp("PIPELINE_OUTPUT missing string payload"));
@@ -1301,40 +1351,40 @@ impl PipelineFsm {
                 Ok(())
             }
             PSRP_MSG_ERROR_RECORD => {
-                let err_raw = extract_clixml_property(&doc, "Message")
-                    .or_else(|| extract_clixml_string(&doc))
+                let err_raw = extract_clixml_property(doc, "Message")
+                    .or_else(|| extract_clixml_string(doc))
                     .unwrap_or("remote psrp error record");
                 self.push_error_record(err_raw)
             }
             PSRP_MSG_PROGRESS_RECORD => {
-                let raw = extract_clixml_property(&doc, "Activity")
-                    .or_else(|| extract_clixml_property(&doc, "StatusDescription"))
-                    .or_else(|| extract_clixml_string(&doc))
+                let raw = extract_clixml_property(doc, "Activity")
+                    .or_else(|| extract_clixml_property(doc, "StatusDescription"))
+                    .or_else(|| extract_clixml_string(doc))
                     .unwrap_or("progress");
                 self.push_info_record(PipelineInfoStream::Progress, raw)
             }
             PSRP_MSG_VERBOSE_RECORD => {
-                let raw = extract_clixml_string(&doc)
-                    .or_else(|| extract_clixml_property(&doc, "Message"))
+                let raw = extract_clixml_string(doc)
+                    .or_else(|| extract_clixml_property(doc, "Message"))
                     .unwrap_or("verbose");
                 self.push_info_record(PipelineInfoStream::Verbose, raw)
             }
             PSRP_MSG_WARNING_RECORD => {
-                let raw = extract_clixml_string(&doc)
-                    .or_else(|| extract_clixml_property(&doc, "Message"))
+                let raw = extract_clixml_string(doc)
+                    .or_else(|| extract_clixml_property(doc, "Message"))
                     .unwrap_or("warning");
                 self.push_info_record(PipelineInfoStream::Warning, raw)
             }
             PSRP_MSG_DEBUG_RECORD => {
-                let raw = extract_clixml_string(&doc)
-                    .or_else(|| extract_clixml_property(&doc, "Message"))
+                let raw = extract_clixml_string(doc)
+                    .or_else(|| extract_clixml_property(doc, "Message"))
                     .unwrap_or("debug");
                 self.push_info_record(PipelineInfoStream::Debug, raw)
             }
             PSRP_MSG_INFORMATION_RECORD => {
-                let raw = extract_clixml_property(&doc, "MessageData")
-                    .or_else(|| extract_clixml_property(&doc, "Message"))
-                    .or_else(|| extract_clixml_string(&doc))
+                let raw = extract_clixml_property(doc, "MessageData")
+                    .or_else(|| extract_clixml_property(doc, "Message"))
+                    .or_else(|| extract_clixml_string(doc))
                     .unwrap_or("information");
                 self.push_info_record(PipelineInfoStream::Information, raw)
             }
@@ -1342,7 +1392,7 @@ impl PipelineFsm {
                 "unsupported PIPELINE_HOST_CALL interactive host callback",
             )),
             PSRP_MSG_PIPELINE_STATE => {
-                let raw_state = extract_clixml_property(&doc, "PipelineState")
+                let raw_state = extract_clixml_property(doc, "PipelineState")
                     .ok_or(WinRmError::Psrp("PIPELINE_STATE missing PipelineState"))?;
                 let code: u32 = raw_state
                     .trim()
@@ -1638,84 +1688,150 @@ mod tests {
         assert!(pool.begin_open().is_err());
 
         // Opened or APPLICATION_PRIVATE_DATA before SESSION_CAPABILITY must fail
-        let opened_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-        };
+        let opened_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+        )?;
         assert!(pool.apply_server_message(&opened_msg).is_err());
-        let app_data_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_APPLICATION_PRIVATE_DATA,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from(
+        let app_data_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_APPLICATION_PRIVATE_DATA,
+            RPID,
+            [0u8; 16],
+            String::from(
                 "<Obj RefId=\"0\"><MS><Obj N=\"PSVersionTable\" RefId=\"1\"><MS><Version N=\"PSVersion\">5.1</Version></MS></Obj></MS></Obj>",
             ),
-        };
+        )?;
         assert!(pool.apply_server_message(&app_data_msg).is_err());
 
-        // Encode/decode roundtrip with BOM stripping
-        let cap_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_SESSION_CAPABILITY,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from(
-                "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-            ),
-        };
-        let enc = cap_msg.encode()?;
+        // Server SESSION_CAPABILITY MUST carry all-zero RPID per [MS-PSRP] §3.2.5.4.1.2.
+        let cap_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            [0u8; 16],
+            String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+        )?;
+        assert_eq!(cap_msg.destination(), PSRP_DESTINATION_CLIENT);
+        assert_eq!(cap_msg.message_type(), PSRP_MSG_SESSION_CAPABILITY);
+        assert_eq!(cap_msg.rpid(), [0u8; 16]);
+        assert_eq!(cap_msg.pid(), [0u8; 16]);
+        assert_eq!(cap_msg.xml_document().root.local_name, "Obj");
+
+        let enc = cap_msg.encode();
         assert_eq!(PsrpMessage::decode(&enc), Ok(cap_msg.clone()));
         let mut with_bom = enc[..PSRP_MESSAGE_HEADER_BYTES].to_vec();
         with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         with_bom.extend_from_slice(&enc[PSRP_MESSAGE_HEADER_BYTES..]);
         assert_eq!(PsrpMessage::decode(&with_bom), Ok(cap_msg.clone()));
 
-        // Wrong destination / rpid / non-zero pid rejected
-        let mut wrong = cap_msg.clone();
-        wrong.destination = PSRP_DESTINATION_SERVER;
-        assert!(pool.apply_server_message(&wrong).is_err());
-        wrong.destination = PSRP_DESTINATION_CLIENT;
-        wrong.rpid = PID;
-        assert!(pool.apply_server_message(&wrong).is_err());
-        wrong.rpid = RPID;
-        wrong.pid = PID;
-        assert!(pool.apply_server_message(&wrong).is_err());
+        // Wrong destination / non-zero rpid on SESSION_CAPABILITY / non-zero pid rejected
+        let wrong_dest = PsrpMessage::new(
+            PSRP_DESTINATION_SERVER,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            [0u8; 16],
+            cap_msg.data_xml().to_owned(),
+        )?;
+        assert!(pool.apply_server_message(&wrong_dest).is_err());
+        let nonzero_rpid_cap = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            RPID,
+            [0u8; 16],
+            cap_msg.data_xml().to_owned(),
+        )?;
+        assert_eq!(
+            pool.apply_server_message(&nonzero_rpid_cap),
+            Err(WinRmError::Psrp(
+                "SESSION_CAPABILITY must carry all-zero rpid"
+            ))
+        );
+        let wrong_pid_cap = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            PID,
+            cap_msg.data_xml().to_owned(),
+        )?;
+        assert!(pool.apply_server_message(&wrong_pid_cap).is_err());
 
         pool.apply_server_message(&cap_msg)?;
         assert_eq!(pool.peer_protocol_version(), Some((2, 3)));
+        // Duplicate SESSION_CAPABILITY during Opening fails closed.
+        assert_eq!(
+            pool.apply_server_message(&cap_msg),
+            Err(WinRmError::Psrp(
+                "unexpected SESSION_CAPABILITY outside initial Opening state"
+            ))
+        );
+        // Zero-RPID pool-scoped messages (APPLICATION_PRIVATE_DATA / RUNSPACEPOOL_STATE) fail closed.
+        let zero_rpid_app_data = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_APPLICATION_PRIVATE_DATA,
+            [0u8; 16],
+            [0u8; 16],
+            app_data_msg.data_xml().to_owned(),
+        )?;
+        assert_eq!(
+            pool.apply_server_message(&zero_rpid_app_data),
+            Err(WinRmError::Psrp("psrp runspace pool rpid mismatch"))
+        );
+        let zero_rpid_state = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            [0u8; 16],
+            [0u8; 16],
+            opened_msg.data_xml().to_owned(),
+        )?;
+        assert_eq!(
+            pool.apply_server_message(&zero_rpid_state),
+            Err(WinRmError::Psrp("psrp runspace pool rpid mismatch"))
+        );
+        let wrong_rpid_state = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            PID,
+            [0u8; 16],
+            opened_msg.data_xml().to_owned(),
+        )?;
+        assert_eq!(
+            pool.apply_server_message(&wrong_rpid_state),
+            Err(WinRmError::Psrp("psrp runspace pool rpid mismatch"))
+        );
+
         // Standard server creation sequence emits APPLICATION_PRIVATE_DATA before Opened.
         pool.apply_server_message(&app_data_msg)?;
         assert_eq!(
             pool.application_private_data_xml(),
-            Some(app_data_msg.data_xml.as_str())
+            Some(app_data_msg.data_xml())
         );
         // Duplicate APPLICATION_PRIVATE_DATA fails closed.
         assert!(pool.apply_server_message(&app_data_msg).is_err());
         // Reconnect-only RUNSPACEPOOL_INIT_DATA and interactive RUNSPACEPOOL_HOST_CALL fail distinctly.
-        let init_data_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_INIT_DATA,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I32 N=\"MinRunspaces\">1</I32></MS></Obj>"),
-        };
+        let init_data_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_INIT_DATA,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I32 N=\"MinRunspaces\">1</I32></MS></Obj>"),
+        )?;
         assert_eq!(
             pool.apply_server_message(&init_data_msg),
             Err(WinRmError::Psrp(
                 "RUNSPACEPOOL_INIT_DATA is unsupported during fresh runspace pool creation"
             ))
         );
-        let pool_host_call = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_HOST_CALL,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I64 N=\"ci\">1</I64></MS></Obj>"),
-        };
+        let pool_host_call = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_HOST_CALL,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I64 N=\"ci\">1</I64></MS></Obj>"),
+        )?;
         assert_eq!(
             pool.apply_server_message(&pool_host_call),
             Err(WinRmError::Psrp(
@@ -1735,13 +1851,13 @@ mod tests {
         pipe.mark_running()?;
         assert!(pipe.mark_running().is_err());
 
-        let out_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<S>{\"status\":\"applied\",\"tag\":\"name_x005F_x0041_\"}</S>"),
-        };
+        let out_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_OUTPUT,
+            RPID,
+            PID,
+            String::from("<S>{\"status\":\"applied\",\"tag\":\"name_x005F_x0041_\"}</S>"),
+        )?;
         pipe.apply_server_message(&out_msg)?;
         assert_eq!(
             pipe.outputs(),
@@ -1750,13 +1866,13 @@ mod tests {
             )]
         );
 
-        let err_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_ERROR_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><S N=\"Message\">access_x0020_denied</S></MS></Obj>"),
-        };
+        let err_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_ERROR_RECORD,
+            RPID,
+            PID,
+            String::from("<Obj><MS><S N=\"Message\">access_x0020_denied</S></MS></Obj>"),
+        )?;
         pipe.apply_server_message(&err_msg)?;
         assert_eq!(pipe.error_records(), &[String::from("access denied")]);
 
@@ -1793,13 +1909,13 @@ mod tests {
                 "info msg",
             ),
         ] {
-            let info_msg = PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: msg_type,
-                rpid: RPID,
-                pid: PID,
-                data_xml: String::from(xml),
-            };
+            let info_msg = PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                msg_type,
+                RPID,
+                PID,
+                String::from(xml),
+            )?;
             pipe.apply_server_message(&info_msg)?;
             assert_eq!(
                 pipe.info_records().last(),
@@ -1812,13 +1928,13 @@ mod tests {
         assert_eq!(pipe.info_records().len(), 5);
 
         // Interactive PIPELINE_HOST_CALL rejected with distinct error.
-        let pipe_host_call = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_HOST_CALL,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I64 N=\"ci\">2</I64></MS></Obj>"),
-        };
+        let pipe_host_call = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_HOST_CALL,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I64 N=\"ci\">2</I64></MS></Obj>"),
+        )?;
         assert_eq!(
             pipe.apply_server_message(&pipe_host_call),
             Err(WinRmError::Psrp(
@@ -1826,22 +1942,22 @@ mod tests {
             ))
         );
 
-        let running_state = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_STATE,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">1</I32></MS></Obj>"),
-        };
+        let running_state = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">1</I32></MS></Obj>"),
+        )?;
         pipe.apply_server_message(&running_state)?;
 
-        let done_state = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_STATE,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
-        };
+        let done_state = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+        )?;
         pipe.apply_server_message(&done_state)?;
         assert_eq!(pipe.state(), PipelineState::Completed);
         assert!(pipe.state().is_terminal());
@@ -1851,15 +1967,13 @@ mod tests {
         // Broken / Closing / Closed / unknown pool transitions
         let mut p2 = RunspacePoolFsm::new(RPID)?;
         p2.begin_open()?;
-        let low_ver = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_SESSION_CAPABILITY,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from(
-                "<Obj><MS><Version N=\"protocolversion\">2.2</Version></MS></Obj>",
-            ),
-        };
+        let low_ver = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            [0u8; 16],
+            String::from("<Obj><MS><Version N=\"protocolversion\">2.2</Version></MS></Obj>"),
+        )?;
         assert!(p2.apply_server_message(&low_ver).is_err());
         assert_eq!(p2.state(), RunspacePoolState::Broken);
         // Unexpected SESSION_CAPABILITY outside Opening fails
@@ -1869,57 +1983,57 @@ mod tests {
         let mut p3 = RunspacePoolFsm::new(RPID)?;
         p3.begin_open()?;
         p3.apply_server_message(&cap_msg)?;
-        let oversized_app = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_APPLICATION_PRIVATE_DATA,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: format!("<S>{}</S>", "a".repeat(MAX_APPLICATION_PRIVATE_DATA_BYTES)),
-        };
+        let oversized_app = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_APPLICATION_PRIVATE_DATA,
+            RPID,
+            [0u8; 16],
+            format!("<S>{}</S>", "a".repeat(MAX_APPLICATION_PRIVATE_DATA_BYTES)),
+        )?;
         assert!(p3.apply_server_message(&oversized_app).is_err());
 
-        let closing_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">4</I32></MS></Obj>"),
-        };
+        let closing_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I32 N=\"RunspaceState\">4</I32></MS></Obj>"),
+        )?;
         pool.apply_server_message(&closing_msg)?;
         assert_eq!(pool.state(), RunspacePoolState::Closing);
-        let closed_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">3</I32></MS></Obj>"),
-        };
+        let closed_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I32 N=\"RunspaceState\">3</I32></MS></Obj>"),
+        )?;
         pool.apply_server_message(&closed_msg)?;
         assert_eq!(pool.state(), RunspacePoolState::Closed);
-        let broken_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">5</I32></MS></Obj>"),
-        };
+        let broken_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I32 N=\"RunspaceState\">5</I32></MS></Obj>"),
+        )?;
         assert!(pool.apply_server_message(&broken_msg).is_err());
         assert_eq!(pool.state(), RunspacePoolState::Broken);
-        let bad_state_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">99</I32></MS></Obj>"),
-        };
+        let bad_state_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj><MS><I32 N=\"RunspaceState\">99</I32></MS></Obj>"),
+        )?;
         assert!(pool.apply_server_message(&bad_state_msg).is_err());
-        let bad_type_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<S>x</S>"),
-        };
+        let bad_type_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_OUTPUT,
+            RPID,
+            [0u8; 16],
+            String::from("<S>x</S>"),
+        )?;
         assert!(pool.apply_server_message(&bad_type_msg).is_err());
 
         // Pipeline FSM additional states, info record caps, & mismatch rejections
@@ -1928,60 +2042,92 @@ mod tests {
         assert_eq!(pipe2.pid, PID);
         assert!(pipe2.apply_server_message(&out_msg).is_err()); // NotStarted
         pipe2.mark_running()?;
-        let mut wrong_pipe = out_msg.clone();
-        wrong_pipe.destination = PSRP_DESTINATION_SERVER;
-        assert!(pipe2.apply_server_message(&wrong_pipe).is_err());
-        wrong_pipe.destination = PSRP_DESTINATION_CLIENT;
-        wrong_pipe.rpid = PID;
-        assert!(pipe2.apply_server_message(&wrong_pipe).is_err());
-        wrong_pipe.rpid = RPID;
-        wrong_pipe.pid = RPID;
-        assert!(pipe2.apply_server_message(&wrong_pipe).is_err());
-        wrong_pipe.pid = PID;
-        wrong_pipe.message_type = PSRP_MSG_SESSION_CAPABILITY;
-        assert!(pipe2.apply_server_message(&wrong_pipe).is_err());
-        let missing_str_out = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I32 N=\"X\">1</I32></MS></Obj>"),
-        };
+        assert!(
+            pipe2
+                .apply_server_message(&PsrpMessage::new(
+                    PSRP_DESTINATION_SERVER,
+                    PSRP_MSG_PIPELINE_OUTPUT,
+                    RPID,
+                    PID,
+                    out_msg.data_xml().to_owned(),
+                )?)
+                .is_err()
+        );
+        assert!(
+            pipe2
+                .apply_server_message(&PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_OUTPUT,
+                    PID,
+                    PID,
+                    out_msg.data_xml().to_owned(),
+                )?)
+                .is_err()
+        );
+        assert!(
+            pipe2
+                .apply_server_message(&PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_OUTPUT,
+                    RPID,
+                    RPID,
+                    out_msg.data_xml().to_owned(),
+                )?)
+                .is_err()
+        );
+        assert!(
+            pipe2
+                .apply_server_message(&PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_SESSION_CAPABILITY,
+                    RPID,
+                    PID,
+                    out_msg.data_xml().to_owned(),
+                )?)
+                .is_err()
+        );
+        let missing_str_out = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_OUTPUT,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"X\">1</I32></MS></Obj>"),
+        )?;
         assert!(pipe2.apply_server_message(&missing_str_out).is_err());
 
-        let stopped_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_STATE,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">3</I32></MS></Obj>"),
-        };
+        let stopped_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">3</I32></MS></Obj>"),
+        )?;
         pipe2.apply_server_message(&stopped_msg)?;
         assert_eq!(pipe2.state(), PipelineState::Stopped);
         assert!(pipe2.state().is_terminal());
 
         let mut pipe3 = PipelineFsm::new(RPID, PID)?;
         pipe3.mark_running()?;
-        let failed = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_STATE,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>"),
-        };
+        let failed = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>"),
+        )?;
         pipe3.apply_server_message(&failed)?;
         assert_eq!(pipe3.state(), PipelineState::Failed);
         assert!(pipe3.state().is_terminal());
 
         let mut pipe4 = PipelineFsm::new(RPID, PID)?;
         pipe4.mark_running()?;
-        let bad_code = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_STATE,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">99</I32></MS></Obj>"),
-        };
+        let bad_code = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">99</I32></MS></Obj>"),
+        )?;
         assert!(pipe4.apply_server_message(&bad_code).is_err());
 
         // Duplicate PIPELINE_OUTPUT fails closed immediately.
@@ -1993,13 +2139,13 @@ mod tests {
         // Info record count cap drops-and-counts excess records without aborting the pipeline.
         let mut pipe5 = PipelineFsm::new(RPID, PID)?;
         pipe5.mark_running()?;
-        let short_info = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PROGRESS_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<S>progress-tick</S>"),
-        };
+        let short_info = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PROGRESS_RECORD,
+            RPID,
+            PID,
+            String::from("<S>progress-tick</S>"),
+        )?;
         for _ in 0..1_000 {
             pipe5.apply_server_message(&short_info)?;
         }
@@ -2014,13 +2160,13 @@ mod tests {
         // Info record byte cap drops-and-counts excess records without aborting the pipeline.
         let mut pipe6 = PipelineFsm::new(RPID, PID)?;
         pipe6.mark_running()?;
-        let big_chunk = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_WARNING_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: format!("<S>{}</S>", "w".repeat(32 * 1024)),
-        };
+        let big_chunk = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_WARNING_RECORD,
+            RPID,
+            PID,
+            format!("<S>{}</S>", "w".repeat(32 * 1024)),
+        )?;
         pipe6.apply_server_message(&big_chunk)?;
         pipe6.apply_server_message(&big_chunk)?;
         pipe6.apply_server_message(&short_info)?;
@@ -2032,13 +2178,13 @@ mod tests {
         assert_eq!(MAX_PIPELINE_ERROR_BYTES, 32 * 1024);
         let mut pipe7 = PipelineFsm::new(RPID, PID)?;
         pipe7.mark_running()?;
-        let short_err = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_ERROR_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<S>e</S>"),
-        };
+        let short_err = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_ERROR_RECORD,
+            RPID,
+            PID,
+            String::from("<S>e</S>"),
+        )?;
         for _ in 0..(MAX_PIPELINE_ERROR_RECORDS + 10) {
             pipe7.apply_server_message(&short_err)?;
         }
@@ -2047,13 +2193,13 @@ mod tests {
 
         let mut pipe8 = PipelineFsm::new(RPID, PID)?;
         pipe8.mark_running()?;
-        let big_err = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_ERROR_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: format!("<S>{}</S>", "e".repeat(16 * 1024)),
-        };
+        let big_err = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_ERROR_RECORD,
+            RPID,
+            PID,
+            format!("<S>{}</S>", "e".repeat(16 * 1024)),
+        )?;
         pipe8.apply_server_message(&big_err)?;
         pipe8.apply_server_message(&big_err)?;
         pipe8.apply_server_message(&short_err)?;
@@ -2062,6 +2208,137 @@ mod tests {
 
         pool.mark_closed();
         assert_eq!(pool.state(), RunspacePoolState::Closed);
+        Ok(())
+    }
+
+    #[test]
+    fn ms_psrp_wire_constants_and_independently_encoded_raw_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Normative [MS-PSRP] §2.2.1 message type numeric values.
+        assert_eq!(PSRP_MSG_SESSION_CAPABILITY, 0x0001_0002);
+        assert_eq!(PSRP_MSG_INIT_RUNSPACEPOOL, 0x0001_0004);
+        assert_eq!(PSRP_MSG_RUNSPACEPOOL_STATE, 0x0002_1005);
+        assert_eq!(PSRP_MSG_CREATE_PIPELINE, 0x0002_1006);
+        assert_eq!(PSRP_MSG_APPLICATION_PRIVATE_DATA, 0x0002_1009);
+        assert_eq!(PSRP_MSG_RUNSPACEPOOL_INIT_DATA, 0x0002_100B);
+        assert_eq!(PSRP_MSG_RUNSPACEPOOL_HOST_CALL, 0x0002_1100);
+        assert_eq!(PSRP_MSG_PIPELINE_INPUT, 0x0004_1002);
+        assert_eq!(PSRP_MSG_END_OF_PIPELINE_INPUT, 0x0004_1003);
+        assert_eq!(PSRP_MSG_PIPELINE_OUTPUT, 0x0004_1004);
+        assert_eq!(PSRP_MSG_ERROR_RECORD, 0x0004_1005);
+        assert_eq!(PSRP_MSG_PIPELINE_STATE, 0x0004_1006);
+        assert_eq!(PSRP_MSG_DEBUG_RECORD, 0x0004_1007);
+        assert_eq!(PSRP_MSG_VERBOSE_RECORD, 0x0004_1008);
+        assert_eq!(PSRP_MSG_WARNING_RECORD, 0x0004_1009);
+        assert_eq!(PSRP_MSG_PROGRESS_RECORD, 0x0004_1010);
+        assert_eq!(PSRP_MSG_INFORMATION_RECORD, 0x0004_1011);
+        assert_eq!(PSRP_MSG_PIPELINE_HOST_CALL, 0x0004_1100);
+
+        let build_raw_frame = |msg_type_le: [u8; 4], rpid: [u8; 16], pid: [u8; 16], xml: &[u8]| {
+            let mut raw = Vec::with_capacity(40 + xml.len());
+            raw.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // Client destination = 1 LE
+            raw.extend_from_slice(&msg_type_le);
+            raw.extend_from_slice(&rpid);
+            raw.extend_from_slice(&pid);
+            raw.extend_from_slice(xml);
+            raw
+        };
+
+        // Independently hand-encoded raw wire acquisition sequence:
+        // 1. SESSION_CAPABILITY (0x00010002) with all-zero RPID
+        // 2. RUNSPACEPOOL_HOST_CALL (0x00021100) rejected with distinct host-call error
+        // 3. RUNSPACEPOOL_STATE (0x00021005) with bound RPID transitions pool to Opened
+        let mut pool = RunspacePoolFsm::new(RPID)?;
+        pool.begin_open()?;
+        let raw_cap = build_raw_frame(
+            [0x02, 0x00, 0x01, 0x00],
+            [0u8; 16],
+            [0u8; 16],
+            b"<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+        );
+        pool.apply_server_message(&PsrpMessage::decode(&raw_cap)?)?;
+        assert_eq!(pool.peer_protocol_version(), Some((2, 3)));
+
+        let raw_pool_host_call = build_raw_frame(
+            [0x00, 0x11, 0x02, 0x00],
+            RPID,
+            [0u8; 16],
+            b"<Obj><MS><I64 N=\"ci\">7</I64></MS></Obj>",
+        );
+        assert_eq!(
+            pool.apply_server_message(&PsrpMessage::decode(&raw_pool_host_call)?),
+            Err(WinRmError::Psrp(
+                "unsupported RUNSPACEPOOL_HOST_CALL interactive host callback"
+            ))
+        );
+
+        let raw_opened = build_raw_frame(
+            [0x05, 0x10, 0x02, 0x00],
+            RPID,
+            [0u8; 16],
+            b"<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>",
+        );
+        pool.apply_server_message(&PsrpMessage::decode(&raw_opened)?)?;
+        assert_eq!(pool.state(), RunspacePoolState::Opened);
+
+        // Independently hand-encoded pipeline stream & host-call wire frames.
+        let mut pipe = PipelineFsm::new(RPID, PID)?;
+        pipe.mark_running()?;
+        for (raw_type_le, xml, expected_stream, expected_msg) in [
+            (
+                [0x07, 0x10, 0x04, 0x00],
+                &b"<S>wire-debug</S>"[..],
+                PipelineInfoStream::Debug,
+                "wire-debug",
+            ),
+            (
+                [0x08, 0x10, 0x04, 0x00],
+                &b"<S>wire-verbose</S>"[..],
+                PipelineInfoStream::Verbose,
+                "wire-verbose",
+            ),
+            (
+                [0x09, 0x10, 0x04, 0x00],
+                &b"<S>wire-warning</S>"[..],
+                PipelineInfoStream::Warning,
+                "wire-warning",
+            ),
+            (
+                [0x10, 0x10, 0x04, 0x00],
+                &b"<Obj><MS><S N=\"Activity\">wire-progress</S></MS></Obj>"[..],
+                PipelineInfoStream::Progress,
+                "wire-progress",
+            ),
+            (
+                [0x11, 0x10, 0x04, 0x00],
+                &b"<Obj><MS><S N=\"MessageData\">wire-info</S></MS></Obj>"[..],
+                PipelineInfoStream::Information,
+                "wire-info",
+            ),
+        ] {
+            let raw = build_raw_frame(raw_type_le, RPID, PID, xml);
+            pipe.apply_server_message(&PsrpMessage::decode(&raw)?)?;
+            assert_eq!(
+                pipe.info_records().last(),
+                Some(&PipelineInfoRecord {
+                    stream: expected_stream,
+                    message: String::from(expected_msg),
+                })
+            );
+        }
+
+        let raw_pipe_host_call = build_raw_frame(
+            [0x00, 0x11, 0x04, 0x00],
+            RPID,
+            PID,
+            b"<Obj><MS><I64 N=\"ci\">8</I64></MS></Obj>",
+        );
+        assert_eq!(
+            pipe.apply_server_message(&PsrpMessage::decode(&raw_pipe_host_call)?),
+            Err(WinRmError::Psrp(
+                "unsupported PIPELINE_HOST_CALL interactive host callback"
+            ))
+        );
         Ok(())
     }
 
@@ -2237,20 +2514,29 @@ mod tests {
             PSRP_MESSAGE_HEADER_BYTES + exact_xml.len(),
             MAX_PSRP_MESSAGE_BYTES
         );
-        let exact_psrp = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-            rpid: RPID,
-            pid: PID,
-            data_xml: exact_xml,
-        };
-        let encoded_exact = exact_psrp.encode()?;
+        let exact_psrp = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_OUTPUT,
+            RPID,
+            PID,
+            exact_xml.clone(),
+        )?;
+        let encoded_exact = exact_psrp.encode();
         assert_eq!(encoded_exact.len(), MAX_PSRP_MESSAGE_BYTES);
         assert_eq!(PsrpMessage::decode(&encoded_exact)?, exact_psrp);
 
-        let mut over_psrp = exact_psrp;
-        over_psrp.data_xml.push(' ');
-        assert!(over_psrp.encode().is_err());
+        let mut over_xml = exact_xml;
+        over_xml.push(' ');
+        assert!(
+            PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_PIPELINE_OUTPUT,
+                RPID,
+                PID,
+                over_xml,
+            )
+            .is_err()
+        );
         let mut over_raw = encoded_exact;
         over_raw.push(b' ');
         assert!(PsrpMessage::decode(&over_raw).is_err());
@@ -2380,22 +2666,24 @@ mod tests {
         })?;
 
         // Message destination and UTF-8 validation.
-        let bad_dest = PsrpMessage {
-            destination: 99,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj/>"),
-        };
-        assert!(bad_dest.encode().is_err());
-        let mut raw_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from("<Obj/>"),
-        }
-        .encode()?;
+        assert!(
+            PsrpMessage::new(
+                99,
+                PSRP_MSG_RUNSPACEPOOL_STATE,
+                RPID,
+                [0u8; 16],
+                String::from("<Obj/>"),
+            )
+            .is_err()
+        );
+        let mut raw_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            RPID,
+            [0u8; 16],
+            String::from("<Obj/>"),
+        )?
+        .encode();
         raw_msg[0..4].copy_from_slice(&99u32.to_le_bytes());
         assert!(PsrpMessage::decode(&raw_msg).is_err());
         raw_msg[0..4].copy_from_slice(&PSRP_DESTINATION_CLIENT.to_le_bytes());
@@ -2407,88 +2695,82 @@ mod tests {
         let mut pool = RunspacePoolFsm::new(RPID)?;
         pool.begin_open()?;
         assert!(
-            pool.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: PSRP_MSG_SESSION_CAPABILITY,
-                rpid: RPID,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">x.3</Version></MS></Obj>"
-                ),
-            })
+            pool.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">x.3</Version></MS></Obj>"),
+            )?)
             .is_err()
         );
         assert!(
-            pool.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: PSRP_MSG_SESSION_CAPABILITY,
-                rpid: RPID,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.y</Version></MS></Obj>"
-                ),
-            })
+            pool.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.y</Version></MS></Obj>"),
+            )?)
             .is_err()
         );
-        pool.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_SESSION_CAPABILITY,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from(
-                "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-            ),
-        })?;
+        pool.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            [0u8; 16],
+            String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+        )?)?;
         assert!(
-            pool.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: RPID,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">NaN</I32></MS></Obj>"),
-            })
+            pool.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_RUNSPACEPOOL_STATE,
+                RPID,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">NaN</I32></MS></Obj>"),
+            )?)
             .is_err()
         );
 
         // Pipeline CLIXML fallback paths (Progress/Verbose/Warning/Debug + invalid PipelineState).
         let mut pipe = PipelineFsm::new(RPID, PID)?;
         pipe.mark_running()?;
-        pipe.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PROGRESS_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><S N=\"StatusDescription\">halfway</S></MS></Obj>"),
-        })?;
-        pipe.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_PROGRESS_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><S>plain-progress</S></Obj>"),
-        })?;
+        pipe.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PROGRESS_RECORD,
+            RPID,
+            PID,
+            String::from("<Obj><MS><S N=\"StatusDescription\">halfway</S></MS></Obj>"),
+        )?)?;
+        pipe.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PROGRESS_RECORD,
+            RPID,
+            PID,
+            String::from("<Obj><S>plain-progress</S></Obj>"),
+        )?)?;
         for (msg_type, expected) in [
             (PSRP_MSG_VERBOSE_RECORD, "v-msg"),
             (PSRP_MSG_WARNING_RECORD, "w-msg"),
             (PSRP_MSG_DEBUG_RECORD, "d-msg"),
         ] {
-            pipe.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: msg_type,
-                rpid: RPID,
-                pid: PID,
-                data_xml: format!("<Obj><MS><S N=\"Message\">{expected}</S></MS></Obj>"),
-            })?;
+            pipe.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                msg_type,
+                RPID,
+                PID,
+                format!("<Obj><MS><S N=\"Message\">{expected}</S></MS></Obj>"),
+            )?)?;
         }
         assert_eq!(pipe.info_records().len(), 5);
         assert!(
-            pipe.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: PSRP_MSG_PIPELINE_STATE,
-                rpid: RPID,
-                pid: PID,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">bad</I32></MS></Obj>"),
-            })
+            pipe.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_PIPELINE_STATE,
+                RPID,
+                PID,
+                String::from("<Obj><MS><I32 N=\"PipelineState\">bad</I32></MS></Obj>"),
+            )?)
             .is_err()
         );
         Ok(())
@@ -2570,15 +2852,13 @@ mod tests {
         assert_eq!(MAX_PIPELINE_INFO_BYTES, 65_536);
         let mut pool_exact = RunspacePoolFsm::new(RPID)?;
         pool_exact.begin_open()?;
-        pool_exact.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_SESSION_CAPABILITY,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: String::from(
-                "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-            ),
-        })?;
+        pool_exact.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            [0u8; 16],
+            String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+        )?)?;
         let apd_prefix = "<Obj><S>";
         let apd_suffix = "</S></Obj>";
         let exact_apd_xml = format!(
@@ -2586,60 +2866,60 @@ mod tests {
             "x".repeat(MAX_APPLICATION_PRIVATE_DATA_BYTES - apd_prefix.len() - apd_suffix.len())
         );
         assert_eq!(exact_apd_xml.len(), MAX_APPLICATION_PRIVATE_DATA_BYTES);
-        pool_exact.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_APPLICATION_PRIVATE_DATA,
-            rpid: RPID,
-            pid: [0u8; 16],
-            data_xml: exact_apd_xml,
-        })?;
+        pool_exact.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_APPLICATION_PRIVATE_DATA,
+            RPID,
+            [0u8; 16],
+            exact_apd_xml,
+        )?)?;
 
         // PipelineFsm cumulative info byte limit accepts exact ceiling and drops > ceiling.
         let mut pipe = PipelineFsm::new(RPID, PID)?;
         pipe.mark_running()?;
         let info_chunk = "i".repeat(2048);
         for _ in 0..(MAX_PIPELINE_INFO_BYTES / 2048) {
-            pipe.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: PSRP_MSG_INFORMATION_RECORD,
-                rpid: RPID,
-                pid: PID,
-                data_xml: format!("<Obj><MS><S N=\"MessageData\">{info_chunk}</S></MS></Obj>"),
-            })?;
+            pipe.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_INFORMATION_RECORD,
+                RPID,
+                PID,
+                format!("<Obj><MS><S N=\"MessageData\">{info_chunk}</S></MS></Obj>"),
+            )?)?;
         }
         assert_eq!(pipe.info_records().len(), MAX_PIPELINE_INFO_BYTES / 2048);
         assert_eq!(pipe.dropped_info_records(), 0);
         // One more 2-byte info record exceeds MAX_PIPELINE_INFO_BYTES strictly (kills > -> >= and > -> ==).
-        pipe.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_INFORMATION_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><S N=\"MessageData\">xx</S></MS></Obj>"),
-        })?;
+        pipe.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_INFORMATION_RECORD,
+            RPID,
+            PID,
+            String::from("<Obj><MS><S N=\"MessageData\">xx</S></MS></Obj>"),
+        )?)?;
         assert_eq!(pipe.info_records().len(), MAX_PIPELINE_INFO_BYTES / 2048);
         assert_eq!(pipe.dropped_info_records(), 1);
 
         // PipelineFsm cumulative error byte limit accepts exact ceiling and drops > ceiling.
         let err_chunk = "e".repeat(2048);
         for _ in 0..(MAX_PIPELINE_ERROR_BYTES / 2048) {
-            pipe.apply_server_message(&PsrpMessage {
-                destination: PSRP_DESTINATION_CLIENT,
-                message_type: PSRP_MSG_ERROR_RECORD,
-                rpid: RPID,
-                pid: PID,
-                data_xml: format!("<Obj><MS><S N=\"Message\">{err_chunk}</S></MS></Obj>"),
-            })?;
+            pipe.apply_server_message(&PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_ERROR_RECORD,
+                RPID,
+                PID,
+                format!("<Obj><MS><S N=\"Message\">{err_chunk}</S></MS></Obj>"),
+            )?)?;
         }
         assert_eq!(pipe.error_records().len(), MAX_PIPELINE_ERROR_BYTES / 2048);
         assert_eq!(pipe.dropped_error_records(), 0);
-        pipe.apply_server_message(&PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_ERROR_RECORD,
-            rpid: RPID,
-            pid: PID,
-            data_xml: String::from("<Obj><MS><S N=\"Message\">yy</S></MS></Obj>"),
-        })?;
+        pipe.apply_server_message(&PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_ERROR_RECORD,
+            RPID,
+            PID,
+            String::from("<Obj><MS><S N=\"Message\">yy</S></MS></Obj>"),
+        )?)?;
         assert_eq!(pipe.error_records().len(), MAX_PIPELINE_ERROR_BYTES / 2048);
         assert_eq!(pipe.dropped_error_records(), 1);
 

@@ -9,6 +9,7 @@ use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::is_canonical_identifier;
 use munio_contracts::mcj1::{self, JsonValue};
 use munio_crypto::digest::try_sha256;
+use munio_custody::secret::{SecretBytes, scrub_bytes};
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
     ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
@@ -57,9 +58,8 @@ const WSMAN_HTTP_PATH: &str = "/wsman";
 
 /// Validated configuration for [`WinRmConnector`].
 ///
-/// `nonce_seed` is redacted in [`fmt::Debug`] so configuration diagnostics never leak derivation
-/// seed material.
-#[derive(Clone, PartialEq, Eq)]
+/// `nonce_seed` is held in [`SecretBytes`] (zeroized on drop) and redacted in [`fmt::Debug`] so
+/// configuration diagnostics never leak derivation seed material.
 pub struct WinRmConnectorConfig {
     endpoint: WinRmEndpoint,
     auth_mechanism: WinRmAuthMechanism,
@@ -68,7 +68,7 @@ pub struct WinRmConnectorConfig {
     max_receive_rounds: usize,
     operation_timeout_secs: u32,
     receive_wall_budget: Duration,
-    nonce_seed: [u8; 32],
+    nonce_seed: SecretBytes<32>,
 }
 
 impl fmt::Debug for WinRmConnectorConfig {
@@ -119,11 +119,14 @@ impl WinRmConnectorConfig {
                 "winrm max_receive_rounds must be within 1..=MAX_RECEIVE_ROUNDS_CEILING",
             ));
         }
-        if nonce_seed.iter().all(|&b| b == 0) {
+        let mut raw_seed = nonce_seed;
+        if raw_seed.iter().all(|&b| b == 0) {
             return Err(WinRmError::Validation(
                 "winrm connector nonce_seed must not be all-zero",
             ));
         }
+        let nonce_seed = SecretBytes::from_array(raw_seed);
+        scrub_bytes(&mut raw_seed);
         Ok(Self {
             endpoint,
             auth_mechanism,
@@ -431,17 +434,19 @@ pub struct WinRmConnector<T, A, C = SystemWinRmClock> {
     transport: T,
     auth_provider: A,
     clock: C,
-    instance_entropy: [u8; 32],
+    instance_entropy: SecretBytes<32>,
     session_counter: u64,
 }
 
-fn validate_instance_entropy(entropy: [u8; 32]) -> Result<[u8; 32], WinRmError> {
+fn validate_instance_entropy(mut entropy: [u8; 32]) -> Result<SecretBytes<32>, WinRmError> {
     if entropy.iter().all(|&b| b == 0) {
         return Err(WinRmError::Psrp(
             "OS entropy source returned all-zero seed for WinRM connector",
         ));
     }
-    Ok(entropy)
+    let secret = SecretBytes::from_array(entropy);
+    scrub_bytes(&mut entropy);
+    Ok(secret)
 }
 
 fn remaining_receive_timeout_secs(
@@ -463,6 +468,15 @@ fn ensure_within_deadline(now: Instant, deadline: Instant) -> Result<(), WinRmEr
     if now >= deadline {
         return Err(WinRmError::Psrp(
             "winrm receive polling exceeded configured wall-clock budget",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_within_exchange_deadline(now: Instant, deadline: Instant) -> Result<(), WinRmError> {
+    if now >= deadline {
+        return Err(WinRmError::Psrp(
+            "winrm exchange exceeded configured timeout deadline",
         ));
     }
     Ok(())
@@ -500,9 +514,15 @@ impl<T, A, C> WinRmConnector<T, A, C> {
         clock: C,
     ) -> Result<Self, WinRmError> {
         let mut raw_entropy = [0u8; 32];
-        getrandom::fill(&mut raw_entropy)
-            .map_err(|_| WinRmError::Psrp("failed to obtain OS entropy for WinRM connector"))?;
-        let instance_entropy = validate_instance_entropy(raw_entropy)?;
+        if getrandom::fill(&mut raw_entropy).is_err() {
+            scrub_bytes(&mut raw_entropy);
+            return Err(WinRmError::Psrp(
+                "failed to obtain OS entropy for WinRM connector",
+            ));
+        }
+        let entropy_res = validate_instance_entropy(raw_entropy);
+        scrub_bytes(&mut raw_entropy);
+        let instance_entropy = entropy_res?;
         Ok(Self {
             config,
             transport,
@@ -549,13 +569,15 @@ impl<T, A, C> WinRmConnector<T, A, C> {
         counter_b: u64,
     ) -> Result<[u8; 16], WinRmError> {
         let mut preimage = Vec::with_capacity(64 + domain.len() + 16);
-        preimage.extend_from_slice(&self.config.nonce_seed);
-        preimage.extend_from_slice(&self.instance_entropy);
+        preimage.extend_from_slice(self.config.nonce_seed.as_bytes());
+        preimage.extend_from_slice(self.instance_entropy.as_bytes());
         preimage.extend_from_slice(domain);
         preimage.extend_from_slice(&counter_a.to_be_bytes());
         preimage.extend_from_slice(&counter_b.to_be_bytes());
-        let digest = try_sha256(&preimage)
-            .map_err(|_| WinRmError::Psrp("failed to derive deterministic psrp guid"))?;
+        let digest_res = try_sha256(&preimage);
+        scrub_bytes(&mut preimage);
+        let digest =
+            digest_res.map_err(|_| WinRmError::Psrp("failed to derive deterministic psrp guid"))?;
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest.as_bytes()[..16]);
         // .NET mixed-endian Data3 is bytes[6..8] LE -> version nibble is high nibble of out[7].
@@ -571,30 +593,39 @@ where
     A: WinRmAuthProvider,
     C: WinRmClock,
 {
+    fn exchange_deadline(&self) -> Result<Instant, WinRmError> {
+        self.clock
+            .now()
+            .checked_add(Duration::from_secs(u64::from(
+                self.config.operation_timeout_secs,
+            )))
+            .ok_or(WinRmError::Psrp("winrm exchange deadline overflow"))
+    }
+
     fn build_creation_fragments(
         &self,
         rpid: [u8; 16],
         fragmenter: PsrpFragmenter,
     ) -> Result<(Vec<u8>, u64), WinRmError> {
-        let cap_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_SERVER,
-            message_type: PSRP_MSG_SESSION_CAPABILITY,
+        let cap_msg = PsrpMessage::new(
+            PSRP_DESTINATION_SERVER,
+            PSRP_MSG_SESSION_CAPABILITY,
             rpid,
-            pid: [0u8; 16],
-            data_xml: String::from(
+            [0u8; 16],
+            String::from(
                 "<Obj RefId=\"0\"><MS>\
 <Version N=\"protocolversion\">2.3</Version>\
 <Version N=\"PSVersion\">2.0</Version>\
 <Version N=\"SerializationVersion\">1.1.0.1</Version>\
 </MS></Obj>",
             ),
-        };
-        let init_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_SERVER,
-            message_type: PSRP_MSG_INIT_RUNSPACEPOOL,
+        )?;
+        let init_msg = PsrpMessage::new(
+            PSRP_DESTINATION_SERVER,
+            PSRP_MSG_INIT_RUNSPACEPOOL,
             rpid,
-            pid: [0u8; 16],
-            data_xml: String::from(
+            [0u8; 16],
+            String::from(
                 "<Obj RefId=\"0\"><MS>\
 <I32 N=\"MinRunspaces\">1</I32>\
 <I32 N=\"MaxRunspaces\">1</I32>\
@@ -609,10 +640,10 @@ where
 <Nil N=\"ApplicationArguments\"/>\
 </MS></Obj>",
             ),
-        };
+        )?;
         let mut wire = Vec::new();
         for (obj_id, msg) in [(1u64, cap_msg), (2u64, init_msg)] {
-            let encoded_msg = msg.encode()?;
+            let encoded_msg = msg.encode();
             for frag in fragmenter.fragment(obj_id, &encoded_msg)? {
                 wire.extend_from_slice(&frag.encode()?);
             }
@@ -622,7 +653,8 @@ where
 
     /// Execute the initial WS-Man `Create` exchange, supporting bounded HTTP `401 Unauthorized`
     /// `Negotiate` multi-round continuation up to [`MAX_NEGOTIATE_ROUNDS`]. Every outbound
-    /// [`AuthHeader`] is dropped and zeroized immediately after transmission.
+    /// [`AuthHeader`] is dropped and zeroized immediately after transmission, and the entire
+    /// exchange is bounded by a finite monotonic deadline derived from `operation_timeout_secs`.
     fn send_soap_with_negotiate(
         &mut self,
         conn: &mut T::Connection,
@@ -631,18 +663,21 @@ where
         mut current_header: Option<AuthHeader>,
         soap_xml: &[u8],
     ) -> Result<Vec<u8>, WinRmError> {
+        let deadline = self.exchange_deadline()?;
         for round in 0..=MAX_NEGOTIATE_ROUNDS {
+            ensure_within_exchange_deadline(self.clock.now(), deadline)?;
             let request: HttpSoapRequest = encode_http_soap_request(
                 &self.config.endpoint,
                 WSMAN_HTTP_PATH,
                 current_header.as_ref(),
                 soap_xml,
             )?;
-            let resp = self.transport.post_soap(conn, &request, None)?;
+            let resp = self.transport.post_soap(conn, &request, deadline)?;
             // Zeroize and drop the framed HTTP request and auth token immediately after
             // `post_soap`.
             drop(request);
             drop(current_header);
+            ensure_within_exchange_deadline(self.clock.now(), deadline)?;
 
             if resp.status_code == 401 {
                 if !matches!(
@@ -706,7 +741,7 @@ where
         conn: &mut T::Connection,
         auth_header: Option<AuthHeader>,
         soap_xml: &[u8],
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<Vec<u8>, WinRmError> {
         let request: HttpSoapRequest = encode_http_soap_request(
             &self.config.endpoint,
@@ -763,14 +798,14 @@ where
 
         let peer_ver = session.pool.peer_protocol_version().unwrap_or((2, 2));
         let clixml = command.encode_create_pipeline_clixml(input, peer_ver)?;
-        let create_msg = PsrpMessage {
-            destination: PSRP_DESTINATION_SERVER,
-            message_type: PSRP_MSG_CREATE_PIPELINE,
-            rpid: session.pool.rpid(),
+        let create_msg = PsrpMessage::new(
+            PSRP_DESTINATION_SERVER,
+            PSRP_MSG_CREATE_PIPELINE,
+            session.pool.rpid(),
             pid,
-            data_xml: clixml,
-        };
-        let encoded_msg = create_msg.encode()?;
+            clixml,
+        )?;
+        let encoded_msg = create_msg.encode();
         let obj_id = session.next_object_id;
         session.next_object_id = session
             .next_object_id
@@ -798,7 +833,10 @@ where
             &session.credential,
             &session.channel_binding,
         )?;
-        let cmd_body = self.send_soap_checked(&mut session.conn, cmd_hdr, &cmd_env, None)?;
+        let cmd_deadline = self.exchange_deadline()?;
+        let cmd_body =
+            self.send_soap_checked(&mut session.conn, cmd_hdr, &cmd_env, cmd_deadline)?;
+        ensure_within_exchange_deadline(self.clock.now(), cmd_deadline)?;
         let cmd_resp = parse_command_response(&cmd_body, &cmd_mid)?;
 
         let mut pipeline = PipelineFsm::new(session.pool.rpid(), pid)?;
@@ -834,24 +872,20 @@ where
                 &session.credential,
                 &session.channel_binding,
             )?;
-            let recv_body = match self.send_soap_checked(
-                &mut session.conn,
-                recv_hdr,
-                &recv_env,
-                Some(deadline),
-            ) {
-                Ok(body) => {
-                    ensure_within_deadline(self.clock.now(), deadline)?;
-                    body
-                }
-                Err(err) if err.is_wsman_operation_timeout() => {
-                    // Normal idle Receive OperationTimeout (0x80338029): verify wall-clock
-                    // budget before continuing to poll without re-issuing Command.
-                    ensure_within_deadline(self.clock.now(), deadline)?;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
+            let recv_body =
+                match self.send_soap_checked(&mut session.conn, recv_hdr, &recv_env, deadline) {
+                    Ok(body) => {
+                        ensure_within_deadline(self.clock.now(), deadline)?;
+                        body
+                    }
+                    Err(err) if err.is_wsman_operation_timeout() => {
+                        // Normal idle Receive OperationTimeout (0x80338029): verify wall-clock
+                        // budget before continuing to poll without re-issuing Command.
+                        ensure_within_deadline(self.clock.now(), deadline)?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
             let recv_resp = parse_receive_response(&recv_body, &recv_mid)?;
             for chunk in recv_resp.streams {
                 if let Some(cid) = &chunk.command_id
@@ -898,7 +932,9 @@ where
                 &session.credential,
                 &session.channel_binding,
             )
-            && let Ok(sig_body) = self.send_soap_checked(&mut session.conn, sig_hdr, &sig_env, None)
+            && let Ok(sig_deadline) = self.exchange_deadline()
+            && let Ok(sig_body) =
+                self.send_soap_checked(&mut session.conn, sig_hdr, &sig_env, sig_deadline)
         {
             let _ = parse_signal_response(&sig_body, &sig_mid);
         }
@@ -942,7 +978,8 @@ where
                 shell_id,
                 self.config.operation_timeout_secs,
             ) && let Ok(hdr) = self.subsequent_header(endpoint, credential, channel_binding)
-                && let Ok(body) = self.send_soap_checked(conn, hdr, &env, None)
+                && let Ok(del_deadline) = self.exchange_deadline()
+                && let Ok(body) = self.send_soap_checked(conn, hdr, &env, del_deadline)
             {
                 let _ = parse_delete_response(&body, &mid);
             }
@@ -1005,8 +1042,7 @@ where
                 op_timeout_secs,
             )?;
             let recv_hdr = self.subsequent_header(endpoint, credential, channel_binding)?;
-            let recv_body = match self.send_soap_checked(conn, recv_hdr, &recv_env, Some(deadline))
-            {
+            let recv_body = match self.send_soap_checked(conn, recv_hdr, &recv_env, deadline) {
                 Ok(body) => {
                     ensure_within_deadline(self.clock.now(), deadline)?;
                     body
@@ -1598,14 +1634,17 @@ mod tests {
         );
 
         let seed = [0xA5u8; 32];
-        let cfg = WinRmConnectorConfig::new(
-            ep.clone(),
-            krb.clone(),
-            JeaEndpointPolicy::default_powershell(),
-            MAX_PSRP_FRAGMENT_BYTES,
-            DEFAULT_MAX_RECEIVE_ROUNDS,
-            seed,
-        )?;
+        let mk_cfg = || {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                seed,
+            )
+        };
+        let cfg = mk_cfg()?;
         assert_eq!(cfg.endpoint(), &ep);
         assert_eq!(cfg.auth_mechanism(), &krb);
         assert_eq!(cfg.jea_policy(), &JeaEndpointPolicy::default_powershell());
@@ -1627,29 +1666,27 @@ mod tests {
         assert!(!dbg.contains("0xa5"));
 
         // Timeout and wall-budget builder bounds.
-        assert!(cfg.clone().with_operation_timeout_secs(0).is_err());
+        assert!(mk_cfg()?.with_operation_timeout_secs(0).is_err());
         assert!(
-            cfg.clone()
+            mk_cfg()?
                 .with_operation_timeout_secs(MAX_WSMAN_OPERATION_TIMEOUT_SECS + 1)
                 .is_err()
         );
-        let cfg_t1 = cfg.clone().with_operation_timeout_secs(1)?;
+        let cfg_t1 = mk_cfg()?.with_operation_timeout_secs(1)?;
         assert_eq!(cfg_t1.operation_timeout_secs(), 1);
-        let cfg_tmax = cfg
-            .clone()
-            .with_operation_timeout_secs(MAX_WSMAN_OPERATION_TIMEOUT_SECS)?;
+        let cfg_tmax = mk_cfg()?.with_operation_timeout_secs(MAX_WSMAN_OPERATION_TIMEOUT_SECS)?;
         assert_eq!(
             cfg_tmax.operation_timeout_secs(),
             MAX_WSMAN_OPERATION_TIMEOUT_SECS
         );
 
-        assert!(cfg.clone().with_receive_wall_budget_secs(0).is_err());
+        assert!(mk_cfg()?.with_receive_wall_budget_secs(0).is_err());
         assert!(
-            cfg.clone()
+            mk_cfg()?
                 .with_receive_wall_budget_secs(MAX_RECEIVE_WALL_BUDGET_SECS + 1)
                 .is_err()
         );
-        let cfg_b1 = cfg.clone().with_receive_wall_budget_secs(1)?;
+        let cfg_b1 = mk_cfg()?.with_receive_wall_budget_secs(1)?;
         assert_eq!(cfg_b1.receive_wall_budget_secs(), 1);
         let cfg_bmax = cfg.with_receive_wall_budget_secs(MAX_RECEIVE_WALL_BUDGET_SECS)?;
         assert_eq!(
@@ -1661,7 +1698,7 @@ mod tests {
         assert!(validate_instance_entropy([0u8; 32]).is_err());
         let mut non_zero = [0u8; 32];
         non_zero[31] = 1;
-        assert_eq!(validate_instance_entropy(non_zero)?, non_zero);
+        assert_eq!(validate_instance_entropy(non_zero)?.as_bytes(), &non_zero);
 
         let base = Instant::now();
         let deadline = base + Duration::from_secs(10);
@@ -1880,7 +1917,7 @@ mod tests {
         seen_message_ids: Vec<String>,
         seen_auth_headers: Vec<Option<String>>,
         seen_envelopes: Vec<String>,
-        seen_deadlines: Vec<Option<Instant>>,
+        seen_deadlines: Vec<Instant>,
         server_cert_pin: Sha512Digest,
         client_cert_obs: Option<(Sha512Digest, Sha512Digest)>,
         advance_clock_on_post: Option<(Rc<Cell<Instant>>, Vec<Duration>)>,
@@ -1928,7 +1965,7 @@ mod tests {
             &mut self,
             _conn: &mut Self::Connection,
             request: &HttpSoapRequest,
-            deadline: Option<Instant>,
+            deadline: Instant,
         ) -> Result<crate::transport::WinRmHttpResponse, WinRmError> {
             self.seen_deadlines.push(deadline);
             let raw = request.as_bytes();
@@ -2075,7 +2112,7 @@ mod tests {
     }
 
     fn encode_server_psrp_b64(obj_id: u64, msg: &PsrpMessage) -> Result<String, WinRmError> {
-        let encoded = msg.encode()?;
+        let encoded = msg.encode();
         let frag = crate::psrp::PsrpFragment {
             object_id: obj_id,
             fragment_id: 0,
@@ -2156,21 +2193,23 @@ mod tests {
             require_channel_binding: true,
             require_mutual_auth: true,
         });
-        let cfg = WinRmConnectorConfig::new(
-            ep,
-            krb,
-            JeaEndpointPolicy::default_powershell(),
-            1024,
-            3,
-            [0x37; 32],
-        )?;
+        let make_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                1024,
+                3,
+                [0x37; 32],
+            )
+        };
         let fault_xml = wrap_soap(
             "<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:InternalError</s:Value></s:Subcode></s:Code>\
             <s:Reason><s:Text>shell crashed</s:Text></s:Reason></s:Fault>",
         )
         .into_bytes();
         let mut conn_a = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(
                 vec![
                     crate::transport::WinRmHttpResponse {
@@ -2190,8 +2229,11 @@ mod tests {
             ),
             StubAuth::new(),
         )?;
-        let conn_b =
-            WinRmConnector::new(cfg, StubTransport::new(Vec::new(), pin), StubAuth::new())?;
+        let conn_b = WinRmConnector::new(
+            make_cfg()?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
 
         // 1. Two instances sharing the same nonce_seed MUST derive distinct GUIDs via OS entropy.
         assert_ne!(
@@ -2208,7 +2250,7 @@ mod tests {
             let g = conn_a.derive_guid(b"munio-test", 1, c)?;
             let mut pre = Vec::new();
             pre.extend_from_slice(&[0x37; 32]);
-            pre.extend_from_slice(&conn_a.instance_entropy);
+            pre.extend_from_slice(conn_a.instance_entropy.as_bytes());
             pre.extend_from_slice(b"munio-test");
             pre.extend_from_slice(&1u64.to_be_bytes());
             pre.extend_from_slice(&c.to_be_bytes());
@@ -2239,8 +2281,9 @@ mod tests {
             "<s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:MessageID>uuid:1</a:MessageID></s:Header><s:Body/></s:Envelope>"
         );
         let mut unit_conn = ();
+        let deadline = Instant::now() + Duration::from_secs(30);
         assert_eq!(
-            conn_a.send_soap_checked(&mut unit_conn, None, dummy_soap.as_bytes(), None),
+            conn_a.send_soap_checked(&mut unit_conn, None, dummy_soap.as_bytes(), deadline),
             Err(WinRmError::SoapFault {
                 code: String::from("w:InternalError"),
                 reason: String::from("shell crashed"),
@@ -2248,7 +2291,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            conn_a.send_soap_checked(&mut unit_conn, None, dummy_soap.as_bytes(), None),
+            conn_a.send_soap_checked(&mut unit_conn, None, dummy_soap.as_bytes(), deadline),
             Err(WinRmError::WsMan(_))
         ));
         Ok(())
@@ -2266,18 +2309,20 @@ mod tests {
             require_channel_binding: true,
             require_mutual_auth: true,
         });
-        let cfg = WinRmConnectorConfig::new(
-            ep,
-            krb,
-            JeaEndpointPolicy::default_powershell(),
-            1024,
-            4,
-            [0x37; 32],
-        )?
-        .with_operation_timeout_secs(45)?;
+        let make_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                1024,
+                4,
+                [0x37; 32],
+            )?
+            .with_operation_timeout_secs(45)
+        };
 
         let mut engine = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
         )?;
@@ -2287,25 +2332,23 @@ mod tests {
 
         let cap_b64 = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         let open_b64 = encode_server_psrp_b64(
             2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
                 rpid,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
         )?;
         let applied_digest = Sha512Digest::from_bytes([0x91; 64]);
         let step_json = format!(
@@ -2314,33 +2357,33 @@ mod tests {
         );
         let out_b64 = encode_server_psrp_b64(
             3,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
                 rpid,
                 pid,
-                data_xml: format!("<S>{}</S>", escape_xml_text(&step_json)?),
-            },
+                format!("<S>{}</S>", escape_xml_text(&step_json)?),
+            )?,
         )?;
         let err_b64 = encode_server_psrp_b64(
             4,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_ERROR_RECORD,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_ERROR_RECORD,
                 rpid,
                 pid,
-                data_xml: String::from("<S>non-terminating advisory error</S>"),
-            },
+                String::from("<S>non-terminating advisory error</S>"),
+            )?,
         )?;
         let done_b64 = encode_server_psrp_b64(
             5,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
                 rpid,
                 pid,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
-            },
+                String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            )?,
         )?;
 
         let create_resp =
@@ -2433,7 +2476,8 @@ mod tests {
         engine.release(sess);
 
         // Wall-clock budget exhaustion aborts Receive immediately before exhausting rounds.
-        let cfg_zero_budget = cfg.with_receive_wall_budget_duration_for_test(Duration::ZERO);
+        let cfg_zero_budget =
+            make_cfg()?.with_receive_wall_budget_duration_for_test(Duration::ZERO);
         let mut budget_conn = WinRmConnector::new(
             cfg_zero_budget,
             StubTransport::new(
@@ -2466,14 +2510,16 @@ mod tests {
             require_channel_binding: true,
             require_mutual_auth: true,
         });
-        let cfg = WinRmConnectorConfig::new(
-            ep.clone(),
-            krb,
-            JeaEndpointPolicy::default_powershell(),
-            1024,
-            2,
-            [0x37; 32],
-        )?;
+        let make_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                1024,
+                2,
+                [0x37; 32],
+            )
+        };
 
         // 1. Exceeding MAX_NEGOTIATE_ROUNDS (401 on every round) fails closed.
         let endless_401 = (0..=MAX_NEGOTIATE_ROUNDS)
@@ -2485,7 +2531,7 @@ mod tests {
             })
             .collect();
         let mut c_401_loop = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(endless_401, pin),
             StubAuth::new(),
         )?;
@@ -2500,7 +2546,7 @@ mod tests {
 
         // 2. HTTP 401 missing WWW-Authenticate fails closed.
         let mut c_401_nohdr = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(
                 vec![crate::transport::WinRmHttpResponse {
                     status_code: 401,
@@ -2521,7 +2567,7 @@ mod tests {
         let mut auth_none = StubAuth::new();
         auth_none.return_none_on_step = true;
         let mut c_401_none = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(
                 vec![crate::transport::WinRmHttpResponse {
                     status_code: 401,
@@ -2540,7 +2586,7 @@ mod tests {
 
         // 4. HTTP 403 on Create fails closed immediately without retrying.
         let mut c_403 = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(
                 vec![crate::transport::WinRmHttpResponse {
                     status_code: 403,
@@ -2560,7 +2606,7 @@ mod tests {
         // 5. HTTP 401 on ClientCertificate mTLS fails closed (no Negotiate continuation).
         let mtls_issuer = Sha512Digest::from_bytes([0x88; 64]);
         let mtls_cfg = WinRmConnectorConfig::new(
-            ep,
+            ep.clone(),
             WinRmAuthMechanism::ClientCertificate(crate::auth::ClientCertBinding {
                 cert_sha512: cred.material_digest(),
                 issuer_sha512: mtls_issuer,
@@ -2587,20 +2633,20 @@ mod tests {
         ));
 
         // 6. Failed RunspacePool open after 2 rounds sends Delete using seq + 1.
-        let mut fail_open =
-            WinRmConnector::new(cfg, StubTransport::new(Vec::new(), pin), StubAuth::new())?;
-        let rpid1 = fail_open.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let mut fail_open = WinRmConnector::new(
+            make_cfg()?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
         let cap_b64 = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid: rpid1,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         fail_open.transport.responses = vec![
             soap_ok_resp(wrap_soap(
@@ -2632,14 +2678,16 @@ mod tests {
             require_channel_binding: true,
             require_mutual_auth: true,
         });
-        let cfg = WinRmConnectorConfig::new(
-            ep,
-            krb,
-            JeaEndpointPolicy::default_powershell(),
-            1024,
-            4,
-            [0x42; 32],
-        )?;
+        let make_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                1024,
+                4,
+                [0x42; 32],
+            )
+        };
         let step_input = AgentlessStepInput {
             target_id: String::from("target-win-01"),
             step_id: String::from("step-boot-probe"),
@@ -2655,7 +2703,7 @@ mod tests {
 
         // Case 1: PipelineState::Failed (5) with a valid JSON output MUST fail closed.
         let mut engine_failed = WinRmConnector::new(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
         )?;
@@ -2664,45 +2712,43 @@ mod tests {
         let cmd_id_1 = format_dotnet_guid_upper(&pid_1);
         let cap_1 = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid: rpid_1,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         let open_1 = encode_server_psrp_b64(
             2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: rpid_1,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_1,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
         )?;
         let out_1 = encode_server_psrp_b64(
             3,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
-                rpid: rpid_1,
-                pid: pid_1,
-                data_xml: format!("<S>{}</S>", crate::xml::escape_xml_text(&boot_json)?),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+                rpid_1,
+                pid_1,
+                format!("<S>{}</S>", crate::xml::escape_xml_text(&boot_json)?),
+            )?,
         )?;
         let fail_state_1 = encode_server_psrp_b64(
             4,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
-                rpid: rpid_1,
-                pid: pid_1,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid_1,
+                pid_1,
+                String::from("<Obj><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>"),
+            )?,
         )?;
         engine_failed.transport.responses = vec![
             soap_ok_resp(wrap_soap(
@@ -2729,42 +2775,43 @@ mod tests {
         engine_failed.release(sess_1);
 
         // Case 2: PipelineState::Completed (4) with zero outputs MUST fail closed.
-        let mut engine_empty =
-            WinRmConnector::new(cfg, StubTransport::new(Vec::new(), pin), StubAuth::new())?;
+        let mut engine_empty = WinRmConnector::new(
+            make_cfg()?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
         let rpid_2 = engine_empty.derive_guid(b"munio-psrp-rpid", 1, 0)?;
         let pid_2 = engine_empty.derive_guid(b"munio-psrp-pid", 1, 3)?;
         let cmd_id_2 = format_dotnet_guid_upper(&pid_2);
         let cap_2 = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid: rpid_2,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         let open_2 = encode_server_psrp_b64(
             2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: rpid_2,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_2,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
         )?;
         let done_state_2 = encode_server_psrp_b64(
             3,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
-                rpid: rpid_2,
-                pid: pid_2,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid_2,
+                pid_2,
+                String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            )?,
         )?;
         engine_empty.transport.responses = vec![
             soap_ok_resp(wrap_soap(
@@ -2835,16 +2882,17 @@ mod tests {
         let mut engine =
             WinRmConnector::new(cfg, StubTransport::new(responses, pin), StubAuth::new())?;
         let mut conn = ();
+        let deadline = Instant::now() + Duration::from_secs(30);
         assert!(matches!(
-            engine.send_soap_checked(&mut conn, None, req_xml, None),
+            engine.send_soap_checked(&mut conn, None, req_xml, deadline),
             Err(WinRmError::AuthFailed(_))
         ));
         assert!(matches!(
-            engine.send_soap_checked(&mut conn, None, req_xml, None),
+            engine.send_soap_checked(&mut conn, None, req_xml, deadline),
             Err(WinRmError::AuthFailed(_))
         ));
         assert!(matches!(
-            engine.send_soap_checked(&mut conn, None, req_xml, None),
+            engine.send_soap_checked(&mut conn, None, req_xml, deadline),
             Err(WinRmError::WsMan(_))
         ));
         Ok(())
@@ -2862,23 +2910,26 @@ mod tests {
             require_channel_binding: true,
             require_mutual_auth: true,
         });
-        let cfg = WinRmConnectorConfig::new(
-            ep,
-            krb,
-            JeaEndpointPolicy::default_powershell(),
-            1024,
-            4,
-            [0x51; 32],
-        )?
-        .with_operation_timeout_secs(45)?
-        .with_receive_wall_budget_secs(10)?;
+        let make_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                1024,
+                4,
+                [0x51; 32],
+            )?
+            .with_operation_timeout_secs(45)?
+            .with_receive_wall_budget_secs(10)
+        };
 
         // Case 1: Fake clock advances 3s during RunspacePool Receive #1 (OperationTimeout),
-        // clamping Receive #2's <w:OperationTimeout> from PT45S down to PT7S, and passing
-        // Some(deadline) strictly on Receive calls (None on Create/Command/Signal/Delete).
-        let clock_cell = Rc::new(Cell::new(Instant::now()));
+        // clamping Receive #2's <w:OperationTimeout> from PT45S down to PT7S, and passing a
+        // finite deadline on EVERY SOAP call (Create, Receive, Command, Signal, Delete).
+        let t0 = Instant::now();
+        let clock_cell = Rc::new(Cell::new(t0));
         let mut engine = WinRmConnector::with_clock(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
             FakeClock {
@@ -2890,45 +2941,43 @@ mod tests {
         let cmd_id = format_dotnet_guid_upper(&pid);
         let cap_b64 = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         let open_b64 = encode_server_psrp_b64(
             2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
                 rpid,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
         )?;
         let out_b64 = encode_server_psrp_b64(
             3,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
                 rpid,
                 pid,
-                data_xml: String::from("<S>{&quot;status&quot;:&quot;failed&quot;}</S>"),
-            },
+                String::from("<S>{&quot;status&quot;:&quot;failed&quot;}</S>"),
+            )?,
         )?;
         let done_b64 = encode_server_psrp_b64(
             4,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
                 rpid,
                 pid,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
-            },
+                String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            )?,
         )?;
         engine.transport.responses = vec![
             soap_ok_resp(wrap_soap(
@@ -2971,9 +3020,18 @@ mod tests {
             engine.transport.seen_envelopes[2]
                 .contains("<w:OperationTimeout>PT7S</w:OperationTimeout>")
         );
-        assert!(engine.transport.seen_deadlines[0].is_none());
-        assert!(engine.transport.seen_deadlines[1].is_some());
-        assert!(engine.transport.seen_deadlines[2].is_some());
+        assert_eq!(
+            engine.transport.seen_deadlines[0],
+            t0 + Duration::from_secs(45)
+        );
+        assert_eq!(
+            engine.transport.seen_deadlines[1],
+            t0 + Duration::from_secs(10)
+        );
+        assert_eq!(
+            engine.transport.seen_deadlines[2],
+            t0 + Duration::from_secs(10)
+        );
 
         let step_input = AgentlessStepInput {
             target_id: String::from("target-win-01"),
@@ -2995,18 +3053,34 @@ mod tests {
             engine.transport.seen_envelopes[5]
                 .contains("<w:OperationTimeout>PT6S</w:OperationTimeout>")
         );
-        assert!(engine.transport.seen_deadlines[3].is_none());
-        assert!(engine.transport.seen_deadlines[4].is_some());
-        assert!(engine.transport.seen_deadlines[5].is_some());
-        assert!(engine.transport.seen_deadlines[6].is_none());
+        // Command at t0 + 4s gets operation_timeout_secs (45s); Receive gets 10s; Signal at t0 + 9s gets 45s.
+        assert_eq!(
+            engine.transport.seen_deadlines[3],
+            t0 + Duration::from_secs(4 + 45)
+        );
+        assert_eq!(
+            engine.transport.seen_deadlines[4],
+            t0 + Duration::from_secs(4 + 10)
+        );
+        assert_eq!(
+            engine.transport.seen_deadlines[5],
+            t0 + Duration::from_secs(4 + 10)
+        );
+        assert_eq!(
+            engine.transport.seen_deadlines[6],
+            t0 + Duration::from_secs(9 + 45)
+        );
         engine.release(sess);
-        assert!(engine.transport.seen_deadlines[7].is_none());
+        assert_eq!(
+            engine.transport.seen_deadlines[7],
+            t0 + Duration::from_secs(9 + 45)
+        );
 
         // Case 2: Post-call overrun during RunspacePool Receive rejects even if the response
-        // carried Opened, and cleans up via Delete.
+        // carried Opened, and cleans up via Delete with a finite deadline.
         let clock_overrun_open = Rc::new(Cell::new(Instant::now()));
         let mut engine_overrun_open = WinRmConnector::with_clock(
-            cfg.clone(),
+            make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
             FakeClock {
@@ -3016,25 +3090,23 @@ mod tests {
         let rpid_o = engine_overrun_open.derive_guid(b"munio-psrp-rpid", 1, 0)?;
         let cap_o = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid: rpid_o,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         let open_o = encode_server_psrp_b64(
             2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: rpid_o,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_o,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
         )?;
         engine_overrun_open.transport.responses = vec![
             soap_ok_resp(wrap_soap(
@@ -3053,12 +3125,13 @@ mod tests {
             engine_overrun_open.acquire(&appraisal, &cred),
             Err(ExecutionError::Connector(_))
         ));
+        assert_eq!(engine_overrun_open.transport.seen_deadlines.len(), 3);
 
         // Case 3: Post-call overrun during pipeline Receive (both Ok and OperationTimeout)
         // rejects even if the response carried terminal Completed output.
         let clock_overrun_pipe = Rc::new(Cell::new(Instant::now()));
         let mut engine_overrun_pipe = WinRmConnector::with_clock(
-            cfg,
+            make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
             FakeClock {
@@ -3070,48 +3143,48 @@ mod tests {
         let cmd_id_p = format_dotnet_guid_upper(&pid_p);
         let cap_p = encode_server_psrp_b64(
             1,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid: rpid_p,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
         )?;
         let open_p = encode_server_psrp_b64(
             2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: rpid_p,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_p,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
         )?;
         let out_p = encode_server_psrp_b64(
             3,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
-                rpid: rpid_p,
-                pid: pid_p,
-                data_xml: String::from("<S>{&quot;status&quot;:&quot;failed&quot;}</S>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+                rpid_p,
+                pid_p,
+                String::from("<S>{&quot;status&quot;:&quot;failed&quot;}</S>"),
+            )?,
         )?;
         let done_p = encode_server_psrp_b64(
             4,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
-                rpid: rpid_p,
-                pid: pid_p,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
-            },
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid_p,
+                pid_p,
+                String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            )?,
         )?;
         let pid_second = engine_overrun_pipe.derive_guid(b"munio-psrp-pid", 1, 6)?;
         let cmd_id_second = format_dotnet_guid_upper(&pid_second);
+        let pid_third = engine_overrun_pipe.derive_guid(b"munio-psrp-pid", 1, 9)?;
+        let cmd_id_third = format_dotnet_guid_upper(&pid_third);
         engine_overrun_pipe.transport.responses = vec![
             soap_ok_resp(wrap_soap(
                 "<rsp:Shell><rsp:ShellId>shell-overrun-pipe</rsp:ShellId></rsp:Shell>",
@@ -3129,6 +3202,9 @@ mod tests {
                 "<rsp:CommandResponse><rsp:CommandId>{cmd_id_second}</rsp:CommandId></rsp:CommandResponse>"
             ))),
             operation_timeout_resp(),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cmd_id_third}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
             soap_ok_resp(wrap_soap("")),
         ];
         engine_overrun_pipe.transport.advance_clock_on_post = Some((
@@ -3140,6 +3216,7 @@ mod tests {
                 Duration::from_secs(10), // Receive 1 -> Ok overrun
                 Duration::ZERO,          // Command 2
                 Duration::from_secs(10), // Receive 2 -> OperationTimeout overrun
+                Duration::from_secs(45), // Command 3 -> exchange deadline overrun
                 Duration::ZERO,          // Delete
             ],
         ));
@@ -3152,7 +3229,35 @@ mod tests {
             engine_overrun_pipe.execute_step(&mut sess_p, &step_input),
             Err(ExecutionError::Connector(_))
         ));
+        assert!(matches!(
+            engine_overrun_pipe.execute_step(&mut sess_p, &step_input),
+            Err(ExecutionError::Connector(_))
+        ));
         engine_overrun_pipe.release(sess_p);
+
+        // Case 4: Stalled Create exchange exceeding operation_timeout_secs fails closed.
+        let clock_overrun_create = Rc::new(Cell::new(Instant::now()));
+        let mut engine_overrun_create = WinRmConnector::with_clock(
+            make_cfg()?,
+            StubTransport::new(
+                vec![soap_ok_resp(wrap_soap(
+                    "<rsp:Shell><rsp:ShellId>shell-overrun-create</rsp:ShellId></rsp:Shell>",
+                ))],
+                pin,
+            ),
+            StubAuth::new(),
+            FakeClock {
+                now: Rc::clone(&clock_overrun_create),
+            },
+        )?;
+        engine_overrun_create.transport.advance_clock_on_post = Some((
+            Rc::clone(&clock_overrun_create),
+            vec![Duration::from_secs(45)],
+        ));
+        assert!(matches!(
+            engine_overrun_create.acquire(&appraisal, &cred),
+            Err(ExecutionError::Connector(_))
+        ));
         Ok(())
     }
 }

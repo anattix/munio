@@ -90,6 +90,7 @@ enum ScriptedReply {
     PrematureCommandDone,
     EmptyReceiveLoop,
     MissingMutualAuthHeader,
+    NonZeroRpidSessionCapability,
 }
 
 #[derive(Debug, Clone)]
@@ -159,7 +160,7 @@ impl MockWinRmServer {
 
     fn encode_psrp_fragments(&mut self, msg: &PsrpMessage) -> Result<Vec<u8>, WinRmError> {
         self.server_obj_id += 1;
-        let raw = msg.encode()?;
+        let raw = msg.encode();
         let frag = PsrpFragmenter::new(self.response_frag_size)?;
         let mut wire = Vec::new();
         for f in frag.fragment(self.server_obj_id, &raw)? {
@@ -169,33 +170,37 @@ impl MockWinRmServer {
     }
 
     fn build_open_pool_wire_messages(&mut self) -> Result<[Vec<u8>; 3], WinRmError> {
-        let cap = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_SESSION_CAPABILITY,
-            rpid: self.active_rpid,
-            pid: [0u8; 16],
-            data_xml: String::from(
+        let cap_rpid = if matches!(
+            self.reply_override,
+            ScriptedReply::NonZeroRpidSessionCapability
+        ) {
+            self.active_rpid
+        } else {
+            [0u8; 16]
+        };
+        let cap = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            cap_rpid,
+            [0u8; 16],
+            String::from(
                 "<Obj RefId=\"0\"><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
             ),
-        };
-        let app_private = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_APPLICATION_PRIVATE_DATA,
-            rpid: self.active_rpid,
-            pid: [0u8; 16],
-            data_xml: String::from(
-                "<Obj RefId=\"0\"><MS><S N=\"PSVersionTable\">5.1</S></MS></Obj>",
-            ),
-        };
-        let opened = PsrpMessage {
-            destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_RUNSPACEPOOL_STATE,
-            rpid: self.active_rpid,
-            pid: [0u8; 16],
-            data_xml: String::from(
-                "<Obj RefId=\"0\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>",
-            ),
-        };
+        )?;
+        let app_private = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_APPLICATION_PRIVATE_DATA,
+            self.active_rpid,
+            [0u8; 16],
+            String::from("<Obj RefId=\"0\"><MS><S N=\"PSVersionTable\">5.1</S></MS></Obj>"),
+        )?;
+        let opened = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_RUNSPACEPOOL_STATE,
+            self.active_rpid,
+            [0u8; 16],
+            String::from("<Obj RefId=\"0\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+        )?;
         Ok([
             self.encode_psrp_fragments(&cap)?,
             self.encode_psrp_fragments(&app_private)?,
@@ -265,7 +270,7 @@ impl WinRmTransport for MockWinRmServer {
         &mut self,
         conn: &mut Self::Connection,
         request: &HttpSoapRequest,
-        _deadline: Option<Instant>,
+        _deadline: Instant,
     ) -> Result<WinRmHttpResponse, WinRmError> {
         if conn.closed || conn.id == 0 {
             return Err(WinRmError::ConnectionLost("connection already closed"));
@@ -392,7 +397,7 @@ impl WinRmTransport for MockWinRmServer {
                     .clone();
                 let msgs = Self::parse_client_psrp_messages(&creation_b64)?;
                 if let Some(first) = msgs.first() {
-                    self.active_rpid = first.rpid;
+                    self.active_rpid = first.rpid();
                 }
                 let [cap_wire, app_wire, open_wire] = self.build_open_pool_wire_messages()?;
                 let body_inner = if matches!(self.reply_override, ScriptedReply::InlineRunspaceOpen)
@@ -453,8 +458,9 @@ impl WinRmTransport for MockWinRmServer {
                     .clone();
                 let msgs = Self::parse_client_psrp_messages(&args_b64)?;
                 if let Some(first) = msgs.first() {
-                    self.active_pid = first.pid;
-                    self.captured_commands_clixml.push(first.data_xml.clone());
+                    self.active_pid = first.pid();
+                    self.captured_commands_clixml
+                        .push(first.data_xml().to_owned());
                 }
 
                 let out_json = self
@@ -466,18 +472,18 @@ impl WinRmTransport for MockWinRmServer {
                     ScriptedReply::WrongPidInOutput => {
                         let mut bad_pid = self.active_pid;
                         bad_pid[0] ^= 0xFF;
-                        let out_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-                            rpid: self.active_rpid,
-                            pid: bad_pid,
-                            data_xml: format!(
+                        let out_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_OUTPUT,
+                            self.active_rpid,
+                            bad_pid,
+                            format!(
                                 "<S>{}</S>",
                                 munio_connector_winrm::escape_xml_text(&encode_psrp_string(
                                     &out_json
                                 )?)?
                             ),
-                        };
+                        )?;
                         let wire = self.encode_psrp_fragments(&out_msg)?;
                         self.pending_receive_chunks.push_back((
                             Some(self.active_command_id.clone()),
@@ -486,24 +492,24 @@ impl WinRmTransport for MockWinRmServer {
                         ));
                     }
                     ScriptedReply::ErrorRecordOnlyNoOutput => {
-                        let err_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_ERROR_RECORD,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from(
+                        let err_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_ERROR_RECORD,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from(
                                 "<Obj RefId=\"0\"><MS><S N=\"Exception\">access denied</S></MS></Obj>",
                             ),
-                        };
-                        let done_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_STATE,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from(
+                        )?;
+                        let done_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_STATE,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from(
                                 "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
                             ),
-                        };
+                        )?;
                         let mut wire = self.encode_psrp_fragments(&err_msg)?;
                         wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
                         self.pending_receive_chunks.push_back((
@@ -513,48 +519,48 @@ impl WinRmTransport for MockWinRmServer {
                         ));
                     }
                     ScriptedReply::OutputPlusNonTerminatingErrorAndInfo => {
-                        let warn_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_WARNING_RECORD,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from("<S>reboot pending check</S>"),
-                        };
-                        let info_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_INFORMATION_RECORD,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from("<S>service restarted</S>"),
-                        };
-                        let err_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_ERROR_RECORD,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from("<S>non-terminating advisory error</S>"),
-                        };
-                        let out_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: format!(
+                        let warn_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_WARNING_RECORD,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from("<S>reboot pending check</S>"),
+                        )?;
+                        let info_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_INFORMATION_RECORD,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from("<S>service restarted</S>"),
+                        )?;
+                        let err_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_ERROR_RECORD,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from("<S>non-terminating advisory error</S>"),
+                        )?;
+                        let out_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_OUTPUT,
+                            self.active_rpid,
+                            self.active_pid,
+                            format!(
                                 "<S>{}</S>",
                                 munio_connector_winrm::escape_xml_text(&encode_psrp_string(
                                     &out_json
                                 )?)?
                             ),
-                        };
-                        let done_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_STATE,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from(
+                        )?;
+                        let done_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_STATE,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from(
                                 "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
                             ),
-                        };
+                        )?;
                         let mut wire = self.encode_psrp_fragments(&warn_msg)?;
                         wire.extend_from_slice(&self.encode_psrp_fragments(&info_msg)?);
                         wire.extend_from_slice(&self.encode_psrp_fragments(&err_msg)?);
@@ -567,15 +573,15 @@ impl WinRmTransport for MockWinRmServer {
                         ));
                     }
                     ScriptedReply::PipelineFailedState => {
-                        let fail_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_STATE,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from(
+                        let fail_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_STATE,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from(
                                 "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>",
                             ),
-                        };
+                        )?;
                         let wire = self.encode_psrp_fragments(&fail_msg)?;
                         self.pending_receive_chunks.push_back((
                             Some(self.active_command_id.clone()),
@@ -592,27 +598,27 @@ impl WinRmTransport for MockWinRmServer {
                     }
                     ScriptedReply::EmptyReceiveLoop => {}
                     _ => {
-                        let out_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_OUTPUT,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: format!(
+                        let out_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_OUTPUT,
+                            self.active_rpid,
+                            self.active_pid,
+                            format!(
                                 "<S>{}</S>",
                                 munio_connector_winrm::escape_xml_text(&encode_psrp_string(
                                     &out_json
                                 )?)?
                             ),
-                        };
-                        let done_msg = PsrpMessage {
-                            destination: PSRP_DESTINATION_CLIENT,
-                            message_type: PSRP_MSG_PIPELINE_STATE,
-                            rpid: self.active_rpid,
-                            pid: self.active_pid,
-                            data_xml: String::from(
+                        )?;
+                        let done_msg = PsrpMessage::new(
+                            PSRP_DESTINATION_CLIENT,
+                            PSRP_MSG_PIPELINE_STATE,
+                            self.active_rpid,
+                            self.active_pid,
+                            String::from(
                                 "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
                             ),
-                        };
+                        )?;
                         let out_wire = self.encode_psrp_fragments(&out_msg)?;
                         let done_wire = self.encode_psrp_fragments(&done_msg)?;
                         // Split across two Receive rounds to exercise multi-round streaming!
@@ -1120,19 +1126,21 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
         cert_sha512: credential.material_digest(),
         issuer_sha512: Sha512Digest::from_bytes([0x88; 64]),
     };
-    let ok_cfg = WinRmConnectorConfig::new(
-        ep,
-        WinRmAuthMechanism::ClientCertificate(ok_binding.clone()),
-        JeaEndpointPolicy::default_powershell(),
-        MAX_PSRP_FRAGMENT_BYTES,
-        DEFAULT_MAX_RECEIVE_ROUNDS,
-        [0x33; 32],
-    )?;
+    let make_ok_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+        WinRmConnectorConfig::new(
+            ep.clone(),
+            WinRmAuthMechanism::ClientCertificate(ok_binding.clone()),
+            JeaEndpointPolicy::default_powershell(),
+            MAX_PSRP_FRAGMENT_BYTES,
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+            [0x33; 32],
+        )
+    };
     let mut bad_mtls_obs = default_obs(cert_pin);
     bad_mtls_obs.client_cert_sha512 = Some(Sha512Digest::from_bytes([0x77; 64]));
     bad_mtls_obs.client_issuer_sha512 = Some(ok_binding.issuer_sha512);
     let mut mismatch_conn = WinRmConnector::new(
-        ok_cfg.clone(),
+        make_ok_cfg()?,
         MockWinRmServer::new(bad_mtls_obs),
         MockAuthProvider::new(),
     )?;
@@ -1150,7 +1158,7 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
     ok_mtls_obs.client_issuer_sha512 = Some(ok_binding.issuer_sha512);
     let mut server2 = MockWinRmServer::new(ok_mtls_obs);
     server2.reply_override = ScriptedReply::InlineRunspaceOpen;
-    let mut ok_conn = WinRmConnector::new(ok_cfg, server2, MockAuthProvider::new())?;
+    let mut ok_conn = WinRmConnector::new(make_ok_cfg()?, server2, MockAuthProvider::new())?;
     let session = ok_conn.acquire(&appraisal, &credential)?;
     assert_eq!(session.pool_state(), RunspacePoolState::Opened);
     assert_eq!(ok_conn.transport_adapter().post_calls, 1); // Only Create, 0 Receive rounds!
@@ -1592,6 +1600,16 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
     c_ploop.transport_adapter_mut().reply_override = ScriptedReply::EmptyReceiveLoop;
     assert!(c_ploop.execute_step(&mut sess, &input).is_err());
     c_ploop.release(sess);
+
+    // 11. Server SESSION_CAPABILITY carrying a non-zero RPID violates [MS-PSRP] §2.2.2.1 ->
+    //     fails closed, cleans up shell via Delete, and closes the connection.
+    let mut c_bad_cap_rpid = make_connector(ScriptedReply::NonZeroRpidSessionCapability, None, 4)?;
+    assert!(matches!(
+        c_bad_cap_rpid.acquire(&appraisal, &credential),
+        Err(ExecutionError::Connector(_))
+    ));
+    assert_eq!(c_bad_cap_rpid.transport_adapter().delete_calls, 1);
+    assert_eq!(c_bad_cap_rpid.transport_adapter().close_calls, 1);
     Ok(())
 }
 

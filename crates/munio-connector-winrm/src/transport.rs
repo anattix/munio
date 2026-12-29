@@ -816,8 +816,8 @@ fn is_safe_http_header_value(val: &str) -> bool {
 ///    client-certificate authentication is active.
 /// 4. Keep a single dedicated persistent HTTPS connection per `Self::Connection` across all
 ///    `post_soap` calls so connection-oriented HTTP Negotiate authentication remains bound to one
-///    TLS session and is never pooled across sessions, honoring any `deadline` passed to
-///    `post_soap`.
+///    TLS session and is never pooled across sessions, strictly enforcing the finite wall-clock
+///    `deadline` passed to every `post_soap` call.
 pub trait WinRmTransport {
     /// Active authenticated persistent HTTPS connection handle.
     type Connection;
@@ -836,18 +836,18 @@ pub trait WinRmTransport {
         client_cert: Option<&ClientCertBinding>,
     ) -> Result<(Self::Connection, WinRmTransportObservation), WinRmError>;
 
-    /// Send a pre-encoded, zeroizing HTTP/1.1 SOAP 1.2 `POST` `request` over `conn`, honoring
-    /// optional wall-clock `deadline`, and return the bounded HTTP response.
+    /// Send a pre-encoded, zeroizing HTTP/1.1 SOAP 1.2 `POST` `request` over `conn`, enforcing
+    /// the mandatory finite wall-clock `deadline`, and return the bounded HTTP response.
     ///
     /// # Errors
     ///
     /// Returns [`WinRmError::ConnectionLost`] on mid-flight connection interruption, or
-    /// [`WinRmError::WsMan`] / [`WinRmError::Transport`] on protocol/transport error.
+    /// [`WinRmError::WsMan`] / [`WinRmError::Transport`] on protocol/transport/timeout error.
     fn post_soap(
         &mut self,
         conn: &mut Self::Connection,
         request: &HttpSoapRequest,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<WinRmHttpResponse, WinRmError>;
 
     /// Close the active HTTPS connection cleanly.

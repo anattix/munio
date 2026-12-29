@@ -14,7 +14,8 @@
 //! - Rejects duplicate attributes on the same element, mismatched/unclosed tags, illegal XML 1.0
 //!   control characters, and non-whitespace trailing content after the root element.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::error::WinRmError;
 
@@ -36,6 +37,17 @@ pub const MAX_XML_NAME_BYTES: usize = 128;
 /// Maximum admitted byte length of a single decoded text or attribute value.
 pub const MAX_XML_TEXT_BYTES: usize = 256 * 1024;
 
+/// Maximum admitted byte length of a single XML namespace URI (`2 KiB`).
+pub const MAX_XML_NAMESPACE_URI_BYTES: usize = 2 * 1024;
+
+/// Maximum cumulative byte length of all declared XML namespace URIs (`xmlns` / `xmlns:*`) across
+/// a single document (`16 KiB`).
+pub const MAX_XML_TOTAL_NAMESPACE_BYTES: usize = 16 * 1024;
+
+/// Maximum cumulative retained storage bytes across all element names, attributes, decoded text,
+/// and unique interned namespace URIs in one parsed [`XmlDocument`] (`1 MiB`).
+pub const MAX_XML_RETAINED_BYTES: usize = 1024 * 1024;
+
 /// Reserved XML Namespaces 1.0 URI for the `xml:` prefix.
 const XML_RESERVED_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -49,6 +61,36 @@ pub struct XmlDocument {
     pub root: XmlElement,
 }
 
+impl XmlDocument {
+    /// Compute the total retained string payload bytes stored across the document tree, counting
+    /// each shared interned namespace [`Arc<str>`] allocation only once by pointer identity.
+    #[must_use]
+    pub fn retained_storage_bytes(&self) -> usize {
+        let mut seen_ns_ptrs: BTreeSet<usize> = BTreeSet::new();
+        let mut stack: Vec<&XmlElement> = vec![&self.root];
+        let mut total = 0usize;
+        while let Some(elem) = stack.pop() {
+            total = total
+                .saturating_add(elem.name.len())
+                .saturating_add(elem.local_name.len())
+                .saturating_add(elem.text.len());
+            for (k, v) in &elem.attributes {
+                total = total.saturating_add(k.len()).saturating_add(v.len());
+            }
+            if let Some(ns) = &elem.namespace_uri {
+                let ptr_addr = Arc::as_ptr(ns).cast::<u8>() as usize;
+                if seen_ns_ptrs.insert(ptr_addr) {
+                    total = total.saturating_add(ns.len());
+                }
+            }
+            for child in &elem.children {
+                stack.push(child);
+            }
+        }
+        total
+    }
+}
+
 /// Parsed XML 1.0 element node with resolved XML Namespaces 1.0 identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlElement {
@@ -56,9 +98,9 @@ pub struct XmlElement {
     pub name: String,
     /// Unprefixed local tag name (for example `Envelope` or `ShellId`).
     pub local_name: String,
-    /// Resolved XML Namespaces 1.0 URI for this element, or `None` if unprefixed with no active
-    /// default namespace.
-    pub namespace_uri: Option<String>,
+    /// Shared, interned XML Namespaces 1.0 URI for this element, or `None` if unprefixed with no
+    /// active default namespace.
+    pub namespace_uri: Option<Arc<str>>,
     /// Validated attributes keyed by raw attribute name (duplicate raw and expanded names rejected
     /// at parse time).
     pub attributes: BTreeMap<String, String>,
@@ -201,15 +243,33 @@ pub fn escape_xml_attr(raw: &str) -> Result<String, WinRmError> {
 /// any DTD/ENTITY/CDATA/forbidden processing instruction, violates depth/element/attribute/length
 /// limits, or is syntactically malformed.
 pub fn parse_document(input: &[u8]) -> Result<XmlDocument, WinRmError> {
-    parse_document_with_limits(
+    parse_document_with_budget(
         input,
-        MAX_XML_BYTES,
-        MAX_XML_DEPTH,
-        MAX_XML_ELEMENTS,
-        MAX_XML_ATTRS_PER_ELEMENT,
-        MAX_XML_NAME_BYTES,
-        MAX_XML_TEXT_BYTES,
+        XmlParseLimits {
+            max_bytes: MAX_XML_BYTES,
+            max_depth: MAX_XML_DEPTH,
+            max_elements: MAX_XML_ELEMENTS,
+            max_attrs: MAX_XML_ATTRS_PER_ELEMENT,
+            max_name_bytes: MAX_XML_NAME_BYTES,
+            max_text_bytes: MAX_XML_TEXT_BYTES,
+            max_ns_uri_bytes: MAX_XML_NAMESPACE_URI_BYTES,
+            max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
+            max_retained_bytes: MAX_XML_RETAINED_BYTES,
+        },
     )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct XmlParseLimits {
+    pub(crate) max_bytes: usize,
+    pub(crate) max_depth: usize,
+    pub(crate) max_elements: usize,
+    pub(crate) max_attrs: usize,
+    pub(crate) max_name_bytes: usize,
+    pub(crate) max_text_bytes: usize,
+    pub(crate) max_ns_uri_bytes: usize,
+    pub(crate) max_total_ns_bytes: usize,
+    pub(crate) max_retained_bytes: usize,
 }
 
 /// Validate byte budget, strip an optional UTF-8 BOM, decode UTF-8, and reject any illegal XML 1.0
@@ -255,6 +315,7 @@ pub(crate) fn validate_xml_root_opening_token(text: &str, pos: usize) -> Result<
 
 /// Internal parameterized parser allowing direct unit and Kani testing of tight resource ceilings
 /// through the single production parser implementation.
+#[cfg(test)]
 pub(crate) fn parse_document_with_limits(
     input: &[u8],
     max_bytes: usize,
@@ -264,16 +325,36 @@ pub(crate) fn parse_document_with_limits(
     max_name_bytes: usize,
     max_text_bytes: usize,
 ) -> Result<XmlDocument, WinRmError> {
-    let text = validate_xml_input_bytes(input, max_bytes)?;
+    parse_document_with_budget(
+        input,
+        XmlParseLimits {
+            max_bytes,
+            max_depth,
+            max_elements,
+            max_attrs,
+            max_name_bytes,
+            max_text_bytes,
+            max_ns_uri_bytes: MAX_XML_NAMESPACE_URI_BYTES,
+            max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
+            max_retained_bytes: MAX_XML_RETAINED_BYTES,
+        },
+    )
+}
+
+pub(crate) fn parse_document_with_budget(
+    input: &[u8],
+    limits: XmlParseLimits,
+) -> Result<XmlDocument, WinRmError> {
+    let text = validate_xml_input_bytes(input, limits.max_bytes)?;
     let mut parser = XmlParser {
         text,
         pos: 0,
-        max_depth,
-        max_elements,
-        max_attrs,
-        max_name_bytes,
-        max_text_bytes,
+        limits,
         element_count: 0,
+        declared_ns_bytes: 0,
+        retained_bytes: 0,
+        ns_intern: BTreeMap::new(),
+        active_ns: BTreeMap::new(),
     };
     parser.skip_ws();
     if parser.starts_with(b"<?xml") {
@@ -281,8 +362,7 @@ pub(crate) fn parse_document_with_limits(
     }
     parser.skip_ws_and_comments()?;
     validate_xml_root_opening_token(text, parser.pos)?;
-    let root_ns = BTreeMap::new();
-    let root = parser.parse_element(1, &root_ns)?;
+    let root = parser.parse_element(1)?;
     parser.skip_ws_and_comments()?;
     if parser.pos != parser.bytes().len() {
         return Err(WinRmError::Xml("trailing content after root XML element"));
@@ -301,95 +381,7 @@ fn split_local_name(name: &str) -> &str {
     split_qualified_name(name).1
 }
 
-fn resolve_element_namespaces(
-    elem_name: &str,
-    attributes: &BTreeMap<String, String>,
-    inherited_ns: &BTreeMap<String, String>,
-) -> Result<(Option<String>, BTreeMap<String, String>), WinRmError> {
-    let mut active_ns = inherited_ns.clone();
-
-    // 1. Apply XML Namespaces 1.0 `xmlns` and `xmlns:<prefix>` bindings declared on this element.
-    for (attr_name, attr_val) in attributes {
-        if attr_name == "xmlns" {
-            if attr_val == XML_RESERVED_NS || attr_val == XMLNS_RESERVED_NS {
-                return Err(WinRmError::Xml(
-                    "default XML namespace cannot bind reserved xml/xmlns URI",
-                ));
-            }
-            if attr_val.is_empty() {
-                active_ns.remove("");
-            } else {
-                active_ns.insert(String::new(), attr_val.clone());
-            }
-        } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
-            if prefix == "xmlns" {
-                return Err(WinRmError::Xml("cannot declare reserved `xmlns` prefix"));
-            }
-            if attr_val.is_empty() {
-                return Err(WinRmError::Xml(
-                    "XML Namespaces 1.0 forbids undeclaring prefixed namespaces",
-                ));
-            }
-            if prefix == "xml" {
-                if attr_val != XML_RESERVED_NS {
-                    return Err(WinRmError::Xml(
-                        "`xml` prefix may only bind to the reserved XML namespace URI",
-                    ));
-                }
-            } else if attr_val == XML_RESERVED_NS || attr_val == XMLNS_RESERVED_NS {
-                return Err(WinRmError::Xml(
-                    "reserved xml/xmlns namespace URI cannot be bound to custom prefix",
-                ));
-            }
-            active_ns.insert(prefix.to_owned(), attr_val.clone());
-        }
-    }
-
-    // 2. Resolve the element's own namespace URI.
-    let (elem_prefix, _) = split_qualified_name(elem_name);
-    let namespace_uri = match elem_prefix {
-        Some("xmlns") => {
-            return Err(WinRmError::Xml(
-                "element name cannot use reserved `xmlns` prefix",
-            ));
-        }
-        Some("xml") => Some(String::from(XML_RESERVED_NS)),
-        Some(prefix) => {
-            let uri = active_ns
-                .get(prefix)
-                .ok_or(WinRmError::Xml("unbound XML namespace prefix on element"))?;
-            Some(uri.clone())
-        }
-        None => active_ns.get("").cloned(),
-    };
-
-    // 3. Validate all non-xmlns attributes for bound prefixes and unique expanded (ns, local) keys.
-    let mut expanded_attrs: Vec<(Option<&str>, &str)> = Vec::with_capacity(attributes.len());
-    for attr_name in attributes.keys() {
-        if attr_name == "xmlns" || attr_name.starts_with("xmlns:") {
-            continue;
-        }
-        let (attr_prefix, attr_local) = split_qualified_name(attr_name);
-        let attr_ns = match attr_prefix {
-            Some("xml") => Some(XML_RESERVED_NS),
-            Some(prefix) => {
-                let uri = active_ns
-                    .get(prefix)
-                    .ok_or(WinRmError::Xml("unbound XML namespace prefix on attribute"))?;
-                Some(uri.as_str())
-            }
-            None => None,
-        };
-        if expanded_attrs.contains(&(attr_ns, attr_local)) {
-            return Err(WinRmError::Xml(
-                "duplicate expanded attribute on XML element",
-            ));
-        }
-        expanded_attrs.push((attr_ns, attr_local));
-    }
-
-    Ok((namespace_uri, active_ns))
-}
+type NamespaceUndoEntry = (String, Option<Arc<str>>);
 
 const fn is_xml_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
@@ -406,17 +398,177 @@ const fn is_xml_name_char(b: u8) -> bool {
 struct XmlParser<'a> {
     text: &'a str,
     pos: usize,
-    max_depth: usize,
-    max_elements: usize,
-    max_attrs: usize,
-    max_name_bytes: usize,
-    max_text_bytes: usize,
+    limits: XmlParseLimits,
     element_count: usize,
+    declared_ns_bytes: usize,
+    retained_bytes: usize,
+    ns_intern: BTreeMap<String, Arc<str>>,
+    active_ns: BTreeMap<String, Arc<str>>,
 }
 
 impl<'a> XmlParser<'a> {
     fn bytes(&self) -> &'a [u8] {
         self.text.as_bytes()
+    }
+
+    fn charge_retained_bytes(&mut self, added: usize) -> Result<(), WinRmError> {
+        let next = self.retained_bytes.saturating_add(added);
+        if next > self.limits.max_retained_bytes {
+            return Err(WinRmError::Xml(
+                "XML retained storage exceeds maximum byte budget",
+            ));
+        }
+        self.retained_bytes = next;
+        Ok(())
+    }
+
+    fn intern_ns_uri(&mut self, uri: &str, count_declared: bool) -> Result<Arc<str>, WinRmError> {
+        if count_declared {
+            if uri.len() > self.limits.max_ns_uri_bytes {
+                return Err(WinRmError::Xml(
+                    "XML namespace URI exceeds maximum byte length",
+                ));
+            }
+            let next_declared = self.declared_ns_bytes.saturating_add(uri.len());
+            if next_declared > self.limits.max_total_ns_bytes {
+                return Err(WinRmError::Xml(
+                    "XML total declared namespace bytes exceed maximum limit",
+                ));
+            }
+            self.declared_ns_bytes = next_declared;
+        }
+        if let Some(existing) = self.ns_intern.get(uri) {
+            return Ok(Arc::clone(existing));
+        }
+        self.charge_retained_bytes(uri.len())?;
+        let shared: Arc<str> = Arc::from(uri);
+        self.ns_intern.insert(uri.to_owned(), Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    fn push_namespace_scope(
+        &mut self,
+        elem_name: &str,
+        attributes: &BTreeMap<String, String>,
+    ) -> Result<(Option<Arc<str>>, Vec<NamespaceUndoEntry>), WinRmError> {
+        let mut undo: Vec<NamespaceUndoEntry> = Vec::new();
+        match self.apply_namespace_scope_inner(elem_name, attributes, &mut undo) {
+            Ok(ns) => Ok((ns, undo)),
+            Err(err) => {
+                self.pop_namespace_scope(undo);
+                Err(err)
+            }
+        }
+    }
+
+    fn apply_namespace_scope_inner(
+        &mut self,
+        elem_name: &str,
+        attributes: &BTreeMap<String, String>,
+        undo: &mut Vec<NamespaceUndoEntry>,
+    ) -> Result<Option<Arc<str>>, WinRmError> {
+        // 1. Apply XML Namespaces 1.0 `xmlns` and `xmlns:<prefix>` bindings declared on this
+        //    element into the scoped table without cloning the full inherited map.
+        for (attr_name, attr_val) in attributes {
+            if attr_name == "xmlns" {
+                if attr_val == XML_RESERVED_NS || attr_val == XMLNS_RESERVED_NS {
+                    return Err(WinRmError::Xml(
+                        "default XML namespace cannot bind reserved xml/xmlns URI",
+                    ));
+                }
+                let prev = if attr_val.is_empty() {
+                    self.active_ns.remove("")
+                } else {
+                    let shared = self.intern_ns_uri(attr_val, true)?;
+                    self.active_ns.insert(String::new(), shared)
+                };
+                undo.push((String::new(), prev));
+            } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
+                if prefix == "xmlns" {
+                    return Err(WinRmError::Xml("cannot declare reserved `xmlns` prefix"));
+                }
+                if attr_val.is_empty() {
+                    return Err(WinRmError::Xml(
+                        "XML Namespaces 1.0 forbids undeclaring prefixed namespaces",
+                    ));
+                }
+                if prefix == "xml" {
+                    if attr_val != XML_RESERVED_NS {
+                        return Err(WinRmError::Xml(
+                            "`xml` prefix may only bind to the reserved XML namespace URI",
+                        ));
+                    }
+                } else if attr_val == XML_RESERVED_NS || attr_val == XMLNS_RESERVED_NS {
+                    return Err(WinRmError::Xml(
+                        "reserved xml/xmlns namespace URI cannot be bound to custom prefix",
+                    ));
+                }
+                let shared = self.intern_ns_uri(attr_val, true)?;
+                let prev = self.active_ns.insert(prefix.to_owned(), shared);
+                undo.push((prefix.to_owned(), prev));
+            }
+        }
+
+        // 2. Resolve the element's own namespace URI by sharing the interned `Arc<str>`.
+        let (elem_prefix, _) = split_qualified_name(elem_name);
+        let namespace_uri = match elem_prefix {
+            Some("xmlns") => {
+                return Err(WinRmError::Xml(
+                    "element name cannot use reserved `xmlns` prefix",
+                ));
+            }
+            Some("xml") => Some(self.intern_ns_uri(XML_RESERVED_NS, false)?),
+            Some(prefix) => {
+                let uri = self
+                    .active_ns
+                    .get(prefix)
+                    .ok_or(WinRmError::Xml("unbound XML namespace prefix on element"))?;
+                Some(Arc::clone(uri))
+            }
+            None => self.active_ns.get("").map(Arc::clone),
+        };
+
+        // 3. Validate all non-xmlns attributes for bound prefixes and unique expanded (ns, local)
+        //    keys.
+        let mut expanded_attrs: Vec<(Option<&str>, &str)> = Vec::with_capacity(attributes.len());
+        for attr_name in attributes.keys() {
+            if attr_name == "xmlns" || attr_name.starts_with("xmlns:") {
+                continue;
+            }
+            let (attr_prefix, attr_local) = split_qualified_name(attr_name);
+            let attr_ns = match attr_prefix {
+                Some("xml") => Some(XML_RESERVED_NS),
+                Some(prefix) => {
+                    let uri = self
+                        .active_ns
+                        .get(prefix)
+                        .ok_or(WinRmError::Xml("unbound XML namespace prefix on attribute"))?;
+                    Some(uri.as_ref())
+                }
+                None => None,
+            };
+            if expanded_attrs.contains(&(attr_ns, attr_local)) {
+                return Err(WinRmError::Xml(
+                    "duplicate expanded attribute on XML element",
+                ));
+            }
+            expanded_attrs.push((attr_ns, attr_local));
+        }
+
+        Ok(namespace_uri)
+    }
+
+    fn pop_namespace_scope(&mut self, undo: Vec<NamespaceUndoEntry>) {
+        for (prefix, prev) in undo.into_iter().rev() {
+            match prev {
+                Some(uri) => {
+                    self.active_ns.insert(prefix, uri);
+                }
+                None => {
+                    self.active_ns.remove(&prefix);
+                }
+            }
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -490,12 +642,22 @@ impl<'a> XmlParser<'a> {
         let mut sub = XmlParser {
             text: decl,
             pos: 0,
-            max_depth: 1,
-            max_elements: 1,
-            max_attrs: 3,
-            max_name_bytes: 16,
-            max_text_bytes: 32,
+            limits: XmlParseLimits {
+                max_bytes: decl.len(),
+                max_depth: 1,
+                max_elements: 1,
+                max_attrs: 3,
+                max_name_bytes: 16,
+                max_text_bytes: 32,
+                max_ns_uri_bytes: 0,
+                max_total_ns_bytes: 0,
+                max_retained_bytes: 128,
+            },
             element_count: 0,
+            declared_ns_bytes: 0,
+            retained_bytes: 0,
+            ns_intern: BTreeMap::new(),
+            active_ns: BTreeMap::new(),
         };
         let mut seen_version = false;
         let mut seen_encoding = false;
@@ -567,7 +729,7 @@ impl<'a> XmlParser<'a> {
             .take_while(|&&b| is_xml_name_char(b))
             .count();
         let name_len = 1 + tail_len;
-        if name_len > self.max_name_bytes {
+        if name_len > self.limits.max_name_bytes {
             return Err(WinRmError::Xml("XML name exceeds maximum byte length"));
         }
         let start = self.pos;
@@ -607,7 +769,7 @@ impl<'a> XmlParser<'a> {
                 "unterminated XML declaration attribute value",
             ));
         };
-        if end_rel > self.max_text_bytes {
+        if end_rel > self.limits.max_text_bytes {
             return Err(WinRmError::Xml(
                 "XML declaration attribute exceeds maximum byte length",
             ));
@@ -682,12 +844,14 @@ impl<'a> XmlParser<'a> {
         Ok(ch)
     }
 
-    fn push_bounded_char(&self, out: &mut String, ch: char) -> Result<(), WinRmError> {
-        if out.len().saturating_add(ch.len_utf8()) > self.max_text_bytes {
+    fn push_bounded_char(&mut self, out: &mut String, ch: char) -> Result<(), WinRmError> {
+        let ch_len = ch.len_utf8();
+        if out.len().saturating_add(ch_len) > self.limits.max_text_bytes {
             return Err(WinRmError::Xml(
                 "XML text or attribute exceeds maximum byte length",
             ));
         }
+        self.charge_retained_bytes(ch_len)?;
         out.push(ch);
         Ok(())
     }
@@ -712,16 +876,12 @@ impl<'a> XmlParser<'a> {
         decode_entity(entity)
     }
 
-    fn parse_element(
-        &mut self,
-        depth: usize,
-        inherited_ns: &BTreeMap<String, String>,
-    ) -> Result<XmlElement, WinRmError> {
-        if depth > self.max_depth {
+    fn parse_element(&mut self, depth: usize) -> Result<XmlElement, WinRmError> {
+        if depth > self.limits.max_depth {
             return Err(WinRmError::Xml("XML nesting depth exceeds maximum limit"));
         }
         self.element_count += 1;
-        if self.element_count > self.max_elements {
+        if self.element_count > self.limits.max_elements {
             return Err(WinRmError::Xml("XML element count exceeds maximum limit"));
         }
         if self.peek() != Some(b'<') {
@@ -730,6 +890,7 @@ impl<'a> XmlParser<'a> {
         self.pos += 1;
         let name = self.parse_name()?;
         let local_name = split_local_name(&name).to_owned();
+        self.charge_retained_bytes(name.len().saturating_add(local_name.len()))?;
 
         let mut attributes = BTreeMap::new();
         let self_closing = loop {
@@ -746,12 +907,13 @@ impl<'a> XmlParser<'a> {
             if self.pos == before_ws {
                 return Err(WinRmError::Xml("expected whitespace before XML attribute"));
             }
-            if attributes.len() >= self.max_attrs {
+            if attributes.len() >= self.limits.max_attrs {
                 return Err(WinRmError::Xml(
                     "XML element exceeds maximum attribute count",
                 ));
             }
             let attr_name = self.parse_name()?;
+            self.charge_retained_bytes(attr_name.len())?;
             self.skip_ws();
             if self.peek() != Some(b'=') {
                 return Err(WinRmError::Xml("expected `=` after XML attribute name"));
@@ -764,10 +926,10 @@ impl<'a> XmlParser<'a> {
             }
         };
 
-        let (namespace_uri, active_ns) =
-            resolve_element_namespaces(&name, &attributes, inherited_ns)?;
+        let (namespace_uri, undo) = self.push_namespace_scope(&name, &attributes)?;
 
         if self_closing {
+            self.pop_namespace_scope(undo);
             return Ok(XmlElement {
                 name,
                 local_name,
@@ -778,6 +940,24 @@ impl<'a> XmlParser<'a> {
             });
         }
 
+        let body_res = self.parse_element_body(depth, &name);
+        self.pop_namespace_scope(undo);
+        let (children, text) = body_res?;
+        Ok(XmlElement {
+            name,
+            local_name,
+            namespace_uri,
+            attributes,
+            children,
+            text,
+        })
+    }
+
+    fn parse_element_body(
+        &mut self,
+        depth: usize,
+        name: &str,
+    ) -> Result<(Vec<XmlElement>, String), WinRmError> {
         let mut children = Vec::new();
         let mut text = String::new();
         loop {
@@ -796,14 +976,7 @@ impl<'a> XmlParser<'a> {
                     if close_name != name {
                         return Err(WinRmError::Xml("mismatched XML closing tag"));
                     }
-                    return Ok(XmlElement {
-                        name,
-                        local_name,
-                        namespace_uri,
-                        attributes,
-                        children,
-                        text,
-                    });
+                    return Ok((children, text));
                 }
                 if self.starts_with(b"<!--") {
                     self.pos += 4;
@@ -818,7 +991,7 @@ impl<'a> XmlParser<'a> {
                 if self.starts_with(b"<?") {
                     return Err(WinRmError::Xml("unexpected XML processing instruction"));
                 }
-                let child = self.parse_element(depth + 1, &active_ns)?;
+                let child = self.parse_element(depth + 1)?;
                 children.push(child);
             } else if b == b'&' {
                 let ch = self.parse_entity_ref()?;
@@ -1257,6 +1430,192 @@ mod tests {
                 .map(|e| e.text.as_str()),
             Some("4")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn xml_namespace_interning_bounds_memory_and_restores_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. 4,000 elements inheriting a 2 KiB namespace URI share a single `Arc<str>` allocation
+        // and stay well under `MAX_XML_RETAINED_BYTES`.
+        let long_ns = format!("urn:{}", "a".repeat(MAX_XML_NAMESPACE_URI_BYTES - 4));
+        assert_eq!(long_ns.len(), MAX_XML_NAMESPACE_URI_BYTES);
+        let mut big = format!("<r xmlns=\"{long_ns}\">");
+        for _ in 0..3_999 {
+            big.push_str("<i/>");
+        }
+        big.push_str("</r>");
+        let doc = parse_document(big.as_bytes())?;
+        assert_eq!(doc.root.children.len(), 3_999);
+        assert!(doc.retained_storage_bytes() <= MAX_XML_RETAINED_BYTES);
+        let root_arc = doc
+            .root
+            .namespace_uri
+            .as_ref()
+            .ok_or("missing root namespace")?;
+        assert_eq!(root_arc.as_ref(), long_ns.as_str());
+        for child in &doc.root.children {
+            let child_arc = child
+                .namespace_uri
+                .as_ref()
+                .ok_or("missing inherited namespace")?;
+            assert!(
+                Arc::ptr_eq(root_arc, child_arc),
+                "inherited namespace must share interned Arc<str>"
+            );
+        }
+
+        // 2. Per-URI ceiling (`MAX_XML_NAMESPACE_URI_BYTES`) and total distinct URI ceiling
+        // (`MAX_XML_TOTAL_NAMESPACE_BYTES`) fail closed.
+        let too_long_ns = format!("urn:{}", "b".repeat(MAX_XML_NAMESPACE_URI_BYTES - 3));
+        assert_eq!(too_long_ns.len(), MAX_XML_NAMESPACE_URI_BYTES + 1);
+        let too_long_xml = format!("<r xmlns=\"{too_long_ns}\"/>");
+        assert_eq!(
+            parse_document(too_long_xml.as_bytes()),
+            Err(WinRmError::Xml(
+                "XML namespace URI exceeds maximum byte length"
+            ))
+        );
+
+        assert_eq!(MAX_XML_NAMESPACE_URI_BYTES, 2_048);
+        assert_eq!(MAX_XML_TOTAL_NAMESPACE_BYTES, 16_384);
+        assert_eq!(MAX_XML_RETAINED_BYTES, 1_048_576);
+        let default_limits = XmlParseLimits {
+            max_bytes: MAX_XML_BYTES,
+            max_depth: MAX_XML_DEPTH,
+            max_elements: MAX_XML_ELEMENTS,
+            max_attrs: MAX_XML_ATTRS_PER_ELEMENT,
+            max_name_bytes: MAX_XML_NAME_BYTES,
+            max_text_bytes: MAX_XML_TEXT_BYTES,
+            max_ns_uri_bytes: MAX_XML_NAMESPACE_URI_BYTES,
+            max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
+            max_retained_bytes: MAX_XML_RETAINED_BYTES,
+        };
+        let exact_total_limits = XmlParseLimits {
+            max_total_ns_bytes: 22,
+            ..default_limits
+        };
+        assert!(
+            parse_document_with_budget(
+                br#"<r xmlns:a="urn:1234567" xmlns:b="urn:7654321"/>"#,
+                exact_total_limits
+            )
+            .is_ok()
+        );
+        let tight_total_limits = XmlParseLimits {
+            max_total_ns_bytes: 21,
+            ..default_limits
+        };
+        assert_eq!(
+            parse_document_with_budget(
+                br#"<r xmlns:a="urn:1234567" xmlns:b="urn:7654321"/>"#,
+                tight_total_limits
+            ),
+            Err(WinRmError::Xml(
+                "XML total declared namespace bytes exceed maximum limit"
+            ))
+        );
+
+        // 3. Retained document storage budget (`max_retained_bytes`) fails closed on expansion.
+        let mut many_empty = String::from("<r>");
+        for _ in 0..8 {
+            many_empty.push_str("<item a=\"12345\"/>");
+        }
+        many_empty.push_str("</r>");
+        let exact_retained_limits = XmlParseLimits {
+            max_retained_bytes: 114,
+            ..default_limits
+        };
+        let exact_doc = parse_document_with_budget(many_empty.as_bytes(), exact_retained_limits)?;
+        assert_eq!(exact_doc.retained_storage_bytes(), 114);
+        let tight_retained_limits = XmlParseLimits {
+            max_retained_bytes: 113,
+            ..default_limits
+        };
+        assert_eq!(
+            parse_document_with_budget(many_empty.as_bytes(), tight_retained_limits),
+            Err(WinRmError::Xml(
+                "XML retained storage exceeds maximum byte budget"
+            ))
+        );
+
+        // 4. Scoped namespace shadowing and default-namespace undeclaration restore outer bindings
+        // accurately across sibling subtrees (verifying undo-stack restoration).
+        let scoped = br#"<r xmlns="urn:outer" xmlns:p="urn:p1">
+            <a xmlns="urn:inner" xmlns:p="urn:p2">
+                <p:in1/>
+                <b xmlns=""><bare/><p:in2/></b>
+                <after_b/>
+            </a>
+            <after_a/>
+            <p:after_p/>
+        </r>"#;
+        let scoped_doc = parse_document(scoped)?;
+        let a = scoped_doc
+            .root
+            .child_by_ns("urn:inner", "a")
+            .ok_or("missing a")?;
+        assert!(a.child_by_ns("urn:p2", "in1").is_some());
+        let b = a.child_by_local("b").ok_or("missing b")?;
+        assert_eq!(b.namespace_uri, None);
+        assert_eq!(
+            b.child_by_local("bare")
+                .and_then(|e| e.namespace_uri.as_deref()),
+            None
+        );
+        assert!(b.child_by_ns("urn:p2", "in2").is_some());
+        assert!(a.child_by_ns("urn:inner", "after_b").is_some());
+        assert!(
+            scoped_doc
+                .root
+                .child_by_ns("urn:outer", "after_a")
+                .is_some()
+        );
+        assert!(scoped_doc.root.child_by_ns("urn:p1", "after_p").is_some());
+
+        // 5. Deterministic pseudo-random tree with repeated namespace shadowing / undeclaration.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state
+        };
+        let uris = ["urn:ns:0", "urn:ns:1", "urn:ns:2", "urn:ns:3"];
+        let mut rand_xml = String::from("<root xmlns=\"urn:root\" xmlns:k=\"urn:kroot\">");
+        for idx in 0..40 {
+            let pick = usize::try_from(next() % 4).unwrap_or(0);
+            let uri = uris[pick];
+            let undeclare = (next() & 1) == 1;
+            if undeclare {
+                rand_xml.push_str(&format!(
+                    "<n{idx} xmlns=\"\" xmlns:k=\"{uri}\"><leaf/><k:tagged/></n{idx}>"
+                ));
+            } else {
+                rand_xml.push_str(&format!(
+                    "<n{idx} xmlns=\"{uri}\"><leaf/><k:tagged/></n{idx}>"
+                ));
+            }
+            rand_xml.push_str(&format!("<after{idx}/><k:afterk{idx}/>"));
+        }
+        rand_xml.push_str("</root>");
+        let rand_doc = parse_document(rand_xml.as_bytes())?;
+        assert!(rand_doc.retained_storage_bytes() <= MAX_XML_RETAINED_BYTES);
+        for idx in 0..40 {
+            let after_name = format!("after{idx}");
+            let afterk_name = format!("afterk{idx}");
+            assert!(
+                rand_doc.root.child_by_ns("urn:root", &after_name).is_some(),
+                "default namespace must be restored after sibling {idx}"
+            );
+            assert!(
+                rand_doc
+                    .root
+                    .child_by_ns("urn:kroot", &afterk_name)
+                    .is_some(),
+                "prefixed namespace must be restored after sibling {idx}"
+            );
+        }
         Ok(())
     }
 }

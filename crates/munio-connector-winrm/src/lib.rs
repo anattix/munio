@@ -105,5 +105,7 @@ pub use wsman::{
 };
 pub use xml::{
     MAX_XML_ATTRS_PER_ELEMENT, MAX_XML_BYTES, MAX_XML_DEPTH, MAX_XML_ELEMENTS, MAX_XML_NAME_BYTES,
-    MAX_XML_TEXT_BYTES, XmlDocument, XmlElement, escape_xml_attr, escape_xml_text, parse_document,
+    MAX_XML_NAMESPACE_URI_BYTES, MAX_XML_RETAINED_BYTES, MAX_XML_TEXT_BYTES,
+    MAX_XML_TOTAL_NAMESPACE_BYTES, XmlDocument, XmlElement, escape_xml_attr, escape_xml_text,
+    parse_document,
 };
