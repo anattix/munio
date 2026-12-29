@@ -67,7 +67,7 @@ pub struct ProtoField<'a> {
 
 /// Encode an unsigned 64-bit integer using standard protobuf base-128 varint framing.
 pub fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
-    loop {
+    for _ in 0..10 {
         let low = (value & 0x7f) as u8;
         value >>= 7;
         if value == 0 {
@@ -194,51 +194,49 @@ pub fn decode_fields(input: &[u8]) -> Result<Vec<ProtoField<'_>>, ProviderError>
         ));
     }
     let mut fields = Vec::new();
-    let mut offset = 0usize;
-    while offset < input.len() {
-        let (field_number, wire_type, tag_len) = decode_tag(&input[offset..])?;
-        offset += tag_len;
+    let mut rest = input;
+    for _ in 0..input.len() {
+        if rest.is_empty() {
+            break;
+        }
+        let (field_number, wire_type, tag_len) = decode_tag(rest)?;
+        rest = rest.get(tag_len..).unwrap_or_default();
         let value = match wire_type {
             WireType::Varint => {
-                let (v, n) = decode_varint(&input[offset..])?;
-                offset += n;
+                let (v, n) = decode_varint(rest)?;
+                rest = rest.get(n..).unwrap_or_default();
                 ProtoFieldValue::Varint(v)
             }
             WireType::Fixed64 => {
-                let end = offset + 8;
-                let slice = input
-                    .get(offset..end)
-                    .ok_or(ProviderError::ProtocolFraming("truncated fixed64 field"))?;
+                let Some((slice, tail)) = rest.split_at_checked(8) else {
+                    return Err(ProviderError::ProtocolFraming("truncated fixed64 field"));
+                };
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(slice);
-                offset = end;
+                rest = tail;
                 ProtoFieldValue::Fixed64(u64::from_le_bytes(arr))
             }
             WireType::LengthDelimited => {
-                let (len_u64, n) = decode_varint(&input[offset..])?;
-                offset += n;
+                let (len_u64, n) = decode_varint(rest)?;
+                rest = rest.get(n..).unwrap_or_default();
                 let len = usize::try_from(len_u64).map_err(|_| {
                     ProviderError::ProtocolFraming("length-delimited field overflow")
                 })?;
-                let end = offset
-                    .checked_add(len)
-                    .ok_or(ProviderError::ProtocolFraming("length-delimited overflow"))?;
-                let slice = input
-                    .get(offset..end)
-                    .ok_or(ProviderError::ProtocolFraming(
+                let Some((slice, tail)) = rest.split_at_checked(len) else {
+                    return Err(ProviderError::ProtocolFraming(
                         "truncated length-delimited field",
-                    ))?;
-                offset = end;
+                    ));
+                };
+                rest = tail;
                 ProtoFieldValue::LengthDelimited(slice)
             }
             WireType::Fixed32 => {
-                let end = offset + 4;
-                let slice = input
-                    .get(offset..end)
-                    .ok_or(ProviderError::ProtocolFraming("truncated fixed32 field"))?;
+                let Some((slice, tail)) = rest.split_at_checked(4) else {
+                    return Err(ProviderError::ProtocolFraming("truncated fixed32 field"));
+                };
                 let mut arr = [0u8; 4];
                 arr.copy_from_slice(slice);
-                offset = end;
+                rest = tail;
                 ProtoFieldValue::Fixed32(u32::from_le_bytes(arr))
             }
         };
