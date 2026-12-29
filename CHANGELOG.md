@@ -15,6 +15,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Canonical Apache-2.0 `LICENSE` text and deterministic `NOTICE` generation (`LICENSE`,
+  `NOTICE`, `.gitattributes`, `governance/legal-register.toml`, `xtask`):**
+  - Replaced `LICENSE` with the verbatim 11,357-byte Apache License, Version 2.0 text (LF-only,
+    pinned via `.gitattributes` `LICENSE text eol=lf` and `NOTICE text eol=lf`) so license
+    detectors unambiguously recognize `Apache-2.0`.
+  - Added `cargo xtask notice --check|--write` and `policy-check` enforcement validating the
+    canonical `LICENSE` SHA-256 digest, `[workspace.package] license = "Apache-2.0"`, member
+    `license.workspace = true` inheritance, structured `[[bundled_notices]]` records in
+    `governance/legal-register.toml`, and byte-exact `NOTICE` parity against `Cargo.lock` and
+    `cargo metadata --all-features`.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,

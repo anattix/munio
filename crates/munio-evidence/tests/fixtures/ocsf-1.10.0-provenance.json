@@ -147,7 +147,17 @@
   "upstream": {
     "commit": "9695d9beb6565e2a1df49ded27d9bcbe55a38a43",
     "license": "Apache-2.0",
-    "notice": "Open Cybersecurity Schema Framework - Copyright (c) OCSF a Series of LF Projects, LLC (includes the ICD Schema developed by Symantec, a division of Broadcom)",
+    "license_file": {
+      "bytes": 10174,
+      "path": "LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+    },
+    "notice": "Summary of upstream NOTICE (verbatim text pinned by notice_file): Open Cybersecurity Schema Framework - Copyright © OCSF a Series of LF Projects, LLC (https://lfprojects.org; includes the ICD Schema developed by Symantec, a division of Broadcom)",
+    "notice_file": {
+      "bytes": 364,
+      "path": "NOTICE",
+      "sha256": "990c6fa8d244c2334708b526d923cee8b4853a26fdd2c4f310e39d7c51fc4347"
+    },
     "repository": "https://github.com/ocsf/ocsf-schema",
     "tag": "v1.10.0"
   }

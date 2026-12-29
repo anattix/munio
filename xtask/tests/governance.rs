@@ -132,6 +132,8 @@ fn make_temp_seed(label: &str) -> Result<PathBuf, String> {
 
 fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
     let files = [
+        "LICENSE",
+        ".gitattributes",
         "deny.toml",
         ".cargo/config.toml",
         "rust-toolchain.toml",
@@ -145,6 +147,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "governance/exceptions.toml",
         "governance/gatekeeper.toml",
         "governance/inventory.toml",
+        "governance/legal-register.toml",
         "governance/ownership.toml",
         ".github/CODEOWNERS",
         ".github/actions/verify-cargo-config/action.yml",
@@ -157,6 +160,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
+        "crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json",
         "crates/munio-store-local/src/lib.rs",
         "crates/munio-store-local/src/staging/mod.rs",
         "crates/munio-store-local/src/staging/custody.rs",
@@ -203,7 +207,7 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("mkdir minimal execution: {e}"))?;
     fs::write(
         dst_root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| format!("write minimal Cargo.toml: {e}"))?;
     fs::write(
@@ -212,8 +216,41 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("write minimal Cargo.lock: {e}"))?;
     fs::write(
+        dst_root.join("NOTICE"),
+        concat!(
+            "Munio\n",
+            "Copyright 2026 Anattix (Romain Wager)\n",
+            "\n",
+            "This product includes software developed at Anattix (https://github.com/anattix/munio).\n",
+            "Licensed under the Apache License, Version 2.0 (the \"License\").\n",
+            "\n",
+            "Third-Party Dependency Notices\n",
+            "------------------------------\n",
+            "Resolved third-party Cargo crates (0): none.\n",
+            "\n",
+            "Third-Party Schema and Test-Fixture Notices\n",
+            "-------------------------------------------\n",
+            "Open Cybersecurity Schema Framework (OCSF) Schema v1.10.0\n",
+            "Source: https://github.com/ocsf/ocsf-schema (tag v1.10.0, commit 9695d9beb6565e2a1df49ded27d9bcbe55a38a43)\n",
+            "Files: crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json\n",
+            "License: Apache-2.0\n",
+            "\n",
+            "Upstream NOTICE:\n",
+            "  Open Cybersecurity Schema Framework\n",
+            "\n",
+            "  Copyright © OCSF a Series of LF Projects, LLC\n",
+            "  For web site terms of use, trademark policy and other project policies please see https://lfprojects.org.\n",
+            "\n",
+            "  This project includes the ICD Schema developed by Symantec, a division of Broadcom.\n",
+            "\n",
+            "  Licensed under the Apache 2 license.\n",
+            "  Refer to the Apache 2 license in the file LICENSE.\n",
+        ),
+    )
+    .map_err(|e| format!("write minimal NOTICE: {e}"))?;
+    fs::write(
         dst_root.join("crates/munio-contracts/Cargo.toml"),
-        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\ndefault = []\ncustody-seal-gate = []\n",
+        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[features]\ndefault = []\ncustody-seal-gate = []\n",
     )
     .map_err(|e| format!("write minimal munio-contracts Cargo.toml: {e}"))?;
     fs::write(
@@ -228,7 +265,7 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
     .map_err(|e| format!("write minimal munio-contracts protection.rs: {e}"))?;
     fs::write(
         dst_root.join("crates/munio-custody/Cargo.toml"),
-        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\" }\n",
+        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\" }\n",
     )
     .map_err(|e| format!("write minimal munio-custody Cargo.toml: {e}"))?;
     fs::write(dst_root.join("crates/munio-custody/src/lib.rs"), "")
@@ -240,7 +277,7 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
     .map_err(|e| format!("write minimal munio-custody protection.rs: {e}"))?;
     fs::write(
         dst_root.join("crates/munio-kernel/Cargo.toml"),
-        "[package]\nname = \"munio-kernel\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\" }\n",
+        "[package]\nname = \"munio-kernel\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\" }\n",
     )
     .map_err(|e| format!("write minimal munio-kernel Cargo.toml: {e}"))?;
     fs::write(
@@ -250,7 +287,7 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
     .map_err(|e| format!("write minimal munio-kernel lib.rs: {e}"))?;
     fs::write(
         dst_root.join("crates/munio-execution/Cargo.toml"),
-        "[package]\nname = \"munio-execution\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\" }\nmunio-kernel = { path = \"../munio-kernel\" }\n",
+        "[package]\nname = \"munio-execution\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\" }\nmunio-kernel = { path = \"../munio-kernel\" }\n",
     )
     .map_err(|e| format!("write minimal munio-execution Cargo.toml: {e}"))?;
     fs::write(
@@ -737,29 +774,67 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     let log_path = dir.join("cargo-invocations.log");
     let descendant_pid_path = dir.join("descendant.pid");
     let fake_cargo = dir.join("fake-cargo.sh");
+    let fixture_root = dir.join("ci-fixture");
     let json_escape_path = |p: &Path| {
         p.to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
     };
-    let fake_metadata_json = format!(
-        r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts","ws:munio-custody","ws:munio-kernel","ws:munio-execution"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},{{"id":"ws:munio-custody","name":"munio-custody","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-kernel","name":"munio-kernel","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-execution","name":"munio-execution","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-custody","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-kernel","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-execution","dependencies":[],"deps":[],"features":[]}}]}}}}"#,
-        json_escape_path(&root),
-        json_escape_path(&root.join("crates/munio-contracts/Cargo.toml")),
-        json_escape_path(&root.join("crates/munio-contracts/src/lib.rs")),
-        json_escape_path(&root.join("crates/munio-custody/Cargo.toml")),
-        json_escape_path(&root.join("crates/munio-custody/src/lib.rs")),
-        json_escape_path(&root.join("crates/munio-kernel/Cargo.toml")),
-        json_escape_path(&root.join("crates/munio-kernel/src/lib.rs")),
-        json_escape_path(&root.join("crates/munio-execution/Cargo.toml")),
-        json_escape_path(&root.join("crates/munio-execution/src/lib.rs")),
+    let fixture_meta_path = dir.join("fixture-metadata.json");
+    let fixture_metadata_json = format!(
+        r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts","ws:munio-custody","ws:munio-kernel","ws:munio-execution"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},{{"id":"ws:munio-custody","name":"munio-custody","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-kernel","name":"munio-kernel","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-execution","name":"munio-execution","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-custody","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-kernel","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-execution","dependencies":[],"deps":[],"features":[]}}]}}}}"#,
+        json_escape_path(&fixture_root),
+        json_escape_path(&fixture_root.join("crates/munio-contracts/Cargo.toml")),
+        json_escape_path(&fixture_root.join("crates/munio-contracts/src/lib.rs")),
+        json_escape_path(&fixture_root.join("crates/munio-custody/Cargo.toml")),
+        json_escape_path(&fixture_root.join("crates/munio-custody/src/lib.rs")),
+        json_escape_path(&fixture_root.join("crates/munio-kernel/Cargo.toml")),
+        json_escape_path(&fixture_root.join("crates/munio-kernel/src/lib.rs")),
+        json_escape_path(&fixture_root.join("crates/munio-execution/Cargo.toml")),
+        json_escape_path(&fixture_root.join("crates/munio-execution/src/lib.rs")),
     );
+    fs::write(&fixture_meta_path, fixture_metadata_json)
+        .map_err(|e| format!("write fixture metadata: {e}"))?;
+    let real_cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let real_meta_default_path = dir.join("real-metadata-default.json");
+    let real_meta_all_path = dir.join("real-metadata-all.json");
+    for (extra, out_path) in [
+        (Vec::<&str>::new(), &real_meta_default_path),
+        (vec!["--all-features"], &real_meta_all_path),
+    ] {
+        let mut cmd = Command::new(&real_cargo);
+        cmd.arg("metadata")
+            .arg("--format-version")
+            .arg("1")
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .arg("--config")
+            .arg(root.join(".cargo/config.toml"))
+            .args(&extra)
+            .arg("--offline")
+            .arg("--locked");
+        let out = cmd
+            .output()
+            .map_err(|e| format!("capture real cargo metadata: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "capture real cargo metadata failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        fs::write(out_path, out.stdout)
+            .map_err(|e| format!("write captured cargo metadata: {e}"))?;
+    }
+    let fixture_manifest_path = fixture_root.join("Cargo.toml");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  case \" $* \" in\n    *\" {} \"*) cat '{}' ;;\n    *\" --all-features \"*) cat '{}' ;;\n    *) cat '{}' ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
         log_path.display(),
         descendant_pid_path.display(),
         descendant_pid_path.display(),
-        fake_metadata_json,
+        fixture_manifest_path.display(),
+        fixture_meta_path.display(),
+        real_meta_all_path.display(),
+        real_meta_default_path.display(),
     );
     // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
     let mut script_file = fs::OpenOptions::new()
@@ -782,6 +857,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/policy/custody_seal.rs",
         "xtask/src/policy/cargo_config.rs",
         "xtask/src/policy/io_boundary.rs",
+        "xtask/src/policy/legal.rs",
         "xtask/src/policy/unsafe_boundary.rs",
         "xtask/src/hygiene/mod.rs",
         "xtask/src/hygiene/budget.rs",
@@ -985,9 +1061,9 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
 
     // Build the lightweight repository fixture unconditionally on all Unix hosts and verify
     // `policy-check` passes against it, so non-Linux hosts catch any fixture-file drift before CI.
-    let fixture_root = dir.join("ci-fixture");
     for rel in [
-        "Cargo.toml",
+        "LICENSE",
+        ".gitattributes",
         "rust-toolchain.toml",
         "deny.toml",
         ".cargo/config.toml",
@@ -1002,6 +1078,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "governance/inventory.toml",
         "governance/gatekeeper.toml",
         "governance/exceptions.toml",
+        "governance/legal-register.toml",
         "governance/ownership.toml",
         ".github/CODEOWNERS",
         ".github/actions/verify-cargo-config/action.yml",
@@ -1013,7 +1090,6 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/quality.rs",
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
-        "crates/munio-contracts/src/protection.rs",
         "crates/munio-store-local/src/lib.rs",
         "crates/munio-store-local/src/staging/mod.rs",
         "crates/munio-store-local/src/staging/custody.rs",
@@ -1023,7 +1099,6 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-store-local/src/receipt_journal/state.rs",
         "crates/munio-store-local/src/receipt_journal/portable_state.rs",
         "crates/munio-store-local/src/floor_store/mod.rs",
-        "Cargo.lock",
         "supply-chain/config.toml",
         "supply-chain/audits.toml",
         "supply-chain/imports.lock",
@@ -1037,6 +1112,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         let bytes = fs::read(root.join(rel)).map_err(|e| format!("read {rel} for fixture: {e}"))?;
         fs::write(&dst, bytes).map_err(|e| format!("write {rel} for fixture: {e}"))?;
     }
+    write_minimal_offline_workspace(&fixture_root)?;
+    let fixture_ocsf =
+        fixture_root.join("crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json");
+    if let Some(parent) = fixture_ocsf.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create fixture ocsf dir: {e}"))?;
+    }
+    fs::write(&fixture_ocsf, "{}\n").map_err(|e| format!("write fixture ocsf stub: {e}"))?;
     for adr in [
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
@@ -1061,12 +1143,20 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
         }
-        if !dst.exists() {
-            let mut stub = String::new();
-            for line_no in 1..=120u64 {
-                stub.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
+        let mut content = if dst.exists() {
+            fs::read_to_string(&dst).map_err(|e| format!("read {target} for fixture: {e}"))?
+        } else {
+            String::new()
+        };
+        let existing_lines = content.lines().count();
+        if existing_lines < 120 {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
             }
-            fs::write(&dst, stub).map_err(|e| format!("write {target} for fixture: {e}"))?;
+            for line_no in (existing_lines + 1)..=120usize {
+                content.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
+            }
+            fs::write(&dst, content).map_err(|e| format!("write {target} for fixture: {e}"))?;
         }
     }
     let fixture_root_str = fixture_root
@@ -6368,7 +6458,7 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     fs::write(seed.join("crates/munio-custody/src/lib.rs"), "").map_err(|e| e.to_string())?;
     fs::write(
         seed.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
@@ -6378,7 +6468,7 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     .map_err(|e| e.to_string())?;
     fs::write(
         seed.join("crates/munio-custody/Cargo.toml"),
-        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\", features = [\"custody-seal-gate\"] }\n",
+        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\nmunio-contracts = { path = \"../munio-contracts\", features = [\"custody-seal-gate\"] }\n",
     )
     .map_err(|e| e.to_string())?;
 
@@ -6390,7 +6480,7 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     // Renamed optional dependency forwarding `mc?/custody-seal-gate` is also caught.
     fs::write(
         seed.join("crates/munio-custody/Cargo.toml"),
-        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\nseal = [\"mc?/custody-seal-gate\"]\n\n[dependencies]\nmc = { package = \"munio-contracts\", path = \"../munio-contracts\", optional = true }\n",
+        "[package]\nname = \"munio-custody\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[features]\nseal = [\"mc?/custody-seal-gate\"]\n\n[dependencies]\nmc = { package = \"munio-contracts\", path = \"../munio-contracts\", optional = true }\n",
     )
     .map_err(|e| e.to_string())?;
     match run_policy_check_clean_env(seed_str) {
@@ -6415,7 +6505,7 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     // Enabling `custody-seal-gate` in `munio-contracts` default features fails closed.
     fs::write(
         seed.join("crates/munio-contracts/Cargo.toml"),
-        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\ndefault = [\"custody-seal-gate\"]\ncustody-seal-gate = []\n",
+        "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n\n[features]\ndefault = [\"custody-seal-gate\"]\ncustody-seal-gate = []\n",
     )
     .map_err(|e| e.to_string())?;
     match run_policy_check_clean_env(seed_str) {
@@ -6963,7 +7053,7 @@ fn policy_check_rejects_lifetime_adjacent_smuggling_and_aligns_cargo_config_subs
     fs::create_dir_all(seed.join("crates/munio-sample/src")).map_err(|e| e.to_string())?;
     fs::write(
         seed.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-sample\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-sample\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
@@ -6973,7 +7063,7 @@ fn policy_check_rejects_lifetime_adjacent_smuggling_and_aligns_cargo_config_subs
     .map_err(|e| e.to_string())?;
     fs::write(
         seed.join("crates/munio-sample/Cargo.toml"),
-        "[package]\nname = \"munio-sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        "[package]\nname = \"munio-sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[lints]\nworkspace = true\n",
     )
     .map_err(|e| e.to_string())?;
     let sample_lib = seed.join("crates/munio-sample/src/lib.rs");
@@ -10889,5 +10979,114 @@ fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_
     fs::write(&tags_path, &orig_tags).map_err(|e| format!("restore tags.json: {e}"))?;
     run_policy_check_clean_env(seed_str)?;
 
+    Ok(())
+}
+
+#[test]
+fn policy_check_enforces_canonical_apache_license_and_member_inheritance() -> Result<(), String> {
+    let seed = make_temp_seed("canonical-apache-license")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+
+    run_policy_check_clean_env(seed_str)?;
+
+    // Modifying `LICENSE` fails closed with `license-text-drift`.
+    let license_path = seed.join("LICENSE");
+    let orig_license = fs::read(&license_path).map_err(|e| e.to_string())?;
+    let mut tampered = orig_license.clone();
+    tampered.push(b'\n');
+    fs::write(&license_path, &tampered).map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("license-text-drift".to_owned())
+    );
+    fs::write(&license_path, &orig_license).map_err(|e| e.to_string())?;
+
+    // Removing the `LICENSE text eol=lf` attribute rule fails closed.
+    let gitattr_path = seed.join(".gitattributes");
+    let orig_gitattr = fs::read_to_string(&gitattr_path).map_err(|e| e.to_string())?;
+    let without_license_lf = orig_gitattr.replace("LICENSE text eol=lf\n", "");
+    assert_ne!(without_license_lf, orig_gitattr);
+    fs::write(&gitattr_path, &without_license_lf).map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("license-text-drift".to_owned())
+    );
+    fs::write(&gitattr_path, &orig_gitattr).map_err(|e| e.to_string())?;
+
+    // Hardcoding `license = "Apache-2.0"` in a member manifest instead of `license.workspace = true`
+    // fails closed.
+    let kernel_manifest_path = seed.join("crates/munio-kernel/Cargo.toml");
+    let orig_kernel = fs::read_to_string(&kernel_manifest_path).map_err(|e| e.to_string())?;
+    let hardcoded = orig_kernel.replace("license.workspace = true", "license = \"Apache-2.0\"");
+    assert_ne!(hardcoded, orig_kernel);
+    fs::write(&kernel_manifest_path, &hardcoded).map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("license-text-drift".to_owned())
+    );
+    fs::write(&kernel_manifest_path, &orig_kernel).map_err(|e| e.to_string())?;
+
+    run_policy_check_clean_env(seed_str)?;
+    Ok(())
+}
+
+#[test]
+fn policy_check_and_xtask_notice_enforce_deterministic_notice_generation() -> Result<(), String> {
+    let seed = make_temp_seed("deterministic-notice")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed.to_str().ok_or_else(|| "non-utf8-seed".to_owned())?;
+
+    xtask::run(["notice", "--check", "--root", seed_str]).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Drift in `NOTICE` fails both `xtask notice --check` and `xtask policy-check`.
+    let notice_path = seed.join("NOTICE");
+    let orig_notice = fs::read(&notice_path).map_err(|e| e.to_string())?;
+    fs::write(&notice_path, b"stale notice\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        xtask::run(["notice", "--check", "--root", seed_str])
+            .err()
+            .map(|e| e.reason().to_owned()),
+        Some("notice-drift".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("notice-drift".to_owned())
+    );
+
+    // `xtask notice --write` deterministically restores byte-exact `NOTICE`.
+    xtask::run(["notice", "--write", "--root", seed_str]).map_err(|e| e.to_string())?;
+    let regenerated = fs::read(&notice_path).map_err(|e| e.to_string())?;
+    assert_eq!(regenerated, orig_notice);
+    xtask::run(["notice", "--check", "--root", seed_str]).map_err(|e| e.to_string())?;
+
+    // Removing `NOTICE text eol=lf` from `.gitattributes` fails closed.
+    let gitattr_path = seed.join(".gitattributes");
+    let orig_gitattr = fs::read_to_string(&gitattr_path).map_err(|e| e.to_string())?;
+    let without_notice_lf = orig_gitattr.replace("NOTICE text eol=lf\n", "");
+    assert_ne!(without_notice_lf, orig_gitattr);
+    fs::write(&gitattr_path, &without_notice_lf).map_err(|e| e.to_string())?;
+    assert_eq!(
+        xtask::run(["notice", "--check", "--root", seed_str])
+            .err()
+            .map(|e| e.reason().to_owned()),
+        Some("notice-drift".to_owned())
+    );
+    fs::write(&gitattr_path, &orig_gitattr).map_err(|e| e.to_string())?;
+
+    // Removing a bundled fixture file referenced by `governance/legal-register.toml` fails closed.
+    let fixture_path = seed.join("crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json");
+    let fixture_bytes = fs::read(&fixture_path).map_err(|e| e.to_string())?;
+    fs::remove_file(&fixture_path).map_err(|e| e.to_string())?;
+    assert_eq!(
+        xtask::run(["notice", "--check", "--root", seed_str])
+            .err()
+            .map(|e| e.reason().to_owned()),
+        Some("notice-bundled-file-missing".to_owned())
+    );
+    fs::write(&fixture_path, &fixture_bytes).map_err(|e| e.to_string())?;
+
+    run_policy_check_clean_env(seed_str)?;
     Ok(())
 }

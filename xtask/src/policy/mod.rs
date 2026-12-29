@@ -10,6 +10,7 @@ mod cargo_config;
 mod custody_seal;
 mod dependency_firewalls;
 mod io_boundary;
+mod legal;
 mod matrix;
 mod rust_lexer;
 mod unsafe_boundary;
@@ -30,6 +31,7 @@ pub(crate) use dependency_firewalls::{
     validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
 };
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
+pub(crate) use legal::{run_notice, validate_license_text, validate_notice};
 pub(crate) use matrix::{validate_ci_matrix_bindings, validate_provision_cargo_tool_script_digest};
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
 use workflow::strip_comment_outside_quotes;
@@ -3048,6 +3050,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_supply_chain_vet_exemptions(&vet_config_toml, &validated_exceptions)?;
     validate_supply_chain_vet_audits(&vet_audits_toml)?;
     validate_supply_chain_vet_imports_lock(&vet_imports_lock_toml)?;
+    validate_license_text(repo_root, &root_cargo_toml, &cargo_metadata_json)?;
+    validate_notice(repo_root, &cargo_metadata_all_features_json)?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }

@@ -243,6 +243,11 @@ where
             let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
             policy::run_policy_check(&root).map_err(XtaskError::new)
         }
+        "notice" => {
+            let parsed = cli::parse_notice_args(rest, &default_root).map_err(XtaskError::new)?;
+            policy::run_notice(&parsed.root, parsed.mode == cli::NoticeMode::Write)
+                .map_err(XtaskError::new)
+        }
         "hygiene" => run_hygiene_cmd(rest),
         "evidence-check" => run_evidence_check(rest),
         "ruleset-drift" => run_ruleset_drift(rest),
