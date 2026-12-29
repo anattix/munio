@@ -2622,4 +2622,46 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn linux_os_directory_authority_verifiers_accept_owned_dir_and_reject_non_directory_fd()
+    -> TestResult {
+        let dir = test_temp_dir_any("dir-authority-verifiers")?;
+        let owned_sub = dir.0.join("owned-dir");
+        mkdir_owner_only(&owned_sub)?;
+        let dir_fd = openat(
+            CWD,
+            owned_sub.as_os_str(),
+            DIR_NOFOLLOW_OPEN_FLAGS,
+            Mode::empty(),
+        )?;
+
+        assert_eq!(verify_ancestor_directory_authority(&dir_fd), Ok(()));
+        assert_eq!(verify_managed_directory_authority(&dir_fd), Ok(()));
+        assert_eq!(verify_non_writable_unlink_parent(&dir_fd), Ok(()));
+
+        let regular_path = owned_sub.join("regular.txt");
+        fs::write(&regular_path, b"not-a-directory")?;
+        let file_fd = openat(
+            CWD,
+            regular_path.as_os_str(),
+            LEAF_OPATH_FLAGS,
+            Mode::empty(),
+        )?;
+
+        assert!(matches!(
+            verify_ancestor_directory_authority(&file_fd),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            verify_managed_directory_authority(&file_fd),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            verify_non_writable_unlink_parent(&file_fd),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        Ok(())
+    }
 }
