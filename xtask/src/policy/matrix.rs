@@ -1617,8 +1617,9 @@ fn step_runs_postgres_rls_conformance(step: &WorkflowStep) -> bool {
             "mkdir -p \"${pg_run_dir}/log\"",
             "chmod 0777 \"${pg_run_dir}\" \"${pg_run_dir}/log\"",
             "cleanup() {",
+            "docker exec \"${container_name}\" sh -c 'rm -rf /var/run/postgresql/.s.PGSQL* /var/run/postgresql/log' >/dev/null 2>&1 || true",
             "docker rm -f \"${container_name}\" >/dev/null 2>&1 || true",
-            "rm -rf \"${pg_run_dir}\" || true",
+            "rm -rf \"${pg_run_dir}\" >/dev/null 2>&1 || true",
             "}",
             "trap cleanup EXIT",
             "pulled=0",
@@ -1638,7 +1639,7 @@ fn step_runs_postgres_rls_conformance(step: &WorkflowStep) -> bool {
             "docker run --rm -d --name \"${container_name}\" -p 127.0.0.1:5432:5432 -v \"${pg_run_dir}:/var/run/postgresql\" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=\"${MUNIO_TEST_PG_USER}\" -e POSTGRES_DB=\"${MUNIO_TEST_PG_DB}\" \"${PG_IMAGE}\" postgres -c logging_collector=on -c log_directory=/var/run/postgresql/log -c log_filename=pg.log -c log_file_mode=0644 -c password_encryption=scram-sha-256",
             "ready=0",
             "for _ in $(seq 1 60); do",
-            "if docker exec \"${container_name}\" pg_isready -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" >/dev/null 2>&1; then",
+            "if docker exec \"${container_name}\" psql -h 127.0.0.1 -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" -At -c \"SELECT 1;\" >/dev/null 2>&1; then",
             "ready=1",
             "break",
             "fi",
@@ -2779,8 +2780,9 @@ jobs:
           mkdir -p \"${pg_run_dir}/log\"
           chmod 0777 \"${pg_run_dir}\" \"${pg_run_dir}/log\"
           cleanup() {
+            docker exec \"${container_name}\" sh -c 'rm -rf /var/run/postgresql/.s.PGSQL* /var/run/postgresql/log' >/dev/null 2>&1 || true
             docker rm -f \"${container_name}\" >/dev/null 2>&1 || true
-            rm -rf \"${pg_run_dir}\" || true
+            rm -rf \"${pg_run_dir}\" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
           pulled=0
@@ -2813,7 +2815,7 @@ jobs:
               -c password_encryption=scram-sha-256
           ready=0
           for _ in $(seq 1 60); do
-            if docker exec \"${container_name}\" pg_isready -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" >/dev/null 2>&1; then
+            if docker exec \"${container_name}\" psql -h 127.0.0.1 -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" -At -c \"SELECT 1;\" >/dev/null 2>&1; then
               ready=1
               break
             fi
