@@ -950,6 +950,14 @@ mod kani_proofs {
         };
         assert_poisoned(bad_dec.decode_each(&frame_stream, |_| Ok(())));
         assert_poisoned(bad_dec.finish());
+        kani::cover!(
+            seen == 2 && split == 3,
+            "mid-header split decodes two frames"
+        );
+        kani::cover!(
+            bad_dec.is_poisoned(),
+            "compressed frame poisons decoder permanently"
+        );
     }
 }
 
