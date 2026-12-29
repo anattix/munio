@@ -71,6 +71,7 @@ struct WorkflowTopLevel {
     permissions_empty_map: bool,
     permissions_scalar: Option<String>,
     permissions: BTreeMap<String, String>,
+    cache_mode: Option<String>,
     has_concurrency: bool,
     concurrency_scalar: Option<String>,
     concurrency: BTreeMap<String, String>,
@@ -333,7 +334,7 @@ fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
             }
             if !matches!(
                 key.as_str(),
-                "name" | "on" | "permissions" | "concurrency" | "jobs"
+                "name" | "on" | "permissions" | "cache-mode" | "concurrency" | "jobs"
             ) {
                 return Err("unsupported-workflow-property".to_owned());
             }
@@ -359,6 +360,11 @@ fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
                 } else {
                     top_section = TopLevelSection::Permissions;
                 }
+            } else if key == "cache-mode" {
+                if val.is_empty() {
+                    return Err("cache-mode-contract".to_owned());
+                }
+                top.cache_mode = Some(unquote_yaml_scalar_strict(val)?);
             } else if key == "concurrency" {
                 top.has_concurrency = true;
                 if !val.is_empty() {
@@ -548,6 +554,7 @@ pub(super) struct WorkflowJob {
     pub(super) permissions_empty_map: bool,
     pub(super) permissions_scalar: Option<String>,
     pub(super) permissions: BTreeMap<String, String>,
+    pub(super) cache_mode: Option<String>,
     pub(super) if_expr: Option<String>,
     pub(super) continue_on_error: Option<String>,
     pub(super) needs: Vec<String>,
@@ -794,6 +801,8 @@ pub(super) fn parse_workflow_jobs_raw(
     let mut step_section = StepNestedSection::None;
     let mut in_step_run_block = false;
     let mut run_block_base_indent: Option<usize> = None;
+    let mut in_step_with_block: Option<String> = None;
+    let mut with_block_base_indent: Option<usize> = None;
     let mut current_job_id = String::new();
     let mut current_job = WorkflowJob::default();
     let mut current_job_err: Option<String> = None;
@@ -845,6 +854,32 @@ pub(super) fn parse_workflow_jobs_raw(
             }
             in_step_run_block = false;
             run_block_base_indent = None;
+        }
+        if let Some(with_key) = in_step_with_block.as_deref() {
+            if trimmed_raw.is_empty() || indent > 10 {
+                if raw_line
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .any(|c| c == '\t')
+                {
+                    record_err(&mut current_job_err, "unsupported-workflow-yaml");
+                    continue;
+                }
+                if !trimmed_raw.is_empty()
+                    && let Some(step) = current_job.steps.last_mut()
+                    && let Some(buf) = step.with.get_mut(with_key)
+                {
+                    let base = *with_block_base_indent.get_or_insert(indent);
+                    let strip = indent.min(base);
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&raw_line[strip..]);
+                }
+                continue;
+            }
+            in_step_with_block = None;
+            with_block_base_indent = None;
         }
 
         reject_yaml_line_hazards(raw_line)?;
@@ -962,6 +997,16 @@ pub(super) fn parse_workflow_jobs_raw(
                         }
                     } else {
                         job_section = JobNestedSection::Permissions;
+                    }
+                }
+                "cache-mode" => {
+                    if val.is_empty() {
+                        record_err(&mut current_job_err, "cache-mode-contract");
+                    } else {
+                        match unquote_yaml_scalar_strict(val) {
+                            Ok(cache_mode) => current_job.cache_mode = Some(cache_mode),
+                            Err(err) => record_err(&mut current_job_err, &err),
+                        }
                     }
                 }
                 "env" if allow_job_env => {
@@ -1373,14 +1418,29 @@ pub(super) fn parse_workflow_jobs_raw(
             }
         } else if eff_indent == 10 && step_section == StepNestedSection::With {
             match parse_yaml_kv_strict(body) {
-                Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
-                    Ok(val) => {
-                        if step.with.insert(k, val).is_some() {
+                Ok(Some((k, v))) => {
+                    if is_yaml_folded_block_scalar(v) {
+                        record_err(&mut current_job_err, "unsupported-workflow-yaml");
+                    } else if is_yaml_literal_block_scalar(v) {
+                        if step.with.insert(k.clone(), String::new()).is_some() {
                             record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                        } else {
+                            in_step_with_block = Some(k);
+                            with_block_base_indent = None;
+                        }
+                    } else if v.starts_with('|') {
+                        record_err(&mut current_job_err, "unsupported-workflow-yaml");
+                    } else {
+                        match unquote_yaml_scalar_strict(v) {
+                            Ok(val) => {
+                                if step.with.insert(k, val).is_some() {
+                                    record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
+                                }
+                            }
+                            Err(err) => record_err(&mut current_job_err, &err),
                         }
                     }
-                    Err(err) => record_err(&mut current_job_err, &err),
-                },
+                }
                 Ok(None) => record_err(&mut current_job_err, "malformed-workflow-yaml"),
                 Err(err) => record_err(&mut current_job_err, &err),
             }
@@ -1411,6 +1471,10 @@ pub(super) const PINNED_CACHE_RESTORE_ACTION: &str =
     "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
 pub(super) const PINNED_CACHE_SAVE_ACTION: &str =
     "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+pub(super) const PINNED_CACHE_RESTORE_IF: &str = "github.event_name != 'schedule'";
+const PINNED_CACHE_SAVE_IF_PREFIX: &str =
+    "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.";
+const PINNED_CACHE_SAVE_IF_SUFFIX: &str = ".outputs.cache-hit != 'true'";
 pub(super) const LOCAL_TREE_HYGIENE_CMD: &str =
     "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
 
@@ -1465,7 +1529,7 @@ pub(super) fn step_is_pinned_cache_restore(
 ) -> bool {
     step.id.as_deref() == Some(expected_id)
         && step.uses.as_deref() == Some(PINNED_CACHE_RESTORE_ACTION)
-        && step.if_expr.is_none()
+        && step.if_expr.as_deref() == Some(PINNED_CACHE_RESTORE_IF)
         && step.shell.is_none()
         && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
         && step.run.is_none()
@@ -1482,7 +1546,8 @@ pub(super) fn step_is_pinned_cache_save(
     expected_path: &str,
     expected_key: &str,
 ) -> bool {
-    let expected_if = format!("steps.{restore_step_id}.outputs.cache-hit != 'true'");
+    let expected_if =
+        format!("{PINNED_CACHE_SAVE_IF_PREFIX}{restore_step_id}{PINNED_CACHE_SAVE_IF_SUFFIX}");
     step.id.is_none()
         && step.uses.as_deref() == Some(PINNED_CACHE_SAVE_ACTION)
         && step.if_expr.as_deref() == Some(expected_if.as_str())
@@ -1496,14 +1561,29 @@ pub(super) fn step_is_pinned_cache_save(
         && step.with.get("key").map(String::as_str) == Some(expected_key)
 }
 
+fn step_is_allowed_cache_restore_condition(step: &WorkflowStep) -> bool {
+    // Exact 40-hex commit SHA pinning for every `actions/cache/restore@*` step is enforced by
+    // `validate_workflow_action_pinning` (and exact pinned SHA by `step_is_pinned_cache_restore`),
+    // so this predicate validates the restore-step identity and `if:` condition contract.
+    step.id.as_deref().is_some_and(is_valid_step_id)
+        && step
+            .uses
+            .as_deref()
+            .is_some_and(|uses| uses.starts_with("actions/cache/restore@"))
+        && step.if_expr.as_deref() == Some(PINNED_CACHE_RESTORE_IF)
+        && step.shell.is_none()
+        && step.run.is_none()
+        && step.env.is_empty()
+}
+
 fn step_is_allowed_cache_miss_save_condition(step: &WorkflowStep) -> bool {
     let Some(if_expr) = step.if_expr.as_deref() else {
         return false;
     };
-    let Some(rest) = if_expr.strip_prefix("steps.") else {
+    let Some(rest) = if_expr.strip_prefix(PINNED_CACHE_SAVE_IF_PREFIX) else {
         return false;
     };
-    let Some(step_id) = rest.strip_suffix(".outputs.cache-hit != 'true'") else {
+    let Some(step_id) = rest.strip_suffix(PINNED_CACHE_SAVE_IF_SUFFIX) else {
         return false;
     };
     step.id.is_none()
@@ -3446,6 +3526,63 @@ pub(crate) fn parse_gatekeeper_required_contexts(
     Ok(configured_set)
 }
 
+fn step_uses_actions_cache(step: &WorkflowStep) -> bool {
+    step.uses.as_deref().is_some_and(|uses| {
+        uses == "actions/cache"
+            || uses.starts_with("actions/cache@")
+            || uses.starts_with("actions/cache/")
+    })
+}
+
+fn validate_workflow_cache_contract(
+    file_name: &str,
+    top: &WorkflowTopLevel,
+    yaml: &str,
+) -> Result<(), String> {
+    let is_ci = file_name == "ci.yml";
+    if is_ci {
+        if top.cache_mode.is_some() {
+            return Err("cache-mode-contract".to_owned());
+        }
+    } else {
+        match top.cache_mode.as_deref() {
+            Some("none") => {}
+            Some(_) => return Err("cache-mode-contract".to_owned()),
+            None => return Err("cache-mode-missing".to_owned()),
+        }
+    }
+
+    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        let has_cache_step = job.steps.iter().any(step_uses_actions_cache);
+        if job
+            .steps
+            .iter()
+            .any(|step| step_uses_actions_cache(step) && step.with.contains_key("restore-keys"))
+        {
+            return Err("cache-mode-contract".to_owned());
+        }
+        if is_ci {
+            if has_cache_step {
+                if job.cache_mode.is_some() {
+                    return Err("cache-mode-contract".to_owned());
+                }
+            } else {
+                match job.cache_mode.as_deref() {
+                    Some("none") => {}
+                    Some(_) => return Err("cache-mode-contract".to_owned()),
+                    None => return Err("cache-mode-missing".to_owned()),
+                }
+            }
+        } else if has_cache_step || job.cache_mode.as_deref().is_some_and(|mode| mode != "none") {
+            return Err("cache-mode-contract".to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn extract_workflow_job_contexts(yaml: &str, include_unnamed: bool) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for (job_id, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
@@ -3491,6 +3628,8 @@ pub(crate) fn validate_all_workflow_documents(
             .map_err(|err| format!("{file_name}: {err}"))?;
         let top = parse_workflow_top_level(content).map_err(|err| format!("{file_name}: {err}"))?;
         validate_top_level_readonly_permissions(&top)
+            .map_err(|err| format!("{file_name}: {err}"))?;
+        validate_workflow_cache_contract(file_name, &top, content)
             .map_err(|err| format!("{file_name}: {err}"))?;
         validate_workflow_job_permissions(content).map_err(|err| format!("{file_name}: {err}"))?;
         let job_names = extract_workflow_job_contexts(content, true)
@@ -3947,11 +4086,11 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     validate_top_level_readonly_permissions(&ci_top)?;
     validate_ci_concurrency_contract(&ci_top)?;
-    let ci_trigger = ci_top.triggers;
+    let ci_trigger = &ci_top.triggers;
     if ci_trigger.pr_branches.as_deref() != Some(&["main".to_owned()][..]) {
         return Err("invalid-ci-pr-branch-filter".to_owned());
     }
-    let ci_events = ci_trigger.pr_types.unwrap_or_default();
+    let ci_events = ci_trigger.pr_types.as_deref().unwrap_or(&[]);
     for required_event in ["opened", "synchronize", "reopened"] {
         if !ci_events.iter().any(|ev| ev == required_event) {
             return Err("missing-ci-pr-trigger-events".to_owned());
@@ -3978,7 +4117,9 @@ pub(crate) fn validate_ci_workflow_bindings(
     let custody_job = parse_workflow_job_by_id(ci_yml, &contract.executor_job)?
         .ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
     let all_custody_steps_active = custody_job.steps.iter().all(|step| {
-        (step.if_expr.is_none() || step_is_allowed_cache_miss_save_condition(step))
+        (step.if_expr.is_none()
+            || step_is_allowed_cache_restore_condition(step)
+            || step_is_allowed_cache_miss_save_condition(step))
             && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
     });
     let custody_step_pos = custody_job.steps.iter().position(|step| {
@@ -4031,11 +4172,11 @@ pub(crate) fn validate_ci_workflow_bindings(
         return Err("missing-pr-trigger".to_owned());
     }
     validate_top_level_readonly_permissions(&meta_top)?;
-    let meta_trigger = meta_top.triggers;
+    let meta_trigger = &meta_top.triggers;
     if meta_trigger.pr_branches.as_deref() != Some(&["main".to_owned()][..]) {
         return Err("invalid-pr-metadata-branch-filter".to_owned());
     }
-    let meta_events = meta_trigger.pr_types.unwrap_or_default();
+    let meta_events = meta_trigger.pr_types.as_deref().unwrap_or(&[]);
     for required_event in ["opened", "edited", "synchronize", "reopened"] {
         if !meta_events.iter().any(|ev| ev == required_event) {
             return Err("missing-pr-metadata-edited-trigger".to_owned());
@@ -4057,6 +4198,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     validate_workflow_jobs_env(ci_yml)?;
     validate_workflow_jobs_env(pr_metadata_yml)?;
+    validate_workflow_cache_contract("ci.yml", &ci_top, ci_yml)?;
+    validate_workflow_cache_contract("pr-metadata.yml", &meta_top, pr_metadata_yml)?;
     validate_workflow_job_permissions(ci_yml)?;
     validate_workflow_job_permissions(pr_metadata_yml)?;
     Ok(())
@@ -4129,6 +4272,7 @@ pub(crate) fn validate_scheduled_workflow_bindings(
     if !saw_governance_job {
         return Err("missing-scheduled-governance-job".to_owned());
     }
+    validate_workflow_cache_contract("scheduled.yml", &sched_top, scheduled_yml)?;
     validate_workflow_job_permissions(scheduled_yml)?;
     Ok(())
 }
@@ -4322,6 +4466,7 @@ jobs:
 
   rust-governance-linux:
     runs-on: ubuntu-24.04
+    cache-mode: none
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -4342,6 +4487,7 @@ jobs:
     needs: [rust-governance-linux, native-platform-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    cache-mode: none
     steps:
       - name: Verify governance and native platform matrix results
         env:
@@ -4357,6 +4503,7 @@ jobs:
     name: Pull Request Neutrality
     if: github.event_name == 'pull_request'
     continue-on-error: false
+    cache-mode: none
     steps:
       - name: Checkout immutable base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -4419,6 +4566,7 @@ jobs:
           (cd /tmp && \"${xtask_bin}\" hygiene --root \"${GITHUB_WORKSPACE}\" --rules-file \"${base_rules}\" --check-git-range \"${PR_BASE_SHA}..${PR_HEAD_SHA}\")
   other:
     name: Other Job
+    cache-mode: none
     steps:
       - run: echo ok
 ";
@@ -4430,6 +4578,7 @@ on:
     types: [opened, edited, synchronize, reopened]
 permissions:
   contents: read
+cache-mode: none
 jobs:
   pr-metadata-neutrality:
     name: Pull Request Metadata Neutrality
@@ -6404,6 +6553,7 @@ concurrency:
 jobs:
   rust-governance-linux:
     runs-on: ubuntu-24.04
+    cache-mode: none
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -6432,6 +6582,7 @@ jobs:
     needs: [rust-governance-linux, native-platform-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    cache-mode: none
     steps:
       - name: Verify governance and native platform matrix results
         env:
@@ -6446,6 +6597,7 @@ jobs:
   pr-neutrality:
     name: Pull Request Neutrality
     if: github.event_name == 'pull_request'
+    cache-mode: none
     steps:
       - name: Checkout immutable base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -6514,6 +6666,7 @@ on:
     types: [opened, edited, synchronize, reopened]
 permissions:
   contents: read
+cache-mode: none
 jobs:
   pr-metadata-neutrality:
     name: Pull Request Metadata Neutrality
@@ -8079,6 +8232,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+cache-mode: none
 jobs:
   scheduled-governance:
     name: Weekly Advisory Governance Check
@@ -9478,7 +9632,7 @@ jobs:
 
         let valid_restore = WorkflowStep {
             id: Some("cache-cargo-nextest".to_owned()),
-            if_expr: None,
+            if_expr: Some(PINNED_CACHE_RESTORE_IF.to_owned()),
             continue_on_error: None,
             shell: None,
             uses: Some(PINNED_CACHE_RESTORE_ACTION.to_owned()),
@@ -9499,6 +9653,7 @@ jobs:
             "~/.munio-tool-cache/cargo-nextest",
             "munio-tool-key"
         ));
+        assert!(step_is_allowed_cache_restore_condition(&valid_restore));
         for bad_restore in [
             WorkflowStep {
                 id: None,
@@ -9510,6 +9665,10 @@ jobs:
             },
             WorkflowStep {
                 uses: Some("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                if_expr: None,
                 ..valid_restore.clone()
             },
             WorkflowStep {
@@ -9562,7 +9721,7 @@ jobs:
                     ),
                     ("key".to_owned(), "other-key".to_owned()),
                 ]),
-                ..valid_restore
+                ..valid_restore.clone()
             },
         ] {
             assert!(!step_is_pinned_cache_restore(
@@ -9572,10 +9731,53 @@ jobs:
                 "munio-tool-key"
             ));
         }
+        for bad_restore_cond in [
+            WorkflowStep {
+                id: None,
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                id: Some("1bad".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                uses: Some(PINNED_CACHE_SAVE_ACTION.to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                uses: Some("actions/cache/restore".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                if_expr: None,
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                shell: Some("bash".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                run: Some("echo bad".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                ..valid_restore
+            },
+        ] {
+            assert!(!step_is_allowed_cache_restore_condition(&bad_restore_cond));
+        }
 
         let valid_save = WorkflowStep {
             id: None,
-            if_expr: Some("steps.cache-cargo-nextest.outputs.cache-hit != 'true'".to_owned()),
+            if_expr: Some(
+                "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'"
+                    .to_owned(),
+            ),
             continue_on_error: None,
             shell: None,
             uses: Some(PINNED_CACHE_SAVE_ACTION.to_owned()),
@@ -9607,6 +9809,10 @@ jobs:
             },
             WorkflowStep {
                 if_expr: None,
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("steps.cache-cargo-nextest.outputs.cache-hit != 'true'".to_owned()),
                 ..valid_save.clone()
             },
             WorkflowStep {
@@ -9670,11 +9876,14 @@ jobs:
             ));
         }
 
-        // Only pinned `actions/cache/save` steps with a strict cache-hit miss guard may carry
-        // an `if` condition inside the primary custody-seal executor job.
+        // Only pinned `actions/cache/save` steps with a strict main-only cache-hit miss guard
+        // may carry an `if` condition inside the primary custody-seal executor job.
         assert!(step_is_allowed_cache_miss_save_condition(&valid_save));
         assert!(step_is_allowed_cache_miss_save_condition(&WorkflowStep {
-            if_expr: Some("steps.cache_nextest_1.outputs.cache-hit != 'true'".to_owned()),
+            if_expr: Some(
+                "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_nextest_1.outputs.cache-hit != 'true'"
+                    .to_owned(),
+            ),
             ..valid_save.clone()
         }));
         for bad_cond in [
@@ -9687,15 +9896,28 @@ jobs:
                 ..valid_save.clone()
             },
             WorkflowStep {
-                if_expr: Some("steps.cache-cargo-nextest.outputs.cache-hit == 'false'".to_owned()),
+                if_expr: Some("steps.cache-cargo-nextest.outputs.cache-hit != 'true'".to_owned()),
                 ..valid_save.clone()
             },
             WorkflowStep {
-                if_expr: Some("steps..outputs.cache-hit != 'true'".to_owned()),
+                if_expr: Some(
+                    "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit == 'false'"
+                        .to_owned(),
+                ),
                 ..valid_save.clone()
             },
             WorkflowStep {
-                if_expr: Some("steps.cache.nextest.outputs.cache-hit != 'true'".to_owned()),
+                if_expr: Some(
+                    "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps..outputs.cache-hit != 'true'"
+                        .to_owned(),
+                ),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some(
+                    "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.nextest.outputs.cache-hit != 'true'"
+                        .to_owned(),
+                ),
                 ..valid_save.clone()
             },
             WorkflowStep {
@@ -10141,6 +10363,7 @@ jobs:
   supply-chain:
     name: Supply-Chain Gates
     runs-on: ubuntu-24.04
+    cache-mode: none
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 ";
@@ -10150,6 +10373,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+cache-mode: none
 jobs:
   helper:
     name: Helper Audit
@@ -10164,6 +10388,7 @@ on:
     branches: [main]
 permissions:
   contents: read
+cache-mode: none
 jobs:
   pr-meta:
     name: Pull Request Metadata Neutrality
@@ -10228,6 +10453,7 @@ on:
     - cron: '0 4 * * 1'
 permissions:
   contents: read
+cache-mode: none
 jobs:
   \"Supply-Chain Gates\":
     runs-on: ubuntu-24.04
@@ -10244,7 +10470,7 @@ jobs:
 
         // Intra-file duplicate required context fails closed.
         let intra_dup = format!(
-            "{valid_ci_doc}  supply-chain-dup:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+            "{valid_ci_doc}  supply-chain-dup:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-24.04\n    cache-mode: none\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
         );
         assert_eq!(
             validate_all_workflow_documents(&[("ci.yml", &intra_dup)], &required),
@@ -10331,6 +10557,7 @@ on:
   schedule:
     - cron: '0 4 * * 1'
 permissions: {}
+cache-mode: none
 jobs:
   \"${{ matrix.job }}\":
     runs-on: ubuntu-24.04
@@ -10398,7 +10625,6 @@ jobs:
             validate_all_workflow_documents(&[("scheduled.yml", &job_write_doc)], &required),
             Err("scheduled.yml: forbidden-job-permission".to_owned())
         );
-
         // Escaped YAML context names decode identically to required contexts and trigger both
         // required-context trigger bans and duplicate-context rejection.
         let escaped_dispatch_doc =
@@ -10702,6 +10928,7 @@ jobs:
             "name: Scheduled\n\
              on:\n  workflow_dispatch:\n\
              permissions:\n  contents: read\n\
+             cache-mode: none\n\
              jobs:\n  job_a:\n    name: Helper A\n    runs-on: ubuntu-24.04\n    outputs:\n      res: ${{{{ steps.s.outputs.res }}}}\n    container:\n      image: {pinned_img}\n      options: --cpus 1\n      credentials:\n        username: user_a\n        password: secret_a\n      env:\n        K1: V1\n      ports:\n        - 8080:80\n      volumes:\n        - /tmp:/data\n    services:\n      db:\n        image: {pinned_img}\n        credentials:\n          username: db_user\n          password: db_pass\n        env:\n          K1: V2\n        ports:\n          - 5432:5432\n        volumes:\n          - /tmp:/var/lib/pg\n      cache:\n        image: {pinned_img}\n        env:\n          K1: V3\n    steps:\n      - id: s\n        run: echo ok\n  job_b:\n    name: Helper B\n    runs-on: ubuntu-24.04\n    outputs:\n      res: ${{{{ steps.s.outputs.res }}}}\n    services:\n      db:\n        image: {pinned_img}\n    steps:\n      - id: s\n        run: echo ok\n"
         );
         assert_eq!(
@@ -10945,5 +11172,200 @@ jobs:
                 );
             }
         }
+
+        // `cache-mode-contract`, `cache-mode-missing`, and multi-line `with:` literal block scalars.
+        let missing_sched_cache_mode = valid_scheduled_doc.replace("cache-mode: none\n", "");
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("scheduled.yml", &missing_sched_cache_mode)],
+                &required
+            ),
+            Err("scheduled.yml: cache-mode-missing".to_owned())
+        );
+        for bad_mode in ["write", "read", "write-only", "${{ vars.CACHE_MODE }}", ""] {
+            let bad_sched = valid_scheduled_doc
+                .replace("cache-mode: none\n", &format!("cache-mode: {bad_mode}\n"));
+            assert_eq!(
+                validate_all_workflow_documents(&[("scheduled.yml", &bad_sched)], &required),
+                Err("scheduled.yml: cache-mode-contract".to_owned())
+            );
+        }
+        let dup_cache_mode = valid_scheduled_doc
+            .replace("cache-mode: none\n", "cache-mode: none\ncache-mode: none\n");
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &dup_cache_mode)], &required),
+            Err("scheduled.yml: duplicate-workflow-yaml-key".to_owned())
+        );
+        let top_ci_cache_mode = valid_ci_doc.replace(
+            "permissions:\n  contents: read\n",
+            "permissions:\n  contents: read\ncache-mode: none\n",
+        );
+        assert_eq!(
+            validate_all_workflow_documents(&[("ci.yml", &top_ci_cache_mode)], &required),
+            Err("ci.yml: cache-mode-contract".to_owned())
+        );
+        let missing_ci_job_cache_mode = valid_ci_doc.replace("    cache-mode: none\n", "");
+        assert_eq!(
+            validate_all_workflow_documents(&[("ci.yml", &missing_ci_job_cache_mode)], &required),
+            Err("ci.yml: cache-mode-missing".to_owned())
+        );
+        for bad_mode in ["write", "read", "write-only", "${{ vars.MODE }}", ""] {
+            let bad_ci_job = valid_ci_doc.replace(
+                "    cache-mode: none\n",
+                &format!("    cache-mode: {bad_mode}\n"),
+            );
+            assert_eq!(
+                validate_all_workflow_documents(&[("ci.yml", &bad_ci_job)], &required),
+                Err("ci.yml: cache-mode-contract".to_owned())
+            );
+        }
+        let sched_job_override = valid_scheduled_doc.replace(
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    cache-mode: write\n",
+        );
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &sched_job_override)], &required),
+            Err("scheduled.yml: cache-mode-contract".to_owned())
+        );
+        let sched_job_none = valid_scheduled_doc.replace(
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    cache-mode: none\n",
+        );
+        assert_eq!(
+            validate_all_workflow_documents(&[("scheduled.yml", &sched_job_none)], &required),
+            Ok(())
+        );
+        let sched_with_cache_step = format!(
+            "{valid_scheduled_doc}      - uses: {PINNED_CACHE_RESTORE_ACTION}\n        with:\n          path: ~/.cargo\n          key: k\n"
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("scheduled.yml", &sched_with_cache_step)],
+                &required
+            ),
+            Err("scheduled.yml: cache-mode-contract".to_owned())
+        );
+        let ci_with_cache_and_block_path = format!(
+            "\
+name: CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  supply-chain:
+    name: Supply-Chain Gates
+    runs-on: ubuntu-24.04
+    steps:
+      - id: cache-kani
+        if: {PINNED_CACHE_RESTORE_IF}
+        uses: {PINNED_CACHE_RESTORE_ACTION}
+        with:
+          path: |
+            ~/.munio-tool-cache/kani-verifier
+            ~/.kani
+          key: munio-tool-pinned-release-archive-v1-kani
+"
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[("ci.yml", &ci_with_cache_and_block_path)],
+                &required
+            ),
+            Ok(())
+        );
+        let parsed_jobs =
+            parse_workflow_jobs_raw(&ci_with_cache_and_block_path, JobParseMode::AllJobsEnvAudit);
+        assert!(parsed_jobs.is_ok(), "parse block scalar job failed");
+        let parsed_jobs = parsed_jobs.unwrap_or_default();
+        let first_action = parsed_jobs
+            .first()
+            .and_then(|(_, job, _)| job.steps.first());
+        assert_eq!(
+            first_action
+                .and_then(|s| s.with.get("path"))
+                .map(String::as_str),
+            Some("~/.munio-tool-cache/kani-verifier\n~/.kani")
+        );
+        assert_eq!(
+            first_action
+                .and_then(|s| s.with.get("key"))
+                .map(String::as_str),
+            Some("munio-tool-pinned-release-archive-v1-kani")
+        );
+        let ci_cache_with_explicit_mode = ci_with_cache_and_block_path.replace(
+            "    runs-on: ubuntu-24.04\n",
+            "    runs-on: ubuntu-24.04\n    cache-mode: none\n",
+        );
+        assert_eq!(
+            validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_explicit_mode)], &required),
+            Err("ci.yml: cache-mode-contract".to_owned())
+        );
+        let ci_cache_with_restore_keys =
+            format!("{ci_with_cache_and_block_path}          restore-keys: munio-tool-\n");
+        assert_eq!(
+            validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_restore_keys)], &required),
+            Err("ci.yml: cache-mode-contract".to_owned())
+        );
+        let ci_cache_with_folded_path =
+            ci_with_cache_and_block_path.replace("          path: |\n", "          path: >\n");
+        assert!(
+            validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_folded_path)], &required)
+                .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
+        );
+        let ci_cache_with_bad_block_header =
+            ci_with_cache_and_block_path.replace("          path: |\n", "          path: |2\n");
+        assert!(
+            validate_all_workflow_documents(
+                &[("ci.yml", &ci_cache_with_bad_block_header)],
+                &required
+            )
+            .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
+        );
+        let ci_cache_with_tab_in_block = ci_with_cache_and_block_path.replace(
+            "            ~/.munio-tool-cache/kani-verifier\n",
+            "\t~/.munio-tool-cache/kani-verifier\n",
+        );
+        assert!(
+            validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_tab_in_block)], &required)
+                .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
+        );
+        let ci_cache_with_indented_tab_in_block = ci_with_cache_and_block_path.replace(
+            "            ~/.munio-tool-cache/kani-verifier\n",
+            "            \t~/.munio-tool-cache/kani-verifier\n",
+        );
+        assert!(
+            validate_all_workflow_documents(
+                &[("ci.yml", &ci_cache_with_indented_tab_in_block)],
+                &required
+            )
+            .is_err_and(|e| e.contains("unsupported-workflow-yaml"))
+        );
+        let ci_cache_with_dup_block_key =
+            format!("{ci_with_cache_and_block_path}          path: |\n            ~/.kani\n");
+        assert!(
+            validate_all_workflow_documents(&[("ci.yml", &ci_cache_with_dup_block_key)], &required)
+                .is_err_and(|e| e.contains("duplicate-workflow-yaml-key"))
+        );
+        // `step_uses_actions_cache` matches exact and pinned `actions/cache*` references only.
+        assert!(step_uses_actions_cache(&WorkflowStep {
+            uses: Some("actions/cache".to_owned()),
+            ..WorkflowStep::default()
+        }));
+        assert!(step_uses_actions_cache(&WorkflowStep {
+            uses: Some("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+            ..WorkflowStep::default()
+        }));
+        assert!(step_uses_actions_cache(&WorkflowStep {
+            uses: Some(PINNED_CACHE_RESTORE_ACTION.to_owned()),
+            ..WorkflowStep::default()
+        }));
+        assert!(!step_uses_actions_cache(&WorkflowStep {
+            uses: Some("actions/cache-helper@0123456789abcdef0123456789abcdef01234567".to_owned()),
+            ..WorkflowStep::default()
+        }));
     }
 }

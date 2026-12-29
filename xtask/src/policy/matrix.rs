@@ -19,11 +19,17 @@ const SUPPLY_CHAIN_JOB: &str = "supply-chain";
 const SUPPLY_CHAIN_JOB_NAME: &str = "Supply-Chain Gates";
 const TOOL_CACHE_SCRIPT_PATH: &str = "ci/scripts/provision-cargo-tool.py";
 const PINNED_TOOL_CACHE_FORMAT: &str = "pinned-release-archive-v1";
+const REGISTRY_CACHE_STEP_ID: &str = "cache-registry";
+const REGISTRY_CACHE_PATH: &str = "~/.cargo/registry/index";
+const REGISTRY_CACHE_KEY: &str =
+    "cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}";
+const KANI_CACHE_STEP_ID: &str = "cache-kani";
+const KANI_CACHE_PATH: &str = "~/.munio-tool-cache/kani-verifier\n~/.kani";
 const PYTHON_311_CHECK_CMD: &str =
     "python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'";
 /// Pinned LF-normalized SHA-256 digest of `ci/scripts/provision-cargo-tool.py`.
 pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
-    "e03cb689a8c3f52eee3a6bbfe03ba3dedf206aa02cce67aa987b051908fb4977";
+    "3966d949f6168d8fc6a035083dd305c56a68ec64f6678b75ee82ff5c6d2afcfa";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
 const KANI_PROOFS_MATRIX_JOB: &str = "kani-proofs-matrix";
 const KANI_PROOFS_AGGREGATE_JOB: &str = "kani-proofs";
@@ -534,6 +540,97 @@ fn validate_pinned_tool_artifact(
     Ok(())
 }
 
+fn is_valid_pinned_kani_archive_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    is_valid_pinned_archive_url(url) && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz"))
+}
+
+const REQUIRED_KANI_SETUP_COMPONENTS: [&str; 4] =
+    ["rustc-dev", "rust-src", "llvm-tools", "rustfmt"];
+
+fn is_valid_setup_toolchain(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_valid_rustup_component_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn canonical_rustup_component_name(value: &str) -> &str {
+    match value {
+        "llvm-tools-preview" => "llvm-tools",
+        "rustfmt-preview" => "rustfmt",
+        "clippy-preview" => "clippy",
+        "miri-preview" => "miri",
+        "rls-preview" => "rls",
+        "rust-analyzer-preview" => "rust-analyzer",
+        other => other,
+    }
+}
+
+fn validate_pinned_kani_artifact(tools_lock_toml: &str, target: &str) -> Result<(), String> {
+    let section = format!("tools.kani-verifier.artifacts.{target}");
+    let url = extract_toml_string(tools_lock_toml, &section, "url")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let archive_sha256 = extract_toml_string(tools_lock_toml, &section, "archive_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let bundle_tree_sha256 = extract_toml_string(tools_lock_toml, &section, "bundle_tree_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let cargo_kani_sha256 = extract_toml_string(tools_lock_toml, &section, "cargo_kani_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let kani_sha256 = extract_toml_string(tools_lock_toml, &section, "kani_sha256")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let setup_toolchain = extract_toml_string(tools_lock_toml, &section, "setup_toolchain")
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let setup_toolchain_components_raw =
+        super::extract_toml_array(tools_lock_toml, &section, "setup_toolchain_components")
+            .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+            .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let setup_toolchain_components = super::parse_string_list(&setup_toolchain_components_raw)
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?;
+    if !is_valid_pinned_kani_archive_url(&url)
+        || !is_lowercase_sha256_hex(&archive_sha256)
+        || !is_lowercase_sha256_hex(&bundle_tree_sha256)
+        || !is_lowercase_sha256_hex(&cargo_kani_sha256)
+        || !is_lowercase_sha256_hex(&kani_sha256)
+        || !is_valid_setup_toolchain(&setup_toolchain)
+        || setup_toolchain_components.is_empty()
+    {
+        return Err("invalid-ci-tool-artifact-pin".to_owned());
+    }
+    let mut normalized_components = BTreeSet::new();
+    for component in &setup_toolchain_components {
+        if !is_valid_rustup_component_name(component)
+            || !normalized_components.insert(canonical_rustup_component_name(component))
+        {
+            return Err("invalid-ci-tool-artifact-pin".to_owned());
+        }
+    }
+    if REQUIRED_KANI_SETUP_COMPONENTS
+        .iter()
+        .any(|req| !normalized_components.contains(req))
+    {
+        return Err("invalid-ci-tool-artifact-pin".to_owned());
+    }
+    Ok(())
+}
+
 /// Verify that `ci/scripts/provision-cargo-tool.py` matches its reviewed pinned LF-normalized
 /// SHA-256 digest.
 pub(crate) fn validate_provision_cargo_tool_script_digest(script_py: &str) -> Result<(), String> {
@@ -602,6 +699,32 @@ fn step_saves_pinned_tool(step: &WorkflowStep, spec: &ToolCacheSpec<'_>) -> bool
         &spec.cache_path(),
         &spec.cache_key(),
     )
+}
+
+fn step_restores_locked_registry_cache(step: &WorkflowStep) -> bool {
+    step_is_pinned_cache_restore(
+        step,
+        REGISTRY_CACHE_STEP_ID,
+        REGISTRY_CACHE_PATH,
+        REGISTRY_CACHE_KEY,
+    )
+}
+
+fn step_saves_locked_registry_cache(step: &WorkflowStep) -> bool {
+    step_is_pinned_cache_save(
+        step,
+        REGISTRY_CACHE_STEP_ID,
+        REGISTRY_CACHE_PATH,
+        REGISTRY_CACHE_KEY,
+    )
+}
+
+fn step_restores_pinned_kani(step: &WorkflowStep, spec: &ToolCacheSpec<'_>) -> bool {
+    step_is_pinned_cache_restore(step, KANI_CACHE_STEP_ID, KANI_CACHE_PATH, &spec.cache_key())
+}
+
+fn step_saves_pinned_kani(step: &WorkflowStep, spec: &ToolCacheSpec<'_>) -> bool {
+    step_is_pinned_cache_save(step, KANI_CACHE_STEP_ID, KANI_CACHE_PATH, &spec.cache_key())
 }
 
 fn step_provisions_pinned_linux_tool(step: &WorkflowStep, spec: &ToolCacheSpec<'_>) -> bool {
@@ -846,20 +969,6 @@ fn step_runs_supply_chain_vet_check(step: &WorkflowStep) -> bool {
     lines == ["cargo vet --locked"]
 }
 
-fn step_installs_pinned_kani(step: &WorkflowStep, kani_version: &str) -> bool {
-    if !step.env.is_empty() {
-        return false;
-    }
-    let Some(lines) = step_clean_shell_lines(step, false) else {
-        return false;
-    };
-    lines
-        == [
-            format!("cargo install --locked kani-verifier@{kani_version}"),
-            "cargo kani setup".to_owned(),
-        ]
-}
-
 fn step_runs_primary_kani_shard(step: &WorkflowStep) -> bool {
     if step.env.len() != 1 {
         return false;
@@ -910,12 +1019,7 @@ fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
     let Some(lines) = step_clean_shell_lines(step, false) else {
         return false;
     };
-    lines
-        == [
-            "set -euo pipefail",
-            "cargo fetch --locked",
-            "cargo xtask verify-coverage",
-        ]
+    lines == ["set -euo pipefail", "cargo xtask verify-coverage"]
 }
 
 fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
@@ -939,7 +1043,6 @@ fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
-            "cargo fetch --locked",
             "plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"",
             "printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"",
             "cargo xtask verify-mutants --plan-file \"${plan_file}\" --expected-plan-digest \"${PLAN_DIGEST}\" --shard \"${MUTANT_SHARD}\"",
@@ -1116,7 +1219,9 @@ fn validate_primary_linux_executor_job(
         restore_nextest,
         provision_nextest,
         save_nextest,
+        restore_registry,
         fetch_deps,
+        save_registry,
         fmt_check,
         clippy_check,
         windows_cross_check,
@@ -1137,7 +1242,9 @@ fn validate_primary_linux_executor_job(
         && step_restores_pinned_tool(restore_nextest, nextest_spec)
         && step_provisions_pinned_linux_tool(provision_nextest, nextest_spec)
         && step_saves_pinned_tool(save_nextest, nextest_spec)
+        && step_restores_locked_registry_cache(restore_registry)
         && step_fetches_all_locked_dependencies(fetch_deps)
+        && step_saves_locked_registry_cache(save_registry)
         && step_runs_fmt_check(fmt_check)
         && step_runs_clippy_check(clippy_check)
         && step_runs_windows_cross_target_check(windows_cross_check)
@@ -1179,7 +1286,9 @@ fn validate_primary_supply_chain_job(
         provision_tools,
         save_deny,
         save_vet,
+        restore_registry,
         fetch_and_db,
+        save_registry,
         deny_check,
         vet_check,
     ] = job.steps.as_slice()
@@ -1193,7 +1302,9 @@ fn validate_primary_supply_chain_job(
         && step_provisions_pinned_supply_chain_tools(provision_tools, deny_spec, vet_spec)
         && step_saves_pinned_tool(save_deny, deny_spec)
         && step_saves_pinned_tool(save_vet, vet_spec)
+        && step_restores_locked_registry_cache(restore_registry)
         && step_provisions_supply_chain_deps_and_db(fetch_and_db)
+        && step_saves_locked_registry_cache(save_registry)
         && step_runs_supply_chain_deny_check(deny_check)
         && step_runs_supply_chain_vet_check(vet_check)
 }
@@ -1223,6 +1334,9 @@ fn validate_primary_coverage_job(
         restore_cov,
         install_cov,
         save_cov,
+        restore_registry,
+        fetch_deps,
+        save_registry,
         run_cov,
     ] = job.steps.as_slice()
     else {
@@ -1233,6 +1347,9 @@ fn validate_primary_coverage_job(
         && step_restores_pinned_tool(restore_cov, cov_spec)
         && step_installs_pinned_llvm_cov(install_cov, cov_spec)
         && step_saves_pinned_tool(save_cov, cov_spec)
+        && step_restores_locked_registry_cache(restore_registry)
+        && step_fetches_all_locked_dependencies(fetch_deps)
+        && step_saves_locked_registry_cache(save_registry)
         && step_runs_primary_coverage_gate(run_cov)
 }
 
@@ -1240,7 +1357,7 @@ fn validate_primary_kani_proofs_matrix_job(
     job: &WorkflowJob,
     primary_runner: &str,
     pre_cargo_action: &str,
-    kani_version: &str,
+    kani_spec: &ToolCacheSpec<'_>,
     kani_cfg: &crate::evidence::KaniGateConfig,
 ) -> Result<(), String> {
     if job.name.is_some()
@@ -1284,12 +1401,28 @@ fn validate_primary_kani_proofs_matrix_job(
     if seen_indices.len() != shard_count as usize {
         return Err("ci-matrix-job-drift".to_owned());
     }
-    let [checkout, pre_cargo, install_kani, run_kani] = job.steps.as_slice() else {
+    let [
+        checkout,
+        pre_cargo,
+        restore_registry,
+        fetch_deps,
+        save_registry,
+        restore_kani,
+        provision_kani,
+        save_kani,
+        run_kani,
+    ] = job.steps.as_slice()
+    else {
         return Err("ci-matrix-job-drift".to_owned());
     };
     if !(step_is_pinned_checkout(checkout, None)
         && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
-        && step_installs_pinned_kani(install_kani, kani_version)
+        && step_restores_locked_registry_cache(restore_registry)
+        && step_fetches_all_locked_dependencies(fetch_deps)
+        && step_saves_locked_registry_cache(save_registry)
+        && step_restores_pinned_kani(restore_kani, kani_spec)
+        && step_provisions_pinned_linux_tool(provision_kani, kani_spec)
+        && step_saves_pinned_kani(save_kani, kani_spec)
         && step_runs_primary_kani_shard(run_kani))
     {
         return Err("ci-matrix-job-drift".to_owned());
@@ -1356,6 +1489,9 @@ fn validate_primary_mutation_shards_job(
         restore_mutants,
         provision_mutants,
         save_mutants,
+        restore_registry,
+        fetch_deps,
+        save_registry,
         run_mutants,
     ] = job.steps.as_slice()
     else {
@@ -1366,6 +1502,9 @@ fn validate_primary_mutation_shards_job(
         && step_restores_pinned_tool(restore_mutants, mutants_spec)
         && step_provisions_pinned_linux_tool(provision_mutants, mutants_spec)
         && step_saves_pinned_tool(save_mutants, mutants_spec)
+        && step_restores_locked_registry_cache(restore_registry)
+        && step_fetches_all_locked_dependencies(fetch_deps)
+        && step_saves_locked_registry_cache(save_registry)
         && step_runs_primary_mutation_shard(run_mutants)
 }
 
@@ -1694,6 +1833,7 @@ pub(crate) fn validate_ci_matrix_bindings(
     for (native_target, _) in &expected_native_pairs {
         validate_pinned_tool_artifact(tools_lock_toml, "cargo-nextest", native_target)?;
     }
+    validate_pinned_kani_artifact(tools_lock_toml, PRIMARY_LINUX_TARGET)?;
 
     let mut executor_job: Option<WorkflowJob> = None;
     let mut matrix_job: Option<WorkflowJob> = None;
@@ -1804,6 +1944,15 @@ pub(crate) fn validate_ci_matrix_bindings(
         target: PRIMARY_LINUX_TARGET,
         install_format: &tool_cache_format,
     };
+    let primary_kani_spec = ToolCacheSpec {
+        tool: "kani-verifier",
+        subcommand: "kani",
+        version: &kani_version,
+        toolchain: &locked_toolchain_channel,
+        runner: &primary.host_runner,
+        target: PRIMARY_LINUX_TARGET,
+        install_format: &tool_cache_format,
+    };
 
     let executor_job = executor_job.ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
     if !validate_primary_linux_executor_job(
@@ -1855,7 +2004,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         &kani_proofs_matrix_job,
         &primary.host_runner,
         &contract.pre_cargo_action,
-        &kani_version,
+        &primary_kani_spec,
         &kani_cfg,
     )?;
     let kani_proofs_aggregate_job = kani_proofs_aggregate_job
@@ -2035,6 +2184,15 @@ binary_sha256 = \"f985f265ee3ea3e453aa98b04c52134953911f692f8ce8abf137f3873202a2
 [tools.kani-verifier]
 version = \"0.68.0\"
 active = true
+
+[tools.kani-verifier.artifacts.x86_64-unknown-linux-gnu]
+url = \"https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz\"
+archive_sha256 = \"32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3\"
+bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"
+cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"
+kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"
+setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"
+setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]
 ";
 
     const SAMPLE_MATRIX: &str = "\
@@ -2120,6 +2278,7 @@ jobs:
         run: rustc --version && cargo --version
       - name: Restore cached cargo-nextest binary
         id: cache-cargo-nextest
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-nextest
@@ -2130,13 +2289,26 @@ jobs:
           python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
           python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
       - name: Save verified cargo-nextest binary cache
-        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-nextest
           key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
+      - name: Restore locked registry cache
+        id: cache-registry
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Fetch locked dependencies for all targets
         run: cargo fetch --locked
+      - name: Save locked registry cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
@@ -2211,12 +2383,14 @@ jobs:
         uses: ./.github/actions/verify-cargo-config
       - name: Restore cached cargo-deny binary
         id: cache-cargo-deny
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-deny
           key: munio-tool-pinned-release-archive-v1-cargo-deny-0.22.2-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
       - name: Restore cached cargo-vet binary
         id: cache-cargo-vet
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-vet
@@ -2228,21 +2402,34 @@ jobs:
           python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.22.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
           python3 ci/scripts/provision-cargo-tool.py --tool cargo-vet --subcommand vet --version 0.10.3 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
       - name: Save verified cargo-deny binary cache
-        if: steps.cache-cargo-deny.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-deny.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-deny
           key: munio-tool-pinned-release-archive-v1-cargo-deny-0.22.2-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
       - name: Save verified cargo-vet binary cache
-        if: steps.cache-cargo-vet.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-vet.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-vet
           key: munio-tool-pinned-release-archive-v1-cargo-vet-0.10.3-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
+      - name: Restore locked registry cache
+        id: cache-registry
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Provision locked dependencies and advisory database
         run: |
           cargo fetch --locked
           cargo deny --locked --all-features fetch db
+      - name: Save locked registry cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Cargo deny check (offline)
         run: cargo deny --locked --offline --all-features check
       - name: Cargo vet check
@@ -2260,6 +2447,7 @@ jobs:
         uses: ./.github/actions/verify-cargo-config
       - name: Restore cached cargo-llvm-cov binary
         id: cache-cargo-llvm-cov
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-llvm-cov
@@ -2271,15 +2459,29 @@ jobs:
           python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
           python3 ci/scripts/provision-cargo-tool.py --tool cargo-llvm-cov --subcommand llvm-cov --version 0.9.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
       - name: Save verified cargo-llvm-cov binary cache
-        if: steps.cache-cargo-llvm-cov.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-llvm-cov.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-llvm-cov
           key: munio-tool-pinned-release-archive-v1-cargo-llvm-cov-0.9.2-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
+      - name: Restore locked registry cache
+        id: cache-registry
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Save locked registry cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Enforce per-file coverage floors
         run: |
           set -euo pipefail
-          cargo fetch --locked
           cargo xtask verify-coverage
   mutation-shards:
     needs: [mutation-plan]
@@ -2300,6 +2502,7 @@ jobs:
         uses: ./.github/actions/verify-cargo-config
       - name: Restore cached cargo-mutants binary
         id: cache-cargo-mutants
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-mutants
@@ -2310,11 +2513,26 @@ jobs:
           python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
           python3 ci/scripts/provision-cargo-tool.py --tool cargo-mutants --subcommand mutants --version 27.1.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
       - name: Save verified cargo-mutants binary cache
-        if: steps.cache-cargo-mutants.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-mutants.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-mutants
           key: munio-tool-pinned-release-archive-v1-cargo-mutants-27.1.0-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
+      - name: Restore locked registry cache
+        id: cache-registry
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Save locked registry cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
         env:
           CARGO_MUTANTS_JOBS: \"4\"
@@ -2323,7 +2541,6 @@ jobs:
           PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}
         run: |
           set -euo pipefail
-          cargo fetch --locked
           plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"
           printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"
           cargo xtask verify-mutants \\
@@ -2353,10 +2570,43 @@ jobs:
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
-      - name: Install and initialize pinned kani-verifier
+      - name: Restore locked registry cache
+        id: cache-registry
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Save locked registry cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Restore pinned kani-verifier cache
+        id: cache-kani
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.munio-tool-cache/kani-verifier
+            ~/.kani
+          key: munio-tool-pinned-release-archive-v1-kani-verifier-0.68.0-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
+      - name: Verify or install pinned kani-verifier
         run: |
-          cargo install --locked kani-verifier@0.68.0
-          cargo kani setup
+          set -euo pipefail
+          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
+          python3 ci/scripts/provision-cargo-tool.py --tool kani-verifier --subcommand kani --version 0.68.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
+      - name: Save pinned kani-verifier cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-kani.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.munio-tool-cache/kani-verifier
+            ~/.kani
+          key: munio-tool-pinned-release-archive-v1-kani-verifier-0.68.0-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
       - name: Execute bounded Kani proof shard ${{ matrix.shard }}
         env:
           KANI_SHARD: ${{ matrix.shard }}
@@ -2417,6 +2667,7 @@ jobs:
           fi
       - name: Restore cached cargo-nextest binary
         id: cache-cargo-nextest
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-nextest
@@ -2441,7 +2692,7 @@ jobs:
           fi
           \"${python_bin}\" ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner \"${EXPECTED_RUNNER}\" --target \"${EXPECTED_TARGET}\" --install-format pinned-release-archive-v1
       - name: Save verified cargo-nextest binary cache
-        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.munio-tool-cache/cargo-nextest
@@ -3441,13 +3692,48 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Save verified cargo-nextest binary cache\n        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
+                "      - name: Save verified cargo-nextest binary cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
                 "",
                 1,
             ),
             SAMPLE_CI.replacen(
-                "        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n",
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n",
                 "        if: always()\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n",
+                "        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        if: github.event_name != 'schedule'\n",
+                "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Restore locked registry cache\n        id: cache-registry\n        if: github.event_name != 'schedule'\n",
+                "      - name: Restore locked registry cache\n        id: cache-registry\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'\n",
+                "        if: steps.cache-registry.outputs.cache-hit != 'true'\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Save locked registry cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.cargo/registry/index\n          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
+                "",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "          path: ~/.cargo/registry/index\n",
+                "          path: |\n            ~/.cargo/registry/index\n            ~/.cargo/registry/cache\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "          key: cargo-registry-index-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
+                "          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}\n",
                 1,
             ),
             SAMPLE_CI.replacen(
@@ -3586,11 +3872,11 @@ jobs:
                 "          python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.99.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n",
             ),
             SAMPLE_CI.replace(
-                "        if: steps.cache-cargo-deny.outputs.cache-hit != 'true'\n",
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-deny.outputs.cache-hit != 'true'\n",
                 "        if: always()\n",
             ),
             SAMPLE_CI.replace(
-                "        if: steps.cache-cargo-vet.outputs.cache-hit != 'true'\n",
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-vet.outputs.cache-hit != 'true'\n",
                 "        if: always()\n",
             ),
             SAMPLE_CI.replace(
@@ -3663,7 +3949,7 @@ jobs:
                 "          python3 ci/scripts/provision-cargo-tool.py --tool cargo-llvm-cov --subcommand llvm-cov --version 0.9.9 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n",
             ),
             SAMPLE_CI.replace(
-                "        if: steps.cache-cargo-llvm-cov.outputs.cache-hit != 'true'\n",
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-llvm-cov.outputs.cache-hit != 'true'\n",
                 "        if: always()\n",
             ),
             SAMPLE_CI.replace(
@@ -3679,7 +3965,7 @@ jobs:
                 "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: |\n          set -euo pipefail\n          cargo fetch --locked\n          cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n          set -euo pipefail\n          cargo xtask verify-coverage\n",
                 "",
             ),
             SAMPLE_CI.replace(
@@ -3764,7 +4050,7 @@ jobs:
             ),
             SAMPLE_CI.replace("--version 27.1.0", "--version 27.9.9"),
             SAMPLE_CI.replace(
-                "        if: steps.cache-cargo-mutants.outputs.cache-hit != 'true'\n",
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-mutants.outputs.cache-hit != 'true'\n",
                 "        if: always()\n",
             ),
             SAMPLE_CI.replace(
@@ -3866,14 +4152,25 @@ jobs:
                 "          - shard: \"7/8\"\n",
                 "          - bucket: \"7/8\"\n",
             ),
-            SAMPLE_CI.replace("kani-verifier@0.68.0", "kani-verifier@0.99.0"),
             SAMPLE_CI.replace(
-                "          cargo install --locked kani-verifier@0.68.0\n          cargo kani setup\n",
-                "          cargo install --locked kani-verifier@0.68.0\n",
+                "            ~/.munio-tool-cache/kani-verifier\n            ~/.kani\n",
+                "            ~/.munio-tool-cache/kani-verifier\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Install and initialize pinned kani-verifier\n        run: |\n",
-                "      - name: Install and initialize pinned kani-verifier\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-kani.outputs.cache-hit != 'true'\n",
+                "        if: always()\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Restore pinned kani-verifier cache\n        id: cache-kani\n        if: github.event_name != 'schedule'\n",
+                "      - name: Restore pinned kani-verifier cache\n        id: cache-kani\n",
+            ),
+            SAMPLE_CI.replace(
+                "          python3 ci/scripts/provision-cargo-tool.py --tool kani-verifier --subcommand kani --version 0.68.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n",
+                "          python3 ci/scripts/provision-cargo-tool.py --tool kani-verifier --subcommand kani --version 0.99.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify or install pinned kani-verifier\n        run: |\n",
+                "      - name: Verify or install pinned kani-verifier\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
                 "        run: cargo xtask verify-kani --shard \"${KANI_SHARD}\"\n",
@@ -4066,7 +4363,7 @@ jobs:
                 "          \"${python_bin}\" ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.999 --toolchain 1.100.1 --runner \"${EXPECTED_RUNNER}\" --target \"${EXPECTED_TARGET}\" --install-format pinned-release-archive-v1\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Save verified cargo-nextest binary cache\n        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
+                "      - name: Save verified cargo-nextest binary cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
                 "",
             ),
             SAMPLE_CI.replace(
@@ -4476,6 +4773,372 @@ jobs:
         ] {
             assert!(!is_valid_pinned_archive_url(bad_url));
         }
+
+        for good_kani_url in [
+            "https://example.org/kani.tar.gz",
+            "https://example.org/kani.TGZ",
+        ] {
+            assert!(is_valid_pinned_kani_archive_url(good_kani_url));
+        }
+        for bad_kani_url in [
+            "http://example.org/kani.tar.gz",
+            "https://example.org/kani.tar.xz",
+            "https://example.org/kani.zip",
+        ] {
+            assert!(!is_valid_pinned_kani_archive_url(bad_kani_url));
+        }
+
+        for good_tc in ["nightly-2026-04-01", "1.100.1", "a_b.c-0"] {
+            assert!(is_valid_setup_toolchain(good_tc));
+        }
+        for bad_tc in ["", "-nightly", ".nightly", "nightly/2026", "nightly 2026"] {
+            assert!(!is_valid_setup_toolchain(bad_tc));
+        }
+
+        for good_comp in ["rustc-dev", "rust-src", "0comp_1-a", "llvm-tools-preview"] {
+            assert!(is_valid_rustup_component_name(good_comp));
+        }
+        for bad_comp in [
+            "",
+            "-rustc",
+            "_rustc",
+            "Rustc-dev",
+            "rustc.dev",
+            "rustc/dev",
+            "rustc dev",
+        ] {
+            assert!(!is_valid_rustup_component_name(bad_comp));
+        }
+        for (raw, canonical) in [
+            ("llvm-tools-preview", "llvm-tools"),
+            ("rustfmt-preview", "rustfmt"),
+            ("clippy-preview", "clippy"),
+            ("miri-preview", "miri"),
+            ("rls-preview", "rls"),
+            ("rust-analyzer-preview", "rust-analyzer"),
+            ("rustc-dev", "rustc-dev"),
+        ] {
+            assert_eq!(canonical_rustup_component_name(raw), canonical);
+        }
+
+        assert_eq!(
+            validate_pinned_kani_artifact(SAMPLE_TOOLS_LOCK, PRIMARY_LINUX_TARGET),
+            Ok(())
+        );
+        let preview_alias_kani_lock = SAMPLE_TOOLS_LOCK.replace(
+            "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+            "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools-preview\", \"rustfmt-preview\"]",
+        );
+        assert_eq!(
+            validate_pinned_kani_artifact(&preview_alias_kani_lock, PRIMARY_LINUX_TARGET),
+            Ok(())
+        );
+        for (bad_kani_lock, expected_err) in [
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = \"rustc-dev\"",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [123]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = []",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\", \"BadComponent\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\", \"rustc-dev\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"llvm-tools-preview\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"llvm-tools\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\n",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\nsetup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "url = \"https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "archive_sha256 = \"32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz",
+                    "kani-0.68.0-x86_64-unknown-linux-gnu.zip",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"",
+                    "setup_toolchain = \"../bad\"",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"\n",
+                    "setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"\nsetup_toolchain = \"nightly-2026-08-22-x86_64-unknown-linux-gnu\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "archive_sha256 = \"32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3\"\n",
+                    "archive_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                    "bundle_tree_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                    "bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\nbundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279466fc7b\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                    "cargo_kani_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                    "cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\ncargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                    "kani_sha256 = \"not-hex\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                    "kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\nkani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+        ] {
+            assert_ne!(bad_kani_lock, SAMPLE_TOOLS_LOCK);
+            assert_eq!(
+                validate_pinned_kani_artifact(&bad_kani_lock, PRIMARY_LINUX_TARGET),
+                Err(expected_err.to_owned())
+            );
+        }
+
+        // Direct unit tests for registry and Kani cache restore/save step helpers.
+        let reg_restore_step = WorkflowStep {
+            id: Some(REGISTRY_CACHE_STEP_ID.to_owned()),
+            if_expr: Some("github.event_name != 'schedule'".to_owned()),
+            continue_on_error: None,
+            shell: None,
+            uses: Some("actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                ("path".to_owned(), REGISTRY_CACHE_PATH.to_owned()),
+                ("key".to_owned(), REGISTRY_CACHE_KEY.to_owned()),
+            ]),
+            env: BTreeMap::new(),
+            run: None,
+        };
+        assert!(step_restores_locked_registry_cache(&reg_restore_step));
+        assert!(!step_restores_locked_registry_cache(&WorkflowStep {
+            if_expr: None,
+            ..reg_restore_step.clone()
+        }));
+
+        let reg_save_step = WorkflowStep {
+            id: None,
+            if_expr: Some(
+                "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-registry.outputs.cache-hit != 'true'"
+                    .to_owned(),
+            ),
+            continue_on_error: None,
+            shell: None,
+            uses: Some("actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                ("path".to_owned(), REGISTRY_CACHE_PATH.to_owned()),
+                ("key".to_owned(), REGISTRY_CACHE_KEY.to_owned()),
+            ]),
+            env: BTreeMap::new(),
+            run: None,
+        };
+        assert!(step_saves_locked_registry_cache(&reg_save_step));
+        assert!(!step_saves_locked_registry_cache(&WorkflowStep {
+            if_expr: Some("steps.cache-registry.outputs.cache-hit != 'true'".to_owned()),
+            ..reg_save_step
+        }));
+
+        let kani_spec = ToolCacheSpec {
+            tool: "kani-verifier",
+            subcommand: "kani",
+            version: "0.68.0",
+            toolchain: "1.100.1",
+            runner: PRIMARY_LINUX_RUNNER,
+            target: PRIMARY_LINUX_TARGET,
+            install_format: PINNED_TOOL_CACHE_FORMAT,
+        };
+        let kani_restore_step = WorkflowStep {
+            id: Some(KANI_CACHE_STEP_ID.to_owned()),
+            if_expr: Some("github.event_name != 'schedule'".to_owned()),
+            continue_on_error: None,
+            shell: None,
+            uses: Some("actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                ("path".to_owned(), KANI_CACHE_PATH.to_owned()),
+                ("key".to_owned(), kani_spec.cache_key()),
+            ]),
+            env: BTreeMap::new(),
+            run: None,
+        };
+        assert!(step_restores_pinned_kani(&kani_restore_step, &kani_spec));
+        assert!(!step_restores_pinned_kani(
+            &WorkflowStep {
+                id: Some("cache-kani-verifier".to_owned()),
+                ..kani_restore_step
+            },
+            &kani_spec
+        ));
+
+        let kani_save_step = WorkflowStep {
+            id: None,
+            if_expr: Some(
+                "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-kani.outputs.cache-hit != 'true'"
+                    .to_owned(),
+            ),
+            continue_on_error: None,
+            shell: None,
+            uses: Some("actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                ("path".to_owned(), KANI_CACHE_PATH.to_owned()),
+                ("key".to_owned(), kani_spec.cache_key()),
+            ]),
+            env: BTreeMap::new(),
+            run: None,
+        };
+        assert!(step_saves_pinned_kani(&kani_save_step, &kani_spec));
+        assert!(!step_saves_pinned_kani(
+            &WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..kani_save_step
+            },
+            &kani_spec
+        ));
 
         assert!(is_valid_pinned_archive_member(
             "cargo-nextest",
@@ -5196,13 +5859,13 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             // Restore step placed as the final step of `rust-governance-linux` fails closed.
             let restore_at_tail = SAMPLE_CI
                 .replacen(
-                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n      - name: Verify or install pinned cargo-nextest\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n      - name: Save verified cargo-nextest binary cache\n        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
+                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        if: github.event_name != 'schedule'\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n      - name: Verify or install pinned cargo-nextest\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n      - name: Save verified cargo-nextest binary cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
                     "",
                     1,
                 )
                 .replacen(
                     "  supply-chain:\n",
-                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n  supply-chain:\n",
+                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        if: github.event_name != 'schedule'\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n  supply-chain:\n",
                     1,
                 );
             assert_eq!(
@@ -5218,13 +5881,13 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             // Restore+provision placed as the final two steps (no save step) fails closed.
             let restore_and_provision_at_tail = SAMPLE_CI
                 .replacen(
-                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n      - name: Verify or install pinned cargo-nextest\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n      - name: Save verified cargo-nextest binary cache\n        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
+                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        if: github.event_name != 'schedule'\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n      - name: Verify or install pinned cargo-nextest\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n      - name: Save verified cargo-nextest binary cache\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n",
                     "",
                     1,
                 )
                 .replacen(
                     "  supply-chain:\n",
-                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n      - name: Verify or install pinned cargo-nextest\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n  supply-chain:\n",
+                    "      - name: Restore cached cargo-nextest binary\n        id: cache-cargo-nextest\n        if: github.event_name != 'schedule'\n        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}\n      - name: Verify or install pinned cargo-nextest\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n  supply-chain:\n",
                     1,
                 );
             assert_eq!(
