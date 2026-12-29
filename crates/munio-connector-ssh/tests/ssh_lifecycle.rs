@@ -637,8 +637,22 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
     let ca_pin = try_sha512(&ca_key_blob)?;
     let valid_sig = b"valid-ca-signature".to_vec();
 
+    let host_cert_nonce = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let mut out = Vec::with_capacity(32);
+        let mut counter = 0u64;
+        while out.len() < 32 {
+            let block = RandomState::new().hash_one(counter).to_le_bytes();
+            let remaining = 32usize.saturating_sub(out.len());
+            out.extend(block.into_iter().take(remaining));
+            counter = counter.wrapping_add(1);
+        }
+        out
+    };
     let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
-        &[0x31; 32],
+        &host_cert_nonce,
         &[0x41; 32],
         42,
         OPENSSH_CERT_TYPE_HOST,

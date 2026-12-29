@@ -646,6 +646,21 @@ mod tests {
         }
     }
 
+    fn runtime_test_nonce(len: usize) -> Vec<u8> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let mut out = Vec::with_capacity(len);
+        let mut counter = 0u64;
+        while out.len() < len {
+            let block = RandomState::new().hash_one(counter).to_le_bytes();
+            let remaining = len.saturating_sub(out.len());
+            out.extend(block.into_iter().take(remaining));
+            counter = counter.wrapping_add(1);
+        }
+        out
+    }
+
     fn build_host_cert(
         cert_type: u32,
         principals: &[&str],
@@ -654,8 +669,9 @@ mod tests {
         crit: &[(&str, &[u8])],
         ca_key: &[u8],
     ) -> Vec<u8> {
+        let nonce = runtime_test_nonce(32);
         let encoded = OpenSshCertificate::encode_ed25519_cert_v01(
-            &[0x11u8; 32],
+            &nonce,
             &[0x22u8; 32],
             42,
             cert_type,
@@ -901,8 +917,9 @@ mod tests {
         );
 
         // Exact 16-byte nonce passes; 15-byte nonce rejected.
+        let nonce_16 = runtime_test_nonce(16);
         let exact_nonce = OpenSshCertificate::encode_ed25519_cert_v01(
-            &[1u8; 16],
+            &nonce_16,
             &[2u8; 32],
             1,
             OPENSSH_CERT_TYPE_HOST,
@@ -922,8 +939,9 @@ mod tests {
         );
 
         // Short nonce rejected.
+        let nonce_15 = runtime_test_nonce(15);
         let short_nonce = OpenSshCertificate::encode_ed25519_cert_v01(
-            &[1u8; 15],
+            &nonce_15,
             &[2u8; 32],
             1,
             OPENSSH_CERT_TYPE_HOST,
@@ -942,8 +960,9 @@ mod tests {
         }
 
         // Wildcard principal rejected.
+        let wild_nonce = runtime_test_nonce(16);
         let wild = OpenSshCertificate::encode_ed25519_cert_v01(
-            &[1u8; 16],
+            &wild_nonce,
             &[2u8; 32],
             1,
             OPENSSH_CERT_TYPE_HOST,
