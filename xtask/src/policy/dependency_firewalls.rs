@@ -1016,9 +1016,6 @@ fn validate_no_legacy_kernel_anchor_source(
                     RustToken::Punct(':' | '*') => {
                         after_as = false;
                     }
-                    RustToken::Punct(',') if brace_depth > 0 => {
-                        after_as = false;
-                    }
                     _ => {
                         if brace_depth == 0 {
                             break;
@@ -3601,6 +3598,26 @@ mod tests {
         )?;
         validate_no_legacy_kernel_anchor_source(
             "use munio_kernel::trust::{TrustFloor as AnchorAckRecord, Other};",
+            false,
+        )?;
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_source(
+                "use munio_kernel::trust::{TrustFloor as LocalAlias, AnchorAckRecord};",
+                false
+            ),
+            Err("legacy-kernel-anchor-type-import".to_owned())
+        );
+        // Closing an inner brace continues scanning outer siblings, while closing the outer
+        // brace terminates the braced `munio_kernel::` import cleanly.
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_source(
+                "use munio_kernel::{trust::{TrustFloor}, AnchorAckRecord};",
+                false
+            ),
+            Err("legacy-kernel-anchor-type-import".to_owned())
+        );
+        validate_no_legacy_kernel_anchor_source(
+            "use munio_kernel::{TrustFloor} struct AnchorAckRecord;",
             false,
         )?;
         // Non-path punctuation inside nested braced tree still catches later legacy symbol.
