@@ -62,6 +62,15 @@ pub const DEFAULT_RETRY_BACKOFF_BASE_MILLIS: u64 = 100;
 /// Hard ceiling on per-item exponential retry backoff delay (`60_000 ms` = 60 seconds).
 pub const MAX_RETRY_BACKOFF_MILLIS: u64 = 60_000;
 
+/// Minimum configurable Splunk HEC HTTP request payload ceiling (`1 KiB`).
+pub const MIN_SPLUNK_HEC_MAX_REQUEST_BYTES: usize = 1_024;
+
+/// Default Splunk HEC HTTP request payload ceiling (`1 MiB`).
+pub const DEFAULT_SPLUNK_HEC_MAX_REQUEST_BYTES: usize = 1_048_576;
+
+/// Hard ceiling on Splunk HEC HTTP request payload size (`16 MiB`).
+pub const MAX_SPLUNK_HEC_MAX_REQUEST_BYTES: usize = 16_777_216;
+
 /// Maximum RFC 1123 hostname length in bytes.
 const MAX_HOSTNAME_BYTES: usize = 253;
 
@@ -502,6 +511,10 @@ pub struct ProtocolOptions {
     pub splunk_index: Option<String>,
     /// Splunk HEC destination sourcetype (valid only for `SplunkHec`).
     pub splunk_sourcetype: Option<String>,
+    /// Optional Splunk HEC HTTP request payload byte ceiling (valid only for `SplunkHec`,
+    /// bounded within [`MIN_SPLUNK_HEC_MAX_REQUEST_BYTES`]..=[`MAX_SPLUNK_HEC_MAX_REQUEST_BYTES`],
+    /// defaulting to [`DEFAULT_SPLUNK_HEC_MAX_REQUEST_BYTES`]).
+    pub splunk_hec_max_request_bytes: Option<usize>,
 }
 
 /// Validated, immutable telemetry export destination bound to one configured tenant scope.
@@ -525,6 +538,7 @@ pub struct DestinationConfig {
     loki_structured_metadata_keys: BTreeSet<String>,
     splunk_index: Option<String>,
     splunk_sourcetype: Option<String>,
+    splunk_hec_max_request_bytes: usize,
 }
 
 impl DestinationConfig {
@@ -624,6 +638,11 @@ impl DestinationConfig {
                 option: "splunk_index/splunk_sourcetype",
             });
         }
+        if options.splunk_hec_max_request_bytes.is_some() && protocol != ExportProtocol::SplunkHec {
+            return Err(TelemetryError::ProtocolOptionMismatch {
+                option: "splunk_hec_max_request_bytes",
+            });
+        }
         let splunk_index = match options.splunk_index {
             Some(ref idx) => Some(validate_option_token(idx, "splunk_index")?),
             None => None,
@@ -631,6 +650,21 @@ impl DestinationConfig {
         let splunk_sourcetype = match options.splunk_sourcetype {
             Some(ref st) => Some(validate_option_token(st, "splunk_sourcetype")?),
             None => None,
+        };
+        let splunk_hec_max_request_bytes = match options.splunk_hec_max_request_bytes {
+            Some(limit)
+                if (MIN_SPLUNK_HEC_MAX_REQUEST_BYTES..=MAX_SPLUNK_HEC_MAX_REQUEST_BYTES)
+                    .contains(&limit) =>
+            {
+                limit
+            }
+            Some(_) => {
+                return Err(TelemetryError::InvalidField {
+                    field: "splunk_hec_max_request_bytes",
+                    reason: "Splunk HEC max request bytes must be within 1024..=16777216 bytes",
+                });
+            }
+            None => DEFAULT_SPLUNK_HEC_MAX_REQUEST_BYTES,
         };
 
         Ok(Self {
@@ -649,6 +683,7 @@ impl DestinationConfig {
             loki_structured_metadata_keys: options.loki_structured_metadata_keys,
             splunk_index,
             splunk_sourcetype,
+            splunk_hec_max_request_bytes,
         })
     }
 
@@ -760,12 +795,13 @@ impl DestinationConfig {
         self.max_batch_size
     }
 
-    /// Maximum retry attempts per operational item after transient failures or indexed partial
-    /// rejections.
+    /// Maximum retry attempts per item on indexed partial rejections (all classes) and per
+    /// operational item on whole-batch transient transport failures.
     ///
     /// Protected record classes (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`)
-    /// remain queued under exponential backoff rather than dropping on retry exhaustion, bounded
-    /// by queue count/byte capacity and permanent transport rejections.
+    /// remain queued under exponential backoff across whole-batch transient collector outages,
+    /// bounded by queue count/byte capacity, permanent transport rejections, and bounded
+    /// per-item `PartialReject` retry exhaustion.
     #[must_use]
     pub const fn max_retries(&self) -> u8 {
         self.max_retries
@@ -820,5 +856,11 @@ impl DestinationConfig {
     #[must_use]
     pub fn splunk_sourcetype(&self) -> Option<&str> {
         self.splunk_sourcetype.as_deref()
+    }
+
+    /// Configured Splunk HEC HTTP request payload ceiling in bytes.
+    #[must_use]
+    pub const fn splunk_hec_max_request_bytes(&self) -> usize {
+        self.splunk_hec_max_request_bytes
     }
 }

@@ -805,6 +805,91 @@ impl ProcessAction {
     }
 }
 
+/// Validated initiating actor for a host process observation (`OCSF 1.10.0` `Process Activity`
+/// `1007` inherits required `actor` from `System Activity`).
+///
+/// Requires at least one initiating user field (`user_name` or `user_uid`) or initiating process
+/// field (`process_pid` or `process_name`) so OCSF `1007` projections always include a truthful
+/// `actor` without fabricating the observing agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessActor {
+    user_name: Option<String>,
+    user_uid: Option<String>,
+    process_pid: Option<u32>,
+    process_name: Option<String>,
+}
+
+impl ProcessActor {
+    /// Construct and validate an initiating actor for a [`ProcessObservationRecord`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if all fields are `None`, if `process_pid` is
+    /// `Some(0)`, or if any string field fails printable/length validation.
+    pub fn new(
+        user_name: Option<String>,
+        user_uid: Option<String>,
+        process_pid: Option<u32>,
+        process_name: Option<String>,
+    ) -> Result<Self, TelemetryError> {
+        if user_name.is_none()
+            && user_uid.is_none()
+            && process_pid.is_none()
+            && process_name.is_none()
+        {
+            return Err(TelemetryError::InvalidField {
+                field: "actor",
+                reason: "process actor must supply at least one initiating user or process field",
+            });
+        }
+        if let Some(ref name) = user_name {
+            validate_printable_field(name, "actor.user_name", MAX_OBSERVATION_FIELD_BYTES)?;
+        }
+        if let Some(ref uid) = user_uid {
+            validate_printable_field(uid, "actor.user_uid", MAX_OBSERVATION_FIELD_BYTES)?;
+        }
+        if process_pid == Some(0) {
+            return Err(TelemetryError::InvalidField {
+                field: "actor.process_pid",
+                reason: "initiating process identifier must be non-zero",
+            });
+        }
+        if let Some(ref pname) = process_name {
+            validate_printable_field(pname, "actor.process_name", MAX_OBSERVATION_FIELD_BYTES)?;
+        }
+        Ok(Self {
+            user_name,
+            user_uid,
+            process_pid,
+            process_name,
+        })
+    }
+
+    /// Initiating user name, if observed.
+    #[must_use]
+    pub fn user_name(&self) -> Option<&str> {
+        self.user_name.as_deref()
+    }
+
+    /// Initiating user identifier, if observed.
+    #[must_use]
+    pub fn user_uid(&self) -> Option<&str> {
+        self.user_uid.as_deref()
+    }
+
+    /// Initiating process identifier, if observed.
+    #[must_use]
+    pub const fn process_pid(&self) -> Option<u32> {
+        self.process_pid
+    }
+
+    /// Initiating process image name, if observed.
+    #[must_use]
+    pub fn process_name(&self) -> Option<&str> {
+        self.process_name.as_deref()
+    }
+}
+
 /// Validated actual process start/stop fact mapped to OCSF 1.10.0 class `1007`.
 ///
 /// Represents exclusively observed host process lifecycle transitions — never whole deployment
@@ -819,6 +904,7 @@ pub struct ProcessObservationRecord {
     process_name: String,
     executable_path: String,
     device_id: String,
+    actor: ProcessActor,
     source_evidence_record_id: Option<String>,
 }
 
@@ -842,6 +928,7 @@ impl ProcessObservationRecord {
         process_name: impl Into<String>,
         executable_path: impl Into<String>,
         device_id: impl Into<String>,
+        actor: ProcessActor,
         source_evidence_record_id: Option<String>,
     ) -> Result<Self, TelemetryError> {
         let event_id = event_id.into();
@@ -880,6 +967,7 @@ impl ProcessObservationRecord {
             process_name,
             executable_path,
             device_id,
+            actor,
             source_evidence_record_id,
         })
     }
@@ -930,6 +1018,12 @@ impl ProcessObservationRecord {
     #[must_use]
     pub fn device_id(&self) -> &str {
         &self.device_id
+    }
+
+    /// Validated initiating actor (`OCSF 1.10.0` `System Activity` required `actor`).
+    #[must_use]
+    pub const fn actor(&self) -> &ProcessActor {
+        &self.actor
     }
 
     /// Optional source-linked durable evidence record identifier.

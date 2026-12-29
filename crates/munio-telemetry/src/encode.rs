@@ -54,7 +54,7 @@ pub const OCSF_PROCESS_ACTIVITY_CLASS_UID: u16 = 1007;
 /// strictly native-only with `class_uid = None`).
 pub const API_ACTIVITY_PROPOSED_OCSF_CLASS_UID: u16 = 6003;
 
-/// OCSF category UID for System Activity (`1007`).
+/// OCSF category UID for System Activity (`1`).
 const OCSF_CATEGORY_SYSTEM_ACTIVITY: i64 = 1;
 
 /// OCSF severity UID for Informational (`1`).
@@ -178,8 +178,9 @@ impl EncodedPayload {
 ///   (`content_type = "application/grpc"`, `grpc_service_path = Some(...)`).
 /// - `OtlpHttp` and `GrafanaLokiOtlp`: emit canonical OTLP JSON (`resourceLogs`,
 ///   `content_type = "application/json"`). When targeting `GrafanaLokiOtlp`, configured
-///   `loki_structured_metadata_keys` are emitted as a valid OTLP `kvlistValue` under
-///   `loki.structured_metadata`.
+///   `loki_structured_metadata_keys` are retained as native OTLP `logRecord.attributes` (which
+///   Grafana Loki ingests directly as structured metadata) and surfaced via
+///   [`EncodedPayload::structured_metadata_keys`], without synthesizing any wrapper attribute.
 ///
 /// Rejects `SplunkHec`, `GrafanaMimirOtlp`, and `GrafanaTempoOtlp`.
 ///
@@ -230,24 +231,7 @@ pub fn encode_otlp_logs_batch(
 
     let mut log_records = Vec::with_capacity(records.len());
     for rec in records {
-        let mut attrs = build_record_otlp_attributes(rec);
-        if config.protocol() == ExportProtocol::GrafanaLokiOtlp {
-            let structured: Vec<JsonValue> = config
-                .loki_structured_metadata_keys()
-                .iter()
-                .filter_map(|k| {
-                    rec.attributes()
-                        .get(k)
-                        .map(|v| otlp_kv(k, v.to_otlp_any_value()))
-                })
-                .collect();
-            if !structured.is_empty() {
-                attrs.push(otlp_kv(
-                    "loki.structured_metadata",
-                    otlp_kvlist_value(structured),
-                ));
-            }
-        }
+        let attrs = build_record_otlp_attributes(rec);
         let mut lr = BTreeMap::new();
         lr.insert(
             "timeUnixNano".to_owned(),
@@ -628,70 +612,18 @@ pub fn encode_splunk_hec_batch(
     };
 
     let mut lines = Vec::with_capacity(records.len());
+    let mut total_bytes = 0usize;
+    let max_request_bytes = config.splunk_hec_max_request_bytes();
     for rec in records {
-        if rec.record_class().signal_kind() != SignalKind::Logs {
-            return Err(TelemetryError::InvalidField {
-                field: "records",
-                reason: "Splunk HEC batch requires log-signal records",
+        let line =
+            encode_splunk_hec_line(rec, &tenant_str, &sourcetype_json, index_json.as_deref())?;
+        let sep = usize::from(!lines.is_empty());
+        total_bytes = total_bytes.saturating_add(sep).saturating_add(line.len());
+        if total_bytes > max_request_bytes {
+            return Err(TelemetryError::PayloadEncodingFailed {
+                reason: "Splunk HEC payload exceeds configured max request bytes",
             });
         }
-        let mut attrs_obj = BTreeMap::new();
-        for (k, v) in rec.attributes() {
-            attrs_obj.insert(k.clone(), v.to_json_value());
-        }
-        let mut event = BTreeMap::new();
-        event.insert(
-            "event_id".to_owned(),
-            JsonValue::String(rec.event_id().to_owned()),
-        );
-        event.insert(
-            "record_class".to_owned(),
-            JsonValue::String(rec.record_class().as_str().to_owned()),
-        );
-        event.insert(
-            "severity_number".to_owned(),
-            JsonValue::Int(i64::from(rec.severity_number())),
-        );
-        event.insert(
-            "severity_text".to_owned(),
-            JsonValue::String(rec.severity_text().to_owned()),
-        );
-        event.insert(
-            "munio_tenant_id".to_owned(),
-            JsonValue::String(tenant_str.clone()),
-        );
-        event.insert(
-            "munio_retention_proof".to_owned(),
-            JsonValue::String(RETENTION_PROOF_ATTRIBUTE_VALUE.to_owned()),
-        );
-        event.insert("body".to_owned(), rec.body().clone());
-        event.insert("attributes".to_owned(), JsonValue::Object(attrs_obj));
-        if let Some(src_id) = rec.source_evidence_record_id() {
-            event.insert(
-                "source_evidence_record_id".to_owned(),
-                JsonValue::String(src_id.to_owned()),
-            );
-        }
-
-        let event_json = JsonValue::Object(event)
-            .to_canonical_string()
-            .map_err(|_| TelemetryError::PayloadEncodingFailed {
-                reason: "failed to serialize Splunk HEC event body",
-            })?;
-        let time_literal = format_splunk_hec_time(rec.timestamp_unix_nanos());
-
-        let mut line = String::with_capacity(event_json.len() + 96);
-        line.push_str("{\"event\":");
-        line.push_str(&event_json);
-        if let Some(ref idx_json) = index_json {
-            line.push_str(",\"index\":");
-            line.push_str(idx_json);
-        }
-        line.push_str(",\"sourcetype\":");
-        line.push_str(&sourcetype_json);
-        line.push_str(",\"time\":");
-        line.push_str(&time_literal);
-        line.push('}');
         lines.push(line);
     }
 
@@ -707,6 +639,105 @@ pub fn encode_splunk_hec_batch(
         structured_metadata_keys: Vec::new(),
         http_scope_header: None,
     })
+}
+
+fn encode_splunk_hec_line(
+    rec: &TelemetryRecord,
+    tenant_str: &str,
+    sourcetype_json: &str,
+    index_json: Option<&str>,
+) -> Result<String, TelemetryError> {
+    if rec.record_class().signal_kind() != SignalKind::Logs {
+        return Err(TelemetryError::InvalidField {
+            field: "records",
+            reason: "Splunk HEC batch requires log-signal records",
+        });
+    }
+    let mut attrs_obj = BTreeMap::new();
+    for (k, v) in rec.attributes() {
+        attrs_obj.insert(k.clone(), v.to_json_value());
+    }
+    let mut event = BTreeMap::new();
+    event.insert(
+        "event_id".to_owned(),
+        JsonValue::String(rec.event_id().to_owned()),
+    );
+    event.insert(
+        "record_class".to_owned(),
+        JsonValue::String(rec.record_class().as_str().to_owned()),
+    );
+    event.insert(
+        "severity_number".to_owned(),
+        JsonValue::Int(i64::from(rec.severity_number())),
+    );
+    event.insert(
+        "severity_text".to_owned(),
+        JsonValue::String(rec.severity_text().to_owned()),
+    );
+    event.insert(
+        "munio_tenant_id".to_owned(),
+        JsonValue::String(tenant_str.to_owned()),
+    );
+    event.insert(
+        "munio_retention_proof".to_owned(),
+        JsonValue::String(RETENTION_PROOF_ATTRIBUTE_VALUE.to_owned()),
+    );
+    event.insert("body".to_owned(), rec.body().clone());
+    event.insert("attributes".to_owned(), JsonValue::Object(attrs_obj));
+    if let Some(src_id) = rec.source_evidence_record_id() {
+        event.insert(
+            "source_evidence_record_id".to_owned(),
+            JsonValue::String(src_id.to_owned()),
+        );
+    }
+
+    let event_json = JsonValue::Object(event)
+        .to_canonical_string()
+        .map_err(|_| TelemetryError::PayloadEncodingFailed {
+            reason: "failed to serialize Splunk HEC event body",
+        })?;
+    let time_literal = format_splunk_hec_time(rec.timestamp_unix_nanos());
+
+    let mut line = String::with_capacity(event_json.len() + 96);
+    line.push_str("{\"event\":");
+    line.push_str(&event_json);
+    if let Some(idx_json) = index_json {
+        line.push_str(",\"index\":");
+        line.push_str(idx_json);
+    }
+    line.push_str(",\"sourcetype\":");
+    line.push_str(sourcetype_json);
+    line.push_str(",\"time\":");
+    line.push_str(&time_literal);
+    line.push('}');
+    Ok(line)
+}
+
+/// Measure the exact encoded UTF-8 byte length of a single Splunk HEC newline-delimited event
+/// line so batch packing honors [`DestinationConfig::splunk_hec_max_request_bytes`] without drift.
+pub(crate) fn estimate_splunk_hec_record_bytes(
+    config: &DestinationConfig,
+    rec: &TelemetryRecord,
+) -> usize {
+    let tenant_str = config.tenant_id().to_string();
+    let Ok(sourcetype_json) = JsonValue::String(
+        config
+            .splunk_sourcetype()
+            .unwrap_or("munio:telemetry")
+            .to_owned(),
+    )
+    .to_canonical_string() else {
+        return usize::MAX;
+    };
+    let index_json = match config.splunk_index() {
+        Some(index) => match JsonValue::String(index.to_owned()).to_canonical_string() {
+            Ok(s) => Some(s),
+            Err(_) => return usize::MAX,
+        },
+        None => None,
+    };
+    encode_splunk_hec_line(rec, &tenant_str, &sourcetype_json, index_json.as_deref())
+        .map_or(usize::MAX, |line| line.len())
 }
 
 /// Format Unix nanoseconds as a JSON numeric epoch-seconds literal preserving subsecond precision
@@ -733,10 +764,7 @@ pub(crate) const OTLP_JSON_BATCH_MAX_STRING_BYTES: usize = MCJ1_MAX_STRING_BYTES
 
 /// Estimate the exact upper-bound MCJ-1 `(nodes, string_bytes)` consumed by one log record inside
 /// an OTLP/HTTP or Grafana Loki JSON batch.
-pub(crate) fn estimate_otlp_log_record_mcj1_cost(
-    config: &DestinationConfig,
-    rec: &TelemetryRecord,
-) -> (usize, usize) {
+pub(crate) fn estimate_otlp_log_record_mcj1_cost(rec: &TelemetryRecord) -> (usize, usize) {
     let body = rec.body_otlp_budget();
     // Base LogRecord object + timeUnixNano + severityNumber + severityText + attributes array
     // + optional traceId/spanId + 3 system attrs (event_id, record_class, optional source_evidence)
@@ -759,28 +787,6 @@ pub(crate) fn estimate_otlp_log_record_mcj1_cost(
             .saturating_add("key".len() + "value".len())
             .saturating_add(k.len())
             .saturating_add(val_str_bytes);
-    }
-
-    if config.protocol() == ExportProtocol::GrafanaLokiOtlp
-        && !config.loki_structured_metadata_keys().is_empty()
-    {
-        // loki.structured_metadata kvlistValue container + matched attribute copies
-        nodes = nodes.saturating_add(6);
-        string_bytes = string_bytes.saturating_add(64);
-        for k in config.loki_structured_metadata_keys() {
-            if let Some(v) = rec.attributes().get(k) {
-                nodes = nodes.saturating_add(4);
-                let val_str_bytes = match v {
-                    AttributeValue::String(s) => "stringValue".len().saturating_add(s.len()),
-                    AttributeValue::Int(_) => "intValue".len() + 20,
-                    AttributeValue::Bool(_) => "boolValue".len(),
-                };
-                string_bytes = string_bytes
-                    .saturating_add("key".len() + "value".len())
-                    .saturating_add(k.len())
-                    .saturating_add(val_str_bytes);
-            }
-        }
     }
 
     (nodes, string_bytes)
@@ -933,6 +939,28 @@ pub fn project_process_observation_to_ocsf(obs: &ProcessObservationRecord) -> Js
         JsonValue::String(obs.device_id().to_owned()),
     );
 
+    let mut actor = BTreeMap::new();
+    if obs.actor().user_name().is_some() || obs.actor().user_uid().is_some() {
+        let mut user = BTreeMap::new();
+        if let Some(name) = obs.actor().user_name() {
+            user.insert("name".to_owned(), JsonValue::String(name.to_owned()));
+        }
+        if let Some(uid) = obs.actor().user_uid() {
+            user.insert("uid".to_owned(), JsonValue::String(uid.to_owned()));
+        }
+        actor.insert("user".to_owned(), JsonValue::Object(user));
+    }
+    if obs.actor().process_pid().is_some() || obs.actor().process_name().is_some() {
+        let mut actor_process = BTreeMap::new();
+        if let Some(pid) = obs.actor().process_pid() {
+            actor_process.insert("pid".to_owned(), JsonValue::Int(i64::from(pid)));
+        }
+        if let Some(name) = obs.actor().process_name() {
+            actor_process.insert("name".to_owned(), JsonValue::String(name.to_owned()));
+        }
+        actor.insert("process".to_owned(), JsonValue::Object(actor_process));
+    }
+
     let mut product = BTreeMap::new();
     product.insert("name".to_owned(), JsonValue::String("Munio".to_owned()));
     product.insert(
@@ -990,6 +1018,7 @@ pub fn project_process_observation_to_ocsf(obs: &ProcessObservationRecord) -> Js
         "time".to_owned(),
         JsonValue::Int(obs.observed_at_unix_millis()),
     );
+    event.insert("actor".to_owned(), JsonValue::Object(actor));
     event.insert("process".to_owned(), JsonValue::Object(process));
     event.insert("device".to_owned(), JsonValue::Object(device));
     event.insert("metadata".to_owned(), JsonValue::Object(metadata));
@@ -1210,6 +1239,7 @@ mod tests {
     use super::{
         DEFAULT_TRACE_SPAN_NAME, estimate_otlp_log_record_mcj1_cost,
         estimate_otlp_metric_sample_mcj1_cost, estimate_otlp_trace_record_mcj1_cost,
+        estimate_splunk_hec_record_bytes,
     };
     use crate::config::{
         DestinationConfig, DestinationId, ExportProtocol, ProtocolOptions, TokenSecretRef,
@@ -1218,40 +1248,11 @@ mod tests {
     use crate::model::{AttributeValue, RecordClass, TelemetryRecord};
     use munio_contracts::mcj1::JsonValue;
     use munio_contracts::tenancy::TenantId;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn test_dest(
-        protocol: ExportProtocol,
-        loki_keys: BTreeSet<String>,
-    ) -> Result<DestinationConfig, Box<dyn std::error::Error>> {
-        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
-        let dest_id = DestinationId::parse("cost-test")?;
-        let secret = TokenSecretRef::parse("openbao://munio/telemetry/token")?;
-        let opts = ProtocolOptions {
-            loki_structured_metadata_keys: loki_keys,
-            ..ProtocolOptions::default()
-        };
-        let endpoint = match protocol {
-            ExportProtocol::GrafanaLokiOtlp => "https://collector.example.net/otlp/v1/logs",
-            _ => "https://collector.example.net/v1/ingest",
-        };
-        Ok(DestinationConfig::new(
-            dest_id,
-            tenant,
-            protocol,
-            endpoint,
-            Some(secret),
-            64,
-            16,
-            2,
-            1_000,
-            opts,
-        )?)
-    }
+    use std::collections::BTreeMap;
 
     #[test]
-    fn mcj1_cost_estimators_return_exact_node_and_string_byte_budgets()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn mcj1_and_hec_cost_estimators_return_exact_budgets() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut attrs = BTreeMap::new();
         attrs.insert(
             "k_str".to_owned(),
@@ -1285,34 +1286,33 @@ mod tests {
             + "ev-src-1".len()
             + expected_attrs_str;
 
-        // Non-Loki OTLP/HTTP
-        let http_cfg = test_dest(ExportProtocol::OtlpHttp, BTreeSet::new())?;
         assert_eq!(
-            estimate_otlp_log_record_mcj1_cost(&http_cfg, &log_rec),
+            estimate_otlp_log_record_mcj1_cost(&log_rec),
             (base_log_nodes, base_log_str)
         );
 
-        // Loki with empty structured metadata keys matches non-Loki cost
-        let loki_empty = test_dest(ExportProtocol::GrafanaLokiOtlp, BTreeSet::new())?;
+        // Splunk HEC exact single-line byte measurement matches encoded payload length
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+        let hec_cfg = DestinationConfig::new(
+            DestinationId::parse("hec-cost")?,
+            tenant,
+            ExportProtocol::SplunkHec,
+            "https://splunk.example.net/services/collector/event",
+            Some(TokenSecretRef::parse("openbao://munio/telemetry/token")?),
+            64,
+            16,
+            2,
+            1_000,
+            ProtocolOptions {
+                splunk_index: Some("sec_idx".to_owned()),
+                splunk_sourcetype: Some("munio:audit".to_owned()),
+                ..ProtocolOptions::default()
+            },
+        )?;
+        let encoded_hec = super::encode_splunk_hec_batch(&hec_cfg, std::slice::from_ref(&log_rec))?;
         assert_eq!(
-            estimate_otlp_log_record_mcj1_cost(&loki_empty, &log_rec),
-            (base_log_nodes, base_log_str)
-        );
-
-        // Loki with matched String/Int/Bool + unmatched structured metadata keys
-        let loki_keys = BTreeSet::from([
-            "k_str".to_owned(),
-            "k_int".to_owned(),
-            "k_bool".to_owned(),
-            "k_missing".to_owned(),
-        ]);
-        let loki_full = test_dest(ExportProtocol::GrafanaLokiOtlp, loki_keys)?;
-        assert_eq!(
-            estimate_otlp_log_record_mcj1_cost(&loki_full, &log_rec),
-            (
-                base_log_nodes + 6 + 3 * 4,
-                base_log_str + 64 + expected_attrs_str,
-            )
+            estimate_splunk_hec_record_bytes(&hec_cfg, &log_rec),
+            encoded_hec.body_bytes().len()
         );
 
         // Metric sample cost

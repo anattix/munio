@@ -14,12 +14,13 @@ use munio_evidence::verifier::{
 };
 use munio_telemetry::config::{
     DEFAULT_QUEUE_MAX_BYTES, DEFAULT_RETRY_BACKOFF_BASE_MILLIS, DEFAULT_SEND_TIMEOUT_MILLIS,
-    DestinationConfig, DestinationId, EndpointUrl, ExportProtocol, MAX_BATCH_SIZE,
-    MAX_DESTINATION_ID_BYTES, MAX_DESTINATIONS, MAX_ENDPOINT_URL_BYTES, MAX_OPTION_TOKEN_BYTES,
-    MAX_QUEUE_CAPACITY, MAX_QUEUE_MAX_BYTES, MAX_RETRY_ATTEMPTS, MAX_RETRY_BACKOFF_MILLIS,
-    MAX_SECRET_REF_BYTES, MAX_SEND_TIMEOUT_MILLIS, MAX_STRUCTURED_METADATA_KEYS,
-    MIN_QUEUE_MAX_BYTES, MIN_RETRY_BACKOFF_BASE_MILLIS, OTLP_SPEC_VERSION, ProtocolOptions,
-    SignalKind, TokenSecretRef,
+    DEFAULT_SPLUNK_HEC_MAX_REQUEST_BYTES, DestinationConfig, DestinationId, EndpointUrl,
+    ExportProtocol, MAX_BATCH_SIZE, MAX_DESTINATION_ID_BYTES, MAX_DESTINATIONS,
+    MAX_ENDPOINT_URL_BYTES, MAX_OPTION_TOKEN_BYTES, MAX_QUEUE_CAPACITY, MAX_QUEUE_MAX_BYTES,
+    MAX_RETRY_ATTEMPTS, MAX_RETRY_BACKOFF_MILLIS, MAX_SECRET_REF_BYTES, MAX_SEND_TIMEOUT_MILLIS,
+    MAX_SPLUNK_HEC_MAX_REQUEST_BYTES, MAX_STRUCTURED_METADATA_KEYS, MIN_QUEUE_MAX_BYTES,
+    MIN_RETRY_BACKOFF_BASE_MILLIS, MIN_SPLUNK_HEC_MAX_REQUEST_BYTES, OTLP_SPEC_VERSION,
+    ProtocolOptions, SignalKind, TokenSecretRef,
 };
 use munio_telemetry::encode::{
     API_ACTIVITY_PROPOSED_OCSF_CLASS_UID, DEFAULT_TRACE_SPAN_NAME, EncodedPayload,
@@ -41,9 +42,10 @@ use munio_telemetry::model::{
     MAX_ATTRIBUTE_VALUE_BYTES, MAX_BODY_OTLP_DEPTH, MAX_BODY_OTLP_NODES,
     MAX_BODY_OTLP_STRING_BYTES, MAX_EVENT_ID_BYTES, MAX_GRPC_STATUS_CODE, MAX_HTTP_STATUS_CODE,
     MAX_OBSERVATION_FIELD_BYTES, MAX_RECORD_ATTRIBUTES, MAX_SPAN_NAME_BYTES, MIN_HTTP_STATUS_CODE,
-    ProcessAction, ProcessObservationRecord, RecordClass, SamplingDecision, TelemetryRecord,
-    UNTRUSTED_TENANT_ATTRIBUTE_KEYS, evaluate_sampling, is_reserved_system_attribute_key,
-    is_untrusted_tenant_attribute_key, measure_otlp_any_value_budget, sampling_decision_for_bucket,
+    ProcessAction, ProcessActor, ProcessObservationRecord, RecordClass, SamplingDecision,
+    TelemetryRecord, UNTRUSTED_TENANT_ATTRIBUTE_KEYS, evaluate_sampling,
+    is_reserved_system_attribute_key, is_untrusted_tenant_attribute_key,
+    measure_otlp_any_value_budget, sampling_decision_for_bucket,
 };
 use munio_telemetry::pipeline::{
     CancellationToken, DestinationHealth, EnqueueOutcome, ExportTransport,
@@ -122,6 +124,15 @@ fn make_log(id: &str, class: RecordClass) -> Result<TelemetryRecord, TelemetryEr
         None,
         None,
         None,
+    )
+}
+
+fn make_actor() -> Result<ProcessActor, TelemetryError> {
+    ProcessActor::new(
+        Some("root".to_owned()),
+        Some("0".to_owned()),
+        Some(1),
+        Some("systemd".to_owned()),
     )
 }
 
@@ -1138,6 +1149,54 @@ fn destination_config_bounds_and_protocol_options_fail_closed() -> TestResult {
         loki_ok.loki_structured_metadata_keys().len(),
         MAX_STRUCTURED_METADATA_KEYS
     );
+    let splunk_opts_max_bytes = ProtocolOptions {
+        splunk_hec_max_request_bytes: Some(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES),
+        ..ProtocolOptions::default()
+    };
+    assert_eq!(
+        make_dest(
+            "splunk-max-on-otlp",
+            &t,
+            ExportProtocol::OtlpHttp,
+            "https://otel.example.net/v1/logs",
+            None,
+            8,
+            4,
+            1,
+            0,
+            splunk_opts_max_bytes,
+        ),
+        Err(TelemetryError::ProtocolOptionMismatch {
+            option: "splunk_hec_max_request_bytes"
+        })
+    );
+    for bad_max_bytes in [
+        MIN_SPLUNK_HEC_MAX_REQUEST_BYTES - 1,
+        MAX_SPLUNK_HEC_MAX_REQUEST_BYTES + 1,
+    ] {
+        assert!(matches!(
+            make_dest(
+                "splunk-bad-max",
+                &t,
+                ExportProtocol::SplunkHec,
+                "https://splunk.example.net/services/collector/event",
+                Some("secretref://kv/hec"),
+                8,
+                4,
+                1,
+                0,
+                ProtocolOptions {
+                    splunk_hec_max_request_bytes: Some(bad_max_bytes),
+                    ..ProtocolOptions::default()
+                },
+            ),
+            Err(TelemetryError::InvalidField {
+                field: "splunk_hec_max_request_bytes",
+                ..
+            })
+        ));
+    }
+
     let splunk_ok = make_dest(
         "splunk-ok",
         &t,
@@ -1151,11 +1210,51 @@ fn destination_config_bounds_and_protocol_options_fail_closed() -> TestResult {
         ProtocolOptions {
             splunk_index: Some(max_opt.clone()),
             splunk_sourcetype: Some("munio:audit.v1".to_owned()),
+            splunk_hec_max_request_bytes: Some(MAX_SPLUNK_HEC_MAX_REQUEST_BYTES),
             ..ProtocolOptions::default()
         },
     )?;
     assert_eq!(splunk_ok.splunk_index(), Some(max_opt.as_str()));
     assert_eq!(splunk_ok.splunk_sourcetype(), Some("munio:audit.v1"));
+    assert_eq!(
+        splunk_ok.splunk_hec_max_request_bytes(),
+        MAX_SPLUNK_HEC_MAX_REQUEST_BYTES
+    );
+    let splunk_default_max = make_dest(
+        "splunk-def-max",
+        &t,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net/services/collector/event",
+        Some("secretref://kv/hec"),
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    assert_eq!(
+        splunk_default_max.splunk_hec_max_request_bytes(),
+        DEFAULT_SPLUNK_HEC_MAX_REQUEST_BYTES
+    );
+    let splunk_min_max = make_dest(
+        "splunk-min-max",
+        &t,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net/services/collector/event",
+        Some("secretref://kv/hec"),
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions {
+            splunk_hec_max_request_bytes: Some(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES),
+            ..ProtocolOptions::default()
+        },
+    )?;
+    assert_eq!(
+        splunk_min_max.splunk_hec_max_request_bytes(),
+        MIN_SPLUNK_HEC_MAX_REQUEST_BYTES
+    );
     Ok(())
 }
 
@@ -1654,7 +1753,27 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
         })
     ));
 
-    // ProcessObservationRecord & ApiActivityAuditRecord validation
+    // ProcessActor & ProcessObservationRecord & ApiActivityAuditRecord validation
+    assert!(ProcessActor::new(None, None, None, None).is_err());
+    assert!(ProcessActor::new(Some("".to_owned()), None, None, None).is_err());
+    assert!(ProcessActor::new(None, Some("bad\nuid".to_owned()), None, None).is_err());
+    assert!(ProcessActor::new(None, None, Some(0), None).is_err());
+    assert!(ProcessActor::new(None, None, None, Some("".to_owned())).is_err());
+    assert!(
+        ProcessActor::new(
+            None,
+            None,
+            None,
+            Some("x".repeat(MAX_OBSERVATION_FIELD_BYTES + 1))
+        )
+        .is_err()
+    );
+    let actor = make_actor()?;
+    assert_eq!(actor.user_name(), Some("root"));
+    assert_eq!(actor.user_uid(), Some("0"));
+    assert_eq!(actor.process_pid(), Some(1));
+    assert_eq!(actor.process_name(), Some("systemd"));
+
     assert_eq!(ProcessAction::Start.ocsf_activity_id(), 1);
     assert_eq!(ProcessAction::Start.ocsf_activity_name(), "Launch");
     assert_eq!(ProcessAction::Stop.ocsf_activity_id(), 2);
@@ -1669,6 +1788,7 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
         "muniod",
         "/usr/sbin/muniod",
         "dev-01",
+        actor.clone(),
         Some("ev-proc-1".to_owned()),
     )?;
     assert_eq!(proc_rec.event_id(), "proc-1");
@@ -1679,19 +1799,53 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
     assert_eq!(proc_rec.process_name(), "muniod");
     assert_eq!(proc_rec.executable_path(), "/usr/sbin/muniod");
     assert_eq!(proc_rec.device_id(), "dev-01");
+    assert_eq!(proc_rec.actor(), &actor);
     assert_eq!(proc_rec.source_evidence_record_id(), Some("ev-proc-1"));
 
     assert!(
-        ProcessObservationRecord::new("p", -1, ProcessAction::Start, 1, None, "a", "/a", "d", None)
-            .is_err()
+        ProcessObservationRecord::new(
+            "p",
+            -1,
+            ProcessAction::Start,
+            1,
+            None,
+            "a",
+            "/a",
+            "d",
+            actor.clone(),
+            None
+        )
+        .is_err()
     );
     assert!(
-        ProcessObservationRecord::new("p", 0, ProcessAction::Start, 0, None, "a", "/a", "d", None)
-            .is_err()
+        ProcessObservationRecord::new(
+            "p",
+            0,
+            ProcessAction::Start,
+            0,
+            None,
+            "a",
+            "/a",
+            "d",
+            actor.clone(),
+            None
+        )
+        .is_err()
     );
     assert!(
-        ProcessObservationRecord::new("p", 0, ProcessAction::Start, 1, None, "", "/a", "d", None)
-            .is_err()
+        ProcessObservationRecord::new(
+            "p",
+            0,
+            ProcessAction::Start,
+            1,
+            None,
+            "",
+            "/a",
+            "d",
+            actor.clone(),
+            None
+        )
+        .is_err()
     );
     assert!(
         ProcessObservationRecord::new(
@@ -1703,6 +1857,7 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
             "a\0b",
             "/a",
             "d",
+            actor.clone(),
             None
         )
         .is_err()
@@ -1717,6 +1872,7 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
             "a",
             "x".repeat(MAX_OBSERVATION_FIELD_BYTES + 1),
             "d",
+            actor.clone(),
             None
         )
         .is_err()
@@ -1731,6 +1887,7 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
             "a",
             "/a",
             "bad dev",
+            actor.clone(),
             None
         )
         .is_err()
@@ -1745,6 +1902,7 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
             "a",
             "/a",
             "d",
+            actor,
             Some("bad src".to_owned())
         )
         .is_err()
@@ -2234,9 +2392,11 @@ fn otlp_and_splunk_hec_encoders_enforce_protocol_separation_and_tenant_scoping()
     assert!(loki_body.contains(TENANT_A));
     assert!(loki_body.contains(RETENTION_PROOF_ATTRIBUTE_KEY));
     assert!(loki_body.contains(RETENTION_PROOF_ATTRIBUTE_VALUE));
-    assert!(loki_body.contains("loki.structured_metadata"));
+    // Grafana Loki ingests native OTLP logRecord.attributes as structured metadata directly;
+    // never emit a synthetic `loki.structured_metadata` kvlistValue attribute.
+    assert!(!loki_body.contains("loki.structured_metadata"));
+    assert!(loki_body.contains("\"key\":\"service.component\""));
     assert!(loki_body.contains("munio.source_evidence_record_id"));
-    assert!(loki_body.contains("kvlistValue"));
     assert!(loki_body.contains(TRACE_ID_1));
     assert!(loki_body.contains(SPAN_ID_1));
     let _parsed_loki = mcj1::parse(loki_body)?;
@@ -2535,7 +2695,7 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
     assert_eq!(exec_proj.manifest.class_uid, None);
     assert!(!exec_rec.attributes().contains_key("munio.ocsf_class_uid"));
 
-    // 2. Process observation -> OCSF 1007 (Launch and Terminate)
+    // 2. Process observation -> OCSF 1007 (Launch and Terminate, including required actor)
     let proc_start = ProcessObservationRecord::new(
         "proc-start-1",
         1_700_000_000_123,
@@ -2545,12 +2705,14 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         "muniod",
         "/usr/sbin/muniod",
         "dev-01",
+        make_actor()?,
         Some("ev-proc-1".to_owned()),
     )?;
     let ocsf_start = project_process_observation_to_ocsf(&proc_start);
     let JsonValue::Object(m_start) = ocsf_start else {
         return Err("expected OCSF 1007 object".into());
     };
+    assert_eq!(m_start.get("category_uid"), Some(&JsonValue::Int(1)));
     assert_eq!(
         m_start.get("class_uid"),
         Some(&JsonValue::Int(i64::from(OCSF_PROCESS_ACTIVITY_CLASS_UID)))
@@ -2560,6 +2722,33 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
     assert_eq!(
         m_start.get("activity_name"),
         Some(&JsonValue::String("Launch".to_owned()))
+    );
+    assert_eq!(m_start.get("severity_id"), Some(&JsonValue::Int(1)));
+    assert_eq!(
+        m_start.get("time"),
+        Some(&JsonValue::Int(1_700_000_000_123))
+    );
+    let Some(JsonValue::Object(actor_obj)) = m_start.get("actor") else {
+        return Err("missing required actor object in OCSF 1007".into());
+    };
+    let Some(JsonValue::Object(actor_user)) = actor_obj.get("user") else {
+        return Err("missing actor.user in OCSF 1007".into());
+    };
+    assert_eq!(
+        actor_user.get("name"),
+        Some(&JsonValue::String("root".to_owned()))
+    );
+    assert_eq!(
+        actor_user.get("uid"),
+        Some(&JsonValue::String("0".to_owned()))
+    );
+    let Some(JsonValue::Object(actor_proc)) = actor_obj.get("process") else {
+        return Err("missing actor.process in OCSF 1007".into());
+    };
+    assert_eq!(actor_proc.get("pid"), Some(&JsonValue::Int(1)));
+    assert_eq!(
+        actor_proc.get("name"),
+        Some(&JsonValue::String("systemd".to_owned()))
     );
     let Some(JsonValue::Object(unmapped)) = m_start.get("unmapped") else {
         return Err("missing unmapped in OCSF 1007".into());
@@ -2573,6 +2762,7 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         Some(&JsonValue::String("ev-proc-1".to_owned()))
     );
 
+    let user_only_actor = ProcessActor::new(Some("ops".to_owned()), None, None, None)?;
     let proc_stop = ProcessObservationRecord::new(
         "proc-stop-1",
         1_700_000_000_999,
@@ -2582,6 +2772,7 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         "muniod",
         "/usr/sbin/muniod",
         "dev-01",
+        user_only_actor,
         None,
     )?;
     let JsonValue::Object(m_stop) = project_process_observation_to_ocsf(&proc_stop) else {
@@ -2593,6 +2784,38 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         m_stop.get("activity_name"),
         Some(&JsonValue::String("Terminate".to_owned()))
     );
+    let Some(JsonValue::Object(stop_actor)) = m_stop.get("actor") else {
+        return Err("missing actor in stop OCSF 1007".into());
+    };
+    assert!(stop_actor.contains_key("user"));
+    assert!(!stop_actor.contains_key("process"));
+
+    let pid_only_actor = ProcessActor::new(None, None, Some(4242), None)?;
+    let proc_pid_only = ProcessObservationRecord::new(
+        "proc-pid-only-1",
+        1_700_000_001_000,
+        ProcessAction::Start,
+        4243,
+        None,
+        "worker",
+        "/usr/bin/worker",
+        "dev-01",
+        pid_only_actor,
+        None,
+    )?;
+    let JsonValue::Object(m_pid_only) = project_process_observation_to_ocsf(&proc_pid_only) else {
+        return Err("expected OCSF 1007 pid-only object".into());
+    };
+    let Some(JsonValue::Object(pid_only_actor_obj)) = m_pid_only.get("actor") else {
+        return Err("missing actor in pid-only OCSF 1007".into());
+    };
+    assert!(!pid_only_actor_obj.contains_key("user"));
+    let Some(JsonValue::Object(pid_only_proc)) = pid_only_actor_obj.get("process") else {
+        return Err("missing actor.process in pid-only OCSF 1007".into());
+    };
+    assert_eq!(pid_only_proc.get("pid"), Some(&JsonValue::Int(4242)));
+    assert!(!pid_only_proc.contains_key("name"));
+    assert!(!stop_actor.contains_key("process"));
 
     // 3. Public API activity audit -> native-only (class_uid = None, proposed 6003 pending)
     let reg = api_activity_ocsf_register_entry();
@@ -2750,12 +2973,27 @@ fn transport_ack_validation_and_local_evidence_storage_gate_boundaries() -> Test
             rejected_count: 0,
         }
     );
+    // Per OTLP 1.12.0, an empty PartialSuccess (rejected_count == 0 and absent/whitespace
+    // error_message) denotes full success and is accepted cleanly.
+    for empty_msg in [None, Some("   ".to_owned())] {
+        assert_eq!(
+            TransportAck::OtlpPartialSuccess {
+                rejected_count: 0,
+                error_message: empty_msg,
+            }
+            .validate_for_protocol(ExportProtocol::OtlpGrpc, 3)?,
+            ValidatedAck {
+                accepted_count: 3,
+                rejected_count: 0,
+            }
+        );
+    }
     assert!(matches!(
         TransportAck::OtlpPartialSuccess {
             rejected_count: 0,
-            error_message: Some("   ".to_owned()),
+            error_message: None,
         }
-        .validate_for_batch(3),
+        .validate_for_protocol(ExportProtocol::SplunkHec, 3),
         Err(TelemetryError::InvalidTransportAck { .. })
     ));
     assert!(matches!(
@@ -2766,11 +3004,10 @@ fn transport_ack_validation_and_local_evidence_storage_gate_boundaries() -> Test
         .validate_for_batch(3),
         Err(TelemetryError::InvalidTransportAck { .. })
     ));
-    assert!(validate_otlp_partial_success_accounting(0, 0, true).is_err());
-    assert!(validate_otlp_partial_success_accounting(3, 4, true).is_err());
-    assert!(validate_otlp_partial_success_accounting(3, 0, false).is_err());
-    assert_eq!(validate_otlp_partial_success_accounting(3, 0, true)?, 3);
-    assert_eq!(validate_otlp_partial_success_accounting(3, 3, false)?, 0);
+    assert!(validate_otlp_partial_success_accounting(0, 0).is_err());
+    assert!(validate_otlp_partial_success_accounting(3, 4).is_err());
+    assert_eq!(validate_otlp_partial_success_accounting(3, 0)?, 3);
+    assert_eq!(validate_otlp_partial_success_accounting(3, 3)?, 0);
 
     // SendContext & CancellationToken contract
     let cancel = CancellationToken::default();
@@ -3142,8 +3379,8 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     assert_eq!(b_rep.accepted_count, 1);
     assert!(!b_rep.degraded);
 
-    // 5. Protected Audit record on a-splunk honors exponential backoff and is RETAINED across
-    //    PartialReject retry rounds (never dropped on retry exhaustion).
+    // 5. Protected Audit record on a-splunk honors exponential backoff and enforces bounded
+    //    max_retries on PartialReject (dropping cleanly once max_retries = 1 is exhausted).
     let loki_id = DestinationId::parse("a-loki")?;
     let splunk_id = DestinationId::parse("a-splunk")?;
     let splunk_backoff = pipeline.flush_destination_at(&splunk_id, &transport, t0)?;
@@ -3161,8 +3398,8 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     );
     let splunk_rep2 = pipeline.flush_destination_at(&splunk_id, &transport, t1)?;
     assert_eq!(splunk_rep2.dispatched_count, 1);
-    assert_eq!(splunk_rep2.retried_count, 1);
-    assert_eq!(splunk_rep2.dropped_count, 0);
+    assert_eq!(splunk_rep2.retried_count, 0);
+    assert_eq!(splunk_rep2.dropped_count, 1);
     assert_eq!(splunk_rep2.partial_rejected_count, 1);
 
     // Permanent transport error drops batch cleanly without retries (including protected records)
@@ -3176,9 +3413,9 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         }),
     );
     let splunk_perm = pipeline.flush_destination_at(&splunk_id, &transport, t2)?;
-    assert_eq!(splunk_perm.dispatched_count, 2);
+    assert_eq!(splunk_perm.dispatched_count, 1);
     assert_eq!(splunk_perm.accepted_count, 0);
-    assert_eq!(splunk_perm.dropped_count, 2);
+    assert_eq!(splunk_perm.dropped_count, 1);
     assert!(splunk_perm.degraded);
 
     // OTLP warning-only OtlpPartialSuccess (rejected_count == 0, non-empty warning over 256B)
@@ -3200,6 +3437,21 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         Some(MAX_COLLECTOR_WARNING_BYTES)
     );
     assert!(loki_warn_rep.degraded);
+
+    // Empty OtlpPartialSuccess clears degraded state just like FullAck
+    let clear_log = make_log("loki-clear", RecordClass::Audit)?;
+    let _ = pipeline.enqueue_record(&t_a, &clear_log, 19_000_000_000)?;
+    scripted.push(
+        "a-loki",
+        Ok(TransportAck::OtlpPartialSuccess {
+            rejected_count: 0,
+            error_message: None,
+        }),
+    );
+    let loki_clear_rep = pipeline.flush_destination_at(&loki_id, &transport, t2)?;
+    assert_eq!(loki_clear_rep.accepted_count, 1);
+    assert!(!loki_clear_rep.degraded);
+    assert_eq!(loki_clear_rep.collector_warning, None);
 
     // 6. Unknown destination errors
     let missing_id = DestinationId::parse("does-not-exist")?;
@@ -3234,7 +3486,7 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     assert_eq!(loki_health.protected_drops_total, 2); // 1 full + 1 OTLP partial-rejected
     assert_eq!(loki_health.partial_rejects_total, 1);
     assert_eq!(loki_health.projection_errors_total, 1);
-    assert_eq!(loki_health.sent_items_total, 2);
+    assert_eq!(loki_health.sent_items_total, 3);
     assert_eq!(loki_health.started_at_unix_nanos, 1_000_000_000);
     assert!(loki_health.degraded);
 
@@ -3465,6 +3717,7 @@ fn boundary_lengths_parent_pid_batch_cap_and_multi_partial_reject() -> TestResul
         max_field.clone(),
         "/usr/bin/muniod",
         "dev-boundary-1",
+        make_actor()?,
         None,
     )?;
     assert_eq!(proc_with_parent.parent_pid(), Some(42));
@@ -3480,6 +3733,7 @@ fn boundary_lengths_parent_pid_batch_cap_and_multi_partial_reject() -> TestResul
         "muniod",
         "/usr/bin/muniod",
         "dev-boundary-1",
+        make_actor()?,
         None,
     )?;
     assert_eq!(proc_without_parent.parent_pid(), None);
@@ -4037,20 +4291,23 @@ fn otlp_json_recursive_schema_validator_verifies_loki_kvlist_and_all_signals() -
     let Some(JsonValue::Array(attrs)) = lr0.get("attributes") else {
         return Err("missing attributes".into());
     };
-    let mut found_loki_kvlist = false;
+    let mut found_native_service_component = false;
     for attr in attrs {
         validate_otlp_kv_json(attr)?;
-        if let JsonValue::Object(kv) = attr
-            && kv.get("key") == Some(&JsonValue::String("loki.structured_metadata".to_owned()))
-            && let Some(JsonValue::Object(val_obj)) = kv.get("value")
-            && val_obj.contains_key("kvlistValue")
-        {
-            found_loki_kvlist = true;
+        if let JsonValue::Object(kv) = attr {
+            assert_ne!(
+                kv.get("key"),
+                Some(&JsonValue::String("loki.structured_metadata".to_owned())),
+                "must not emit synthetic loki.structured_metadata attribute"
+            );
+            if kv.get("key") == Some(&JsonValue::String("service.component".to_owned())) {
+                found_native_service_component = true;
+            }
         }
     }
     assert!(
-        found_loki_kvlist,
-        "loki.structured_metadata must be a valid kvlistValue"
+        found_native_service_component,
+        "Loki structured metadata must be emitted as native OTLP logRecord attributes"
     );
     Ok(())
 }
@@ -4744,5 +5001,311 @@ fn body_otlp_budget_loki_tempo_mcj1_cost_and_grpc_batch_shrink_work_end_to_end()
     let encoded_m = encode_otlp_metrics_batch(&grpc_cfg, &[metric_with_start])?;
     assert_eq!(encoded_m.content_type(), "application/grpc");
     assert!(!encoded_m.body_bytes().is_empty());
+    Ok(())
+}
+
+#[test]
+fn splunk_hec_request_ceiling_hol_bypass_and_timeout_reservation_work_end_to_end() -> TestResult {
+    let t_a = tenant_a()?;
+
+    // 1. Splunk HEC request byte ceiling splits multi-event batches and quarantines solo
+    //    oversized records without losing valid siblings.
+    let hec_dest = make_dest(
+        "hec-ceiling",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("secretref://kv/hec"),
+        16,
+        8,
+        1,
+        0,
+        ProtocolOptions {
+            splunk_hec_max_request_bytes: Some(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES),
+            ..ProtocolOptions::default()
+        },
+    )?
+    .with_retry_backoff_base_millis(5_000)?;
+    let hec_id = hec_dest.id().clone();
+    let mut hec_pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![hec_dest.clone()], 1_000_000_000)?;
+
+    let med_body = JsonValue::String("m".repeat(120));
+    for idx in 0..3 {
+        let rec = TelemetryRecord::new(
+            format!("hec-med-{idx}"),
+            RecordClass::Audit,
+            1_700_000_000_000_000_000 + idx,
+            9,
+            "INFO",
+            med_body.clone(),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?;
+        hec_pipeline.enqueue_record(&t_a, &rec, 1_700_000_000_000_000_000)?;
+    }
+
+    let scripted = ScriptedTransport::new();
+    let transport: Arc<dyn ExportTransport> = scripted.clone();
+    let t0 = std::time::Instant::now();
+    let r1 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
+    let r2 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
+    assert_eq!(r1.accepted_count + r2.accepted_count, 3);
+    assert!(r1.accepted_count >= 1 && r2.accepted_count >= 1);
+    for (_, payload) in scripted.sent_snapshot() {
+        assert!(payload.body_bytes().len() <= MIN_SPLUNK_HEC_MAX_REQUEST_BYTES);
+    }
+
+    // Exact-fit 1-line Splunk HEC encoding verifies no phantom separator on the first line and
+    // inclusive `<= max_request_bytes` boundary.
+    let single_large = TelemetryRecord::new(
+        "hec-exact-one",
+        RecordClass::Audit,
+        1_700_000_000_000_000_005,
+        9,
+        "INFO",
+        JsonValue::String("q".repeat(900)),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    let measure_dest = make_dest(
+        "hec-measure",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("secretref://kv/hec"),
+        16,
+        8,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let exact_one_len =
+        encode_splunk_hec_batch(&measure_dest, std::slice::from_ref(&single_large))?
+            .body_bytes()
+            .len();
+    assert!(exact_one_len >= MIN_SPLUNK_HEC_MAX_REQUEST_BYTES);
+    let exact_one_dest = make_dest(
+        "hec-exact-one",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("secretref://kv/hec"),
+        16,
+        8,
+        1,
+        0,
+        ProtocolOptions {
+            splunk_hec_max_request_bytes: Some(exact_one_len),
+            ..ProtocolOptions::default()
+        },
+    )?;
+    let exact_one_encoded =
+        encode_splunk_hec_batch(&exact_one_dest, std::slice::from_ref(&single_large))?;
+    assert_eq!(exact_one_encoded.body_bytes().len(), exact_one_len);
+
+    // Exact 3-line newline-separator boundary in pipeline packing: budget = 3 * line_len + 1
+    // (1 byte short of the 2 newline separators needed for 3 lines) must split into 2 + 1.
+    let mut three_recs = Vec::with_capacity(3);
+    for idx in 0..3 {
+        three_recs.push(TelemetryRecord::new(
+            format!("hec-sep-{idx}"),
+            RecordClass::Audit,
+            1_700_000_000_000_000_020 + idx,
+            9,
+            "INFO",
+            JsonValue::String("s".repeat(200)),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?);
+    }
+    let sep_line_len = encode_splunk_hec_batch(&measure_dest, &three_recs[0..1])?
+        .body_bytes()
+        .len();
+    let sep_ceiling = sep_line_len * 3 + 1;
+    assert!(sep_ceiling >= MIN_SPLUNK_HEC_MAX_REQUEST_BYTES);
+    let sep_dest = make_dest(
+        "hec-sep-bound",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("secretref://kv/hec"),
+        16,
+        8,
+        1,
+        0,
+        ProtocolOptions {
+            splunk_hec_max_request_bytes: Some(sep_ceiling),
+            ..ProtocolOptions::default()
+        },
+    )?;
+    let sep_id = sep_dest.id().clone();
+    let mut sep_pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![sep_dest], 1_000_000_000)?;
+    for rec in &three_recs {
+        sep_pipeline.enqueue_record(&t_a, rec, 1_700_000_000_000_000_020)?;
+    }
+    let sep_scripted = ScriptedTransport::new();
+    let sep_transport: Arc<dyn ExportTransport> = sep_scripted.clone();
+    let sep_r1 = sep_pipeline.flush_destination_at(&sep_id, &sep_transport, t0)?;
+    let sep_r2 = sep_pipeline.flush_destination_at(&sep_id, &sep_transport, t0)?;
+    assert_eq!(sep_r1.accepted_count, 2);
+    assert_eq!(sep_r2.accepted_count, 1);
+    assert!(!sep_r1.degraded && !sep_r2.degraded);
+
+    // Solo record exceeding splunk_hec_max_request_bytes fails encode_splunk_hec_batch and is
+    // isolated/quarantined by the pipeline without dropping its valid sibling.
+    let oversized_hec = TelemetryRecord::new(
+        "hec-oversized",
+        RecordClass::Audit,
+        1_700_000_000_000_000_010,
+        9,
+        "INFO",
+        JsonValue::String("z".repeat(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES)),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    assert!(matches!(
+        encode_splunk_hec_batch(&hec_dest, std::slice::from_ref(&oversized_hec)),
+        Err(TelemetryError::PayloadEncodingFailed { .. })
+    ));
+    let valid_sibling = make_log("hec-sibling", RecordClass::Audit)?;
+    hec_pipeline.enqueue_record(&t_a, &oversized_hec, 1_700_000_000_000_000_010)?;
+    hec_pipeline.enqueue_record(&t_a, &valid_sibling, 1_700_000_000_000_000_011)?;
+    let r_iso_1 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
+    assert_eq!(r_iso_1.dropped_count, 1);
+    assert_eq!(r_iso_1.accepted_count, 0);
+    assert!(r_iso_1.degraded);
+    let r_iso_2 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
+    assert_eq!(r_iso_2.accepted_count, 1);
+    assert!(!r_iso_2.degraded);
+
+    // 2. End-to-end head-of-line backoff bypass on Splunk HEC:
+    //    `hol-a` enters 5s backoff via PartialReject; freshly enqueued `hol-b` delivers
+    //    immediately at t0 without waiting for `hol-a`'s backoff timer!
+    let hol_a = make_log("hol-a", RecordClass::Audit)?;
+    hec_pipeline.enqueue_record(&t_a, &hol_a, 1_700_000_001_000_000_000)?;
+    scripted.push(
+        "hec-ceiling",
+        Ok(TransportAck::PartialReject {
+            accepted_count: 0,
+            rejected_indices: vec![0],
+            reason_code: "rate_limited".to_owned(),
+        }),
+    );
+    let r_hol_reject = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
+    assert_eq!(r_hol_reject.retried_count, 1);
+
+    let hol_b = make_log("hol-b", RecordClass::Audit)?;
+    hec_pipeline.enqueue_record(&t_a, &hol_b, 1_700_000_002_000_000_000)?;
+    let r_hol_bypass = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
+    assert_eq!(r_hol_bypass.dispatched_count, 1);
+    assert_eq!(r_hol_bypass.accepted_count, 1);
+    assert!(!r_hol_bypass.degraded);
+    let last_body = scripted
+        .sent_snapshot()
+        .last()
+        .and_then(|(_, p)| p.body().map(str::to_owned))
+        .ok_or("missing hol-b body")?;
+    assert!(last_body.contains("hol-b"));
+    assert!(!last_body.contains("hol-a"));
+
+    // After backoff expires, `hol-a` retries and succeeds.
+    let r_hol_a =
+        hec_pipeline.flush_destination_at(&hec_id, &transport, t0 + Duration::from_secs(6))?;
+    assert_eq!(r_hol_a.accepted_count, 1);
+    assert!(!r_hol_a.degraded);
+
+    // 3. End-to-end timeout + refill + late Transient recovery enforces strict queue capacity.
+    struct HoldTransientTransport {
+        state: Mutex<(bool, bool)>, // (release, entered)
+        cvar: Condvar,
+    }
+    impl ExportTransport for HoldTransientTransport {
+        fn send(
+            &self,
+            _destination: &DestinationConfig,
+            _payload: &EncodedPayload,
+            _context: &SendContext,
+        ) -> Result<TransportAck, TransportError> {
+            let Ok(mut g) = self.state.lock() else {
+                return Err(TransportError::Transient {
+                    code: "poisoned".to_owned(),
+                });
+            };
+            g.1 = true;
+            self.cvar.notify_all();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !g.0 && std::time::Instant::now() < deadline {
+                match self.cvar.wait_timeout(g, Duration::from_millis(5)) {
+                    Ok((next, _)) => g = next,
+                    Err(_) => break,
+                }
+            }
+            Err(TransportError::Transient {
+                code: "late_transient".to_owned(),
+            })
+        }
+    }
+
+    let tight_dest = make_dest(
+        "tight-res",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        2,
+        1,
+        2,
+        0,
+        ProtocolOptions::default(),
+    )?
+    .with_send_timeout_millis(30)?;
+    let tight_id = tight_dest.id().clone();
+    let mut tight_pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![tight_dest], 1_000_000_000)?;
+    tight_pipeline.enqueue_record(&t_a, &make_log("r1", RecordClass::Audit)?, 1)?;
+    tight_pipeline.enqueue_record(&t_a, &make_log("r2", RecordClass::OperationalLog)?, 2)?;
+
+    let hold = Arc::new(HoldTransientTransport {
+        state: Mutex::new((false, false)),
+        cvar: Condvar::new(),
+    });
+    let hold_transport: Arc<dyn ExportTransport> = hold.clone();
+    let rep_to = tight_pipeline.flush_destination(&tight_id, &hold_transport)?;
+    assert_eq!(rep_to.in_doubt_count, 1);
+
+    // While r1 is in-flight and r2 is queued (reserved == 2 == cap), operational r3 drops!
+    let r3_out =
+        tight_pipeline.enqueue_record(&t_a, &make_log("r3", RecordClass::OperationalLog)?, 3)?;
+    assert_eq!(
+        r3_out.get(&tight_id),
+        Some(&EnqueueOutcome::DroppedQueueFull)
+    );
+
+    // Release late worker -> r1 returns to front cleanly; backlog_len == 2 <= cap!
+    if let Ok(mut g) = hold.state.lock() {
+        g.0 = true;
+        hold.cvar.notify_all();
+    }
+    let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut reaped = tight_pipeline.flush_destination(&tight_id, &hold_transport)?;
+    while reaped.in_doubt_count == 1 && std::time::Instant::now() < reap_deadline {
+        std::thread::yield_now();
+        reaped = tight_pipeline.flush_destination(&tight_id, &hold_transport)?;
+    }
+    assert_eq!(reaped.in_doubt_count, 0);
+    assert_eq!(reaped.retried_count, 1);
+    let snap = tight_pipeline.snapshot_health(10);
+    assert_eq!(snap[0].backlog_len, 2);
+    assert_eq!(snap[0].in_doubt_len, 0);
     Ok(())
 }

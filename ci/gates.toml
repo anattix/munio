@@ -533,6 +533,7 @@ harnesses = [
     "munio_telemetry::pipeline::kani_proofs::kani_otlp_partial_success_accounting_and_protocol_isolation",
     "munio_telemetry::pipeline::kani_proofs::kani_partial_reject_accounting_enforces_conservation_strict_order_and_non_retention",
     "munio_telemetry::pipeline::kani_proofs::kani_protected_classes_never_sampled_across_all_rates",
+    "munio_telemetry::pipeline::kani_proofs::kani_queue_state_machine_reservations_retry_and_liveness",
     "munio_tenancy::break_glass::kani_proofs::kani_alias_collapse_order_independent",
     "munio_tenancy::break_glass::kani_proofs::kani_component_decision_fold_order_independent",
     "munio_tenancy::break_glass::kani_proofs::kani_review_decision_merge_semilattice",
