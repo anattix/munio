@@ -23,6 +23,7 @@ struct ParsedField {
 struct ParsedMessage {
     fields: Vec<ParsedField>,
     oneofs: BTreeMap<String, Vec<ParsedField>>,
+    reserved_ranges: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +120,7 @@ fn tokenize(src: &str) -> Result<Vec<String>, String> {
             i += 1;
             continue;
         }
-        if matches!(b, b'{' | b'}' | b'(' | b')' | b';' | b'=') {
+        if matches!(b, b'{' | b'}' | b'(' | b')' | b';' | b'=' | b',') {
             tokens.push(char::from(b).to_string());
             i += 1;
             continue;
@@ -144,7 +145,7 @@ fn tokenize(src: &str) -> Result<Vec<String>, String> {
         let start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'{' | b'}' | b'(' | b')' | b';' | b'=')
+            && !matches!(bytes[i], b'{' | b'}' | b'(' | b')' | b';' | b'=' | b',')
         {
             i += 1;
         }
@@ -221,6 +222,41 @@ fn parse_message_body(tokens: &[String], pos: &mut usize) -> Result<ParsedMessag
             }
             if msg.oneofs.insert(oneof_name.clone(), arms).is_some() {
                 return Err(format!("duplicate oneof `{oneof_name}`"));
+            }
+        } else if tok == "reserved" {
+            *pos += 1;
+            loop {
+                let start_str = next_tok(tokens, pos)?;
+                let start = start_str
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid reserved start `{start_str}`"))?;
+                let end = if tokens.get(*pos).map(String::as_str) == Some("to") {
+                    *pos += 1;
+                    let end_str = next_tok(tokens, pos)?;
+                    end_str
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid reserved end `{end_str}`"))?
+                } else {
+                    start
+                };
+                if end < start {
+                    return Err(format!("inverted reserved range `{start} to {end}`"));
+                }
+                msg.reserved_ranges.push((start, end));
+                match tokens.get(*pos).map(String::as_str) {
+                    Some(",") => {
+                        *pos += 1;
+                    }
+                    Some(";") => {
+                        *pos += 1;
+                        break;
+                    }
+                    other => {
+                        return Err(format!(
+                            "expected `,` or `;` in reserved statement, found `{other:?}`"
+                        ));
+                    }
+                }
             }
         } else {
             msg.fields.push(parse_field(tokens, pos)?);
@@ -357,6 +393,7 @@ fn assert_canonical_carrier_messages(parsed: &ParsedProto) {
             },
         ],
         oneofs: BTreeMap::new(),
+        reserved_ranges: Vec::new(),
     };
 
     let expected_error = ParsedMessage {
@@ -367,6 +404,7 @@ fn assert_canonical_carrier_messages(parsed: &ParsedProto) {
             number: 7,
         }],
         oneofs: BTreeMap::new(),
+        reserved_ranges: vec![(1, 6)],
     };
 
     let mut expected_oneofs = BTreeMap::new();
@@ -390,6 +428,7 @@ fn assert_canonical_carrier_messages(parsed: &ParsedProto) {
     let expected_response = ParsedMessage {
         fields: Vec::new(),
         oneofs: expected_oneofs,
+        reserved_ranges: Vec::new(),
     };
 
     let mut expected_messages = BTreeMap::new();

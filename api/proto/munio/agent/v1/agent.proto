@@ -1,8 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Munio Agent Control-Plane & Work-Stream Wire Contract (Proto3).
+
 syntax = "proto3";
+
 package munio.agent.v1;
-message CanonicalCarrier { string schema_id = 1; bytes canonical_bytes = 2; string digest_algorithm = 3; bytes digest_bytes = 4; string request_id = 5; repeated string critical_extensions = 6; }
-message ErrorCarrier { bytes error_detail_bytes = 7; }
-message ResponseCarrier { oneof outcome { CanonicalCarrier success = 1; ErrorCarrier error = 2; } }
+
+// Canonical MCJ-1 payload carrier with domain-separated metadata-bound digest.
+message CanonicalCarrier {
+  string schema_id = 1;
+  bytes canonical_bytes = 2;
+  string digest_algorithm = 3;
+  bytes digest_bytes = 4;
+  string request_id = 5;
+  repeated string critical_extensions = 6;
+}
+
+// Structured application error carrier wrapping canonical MCJ-1 ErrorDetail bytes.
+message ErrorCarrier {
+  reserved 1 to 6;
+  bytes error_detail_bytes = 7;
+}
+
+// Exclusive unary or server-stream response outcome.
+message ResponseCarrier {
+  oneof outcome {
+    CanonicalCarrier success = 1;
+    ErrorCarrier error = 2;
+  }
+}
+
+// Agent control, work-stream, receipt, attestation, and hybrid KEM service.
 service AgentService {
   rpc Enroll(CanonicalCarrier) returns (ResponseCarrier);
   rpc Hello(CanonicalCarrier) returns (ResponseCarrier);

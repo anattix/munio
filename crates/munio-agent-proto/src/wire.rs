@@ -808,6 +808,13 @@ impl CanonicalCarrier {
     }
 
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// # Integrity Boundary
+    ///
+    /// Preserved unknown fields are **outside** the [`DigestAlgorithm::compute_carrier_digest`]
+    /// preimage and receive no cryptographic or structural integrity guarantee from
+    /// [`CanonicalCarrier`]. Callers must never use unknown fields to drive authorization,
+    /// policy, or other security-sensitive decisions.
     #[must_use]
     pub fn unknown_fields(&self) -> &[UnknownField] {
         &self.unknown_fields
@@ -1158,6 +1165,12 @@ impl ErrorCarrier {
     }
 
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// # Integrity Boundary
+    ///
+    /// `ErrorCarrier::decode_and_verify` validates only the canonical MCJ-1 `ErrorDetail` in
+    /// field `7`; preserved unknown fields are unauthenticated and unvalidated by this type and
+    /// must never drive authorization or trusted behavior.
     #[must_use]
     pub fn unknown_fields(&self) -> &[UnknownField] {
         &self.unknown_fields
@@ -1327,6 +1340,12 @@ impl ResponseCarrier {
     }
 
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// # Integrity Boundary
+    ///
+    /// Outer unknown fields on `ResponseCarrier` are outside the inner carrier digest preimage
+    /// and receive no integrity guarantee from [`ResponseCarrier::decode_and_verify`]; they must
+    /// never drive authorization or trusted behavior.
     #[must_use]
     pub fn unknown_fields(&self) -> &[UnknownField] {
         &self.unknown_fields
@@ -1342,6 +1361,9 @@ pub struct ProtobufAny {
     /// Serialized Proto3 payload bytes.
     pub value: Vec<u8>,
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// Preserved unknown fields receive no cryptographic integrity guarantee from [`ProtobufAny`]
+    /// and must never drive authorization or trusted behavior.
     pub unknown_fields: Vec<UnknownField>,
 }
 
@@ -1440,6 +1462,12 @@ pub struct GoogleRpcStatus {
     /// Attached structured detail payloads.
     pub details: Vec<ProtobufAny>,
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// # Integrity Boundary
+    ///
+    /// Unknown fields are preserved solely for Proto3 wire-format round-trip fidelity and are NOT
+    /// authenticated or integrity-covered by any signature on embedded payloads. Security-sensitive
+    /// consumers MUST ignore unknown fields when making authorization or trust decisions.
     pub unknown_fields: Vec<UnknownField>,
 }
 

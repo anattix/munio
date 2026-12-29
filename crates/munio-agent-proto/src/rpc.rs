@@ -60,7 +60,7 @@ pub enum AgentRpcMethod {
     SubmitReceipts,
     /// `/munio.agent.v1.AgentService/SyncState` (`SyncState` -> `SyncState`).
     SyncState,
-    /// `/munio.agent.v1.AgentService/Attest` (`AttestationInput` -> `attestation_appraisal_profile`).
+    /// `/munio.agent.v1.AgentService/Attest` (`AttestationInput` -> `AttestationAppraisalProfile`).
     Attest,
     /// `/munio.agent.v1.AgentService/OfferKeys` (`KemOffer` -> `KemResponse`).
     OfferKeys,
@@ -150,7 +150,7 @@ impl AgentRpcMethod {
                 path: "/munio.agent.v1.AgentService/Attest",
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "AttestationInput",
-                response_schema: "attestation_appraisal_profile",
+                response_schema: "AttestationAppraisalProfile",
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -374,7 +374,7 @@ mod tests {
         );
         assert_eq!(
             AgentRpcMethod::Attest.descriptor().response_schema,
-            "attestation_appraisal_profile"
+            "AttestationAppraisalProfile"
         );
         assert_eq!(
             resolve_rpc_path("/munio.cas.v1.CasService/SubmitPlan"),

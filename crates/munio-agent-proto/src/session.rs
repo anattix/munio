@@ -402,6 +402,18 @@ impl AgentNegotiation {
                 reason: "empty_negotiated_schemas",
             });
         }
+        validate_unique_strings(
+            &self.negotiated_schema_versions,
+            MAX_HELLO_SCHEMA_VERSIONS,
+            "negotiated_schema_versions",
+            "duplicate_negotiated_schema_version",
+        )?;
+        validate_unique_strings(
+            &self.negotiated_capabilities,
+            MAX_HELLO_CAPABILITIES,
+            "negotiated_capabilities",
+            "duplicate_negotiated_capability",
+        )?;
         self.effective_limits.validate()?;
         let expected_label = derive_and_validate_crypto_assurance(
             self.crypto_profile,
@@ -1751,6 +1763,103 @@ mod tests {
         assert_eq!(
             validate_unique_bounded(&[1u8, 2, 3, 4], 3, "items", "dup"),
             Err(ProtoError::LimitExceeded { limit: "items" })
+        );
+    }
+
+    #[test]
+    fn agent_negotiation_validate_enforces_schema_and_capability_collections() {
+        let hello = base_hello();
+        let peer = base_peer();
+        let policy = base_policy();
+        let base_neg = match negotiate_agent_session(&hello, &peer, &policy) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        assert_eq!(base_neg.validate(), Ok(()));
+
+        // Empty negotiated_capabilities remains valid.
+        let mut empty_caps = base_neg.clone();
+        empty_caps.negotiated_capabilities.clear();
+        assert_eq!(empty_caps.validate(), Ok(()));
+
+        let overlong = "x".repeat(MAX_FIELD_STRING_BYTES + 1);
+
+        // Schema collection: empty item, duplicate, overlong, and > MAX_HELLO_SCHEMA_VERSIONS.
+        let mut empty_schema_entry = base_neg.clone();
+        empty_schema_entry.negotiated_schema_versions = vec![String::new()];
+        assert_eq!(
+            empty_schema_entry.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "negotiated_schema_versions"
+            })
+        );
+
+        let mut dup_schema = base_neg.clone();
+        dup_schema.negotiated_schema_versions = vec!["1.0".to_string(), "1.0".to_string()];
+        assert_eq!(
+            dup_schema.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_negotiated_schema_version"
+            })
+        );
+
+        let mut long_schema = base_neg.clone();
+        long_schema.negotiated_schema_versions = vec![overlong.clone()];
+        assert_eq!(
+            long_schema.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "negotiated_schema_versions"
+            })
+        );
+
+        let mut too_many_schemas = base_neg.clone();
+        too_many_schemas.negotiated_schema_versions = (0..=MAX_HELLO_SCHEMA_VERSIONS)
+            .map(|i| alloc::format!("1.{i}"))
+            .collect();
+        assert_eq!(
+            too_many_schemas.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "negotiated_schema_versions"
+            })
+        );
+
+        // Capability collection: empty item, duplicate, overlong, and > MAX_HELLO_CAPABILITIES.
+        let mut empty_cap_entry = base_neg.clone();
+        empty_cap_entry.negotiated_capabilities = vec![String::new()];
+        assert_eq!(
+            empty_cap_entry.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "negotiated_capabilities"
+            })
+        );
+
+        let mut dup_cap = base_neg.clone();
+        dup_cap.negotiated_capabilities = vec!["cap.a".to_string(), "cap.a".to_string()];
+        assert_eq!(
+            dup_cap.validate(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_negotiated_capability"
+            })
+        );
+
+        let mut long_cap = base_neg.clone();
+        long_cap.negotiated_capabilities = vec![overlong];
+        assert_eq!(
+            long_cap.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "negotiated_capabilities"
+            })
+        );
+
+        let mut too_many_caps = base_neg;
+        too_many_caps.negotiated_capabilities = (0..=MAX_HELLO_CAPABILITIES)
+            .map(|i| alloc::format!("cap.{i}"))
+            .collect();
+        assert_eq!(
+            too_many_caps.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "negotiated_capabilities"
+            })
         );
     }
 }

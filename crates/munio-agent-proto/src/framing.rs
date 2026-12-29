@@ -5,7 +5,12 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::error::ProtoError;
+use crate::limits::HARD_MAX_MESSAGE_BYTES;
 use crate::wire::{ErrorDetail, RetryClass};
+
+const fn is_valid_max_message_bytes(max_message_bytes: u32) -> bool {
+    max_message_bytes != 0 && max_message_bytes <= HARD_MAX_MESSAGE_BYTES
+}
 
 /// Length of the standard gRPC message frame prefix (`1B compression flag + 4B BE length`).
 pub const GRPC_FRAME_HEADER_BYTES: usize = 5;
@@ -81,18 +86,23 @@ pub fn select_transport_binding(
 ///
 /// # Errors
 ///
-/// Returns [`ProtoError::MessageTooLarge`] when `payload.len() > max_message_bytes`.
+/// Returns [`ProtoError::LimitExceeded`] when `max_message_bytes` is `0` or exceeds
+/// [`HARD_MAX_MESSAGE_BYTES`], or [`ProtoError::MessageTooLarge`] when
+/// `payload.len() > max_message_bytes`.
 pub fn encode_grpc_frame(payload: &[u8], max_message_bytes: u32) -> Result<Vec<u8>, ProtoError> {
+    if !is_valid_max_message_bytes(max_message_bytes) {
+        return Err(ProtoError::LimitExceeded {
+            limit: "max_message_bytes",
+        });
+    }
     if payload.len() > max_message_bytes as usize {
         return Err(ProtoError::MessageTooLarge {
             actual: payload.len(),
             limit: max_message_bytes,
         });
     }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| ProtoError::MessageTooLarge {
-        actual: payload.len(),
-        limit: max_message_bytes,
-    })?;
+    // `payload.len() <= max_message_bytes as usize <= HARD_MAX_MESSAGE_BYTES` is enforced above.
+    let len_u32 = u32::try_from(payload.len()).unwrap_or(max_message_bytes);
     let mut out = Vec::with_capacity(GRPC_FRAME_HEADER_BYTES + payload.len());
     out.push(GRPC_COMPRESSION_NONE);
     out.extend_from_slice(&len_u32.to_be_bytes());
@@ -107,13 +117,19 @@ pub fn encode_grpc_frame(payload: &[u8], max_message_bytes: u32) -> Result<Vec<u
 ///
 /// # Errors
 ///
-/// Returns [`ProtoError::InvalidFrame`] when `header.len() < 5`,
+/// Returns [`ProtoError::LimitExceeded`] when `max_message_bytes` is `0` or exceeds
+/// [`HARD_MAX_MESSAGE_BYTES`], [`ProtoError::InvalidFrame`] when `header.len() < 5`,
 /// [`ProtoError::CompressedFrameForbidden`] when `header[0] != 0`, or
 /// [`ProtoError::MessageTooLarge`] when the declared length exceeds `max_message_bytes`.
 pub const fn parse_grpc_frame_header(
     header: &[u8],
     max_message_bytes: u32,
 ) -> Result<u32, ProtoError> {
+    if !is_valid_max_message_bytes(max_message_bytes) {
+        return Err(ProtoError::LimitExceeded {
+            limit: "max_message_bytes",
+        });
+    }
     if header.len() < GRPC_FRAME_HEADER_BYTES {
         return Err(ProtoError::InvalidFrame {
             reason: "truncated_header",
@@ -137,8 +153,9 @@ pub const fn parse_grpc_frame_header(
 ///
 /// # Errors
 ///
-/// Returns [`ProtoError::InvalidFrame`], [`ProtoError::CompressedFrameForbidden`], or
-/// [`ProtoError::MessageTooLarge`].
+/// Returns [`ProtoError::LimitExceeded`] when `max_message_bytes` is `0` or exceeds
+/// [`HARD_MAX_MESSAGE_BYTES`], or [`ProtoError::InvalidFrame`],
+/// [`ProtoError::CompressedFrameForbidden`], or [`ProtoError::MessageTooLarge`].
 pub fn decode_grpc_frame(frame: &[u8], max_message_bytes: u32) -> Result<&[u8], ProtoError> {
     let declared = parse_grpc_frame_header(frame, max_message_bytes)?;
     let expected_total = GRPC_FRAME_HEADER_BYTES
@@ -157,7 +174,11 @@ pub fn decode_grpc_frame(frame: &[u8], max_message_bytes: u32) -> Result<&[u8], 
             reason: "trailing_bytes",
         });
     }
-    Ok(&frame[GRPC_FRAME_HEADER_BYTES..expected_total])
+    frame
+        .get(GRPC_FRAME_HEADER_BYTES..expected_total)
+        .ok_or(ProtoError::InvalidFrame {
+            reason: "truncated_payload",
+        })
 }
 
 /// Bounded batch returned by [`GrpcFrameDecoder::push_and_drain_bounded`].
@@ -175,12 +196,14 @@ pub struct FrameDrainBatch {
 /// Incremental, bounded decoder for streams of 5-byte gRPC message frames.
 ///
 /// Validates every 5-byte frame header before buffering payload bytes, caps retained buffered
-/// bytes to `max_message_bytes + 5`, and scans coalesced frames in `O(n)` total time with zero
-/// quadratic front-draining.
+/// bytes to `max_message_bytes + 5`, scans coalesced frames in `O(n)` total time with zero
+/// quadratic front-draining, and latches terminal framing or callback errors fail-closed so a
+/// failed stream can never accidentally resume mid-frame.
 #[derive(Debug, Clone)]
 pub struct GrpcFrameDecoder {
     max_message_bytes: u32,
     buffer: Vec<u8>,
+    poisoned: bool,
 }
 
 impl GrpcFrameDecoder {
@@ -188,9 +211,10 @@ impl GrpcFrameDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::LimitExceeded`] when `max_message_bytes == 0`.
+    /// Returns [`ProtoError::LimitExceeded`] when `max_message_bytes == 0` or exceeds
+    /// [`HARD_MAX_MESSAGE_BYTES`].
     pub const fn new(max_message_bytes: u32) -> Result<Self, ProtoError> {
-        if max_message_bytes == 0 {
+        if !is_valid_max_message_bytes(max_message_bytes) {
             return Err(ProtoError::LimitExceeded {
                 limit: "max_message_bytes",
             });
@@ -198,6 +222,7 @@ impl GrpcFrameDecoder {
         Ok(Self {
             max_message_bytes,
             buffer: Vec::new(),
+            poisoned: false,
         })
     }
 
@@ -205,6 +230,17 @@ impl GrpcFrameDecoder {
     #[must_use]
     pub const fn buffered_len(&self) -> usize {
         self.buffer.len()
+    }
+
+    /// Whether a prior framing or callback error has permanently poisoned this decoder.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn poison(&mut self) {
+        self.buffer.clear();
+        self.poisoned = true;
     }
 
     /// Incrementally decode every complete frame contained in `incoming` (plus any previously
@@ -215,13 +251,26 @@ impl GrpcFrameDecoder {
     /// `incoming`; only partial frames spanning chunk boundaries are retained in `self.buffer`,
     /// bounded strictly to `max_message_bytes + 5` bytes.
     ///
+    /// # Terminal Error Contract
+    ///
+    /// Any framing error or error returned by `on_frame` clears the internal buffer and latches
+    /// [`Self::is_poisoned`]. All subsequent calls to [`Self::decode_each`],
+    /// [`Self::push_and_drain_bounded`], and [`Self::finish`] fail closed with
+    /// `ProtoError::InvalidFrame { reason: "decoder_poisoned" }`.
+    ///
     /// # Errors
     ///
-    /// Fails closed on compressed frames, oversized frames, or any error returned by `on_frame`.
+    /// Fails closed on a poisoned decoder, compressed frames, oversized frames, or any error
+    /// returned by `on_frame`.
     pub fn decode_each<F>(&mut self, incoming: &[u8], on_frame: F) -> Result<(), ProtoError>
     where
         F: FnMut(&[u8]) -> Result<(), ProtoError>,
     {
+        if self.poisoned {
+            return Err(ProtoError::InvalidFrame {
+                reason: "decoder_poisoned",
+            });
+        }
         self.decode_stream(incoming, None, on_frame).map(|_| ())
     }
 
@@ -229,15 +278,29 @@ impl GrpcFrameDecoder {
     /// previously buffered partial frame), returning the extracted payloads and the exact number
     /// of bytes consumed from `incoming`.
     ///
+    /// # Error Contract
+    ///
+    /// - If the decoder is already poisoned, fails immediately with
+    ///   `ProtoError::InvalidFrame { reason: "decoder_poisoned" }`.
+    /// - Argument validation (`max_frames == 0`) runs before inspecting `incoming` and does
+    ///   **not** poison an unpoisoned decoder.
+    /// - Framing errors (compressed or oversized headers) latch [`Self::is_poisoned`] permanently.
+    ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::LimitExceeded`] when `max_frames == 0`, or fails closed on
-    /// compressed or oversized frame headers before buffering payload bytes.
+    /// Returns [`ProtoError::InvalidFrame`] if poisoned, [`ProtoError::LimitExceeded`] when
+    /// `max_frames == 0`, or fails closed on compressed or oversized frame headers before
+    /// buffering payload bytes.
     pub fn push_and_drain_bounded(
         &mut self,
         incoming: &[u8],
         max_frames: usize,
     ) -> Result<FrameDrainBatch, ProtoError> {
+        if self.poisoned {
+            return Err(ProtoError::InvalidFrame {
+                reason: "decoder_poisoned",
+            });
+        }
         if max_frames == 0 {
             return Err(ProtoError::LimitExceeded {
                 limit: "max_frames",
@@ -263,41 +326,49 @@ impl GrpcFrameDecoder {
     where
         F: FnMut(&[u8]) -> Result<(), ProtoError>,
     {
-        let mut pos = 0usize;
+        let mut rem = incoming;
         let mut emitted = 0usize;
 
         if !self.buffer.is_empty() {
             let need_hdr = GRPC_FRAME_HEADER_BYTES.saturating_sub(self.buffer.len());
-            let take_hdr = need_hdr.min(incoming.len());
-            self.buffer.extend_from_slice(&incoming[..take_hdr]);
-            pos = take_hdr;
+            let take_hdr = need_hdr.min(rem.len());
+            let (hdr_part, after_hdr_part) = rem.split_at_checked(take_hdr).unwrap_or((rem, &[]));
+            self.buffer.extend_from_slice(hdr_part);
+            rem = after_hdr_part;
             if self.buffer.len() < GRPC_FRAME_HEADER_BYTES {
-                return Ok(pos);
+                return Ok(incoming.len().saturating_sub(rem.len()));
             }
             let declared = match parse_grpc_frame_header(&self.buffer, self.max_message_bytes) {
                 Ok(d) => d,
                 Err(err) => {
-                    self.buffer.clear();
+                    self.poison();
                     return Err(err);
                 }
             };
-            let total = GRPC_FRAME_HEADER_BYTES + declared as usize;
-            let need_payload = total - self.buffer.len();
-            let avail = incoming.len() - pos;
-            if avail < need_payload {
-                self.buffer.extend_from_slice(&incoming[pos..]);
+            // `declared <= self.max_message_bytes <= HARD_MAX_MESSAGE_BYTES` (64 MiB), so
+            // `GRPC_FRAME_HEADER_BYTES + declared` cannot overflow `usize`, and `self.buffer`
+            // holds strictly fewer than `total` bytes until the payload completes.
+            let total = GRPC_FRAME_HEADER_BYTES.saturating_add(declared as usize);
+            let need_payload = total.saturating_sub(self.buffer.len());
+            let Some((payload_part, tail)) = rem.split_at_checked(need_payload) else {
+                self.buffer.extend_from_slice(rem);
                 return Ok(incoming.len());
-            }
-            self.buffer
-                .extend_from_slice(&incoming[pos..pos + need_payload]);
-            pos += need_payload;
-            let res = on_frame(&self.buffer[GRPC_FRAME_HEADER_BYTES..total]);
+            };
+            self.buffer.extend_from_slice(payload_part);
+            rem = tail;
+            let frame_payload = self
+                .buffer
+                .get(GRPC_FRAME_HEADER_BYTES..total)
+                .unwrap_or(&[]);
+            let res = on_frame(frame_payload);
             self.buffer.clear();
-            res?;
+            if let Err(err) = res {
+                self.poison();
+                return Err(err);
+            }
             emitted += 1;
         }
 
-        let mut rem = &incoming[pos..];
         while !rem.is_empty() {
             if let Some(limit) = max_frames
                 && emitted >= limit
@@ -310,26 +381,43 @@ impl GrpcFrameDecoder {
                 rem = &[];
                 break;
             };
-            let declared = parse_grpc_frame_header(rem, self.max_message_bytes)?;
+            let declared = match parse_grpc_frame_header(rem, self.max_message_bytes) {
+                Ok(d) => d,
+                Err(err) => {
+                    self.poison();
+                    return Err(err);
+                }
+            };
             let Some((payload, tail)) = after_header.split_at_checked(declared as usize) else {
                 self.buffer.extend_from_slice(rem);
                 rem = &[];
                 break;
             };
-            on_frame(payload)?;
+            if let Err(err) = on_frame(payload) {
+                self.poison();
+                return Err(err);
+            }
             rem = tail;
             emitted += 1;
         }
 
-        Ok(incoming.len() - rem.len())
+        Ok(incoming.len().saturating_sub(rem.len()))
     }
 
-    /// Verify that no truncated partial frame remains buffered when the transport stream ends.
+    /// Verify that the decoder is not poisoned and no truncated partial frame remains buffered
+    /// when the transport stream ends.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::InvalidFrame`] when trailing unparsed bytes remain in the buffer.
+    /// Returns [`ProtoError::InvalidFrame`] (`"decoder_poisoned"`) if a prior error poisoned the
+    /// decoder, or [`ProtoError::InvalidFrame`] (`"trailing_partial_frame"`) when trailing
+    /// unparsed bytes remain in the buffer.
     pub const fn finish(&self) -> Result<(), ProtoError> {
+        if self.poisoned {
+            return Err(ProtoError::InvalidFrame {
+                reason: "decoder_poisoned",
+            });
+        }
         if self.buffer.is_empty() {
             Ok(())
         } else {
@@ -723,7 +811,11 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= 16);
         let max_bytes: u32 = kani::any();
-        kani::assume(max_bytes <= 16);
+        kani::assume(
+            max_bytes <= 16
+                || max_bytes == HARD_MAX_MESSAGE_BYTES
+                || max_bytes == HARD_MAX_MESSAGE_BYTES + 1,
+        );
 
         let mut buf = [0u8; 16];
         let mut idx = 0usize;
@@ -734,7 +826,14 @@ mod kani_proofs {
         let slice = &buf[..len];
 
         let decoded = decode_grpc_frame(slice, max_bytes);
-        if len < GRPC_FRAME_HEADER_BYTES {
+        if max_bytes == 0 || max_bytes > HARD_MAX_MESSAGE_BYTES {
+            assert!(matches!(
+                decoded,
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_message_bytes"
+                })
+            ));
+        } else if len < GRPC_FRAME_HEADER_BYTES {
             assert!(matches!(
                 decoded,
                 Err(ProtoError::InvalidFrame {
@@ -770,6 +869,87 @@ mod kani_proofs {
             matches!(decoded, Err(ProtoError::CompressedFrameForbidden { .. })),
             "compressed frame rejected"
         );
+        kani::cover!(
+            matches!(
+                decoded,
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_message_bytes"
+                })
+            ),
+            "invalid max_message_bytes rejected"
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_grpc_stream_decoder_poison_and_split_invariance() {
+        let split: usize = kani::any();
+        kani::assume(split <= 12);
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let frame_stream = [
+            0x00, 0x00, 0x00, 0x00, 0x01, b0, // frame 1 (1 byte)
+            0x00, 0x00, 0x00, 0x00, 0x01, b1, // frame 2 (1 byte)
+        ];
+
+        let mut dec = match GrpcFrameDecoder::new(8) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let mut seen = 0usize;
+        let first = dec.decode_each(&frame_stream[..split], |p| {
+            assert_eq!(p.len(), 1);
+            if seen == 0 {
+                assert_eq!(p[0], b0);
+            } else {
+                assert_eq!(p[0], b1);
+            }
+            seen += 1;
+            Ok(())
+        });
+        assert!(first.is_ok());
+        assert!(dec.buffered_len() <= 8 + GRPC_FRAME_HEADER_BYTES);
+        let second = dec.decode_each(&frame_stream[split..], |p| {
+            assert_eq!(p.len(), 1);
+            if seen == 0 {
+                assert_eq!(p[0], b0);
+            } else {
+                assert_eq!(p[0], b1);
+            }
+            seen += 1;
+            Ok(())
+        });
+        assert!(second.is_ok());
+        assert_eq!(seen, 2);
+        assert!(dec.finish().is_ok());
+        assert!(!dec.is_poisoned());
+
+        // Poison latch proof: compressed frame poisons decoder permanently.
+        let mut bad_dec = match GrpcFrameDecoder::new(8) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let bad = [0x01, 0x00, 0x00, 0x00, 0x01, 0xAA];
+        assert!(matches!(
+            bad_dec.decode_each(&bad, |_| Ok(())),
+            Err(ProtoError::CompressedFrameForbidden { flag: 1 })
+        ));
+        assert!(bad_dec.is_poisoned());
+        assert_eq!(bad_dec.buffered_len(), 0);
+        // Check `"decoder_poisoned"` without triggering a 16-byte `memcmp` loop under `unwind(4)`.
+        let assert_poisoned = |res: Result<_, ProtoError>| {
+            assert!(matches!(
+                res,
+                Err(ProtoError::InvalidFrame { reason })
+                    if reason.len() == 16
+                        && reason.as_bytes()[0] == b'd'
+                        && reason.as_bytes()[7] == b'_'
+                        && reason.as_bytes()[8] == b'p'
+                        && reason.as_bytes()[15] == b'd'
+            ));
+        };
+        assert_poisoned(bad_dec.decode_each(&frame_stream, |_| Ok(())));
+        assert_poisoned(bad_dec.finish());
     }
 }
 
@@ -889,17 +1069,58 @@ mod tests {
                 limit: "max_message_bytes"
             })
         );
+        assert!(GrpcFrameDecoder::new(HARD_MAX_MESSAGE_BYTES).is_ok());
+        assert_eq!(
+            GrpcFrameDecoder::new(HARD_MAX_MESSAGE_BYTES + 1).err(),
+            Some(ProtoError::LimitExceeded {
+                limit: "max_message_bytes"
+            })
+        );
+        assert_eq!(
+            GrpcFrameDecoder::new(u32::MAX).err(),
+            Some(ProtoError::LimitExceeded {
+                limit: "max_message_bytes"
+            })
+        );
+
+        // Hard ceiling and zero limit enforced at all free framing entry points too.
+        assert!(encode_grpc_frame(b"ok", HARD_MAX_MESSAGE_BYTES).is_ok());
+        assert_eq!(
+            parse_grpc_frame_header(&frame, HARD_MAX_MESSAGE_BYTES),
+            Ok(5)
+        );
+        assert_eq!(
+            decode_grpc_frame(&frame, HARD_MAX_MESSAGE_BYTES),
+            Ok(b"hello".as_slice())
+        );
+        for bad_limit in [0, HARD_MAX_MESSAGE_BYTES + 1, u32::MAX] {
+            let expected_err = ProtoError::LimitExceeded {
+                limit: "max_message_bytes",
+            };
+            assert_eq!(
+                encode_grpc_frame(b"ok", bad_limit),
+                Err(expected_err.clone())
+            );
+            assert_eq!(
+                parse_grpc_frame_header(&frame, bad_limit),
+                Err(expected_err.clone())
+            );
+            assert_eq!(decode_grpc_frame(&frame, bad_limit), Err(expected_err));
+        }
 
         let mut decoder = GrpcFrameDecoder::new(16).unwrap_or(GrpcFrameDecoder {
             max_message_bytes: 16,
             buffer: Vec::new(),
+            poisoned: false,
         });
+        // Argument validation error (max_frames == 0) does NOT poison an unpoisoned decoder.
         assert_eq!(
             decoder.push_and_drain_bounded(&frame, 0),
             Err(ProtoError::LimitExceeded {
                 limit: "max_frames"
             })
         );
+        assert!(!decoder.is_poisoned());
         assert_eq!(
             decoder.push_and_drain_bounded(&frame[..3], 4),
             Ok(FrameDrainBatch {
@@ -928,24 +1149,59 @@ mod tests {
         assert_eq!(decoder.buffered_len(), 0);
         assert_eq!(decoder.finish(), Ok(()));
 
-        // Reject compressed header mid-stream and split across partial buffer without retaining payload.
+        // Unbuffered compressed header poisons the decoder permanently.
         assert_eq!(
             decoder.decode_each(&compressed, |_| Ok(())),
             Err(ProtoError::CompressedFrameForbidden { flag: 1 })
         );
+        assert!(decoder.is_poisoned());
         assert_eq!(decoder.buffered_len(), 0);
-        assert_eq!(decoder.decode_each(&compressed[..2], |_| Ok(())), Ok(()));
-        assert_eq!(decoder.buffered_len(), 2);
+        let poisoned_err = ProtoError::InvalidFrame {
+            reason: "decoder_poisoned",
+        };
         assert_eq!(
-            decoder.decode_each(&compressed[2..], |_| Ok(())),
+            decoder.decode_each(&frame, |_| Ok(())),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(
+            decoder.push_and_drain_bounded(&frame, 1),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(
+            decoder.push_and_drain_bounded(&frame, 0),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(decoder.finish(), Err(poisoned_err.clone()));
+
+        // Buffered compressed header split across chunks also poisons the decoder permanently.
+        let mut split_bad = GrpcFrameDecoder::new(16).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 16,
+            buffer: Vec::new(),
+            poisoned: false,
+        });
+        assert_eq!(split_bad.decode_each(&compressed[..2], |_| Ok(())), Ok(()));
+        assert_eq!(split_bad.buffered_len(), 2);
+        assert_eq!(
+            split_bad.decode_each(&compressed[2..], |_| Ok(())),
             Err(ProtoError::CompressedFrameForbidden { flag: 1 })
         );
-        assert_eq!(decoder.buffered_len(), 0);
+        assert!(split_bad.is_poisoned());
+        assert_eq!(split_bad.buffered_len(), 0);
+        assert_eq!(
+            split_bad.decode_each(&frame, |_| Ok(())),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(
+            split_bad.push_and_drain_bounded(&frame, 1),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(split_bad.finish(), Err(poisoned_err.clone()));
 
-        // Oversized header rejected immediately before buffering payload.
+        // Oversized header rejected immediately before buffering payload and poisons decoder.
         let mut decoder2 = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
             max_message_bytes: 8,
             buffer: Vec::new(),
+            poisoned: false,
         });
         let oversized_hdr = [0x00, 0x00, 0x00, 0x00, 0x09, 0xAA, 0xBB];
         assert_eq!(
@@ -955,7 +1211,33 @@ mod tests {
                 limit: 8
             })
         );
+        assert!(decoder2.is_poisoned());
         assert_eq!(decoder2.buffered_len(), 0);
+        assert_eq!(decoder2.finish(), Err(poisoned_err.clone()));
+
+        // Buffered callback failure also poisons the decoder permanently.
+        let mut cb_buf_dec = GrpcFrameDecoder::new(16).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 16,
+            buffer: Vec::new(),
+            poisoned: false,
+        });
+        assert_eq!(cb_buf_dec.decode_each(&frame[..4], |_| Ok(())), Ok(()));
+        assert_eq!(cb_buf_dec.buffered_len(), 4);
+        assert_eq!(
+            cb_buf_dec.decode_each(&frame[4..], |_| Err(ProtoError::StreamAlreadyTerminated)),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+        assert!(cb_buf_dec.is_poisoned());
+        assert_eq!(cb_buf_dec.buffered_len(), 0);
+        assert_eq!(
+            cb_buf_dec.decode_each(&frame, |_| Ok(())),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(
+            cb_buf_dec.push_and_drain_bounded(&frame, 1),
+            Err(poisoned_err.clone())
+        );
+        assert_eq!(cb_buf_dec.finish(), Err(poisoned_err));
     }
 
     #[test]
@@ -972,6 +1254,7 @@ mod tests {
             let mut dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
                 max_message_bytes: 8,
                 buffer: Vec::new(),
+                poisoned: false,
             });
             let mut got = Vec::new();
             assert_eq!(
@@ -999,6 +1282,7 @@ mod tests {
                 let mut dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
                     max_message_bytes: 8,
                     buffer: Vec::new(),
+                    poisoned: false,
                 });
                 let mut got = Vec::new();
                 for chunk in [&stream[..cut1], &stream[cut1..cut2], &stream[cut2..]] {
@@ -1020,6 +1304,7 @@ mod tests {
         let mut bounded_dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
             max_message_bytes: 8,
             buffer: Vec::new(),
+            poisoned: false,
         });
         let mut cursor = 0usize;
         let mut bounded_got = Vec::new();
@@ -1046,6 +1331,7 @@ mod tests {
         let mut fast_dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
             max_message_bytes: 8,
             buffer: Vec::new(),
+            poisoned: false,
         });
         let mut count = 0usize;
         assert_eq!(
@@ -1060,16 +1346,30 @@ mod tests {
         assert_eq!(fast_dec.buffered_len(), 0);
         assert_eq!(fast_dec.finish(), Ok(()));
 
-        // Callback error propagates cleanly and leaves buffer empty.
+        // Unbuffered callback error propagates cleanly, clears buffer, and poisons decoder.
         let mut err_dec = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
             max_message_bytes: 8,
             buffer: Vec::new(),
+            poisoned: false,
         });
         assert_eq!(
             err_dec.decode_each(&stream, |_| Err(ProtoError::StreamAlreadyTerminated)),
             Err(ProtoError::StreamAlreadyTerminated)
         );
+        assert!(err_dec.is_poisoned());
         assert_eq!(err_dec.buffered_len(), 0);
+        assert_eq!(
+            err_dec.decode_each(&stream, |_| Ok(())),
+            Err(ProtoError::InvalidFrame {
+                reason: "decoder_poisoned"
+            })
+        );
+        assert_eq!(
+            err_dec.finish(),
+            Err(ProtoError::InvalidFrame {
+                reason: "decoder_poisoned"
+            })
+        );
     }
 
     #[test]

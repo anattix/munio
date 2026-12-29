@@ -9,7 +9,7 @@ use munio_contracts::digest::{
     DOMAIN_CAS_CHUNK_SHA256_TAG, DOMAIN_CAS_FILE_SHA256_TAG, DOMAIN_CAS_NODE_SHA256_TAG,
     Sha256Digest,
 };
-use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, parse as parse_mcj1};
 use munio_crypto::digest::{Sha256DomainHasher, try_sha256_domain};
 
 use crate::error::ProtoError;
@@ -30,6 +30,14 @@ pub const MAX_MERKLE_NODE_CHILDREN: usize = 1024;
 /// Maximum peer entries tracked simultaneously by [`CasPeerQuarantine`].
 pub const MAX_TRACKED_CAS_PEERS: usize = 4096;
 
+/// Maximum raw byte length of a serialized CAS capability token passed to
+/// [`CasCapabilityScope::verify_token`] (`16 KiB`).
+pub const MAX_CAS_CAPABILITY_TOKEN_BYTES: usize = 16_384;
+
+/// Maximum number of admitted issuer key identifiers accepted in a single CAS capability
+/// verification or authorization policy set.
+pub const MAX_ADMITTED_CAS_ISSUERS: usize = 64;
+
 /// Encode a canonical MCJ-1 JSON object into UTF-8 bytes.
 fn encode_cas_mcj1(
     obj: BTreeMap<String, JsonValue>,
@@ -39,6 +47,89 @@ fn encode_cas_mcj1(
         .to_canonical_string()
         .map(String::into_bytes)
         .map_err(|_| ProtoError::InvalidCanonicalJson { reason })
+}
+
+/// Strictly parse exact canonical MCJ-1 JSON object bytes, rejecting non-UTF-8 input,
+/// non-canonical formatting, or non-object top-level values.
+fn decode_cas_mcj1_object(
+    bytes: &[u8],
+    reason: &'static str,
+) -> Result<BTreeMap<String, JsonValue>, ProtoError> {
+    let text =
+        core::str::from_utf8(bytes).map_err(|_| ProtoError::InvalidCanonicalJson { reason })?;
+    let parsed = parse_mcj1(text).map_err(|_| ProtoError::InvalidCanonicalJson { reason })?;
+    let canonical = parsed
+        .to_canonical_string()
+        .map_err(|_| ProtoError::InvalidCanonicalJson { reason })?;
+    if canonical.as_bytes() != bytes {
+        return Err(ProtoError::InvalidCanonicalJson { reason });
+    }
+    match parsed {
+        JsonValue::Object(map) => Ok(map),
+        _ => Err(ProtoError::InvalidCanonicalJson { reason }),
+    }
+}
+
+fn parse_canonical_sha256_hex(
+    value: &JsonValue,
+    reason: &'static str,
+) -> Result<Sha256Digest, ProtoError> {
+    let JsonValue::String(hex) = value else {
+        return Err(ProtoError::InvalidCanonicalJson { reason });
+    };
+    let digest =
+        Sha256Digest::from_hex(hex).map_err(|_| ProtoError::InvalidCanonicalJson { reason })?;
+    if digest.to_hex() != *hex {
+        return Err(ProtoError::InvalidCanonicalJson { reason });
+    }
+    Ok(digest)
+}
+
+fn parse_non_negative_u64(value: &JsonValue, reason: &'static str) -> Result<u64, ProtoError> {
+    let JsonValue::Int(n) = *value else {
+        return Err(ProtoError::InvalidCanonicalJson { reason });
+    };
+    u64::try_from(n).map_err(|_| ProtoError::InvalidCanonicalJson { reason })
+}
+
+fn parse_non_negative_u32(value: &JsonValue, reason: &'static str) -> Result<u32, ProtoError> {
+    let JsonValue::Int(n) = *value else {
+        return Err(ProtoError::InvalidCanonicalJson { reason });
+    };
+    u32::try_from(n).map_err(|_| ProtoError::InvalidCanonicalJson { reason })
+}
+
+fn parse_non_negative_u16(value: &JsonValue, reason: &'static str) -> Result<u16, ProtoError> {
+    let JsonValue::Int(n) = *value else {
+        return Err(ProtoError::InvalidCanonicalJson { reason });
+    };
+    u16::try_from(n).map_err(|_| ProtoError::InvalidCanonicalJson { reason })
+}
+
+fn validate_admitted_issuers(admitted_issuers: &[&str]) -> Result<(), ProtoError> {
+    if admitted_issuers.is_empty() || admitted_issuers.len() > MAX_ADMITTED_CAS_ISSUERS {
+        return Err(ProtoError::CasCapabilityDenied {
+            reason: "invalid_admitted_issuers",
+        });
+    }
+    for &issuer in admitted_issuers {
+        if issuer.is_empty() || issuer.len() > MAX_FIELD_STRING_BYTES {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_admitted_issuers",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_issuer_admitted(issuer_key_id: &str, admitted_issuers: &[&str]) -> bool {
+    let mut matched = false;
+    for &admitted in admitted_issuers {
+        if ct_eq_bytes(issuer_key_id.as_bytes(), admitted.as_bytes()) {
+            matched = true;
+        }
+    }
+    matched
 }
 
 /// Compute the domain-separated SHA-256 digest of a non-empty CAS chunk (`1..=1 MiB`) using
@@ -249,7 +340,76 @@ impl CasManifest {
         encode_cas_mcj1(obj, "cas_manifest_mcj1_failed")
     }
 
-    /// Compute the domain-separated file manifest digest (`munio/cas/file/1`).
+    /// Strictly decode a [`CasManifest`] from exact canonical MCJ-1 JSON UTF-8 bytes, rejecting
+    /// non-canonical formatting, unknown members, wrong value types, out-of-range integers,
+    /// non-canonical digest hex, and invalid chunk layouts.
+    ///
+    /// To also authenticate the exact received bytes against an expected file digest, check
+    /// [`digest_cas_file_manifest`] or call [`Self::verify_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCanonicalJson`] or [`ProtoError::CasLayoutViolation`].
+    pub fn from_canonical_json_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        const REASON: &str = "cas_manifest_invalid_json";
+        let mut map = decode_cas_mcj1_object(bytes, REASON)?;
+        if map.len() != 3 {
+            return Err(ProtoError::InvalidCanonicalJson { reason: REASON });
+        }
+        let total_val = map
+            .remove("total_bytes")
+            .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+        let chunk_size_val = map
+            .remove("chunk_size")
+            .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+        let chunks_val = map
+            .remove("chunks")
+            .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+
+        let total_bytes = parse_non_negative_u64(&total_val, REASON)?;
+        let chunk_size = parse_non_negative_u32(&chunk_size_val, REASON)?;
+        let JsonValue::Array(chunk_items) = chunks_val else {
+            return Err(ProtoError::InvalidCanonicalJson { reason: REASON });
+        };
+        if chunk_items.len() > MAX_CAS_MANIFEST_CHUNKS {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "too_many_chunks",
+            });
+        }
+        let mut chunks = Vec::with_capacity(chunk_items.len());
+        for item in chunk_items {
+            let JsonValue::Object(mut entry_map) = item else {
+                return Err(ProtoError::InvalidCanonicalJson { reason: REASON });
+            };
+            if entry_map.len() != 3 {
+                return Err(ProtoError::InvalidCanonicalJson { reason: REASON });
+            }
+            let idx_val = entry_map
+                .remove("index")
+                .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+            let digest_val = entry_map
+                .remove("digest")
+                .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+            let len_val = entry_map
+                .remove("length")
+                .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+            chunks.push(CasChunkEntry {
+                index: parse_non_negative_u32(&idx_val, REASON)?,
+                digest: parse_canonical_sha256_hex(&digest_val, REASON)?,
+                length: parse_non_negative_u32(&len_val, REASON)?,
+            });
+        }
+
+        let manifest = Self {
+            total_bytes,
+            chunk_size,
+            chunks,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Compute the domain-separated file manifest digest (`munio:cas:file:sha256:v1`).
     ///
     /// # Errors
     ///
@@ -365,7 +525,45 @@ impl CasMerkleNode {
         encode_cas_mcj1(obj, "cas_node_mcj1_failed")
     }
 
-    /// Compute the domain-separated Merkle node digest (`munio/cas/node/1`).
+    /// Strictly decode a [`CasMerkleNode`] from exact canonical MCJ-1 JSON UTF-8 bytes,
+    /// rejecting non-canonical formatting, unknown members, wrong value types, out-of-range
+    /// levels, non-canonical digest hex, and invalid fanout bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCanonicalJson`] or [`ProtoError::CasLayoutViolation`].
+    pub fn from_canonical_json_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        const REASON: &str = "cas_node_invalid_json";
+        let mut map = decode_cas_mcj1_object(bytes, REASON)?;
+        if map.len() != 2 {
+            return Err(ProtoError::InvalidCanonicalJson { reason: REASON });
+        }
+        let level_val = map
+            .remove("level")
+            .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+        let children_val = map
+            .remove("children")
+            .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
+
+        let level = parse_non_negative_u16(&level_val, REASON)?;
+        let JsonValue::Array(child_items) = children_val else {
+            return Err(ProtoError::InvalidCanonicalJson { reason: REASON });
+        };
+        if child_items.is_empty() || child_items.len() > MAX_MERKLE_NODE_CHILDREN {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_children_bounds",
+            });
+        }
+        let mut children = Vec::with_capacity(child_items.len());
+        for item in &child_items {
+            children.push(parse_canonical_sha256_hex(item, REASON)?);
+        }
+        let node = Self { level, children };
+        node.validate()?;
+        Ok(node)
+    }
+
+    /// Compute the domain-separated Merkle node digest (`munio:cas:node:sha256:v1`).
     ///
     /// # Errors
     ///
@@ -443,10 +641,47 @@ impl CasChunkPayload {
     }
 }
 
-/// Tenant-scoped, time-bounded CAS read capability preventing cross-tenant existence oracles.
+/// Claims extracted by a [`CasCapabilityVerifier`] after cryptographic signature verification of a
+/// raw CAS read capability token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCasCapabilityClaims {
+    /// Key identifier of the signing issuer whose signature was cryptographically verified.
+    pub issuer_key_id: String,
+    /// Authorized tenant identifier bound inside the signed token.
+    pub tenant_id: String,
+    /// Authorized CAS object digest bound inside the signed token.
+    pub object_digest: Sha256Digest,
+    /// Exclusive expiry timestamp in Unix seconds bound inside the signed token.
+    pub expires_at_unix_secs: u64,
+}
+
+/// Cryptographic verification boundary for raw CAS read capability tokens.
 ///
-/// Fields are private so scopes can only be constructed after upstream cryptographic token
-/// signature verification via [`Self::from_verified_token`].
+/// `munio-agent-proto` is transport- and keystore-neutral; callers supply an implementation of this
+/// trait that verifies the ML-DSA / hybrid signature over `token_bytes` before returning
+/// [`VerifiedCasCapabilityClaims`]. [`CasCapabilityScope::verify_token`] then enforces issuer
+/// admission against an explicit allowlist, claim validation, and tenant/object/expiry
+/// authorization.
+pub trait CasCapabilityVerifier {
+    /// Cryptographically verify `token_bytes` and return the signed capability claims.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasCapabilityDenied`] if the token encoding or cryptographic
+    /// signature is invalid.
+    fn verify_capability_token(
+        &self,
+        token_bytes: &[u8],
+    ) -> Result<VerifiedCasCapabilityClaims, ProtoError>;
+}
+
+/// Tenant-scoped, issuer-checked, time-bounded CAS read capability preventing cross-tenant
+/// existence oracles.
+///
+/// Construction requires passing raw token bytes through a [`CasCapabilityVerifier`] boundary and
+/// an explicit `admitted_issuers` allowlist via [`Self::verify_token`]. Issuer admission is
+/// enforced both at verification time and on every [`Self::authorize`] call so issuer revocation
+/// takes effect immediately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasCapabilityScope {
     issuer_key_id: String,
@@ -456,39 +691,52 @@ pub struct CasCapabilityScope {
 }
 
 impl CasCapabilityScope {
-    /// Construct a validated [`CasCapabilityScope`] from claims extracted from a cryptographically
-    /// verified capability token.
+    /// Verify `token_bytes` through `verifier`, enforce that the verified issuer is present in
+    /// `admitted_issuers`, and construct a validated [`CasCapabilityScope`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasCapabilityDenied`] if `issuer_key_id` or `tenant_id` is empty or
-    /// exceeds [`MAX_FIELD_STRING_BYTES`], or if `expires_at_unix_secs == 0`.
-    pub fn from_verified_token(
-        issuer_key_id: String,
-        tenant_id: String,
-        object_digest: Sha256Digest,
-        expires_at_unix_secs: u64,
+    /// Returns [`ProtoError::CasCapabilityDenied`] if `token_bytes` is empty or exceeds
+    /// [`MAX_CAS_CAPABILITY_TOKEN_BYTES`], `admitted_issuers` is empty/invalid, signature
+    /// verification fails, claims are malformed or expired (`expires_at_unix_secs == 0`), or the
+    /// token issuer is not in `admitted_issuers`.
+    pub fn verify_token<V: CasCapabilityVerifier>(
+        verifier: &V,
+        token_bytes: &[u8],
+        admitted_issuers: &[&str],
     ) -> Result<Self, ProtoError> {
-        if issuer_key_id.is_empty() || issuer_key_id.len() > MAX_FIELD_STRING_BYTES {
+        if token_bytes.is_empty() || token_bytes.len() > MAX_CAS_CAPABILITY_TOKEN_BYTES {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_token_length",
+            });
+        }
+        validate_admitted_issuers(admitted_issuers)?;
+        let claims = verifier.verify_capability_token(token_bytes)?;
+        if claims.issuer_key_id.is_empty() || claims.issuer_key_id.len() > MAX_FIELD_STRING_BYTES {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_issuer_key_id",
             });
         }
-        if tenant_id.is_empty() || tenant_id.len() > MAX_FIELD_STRING_BYTES {
+        if !is_issuer_admitted(&claims.issuer_key_id, admitted_issuers) {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "issuer_not_admitted",
+            });
+        }
+        if claims.tenant_id.is_empty() || claims.tenant_id.len() > MAX_FIELD_STRING_BYTES {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope",
             });
         }
-        if expires_at_unix_secs == 0 {
+        if claims.expires_at_unix_secs == 0 {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "capability_expired",
             });
         }
         Ok(Self {
-            issuer_key_id,
-            tenant_id,
-            object_digest,
-            expires_at_unix_secs,
+            issuer_key_id: claims.issuer_key_id,
+            tenant_id: claims.tenant_id,
+            object_digest: claims.object_digest,
+            expires_at_unix_secs: claims.expires_at_unix_secs,
         })
     }
 
@@ -516,7 +764,8 @@ impl CasCapabilityScope {
         self.expires_at_unix_secs
     }
 
-    /// Authorize a read of `requested_object` by `requested_tenant` at `now_unix_secs`.
+    /// Authorize a read of `requested_object` by `requested_tenant` at `now_unix_secs` against the
+    /// current `admitted_issuers` allowlist.
     ///
     /// Both tenant mismatch and object-digest mismatch return the same opaque
     /// `CasCapabilityDenied { reason: "scope_mismatch" }` so peers cannot probe cross-tenant
@@ -524,14 +773,22 @@ impl CasCapabilityScope {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasCapabilityDenied`] if `requested_tenant` is malformed, the
-    /// capability is expired, or `(requested_tenant, requested_object)` does not match.
+    /// Returns [`ProtoError::CasCapabilityDenied`] if `admitted_issuers` is invalid, the token's
+    /// issuer is no longer admitted, `requested_tenant` is malformed, the capability is expired,
+    /// or `(requested_tenant, requested_object)` does not match.
     pub fn authorize(
         &self,
+        admitted_issuers: &[&str],
         requested_tenant: &str,
         requested_object: &Sha256Digest,
         now_unix_secs: u64,
     ) -> Result<(), ProtoError> {
+        validate_admitted_issuers(admitted_issuers)?;
+        if !is_issuer_admitted(&self.issuer_key_id, admitted_issuers) {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "issuer_not_admitted",
+            });
+        }
         if requested_tenant.is_empty() || requested_tenant.len() > MAX_FIELD_STRING_BYTES {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope",
@@ -559,8 +816,11 @@ impl CasCapabilityScope {
 /// Any verified cryptographic integrity mismatch immediately quarantines the offending peer and
 /// records its violation count, capped at [`MAX_TRACKED_CAS_PEERS`]. If distinct offending peers
 /// ever overflow [`MAX_TRACKED_CAS_PEERS`], the ledger latches into fail-closed saturation denial
-/// so unrecorded malicious peers cannot bypass quarantine under Sybil flooding until explicit
-/// operator recovery via [`Self::clear_all`].
+/// so unrecorded malicious peers cannot bypass quarantine under Sybil flooding.
+///
+/// Operators can recover without discarding unrelated quarantines by reclaiming capacity with
+/// [`Self::release_peer`] and then calling [`Self::clear_saturation`], or perform a full reset
+/// via [`Self::clear_all`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CasPeerQuarantine {
     quarantined: BTreeSet<String>,
@@ -638,10 +898,30 @@ impl CasPeerQuarantine {
     /// Release a previously quarantined peer after operator/health remediation and reclaim its
     /// ledger capacity, returning its recorded violation count if it was tracked.
     ///
-    /// Does not clear [`Self::is_saturated`]; call [`Self::clear_all`] after operator triage.
+    /// Does not automatically clear [`Self::is_saturated`]; call [`Self::clear_saturation`] once
+    /// sufficient capacity has been reclaimed to restore service while preserving all remaining
+    /// quarantines, or [`Self::clear_all`] for a full reset.
     pub fn release_peer(&mut self, peer_id: &str) -> Option<u32> {
         self.quarantined.remove(peer_id);
         self.violation_counts.remove(peer_id)
+    }
+
+    /// Clear fail-closed saturation denial after operator triage **without** discarding retained
+    /// peer quarantines, provided at least one ledger slot has been reclaimed below
+    /// [`MAX_TRACKED_CAS_PEERS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if the ledger is
+    /// still at or above [`MAX_TRACKED_CAS_PEERS`].
+    pub fn clear_saturation(&mut self) -> Result<(), ProtoError> {
+        if self.violation_counts.len() >= MAX_TRACKED_CAS_PEERS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_at_capacity",
+            });
+        }
+        self.saturated_denial = false;
+        Ok(())
     }
 
     /// Whether the quarantine ledger has overflowed [`MAX_TRACKED_CAS_PEERS`] and latched into
@@ -649,6 +929,18 @@ impl CasPeerQuarantine {
     #[must_use]
     pub const fn is_saturated(&self) -> bool {
         self.saturated_denial
+    }
+
+    /// Number of distinct peers currently tracked in the quarantine ledger.
+    #[must_use]
+    pub fn tracked_peer_count(&self) -> usize {
+        self.violation_counts.len()
+    }
+
+    /// Number of peers currently quarantined.
+    #[must_use]
+    pub fn quarantined_peer_count(&self) -> usize {
+        self.quarantined.len()
     }
 
     /// Clear all quarantine entries, violation counts, and saturation denial after explicit
@@ -717,6 +1009,45 @@ mod tests {
     use crate::wire::{CanonicalCarrier, DigestAlgorithm};
 
     use super::*;
+
+    struct StubCapabilityVerifier {
+        expected_token: Vec<u8>,
+        claims: VerifiedCasCapabilityClaims,
+    }
+
+    impl CasCapabilityVerifier for StubCapabilityVerifier {
+        fn verify_capability_token(
+            &self,
+            token_bytes: &[u8],
+        ) -> Result<VerifiedCasCapabilityClaims, ProtoError> {
+            if ct_eq_bytes(token_bytes, &self.expected_token) {
+                Ok(self.claims.clone())
+            } else {
+                Err(ProtoError::CasCapabilityDenied {
+                    reason: "invalid_signature",
+                })
+            }
+        }
+    }
+
+    fn verify_test_cap(
+        issuer_key_id: &str,
+        tenant_id: &str,
+        object_digest: Sha256Digest,
+        expires_at_unix_secs: u64,
+        admitted_issuers: &[&str],
+    ) -> Result<CasCapabilityScope, ProtoError> {
+        let verifier = StubCapabilityVerifier {
+            expected_token: b"signed-cap-token".to_vec(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: issuer_key_id.to_string(),
+                tenant_id: tenant_id.to_string(),
+                object_digest,
+                expires_at_unix_secs,
+            },
+        };
+        CasCapabilityScope::verify_token(&verifier, b"signed-cap-token", admitted_issuers)
+    }
 
     #[test]
     fn cas_domain_separation_matches_independent_kats_and_separates_from_cas_object() {
@@ -928,35 +1259,42 @@ mod tests {
                     );
                 }
 
-                // Capability scope: verified construction, accessors, valid, expired, cross-tenant,
-                // wrong-object (uniform error).
-                let cap_res = CasCapabilityScope::from_verified_token(
-                    "issuer-key-1".to_string(),
-                    "tenant-a".to_string(),
-                    fd,
-                    1_800_000_000,
-                );
+                // Capability scope: cryptographic verifier boundary, issuer admission, revocation
+                // at authorize time, valid, expired, cross-tenant, wrong-object (uniform error).
+                let admitted = ["issuer-key-1", "issuer-key-2"];
+                let cap_res =
+                    verify_test_cap("issuer-key-1", "tenant-a", fd, 1_800_000_000, &admitted);
                 assert!(cap_res.is_ok());
                 if let Ok(cap) = cap_res {
                     assert_eq!(cap.issuer_key_id(), "issuer-key-1");
                     assert_eq!(cap.tenant_id(), "tenant-a");
                     assert_eq!(cap.object_digest(), &fd);
                     assert_eq!(cap.expires_at_unix_secs(), 1_800_000_000);
-                    assert_eq!(cap.authorize("tenant-a", &fd, 1_799_999_999), Ok(()));
                     assert_eq!(
-                        cap.authorize("tenant-a", &fd, 1_800_000_000),
+                        cap.authorize(&admitted, "tenant-a", &fd, 1_799_999_999),
+                        Ok(())
+                    );
+                    // Revoking issuer takes effect immediately at authorize time.
+                    assert_eq!(
+                        cap.authorize(&["issuer-key-2"], "tenant-a", &fd, 1_799_999_999),
+                        Err(ProtoError::CasCapabilityDenied {
+                            reason: "issuer_not_admitted"
+                        })
+                    );
+                    assert_eq!(
+                        cap.authorize(&admitted, "tenant-a", &fd, 1_800_000_000),
                         Err(ProtoError::CasCapabilityDenied {
                             reason: "capability_expired"
                         })
                     );
                     assert_eq!(
-                        cap.authorize("tenant-b", &fd, 1_799_999_999),
+                        cap.authorize(&admitted, "tenant-b", &fd, 1_799_999_999),
                         Err(ProtoError::CasCapabilityDenied {
                             reason: "scope_mismatch"
                         })
                     );
                     assert_eq!(
-                        cap.authorize("tenant-a", &wrong_fd, 1_799_999_999),
+                        cap.authorize(&admitted, "tenant-a", &wrong_fd, 1_799_999_999),
                         Err(ProtoError::CasCapabilityDenied {
                             reason: "scope_mismatch"
                         })
@@ -1131,76 +1469,120 @@ mod tests {
             })
         );
 
-        // CasCapabilityScope verified-token validation (issuer, tenant, expiry) & authorize bounds.
+        // CasCapabilityScope verified-token validation (token length, verifier signature,
+        // issuer allowlist, tenant, expiry) & authorize bounds.
+        let valid_verifier = StubCapabilityVerifier {
+            expected_token: b"signed-cap-token".to_vec(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: "iss".to_string(),
+                tenant_id: "t".to_string(),
+                object_digest: dummy_digest,
+                expires_at_unix_secs: 100,
+            },
+        };
         assert_eq!(
-            CasCapabilityScope::from_verified_token(
-                String::new(),
-                "t".to_string(),
-                dummy_digest,
-                100,
+            CasCapabilityScope::verify_token(&valid_verifier, b"", &["iss"]),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_token_length"
+            })
+        );
+        let oversized_token = vec![0xAAu8; MAX_CAS_CAPABILITY_TOKEN_BYTES + 1];
+        assert_eq!(
+            CasCapabilityScope::verify_token(&valid_verifier, &oversized_token, &["iss"]),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_token_length"
+            })
+        );
+        assert_eq!(
+            CasCapabilityScope::verify_token(&valid_verifier, b"tampered", &["iss"]),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_signature"
+            })
+        );
+        assert_eq!(
+            CasCapabilityScope::verify_token(&valid_verifier, b"signed-cap-token", &[]),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_admitted_issuers"
+            })
+        );
+        let too_many_issuers = vec!["iss"; MAX_ADMITTED_CAS_ISSUERS + 1];
+        assert_eq!(
+            CasCapabilityScope::verify_token(
+                &valid_verifier,
+                b"signed-cap-token",
+                &too_many_issuers
             ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_admitted_issuers"
+            })
+        );
+        assert_eq!(
+            CasCapabilityScope::verify_token(&valid_verifier, b"signed-cap-token", &[""]),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_admitted_issuers"
+            })
+        );
+        assert_eq!(
+            CasCapabilityScope::verify_token(
+                &valid_verifier,
+                b"signed-cap-token",
+                &[oversized_str.as_str()]
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_admitted_issuers"
+            })
+        );
+        assert_eq!(
+            verify_test_cap("unadmitted-iss", "t", dummy_digest, 100, &["iss"]),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "issuer_not_admitted"
+            })
+        );
+        assert_eq!(
+            verify_test_cap("", "t", dummy_digest, 100, &["iss"]),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_issuer_key_id"
             })
         );
         assert_eq!(
-            CasCapabilityScope::from_verified_token(
-                oversized_str.clone(),
-                "t".to_string(),
-                dummy_digest,
-                100,
-            ),
+            verify_test_cap(&oversized_str, "t", dummy_digest, 100, &["iss"]),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_issuer_key_id"
             })
         );
         assert_eq!(
-            CasCapabilityScope::from_verified_token(
-                "iss".to_string(),
-                String::new(),
-                dummy_digest,
-                100,
-            ),
+            verify_test_cap("iss", "", dummy_digest, 100, &["iss"]),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope"
             })
         );
         assert_eq!(
-            CasCapabilityScope::from_verified_token(
-                "iss".to_string(),
-                oversized_str.clone(),
-                dummy_digest,
-                100,
-            ),
+            verify_test_cap("iss", &oversized_str, dummy_digest, 100, &["iss"]),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_tenant_scope"
             })
         );
         assert_eq!(
-            CasCapabilityScope::from_verified_token(
-                "iss".to_string(),
-                "t".to_string(),
-                dummy_digest,
-                0,
-            ),
+            verify_test_cap("iss", "t", dummy_digest, 0, &["iss"]),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "capability_expired"
             })
         );
-        if let Ok(valid_cap) = CasCapabilityScope::from_verified_token(
-            "iss".to_string(),
-            "t".to_string(),
-            dummy_digest,
-            100,
-        ) {
+        if let Ok(valid_cap) = verify_test_cap("iss", "t", dummy_digest, 100, &["iss"]) {
             assert_eq!(
-                valid_cap.authorize("", &dummy_digest, 50),
+                valid_cap.authorize(&[], "t", &dummy_digest, 50),
+                Err(ProtoError::CasCapabilityDenied {
+                    reason: "invalid_admitted_issuers"
+                })
+            );
+            assert_eq!(
+                valid_cap.authorize(&["iss"], "", &dummy_digest, 50),
                 Err(ProtoError::CasCapabilityDenied {
                     reason: "invalid_tenant_scope"
                 })
             );
             assert_eq!(
-                valid_cap.authorize(&oversized_str, &dummy_digest, 50),
+                valid_cap.authorize(&["iss"], &oversized_str, &dummy_digest, 50),
                 Err(ProtoError::CasCapabilityDenied {
                     reason: "invalid_tenant_scope"
                 })
@@ -1208,8 +1590,10 @@ mod tests {
         }
 
         // CasPeerQuarantine empty, oversized, tracked-peer cap, fail-closed saturation denial,
-        // capacity reclamation via release_peer, and operator clear_all recovery.
+        // capacity reclamation via release_peer, non-destructive clear_saturation, and clear_all.
         let mut q = CasPeerQuarantine::default();
+        assert_eq!(q.tracked_peer_count(), 0);
+        assert_eq!(q.quarantined_peer_count(), 0);
         assert_eq!(
             q.record_corruption(""),
             Err(ProtoError::MissingRequiredField { field: "peer_id" })
@@ -1222,11 +1606,14 @@ mod tests {
             let pid = alloc::format!("peer-{i}");
             assert_eq!(q.record_corruption(&pid), Ok(1));
         }
+        assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS);
+        assert_eq!(q.quarantined_peer_count(), MAX_TRACKED_CAS_PEERS);
         assert!(!q.is_saturated());
         assert_eq!(q.check_peer("unseen-peer"), Ok(()));
 
         // Releasing one peer reclaims capacity before saturation.
         assert_eq!(q.release_peer("peer-0"), Some(1));
+        assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS - 1);
         assert_eq!(q.record_corruption("peer-reclaimed"), Ok(1));
         assert!(!q.is_saturated());
 
@@ -1235,6 +1622,14 @@ mod tests {
             q.record_corruption("peer-overflow"),
             Err(ProtoError::LimitExceeded {
                 limit: "max_tracked_cas_peers"
+            })
+        );
+        assert!(q.is_saturated());
+        // clear_saturation refuses while still at capacity.
+        assert_eq!(
+            q.clear_saturation(),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_at_capacity"
             })
         );
         assert!(q.is_saturated());
@@ -1251,7 +1646,7 @@ mod tests {
         );
         // Existing peer can still increment even at capacity.
         assert_eq!(q.record_corruption("peer-1"), Ok(2));
-        // release_peer does NOT clear saturation latch.
+        // release_peer does NOT automatically clear saturation latch.
         assert_eq!(q.release_peer("peer-1"), Some(2));
         assert!(q.is_saturated());
         assert_eq!(
@@ -1260,11 +1655,222 @@ mod tests {
                 limit: "quarantine_ledger_saturated"
             })
         );
+        // Once capacity is reclaimed below MAX_TRACKED_CAS_PEERS, clear_saturation restores
+        // service for clean peers while preserving all retained quarantines (e.g. peer-2).
+        assert_eq!(q.clear_saturation(), Ok(()));
+        assert!(!q.is_saturated());
+        assert_eq!(q.check_peer("unseen-peer"), Ok(()));
+        assert_eq!(q.check_peer("peer-1"), Ok(()));
+        assert_eq!(
+            q.check_peer("peer-2"),
+            Err(ProtoError::PeerQuarantined("peer-2".to_string()))
+        );
+        assert_eq!(q.violation_count("peer-2"), 1);
         // Operator clear_all recovers cleanly.
         q.clear_all();
         assert!(!q.is_saturated());
+        assert_eq!(q.tracked_peer_count(), 0);
+        assert_eq!(q.quarantined_peer_count(), 0);
         assert_eq!(q.check_peer("unseen-peer"), Ok(()));
         assert_eq!(q.violation_count("peer-2"), 0);
+    }
+
+    #[test]
+    fn cas_manifest_and_merkle_node_canonical_json_decode_roundtrip_and_strict_rejections() {
+        let d0 = Sha256Digest::from_bytes([0x1a; 32]);
+        let d1 = Sha256Digest::from_bytes([0x2b; 32]);
+        let manifest = CasManifest {
+            total_bytes: u64::from(CAS_CHUNK_BYTES) + 7,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![
+                CasChunkEntry {
+                    index: 0,
+                    digest: d0,
+                    length: CAS_CHUNK_BYTES,
+                },
+                CasChunkEntry {
+                    index: 1,
+                    digest: d1,
+                    length: 7,
+                },
+            ],
+        };
+        let encoded = manifest.to_canonical_json_bytes();
+        assert!(encoded.is_ok());
+        if let Ok(bytes) = encoded {
+            assert_eq!(
+                CasManifest::from_canonical_json_bytes(&bytes),
+                Ok(manifest.clone())
+            );
+            // Non-canonical whitespace rejected.
+            let mut spaced = bytes.clone();
+            spaced.push(b' ');
+            assert_eq!(
+                CasManifest::from_canonical_json_bytes(&spaced),
+                Err(ProtoError::InvalidCanonicalJson {
+                    reason: "cas_manifest_invalid_json"
+                })
+            );
+            // Uppercase digest hex rejected.
+            let upper = core::str::from_utf8(&bytes)
+                .unwrap_or("")
+                .replace(&d0.to_hex(), &d0.to_hex().to_uppercase());
+            assert_eq!(
+                CasManifest::from_canonical_json_bytes(upper.as_bytes()),
+                Err(ProtoError::InvalidCanonicalJson {
+                    reason: "cas_manifest_invalid_json"
+                })
+            );
+        }
+
+        // Empty manifest round-trips cleanly.
+        let empty = CasManifest {
+            total_bytes: 0,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: Vec::new(),
+        };
+        if let Ok(bytes) = empty.to_canonical_json_bytes() {
+            assert_eq!(CasManifest::from_canonical_json_bytes(&bytes), Ok(empty));
+        }
+
+        // Invalid UTF-8, non-object root, extra member, missing member, bad types, negative ints.
+        for bad in [
+            &[0xFFu8, 0xFE][..],
+            b"[]",
+            br#"{"chunk_size":1048576,"chunks":[],"extra":1,"total_bytes":0}"#,
+            br#"{"chunk_size":1048576,"total_bytes":0}"#,
+            br#"{"chunk_size":"1048576","chunks":[],"total_bytes":0}"#,
+            br#"{"chunk_size":1048576,"chunks":{},"total_bytes":0}"#,
+            br#"{"chunk_size":1048576,"chunks":[],"total_bytes":-1}"#,
+            br#"{"chunk_size":-1,"chunks":[],"total_bytes":0}"#,
+            br#"{"chunk_size":4294967296,"chunks":[],"total_bytes":0}"#,
+            br#"{"chunk_size":1048576,"chunks":[1],"total_bytes":0}"#,
+            br#"{"chunk_size":1048576,"chunks":[{"digest":"00","extra":1,"index":0,"length":1}],"total_bytes":1}"#,
+            br#"{"chunk_size":1048576,"chunks":[{"digest":123,"index":0,"length":1}],"total_bytes":1}"#,
+            br#"{"chunk_size":1048576,"chunks":[{"digest":"00","index":0,"length":1}],"total_bytes":1}"#,
+        ] {
+            assert_eq!(
+                CasManifest::from_canonical_json_bytes(bad),
+                Err(ProtoError::InvalidCanonicalJson {
+                    reason: "cas_manifest_invalid_json"
+                })
+            );
+        }
+        // Valid canonical JSON that violates layout invariants fails with CasLayoutViolation.
+        assert_eq!(
+            CasManifest::from_canonical_json_bytes(
+                br#"{"chunk_size":1048576,"chunks":[],"total_bytes":1}"#
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "empty_chunks_with_nonzero_total"
+            })
+        );
+        // Pre-allocation chunk count guard fires at strictly > MAX_CAS_MANIFEST_CHUNKS before
+        // per-element schema decoding, while exact == MAX_CAS_MANIFEST_CHUNKS proceeds to element
+        // validation.
+        let mut at_max_chunks = String::from(r#"{"chunk_size":1048576,"chunks":["#);
+        for i in 0..MAX_CAS_MANIFEST_CHUNKS {
+            if i > 0 {
+                at_max_chunks.push(',');
+            }
+            at_max_chunks.push('1');
+        }
+        let mut over_max_chunks = at_max_chunks.clone();
+        at_max_chunks.push_str(r#"],"total_bytes":0}"#);
+        over_max_chunks.push_str(r#",1],"total_bytes":0}"#);
+        assert_eq!(
+            CasManifest::from_canonical_json_bytes(at_max_chunks.as_bytes()),
+            Err(ProtoError::InvalidCanonicalJson {
+                reason: "cas_manifest_invalid_json"
+            })
+        );
+        assert_eq!(
+            CasManifest::from_canonical_json_bytes(over_max_chunks.as_bytes()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "too_many_chunks"
+            })
+        );
+
+        // CasMerkleNode canonical JSON round-trip and strict rejections.
+        let node = CasMerkleNode {
+            level: 2,
+            children: vec![d0, d1],
+        };
+        let encoded_node = node.to_canonical_json_bytes();
+        assert!(encoded_node.is_ok());
+        if let Ok(bytes) = encoded_node {
+            assert_eq!(CasMerkleNode::from_canonical_json_bytes(&bytes), Ok(node));
+            let mut spaced = bytes.clone();
+            spaced.push(b'\n');
+            assert_eq!(
+                CasMerkleNode::from_canonical_json_bytes(&spaced),
+                Err(ProtoError::InvalidCanonicalJson {
+                    reason: "cas_node_invalid_json"
+                })
+            );
+        }
+        // Pre-allocation empty/fanout guard fires before `node.validate()` (which checks level == 0
+        // first) and before element decoding for strictly > MAX_MERKLE_NODE_CHILDREN.
+        assert_eq!(
+            CasMerkleNode::from_canonical_json_bytes(br#"{"children":[],"level":0}"#),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_children_bounds"
+            })
+        );
+        let mut at_max_children = String::from(r#"{"children":["#);
+        for i in 0..MAX_MERKLE_NODE_CHILDREN {
+            if i > 0 {
+                at_max_children.push(',');
+            }
+            at_max_children.push('1');
+        }
+        let mut over_max_children = at_max_children.clone();
+        at_max_children.push_str(r#"],"level":1}"#);
+        over_max_children.push_str(r#",1],"level":1}"#);
+        assert_eq!(
+            CasMerkleNode::from_canonical_json_bytes(at_max_children.as_bytes()),
+            Err(ProtoError::InvalidCanonicalJson {
+                reason: "cas_node_invalid_json"
+            })
+        );
+        assert_eq!(
+            CasMerkleNode::from_canonical_json_bytes(over_max_children.as_bytes()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_children_bounds"
+            })
+        );
+        for bad_node in [
+            &[0xFFu8][..],
+            b"123",
+            br#"{"children":[],"extra":1,"level":1}"#,
+            br#"{"children":[]}"#,
+            br#"{"children":"not-array","level":1}"#,
+            br#"{"children":["00"],"level":1}"#,
+            br#"{"children":[1],"level":1}"#,
+            br#"{"children":["1010101010101010101010101010101010101010101010101010101010101010"],"level":-1}"#,
+            br#"{"children":["1010101010101010101010101010101010101010101010101010101010101010"],"level":65536}"#,
+        ] {
+            assert_eq!(
+                CasMerkleNode::from_canonical_json_bytes(bad_node),
+                Err(ProtoError::InvalidCanonicalJson {
+                    reason: "cas_node_invalid_json"
+                })
+            );
+        }
+        assert_eq!(
+            CasMerkleNode::from_canonical_json_bytes(br#"{"children":[],"level":1}"#),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_children_bounds"
+            })
+        );
+        assert_eq!(
+            CasMerkleNode::from_canonical_json_bytes(
+                br#"{"children":["1010101010101010101010101010101010101010101010101010101010101010"],"level":0}"#
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_level_zero"
+            })
+        );
     }
 
     #[test]
@@ -1357,15 +1963,32 @@ mod tests {
 
         // Exact MAX_FIELD_STRING_BYTES on CasCapabilityScope issuer, tenant_id, and requested_tenant succeeds.
         let max_str = "t".repeat(MAX_FIELD_STRING_BYTES);
-        let cap = CasCapabilityScope::from_verified_token(
-            max_str.clone(),
-            max_str.clone(),
-            dummy_digest,
-            100,
-        );
+        let max_token = vec![0xBBu8; MAX_CAS_CAPABILITY_TOKEN_BYTES];
+        let max_verifier = StubCapabilityVerifier {
+            expected_token: max_token.clone(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: max_str.clone(),
+                tenant_id: max_str.clone(),
+                object_digest: dummy_digest,
+                expires_at_unix_secs: 100,
+            },
+        };
+        let max_issuers = [max_str.as_str()];
+        let cap = CasCapabilityScope::verify_token(&max_verifier, &max_token, &max_issuers);
         assert!(cap.is_ok());
         if let Ok(c) = cap {
-            assert_eq!(c.authorize(&max_str, &dummy_digest, 99), Ok(()));
+            assert_eq!(
+                c.authorize(&max_issuers, &max_str, &dummy_digest, 99),
+                Ok(())
+            );
+        }
+
+        // Exact MAX_ADMITTED_CAS_ISSUERS succeeds.
+        let exact_issuers = vec!["iss"; MAX_ADMITTED_CAS_ISSUERS];
+        let cap_exact_issuers = verify_test_cap("iss", "t", dummy_digest, 100, &exact_issuers);
+        assert!(cap_exact_issuers.is_ok());
+        if let Ok(c) = cap_exact_issuers {
+            assert_eq!(c.authorize(&exact_issuers, "t", &dummy_digest, 99), Ok(()));
         }
 
         // Exact MAX_FIELD_STRING_BYTES on CasPeerQuarantine peer_id succeeds.
