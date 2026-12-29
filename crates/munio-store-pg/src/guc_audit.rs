@@ -11,6 +11,9 @@
 //!   read-then-rollback tampering are deterministically detected.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use crate::error::PgStoreError;
 
 /// Structured security alert event name emitted when a GUC rebind is detected.
 pub const EVENT_GUC_REBIND_DETECTED: &str = "security.rls.guc_rebind_detected";
@@ -292,6 +295,106 @@ pub struct GuardLogRecord {
     pub context_digest_hex: String,
     /// Salted SHA-256 hex digest passed to `munio_guc_guard` for statement arguments.
     pub arg_digest_hex: String,
+}
+
+/// Shared durable in-memory audit sink collecting every [`GuardJournalEntry`] emitted across
+/// committed, rolled-back, failed (`MU001`/`40001`/`23505`), and dropped transactions.
+#[derive(Debug, Default, Clone)]
+pub struct GuardAuditSink {
+    entries: Arc<Mutex<Vec<GuardJournalEntry>>>,
+}
+
+impl GuardAuditSink {
+    /// Create a new empty [`GuardAuditSink`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a single [`GuardJournalEntry`] to the sink (retaining entries across errors and
+    /// `Drop`). If the lock was previously poisoned by another thread panic, recovers the inner
+    /// buffer so audit entries are never silently dropped.
+    pub fn push(&self, entry: GuardJournalEntry) {
+        match self.entries.lock() {
+            Ok(mut guard) => guard.push(entry),
+            Err(poisoned) => poisoned.into_inner().push(entry),
+        }
+    }
+
+    /// Extend the sink with multiple [`GuardJournalEntry`] items.
+    pub fn extend<I: IntoIterator<Item = GuardJournalEntry>>(&self, entries: I) {
+        match self.entries.lock() {
+            Ok(mut guard) => guard.extend(entries),
+            Err(poisoned) => poisoned.into_inner().extend(entries),
+        }
+    }
+
+    /// Drain and return all currently recorded [`GuardJournalEntry`] items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned.
+    pub fn drain(&self) -> Result<Vec<GuardJournalEntry>, PgStoreError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?;
+        Ok(core::mem::take(&mut *guard))
+    }
+
+    /// Clone a point-in-time snapshot of all recorded [`GuardJournalEntry`] items without
+    /// draining them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned.
+    pub fn snapshot(&self) -> Result<Vec<GuardJournalEntry>, PgStoreError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?;
+        Ok(guard.clone())
+    }
+}
+
+/// Parse a PostgreSQL server log line containing a `munio_guc_guard` structured entry emitted by
+/// `RAISE LOG 'munio_guc_guard pid=% xid=% seq=% ctx=% arg=%'`.
+///
+/// Returns `None` for non-guard log lines or malformed lines.
+#[must_use]
+pub fn parse_guard_log_line(line: &str) -> Option<GuardLogRecord> {
+    let marker = "munio_guc_guard ";
+    let idx = line.find(marker)?;
+    let rest = &line[idx + marker.len()..];
+
+    let mut pid: Option<u32> = None;
+    let mut xid: Option<String> = None;
+    let mut seq: Option<u64> = None;
+    let mut ctx: Option<String> = None;
+    let mut arg: Option<String> = None;
+
+    for token in rest.split_whitespace().take(5) {
+        let (key, val) = token.split_once('=')?;
+        if val.is_empty() {
+            return None;
+        }
+        match key {
+            "pid" => pid = val.parse::<u32>().ok(),
+            "xid" => xid = Some(val.to_owned()),
+            "seq" => seq = val.parse::<u64>().ok(),
+            "ctx" => ctx = Some(val.to_owned()),
+            "arg" => arg = Some(val.to_owned()),
+            _ => return None,
+        }
+    }
+
+    Some(GuardLogRecord {
+        backend_pid: pid?,
+        virtual_xid: xid?,
+        sequence: seq?,
+        context_digest_hex: ctx?,
+        arg_digest_hex: arg?,
+    })
 }
 
 /// Violation discovered while reconciling the application guard journal against PostgreSQL logs.
@@ -729,5 +832,45 @@ mod tests {
             dup_v[1],
             GuardReconciliationViolation::DuplicateServerLogSequence { .. }
         ));
+    }
+
+    #[test]
+    fn guard_audit_sink_and_server_log_parser_roundtrip() -> Result<(), PgStoreError> {
+        let sink = GuardAuditSink::new();
+        let entry = GuardJournalEntry {
+            backend_pid: 4242,
+            virtual_xid: "9001".to_owned(),
+            sequence: 1,
+            context_digest_hex: "aa11".to_owned(),
+            arg_digest_hex: "bb22".to_owned(),
+        };
+        sink.push(entry.clone());
+        sink.extend([GuardJournalEntry {
+            sequence: 2,
+            ..entry.clone()
+        }]);
+        assert_eq!(sink.snapshot()?.len(), 2);
+        let drained = sink.drain()?;
+        assert_eq!(drained.len(), 2);
+        assert!(sink.snapshot()?.is_empty());
+
+        let log_line = "2026-12-29 06:00:00.000 UTC [4242] LOG:  munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22";
+        let parsed = parse_guard_log_line(log_line);
+        assert_eq!(
+            parsed,
+            Some(GuardLogRecord {
+                backend_pid: 4242,
+                virtual_xid: "9001".to_owned(),
+                sequence: 1,
+                context_digest_hex: "aa11".to_owned(),
+                arg_digest_hex: "bb22".to_owned(),
+            })
+        );
+        assert!(parse_guard_log_line("2026-12-29 LOG: ordinary message").is_none());
+        assert!(parse_guard_log_line("munio_guc_guard pid=bad xid=1 seq=1 ctx=a arg=b").is_none());
+        assert!(parse_guard_log_line("munio_guc_guard pid=1 xid= seq=1 ctx=a arg=b").is_none());
+        assert!(parse_guard_log_line("munio_guc_guard foo=1 xid=1 seq=1 ctx=a arg=b").is_none());
+        assert!(parse_guard_log_line("munio_guc_guard pid=1 xid=1 seq=1 ctx=a").is_none());
+        Ok(())
     }
 }

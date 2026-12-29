@@ -16,9 +16,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::custody_seal::{CargoMetadataGraph, MetadataPackage, parse_cargo_metadata_graph};
 
 const STORE_LOCAL_CRATE: &str = "munio-store-local";
+const STORE_PG_CRATE: &str = "munio-store-pg";
 const TRUST_ANCHOR_CRATE: &str = "munio-trust-anchor";
 const HOST_LINUX_CRATE: &str = "munio-host-linux";
-const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, "munio-store-pg"];
+const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, STORE_PG_CRATE];
 const APPROVER_APP_CRATE: &str = "munio-approver-app";
 const APPROVER_LIB_CRATE: &str = "munio-approver";
 const MANAGEMENT_SURFACE_CRATES: [&str; 4] = ["munio", "munio-cli", "munio-app", "munio-api"];
@@ -109,6 +110,10 @@ const HOST_LINUX_ALLOWED_EXTERNAL_CRATES: [&str; 7] = [
     "windows-sys",
 ];
 
+/// Allowed third-party (non-workspace) crates in the non-dev transitive dependency closure of
+/// `munio-store-pg` (tightly scoped to the audited OS CSPRNG primitives used for SCRAM-SHA-256
+/// client nonces).
+const STORE_PG_ALLOWED_EXTERNAL_CRATES: [&str; 4] = ["cfg-if", "getrandom", "libc", "r-efi"];
 /// Exact admitted feature allowlist for direct non-dev dependencies on `rustix` (with
 /// `default-features = false` required) across non-host-adapter crates.
 const ADMITTED_RUSTIX_FEATURES: [&str; 4] = ["fs", "process", "std", "use-libc"];
@@ -749,6 +754,23 @@ fn validate_dependency_firewalls_graph(
             &all_id_to_pkg,
             &HOST_LINUX_ADMITTED_RUSTIX_FEATURES,
             &admitted_resolved_rustix,
+        )?;
+    }
+    if let Some(&store_pg_id) = name_to_id.get(STORE_PG_CRATE) {
+        let external_closure =
+            non_dev_external_closure(store_pg_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        for (dep_name, dep_source) in &external_closure {
+            if !STORE_PG_ALLOWED_EXTERNAL_CRATES.contains(dep_name)
+                || *dep_source != Some(CRATES_IO_REGISTRY_SOURCE)
+            {
+                return Err("firewall-store-pg-disallowed-external-dep".to_owned());
+            }
+        }
+        validate_admitted_os_ffi_closure_features(
+            store_pg_id,
+            graph,
+            &all_id_to_name,
+            &all_id_to_pkg,
         )?;
     }
 
@@ -3140,5 +3162,69 @@ mod tests {
             ],
         );
         assert_eq!(validate_graph_only(&dev_only_colink_ok), Ok(()));
+    }
+
+    #[test]
+    fn store_pg_enforces_external_allowlist_and_getrandom_features() {
+        for allowed in STORE_PG_ALLOWED_EXTERNAL_CRATES {
+            let ok_meta = format!(
+                "{{\"workspace_root\":\"/repo\",\"workspace_members\":[\"munio-store-pg#0.1.0\"],\"packages\":[{{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{{}},\"dependencies\":[{{\"name\":\"{allowed}\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}}]}},{{\"id\":\"{allowed}#1.0.0\",\"name\":\"{allowed}\",\"source\":\"{CRATES_IO_REGISTRY_SOURCE}\",\"features\":{{}},\"dependencies\":[]}}],\"resolve\":{{\"nodes\":[{{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"{allowed}#1.0.0\"],\"features\":[]}},{{\"id\":\"{allowed}#1.0.0\",\"dependencies\":[],\"features\":[]}}]}}}}"
+            );
+            assert_eq!(validate_graph_only(&ok_meta), Ok(()));
+        }
+
+        let disallowed_store_pg_ext = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"serde\",\"kind\":null,\"features\":[],\"uses_default_features\":true,\"optional\":false}]},",
+            "{\"id\":\"serde#1.0.0\",\"name\":\"serde\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"serde#1.0.0\"],\"features\":[]},",
+            "{\"id\":\"serde#1.0.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(disallowed_store_pg_ext),
+            Err("firewall-store-pg-disallowed-external-dep".to_owned())
+        );
+
+        let non_crates_io_store_pg_ext = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"getrandom\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"getrandom#0.4.4\",\"name\":\"getrandom\",\"source\":\"git+https://example.invalid/getrandom\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"getrandom#0.4.4\"],\"features\":[]},",
+            "{\"id\":\"getrandom#0.4.4\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(non_crates_io_store_pg_ext),
+            Err("firewall-store-pg-disallowed-external-dep".to_owned())
+        );
+
+        let disallowed_getrandom_features = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"getrandom\",\"kind\":null,\"features\":[\"std\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"getrandom#0.4.4\",\"name\":\"getrandom\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{\"std\":[]},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"getrandom#0.4.4\"],\"features\":[]},",
+            "{\"id\":\"getrandom#0.4.4\",\"dependencies\":[],\"features\":[\"std\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(disallowed_getrandom_features),
+            Err("firewall-disallowed-getrandom-features".to_owned())
+        );
     }
 }

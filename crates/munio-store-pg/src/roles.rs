@@ -8,6 +8,10 @@
 use std::collections::BTreeSet;
 
 use crate::error::PgStoreError;
+use crate::wire::{
+    ConnectionHealth, PgBouncerMode, PgConnection, PgServerVersion, enforce_postgres_version_floor,
+    probe_connection_pooling,
+};
 
 /// Normative PostgreSQL runtime roles registered for Munio server processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,8 +110,38 @@ impl RuntimeRole {
     pub const fn posture_check_sql() -> &'static str {
         "SELECT current_user::text, session_user::text, r.rolsuper, r.rolbypassrls, \
          pg_catalog.has_parameter_privilege(current_user, 'log_min_messages', 'SET'), \
-         COALESCE(pg_catalog.has_function_privilege(current_user, 'pg_stat_statements_reset()', 'EXECUTE'), false) \
+         EXISTS (\
+           SELECT 1 FROM pg_catalog.pg_proc p \
+           WHERE p.proname = 'pg_stat_statements_reset' \
+             AND pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE')\
+         ) \
          FROM pg_catalog.pg_roles r WHERE r.rolname = current_user"
+    }
+
+    /// Return the recursive SQL query listing every role (including transitive group memberships)
+    /// held by `current_user`.
+    #[must_use]
+    pub const fn member_roles_check_sql() -> &'static str {
+        "WITH RECURSIVE m(roleid) AS (\
+           SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user \
+           UNION \
+           SELECT am.roleid FROM pg_catalog.pg_auth_members am JOIN m ON am.member = m.roleid\
+         ) \
+         SELECT r.rolname::text FROM pg_catalog.pg_roles r JOIN m ON m.roleid = r.oid"
+    }
+
+    /// Return the SQL query counting `munio` schema or relation ownership grants held directly or
+    /// indirectly by `current_user` (must be `0` for every least-privileged runtime role).
+    #[must_use]
+    pub const fn ownership_check_sql() -> &'static str {
+        "SELECT count(*)::text FROM (\
+           SELECT n.nspowner AS owner_oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'munio' \
+           UNION ALL \
+           SELECT c.relowner AS owner_oid FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = 'munio'\
+         ) owned \
+         WHERE pg_catalog.pg_has_role(current_user, owned.owner_oid, 'MEMBER')"
     }
 }
 
@@ -144,6 +178,8 @@ pub enum CoreTable {
     Tenants,
     /// Append-only monotonic trust-floor checkpoints (`trust_floor_versions`).
     TrustFloorVersions,
+    /// Persistent per-tenant restore-admission execution fence state (`trust_floor_restore_fences`).
+    TrustFloorRestoreFences,
     /// Transactional outbox events (`outbox_events`).
     OutboxEvents,
     /// Durable idempotency ledger (`idempotency_outcomes`).
@@ -157,6 +193,7 @@ impl CoreTable {
     pub const ALL: &'static [Self] = &[
         Self::Tenants,
         Self::TrustFloorVersions,
+        Self::TrustFloorRestoreFences,
         Self::OutboxEvents,
         Self::IdempotencyOutcomes,
         Self::DurableReceipts,
@@ -168,6 +205,7 @@ impl CoreTable {
         match self {
             Self::Tenants => "tenants",
             Self::TrustFloorVersions => "trust_floor_versions",
+            Self::TrustFloorRestoreFences => "trust_floor_restore_fences",
             Self::OutboxEvents => "outbox_events",
             Self::IdempotencyOutcomes => "idempotency_outcomes",
             Self::DurableReceipts => "durable_receipts",
@@ -192,7 +230,7 @@ pub const fn is_role_operation_admitted(
 ) -> bool {
     match (role, table, op) {
         // munio_app: full CRUD on tenants; append/read on trust_floor_versions & durable_receipts;
-        // append/read on outbox_events and idempotency_outcomes.
+        // append/read on outbox_events and idempotency_outcomes; read/upsert on restore fences.
         (RuntimeRole::App, CoreTable::Tenants, _) => true,
         (
             RuntimeRole::App,
@@ -201,6 +239,11 @@ pub const fn is_role_operation_admitted(
             | CoreTable::OutboxEvents
             | CoreTable::IdempotencyOutcomes,
             RoleOperation::Select | RoleOperation::Insert,
+        )
+        | (
+            RuntimeRole::App,
+            CoreTable::TrustFloorRestoreFences,
+            RoleOperation::Select | RoleOperation::Insert | RoleOperation::Update,
         ) => true,
         // munio_worker_outbox: SELECT + UPDATE delivery state on outbox_events; SELECT + INSERT on
         // idempotency_outcomes.
@@ -280,6 +323,9 @@ pub struct RolePosture {
     pub can_reset_pg_stat_statements: bool,
     /// Roles of which this connection is a member (excluding itself).
     pub member_roles: BTreeSet<String>,
+    /// Whether this connection directly or transitively owns the `munio` schema or any relation
+    /// within it.
+    pub owns_munio_objects: bool,
 }
 
 /// Verify that `posture` satisfies every security invariant for `expected_role`:
@@ -289,6 +335,7 @@ pub struct RolePosture {
 /// - `bypass_rls == false`
 /// - `can_set_log_min_messages == false` (prevents silencing per-statement guard logs)
 /// - `can_reset_pg_stat_statements == false` (prevents clearing shape allowlist evidence)
+/// - `owns_munio_objects == false` (runtime roles never own schema/tables)
 /// - `member_roles` contains no other registered Munio runtime role or `pg_read_all_data` /
 ///   `pg_write_all_data` / `pg_execute_server_program` / `pg_monitor` / `rds_superuser`.
 ///
@@ -342,6 +389,12 @@ pub fn verify_role_posture(
             reason: "runtime role must not execute pg_stat_statements_reset()".to_owned(),
         });
     }
+    if posture.owns_munio_objects {
+        return Err(PgStoreError::RolePostureViolation {
+            expected_role,
+            reason: "runtime role must not own munio schema or tables".to_owned(),
+        });
+    }
     for member in &posture.member_roles {
         if member == expected {
             continue;
@@ -366,6 +419,237 @@ pub fn verify_role_posture(
     Ok(())
 }
 
+fn parse_pg_bool(raw: &str, field: &str) -> Result<bool, PgStoreError> {
+    match raw {
+        "t" | "true" | "TRUE" | "1" => Ok(true),
+        "f" | "false" | "FALSE" | "0" => Ok(false),
+        other => Err(PgStoreError::WireProtocol(format!(
+            "invalid boolean value `{other}` for posture column `{field}`"
+        ))),
+    }
+}
+
+/// Type-level proof that a PostgreSQL connection has passed server version floor enforcement,
+/// statement-pooling refusal probing, and live [`verify_role_posture`] checks (including
+/// transitive `pg_auth_members` membership and schema/table ownership checks) for a specific
+/// [`RuntimeRole`].
+///
+/// Only constructible via [`Self::establish`], making unverified runtime connections
+/// unrepresentable for [`crate::tenant_tx::TenantTx`] and all PostgreSQL stores.
+pub struct VerifiedRoleConnection<C: PgConnection> {
+    conn: C,
+    role: RuntimeRole,
+}
+
+impl<C: PgConnection> VerifiedRoleConnection<C> {
+    /// Verify `conn` against the PostgreSQL security floor, pooling-mode probe, and live
+    /// [`RuntimeRole`] posture/membership/ownership queries.
+    ///
+    /// On any failure, `conn` is marked poisoned before returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::UnsupportedServerVersion`],
+    /// [`PgStoreError::StatementPoolingRefused`], [`PgStoreError::RolePostureViolation`],
+    /// [`PgStoreError::WireProtocol`], [`PgStoreError::TransportIo`], or
+    /// [`PgStoreError::ServerError`].
+    pub fn establish(mut conn: C, expected_role: RuntimeRole) -> Result<Self, PgStoreError> {
+        if conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        let Some(version) = conn.server_version() else {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "missing PostgreSQL server_version on connection".to_owned(),
+            ));
+        };
+        if let Err(err) = enforce_postgres_version_floor(version) {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+
+        match probe_connection_pooling(&mut conn) {
+            Ok(PgBouncerMode::TransactionOrSession) => {}
+            Ok(PgBouncerMode::StatementPooling) => {
+                conn.mark_poisoned();
+                return Err(PgStoreError::StatementPoolingRefused);
+            }
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        }
+
+        let posture_res = match conn.query_simple(RuntimeRole::posture_check_sql()) {
+            Ok(res) => res,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let Some(row) = posture_res.rows.first() else {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "role posture query returned no rows".to_owned(),
+            ));
+        };
+        let current_user = match row.get_str(0) {
+            Ok(v) => v.to_owned(),
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let session_user = match row.get_str(1) {
+            Ok(v) => v.to_owned(),
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let is_superuser = match row.get_str(2).and_then(|v| parse_pg_bool(v, "rolsuper")) {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let bypass_rls = match row
+            .get_str(3)
+            .and_then(|v| parse_pg_bool(v, "rolbypassrls"))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let can_set_log_min_messages = match row
+            .get_str(4)
+            .and_then(|v| parse_pg_bool(v, "log_min_messages"))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let can_reset_pg_stat_statements = match row
+            .get_str(5)
+            .and_then(|v| parse_pg_bool(v, "pg_stat_statements_reset"))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+
+        let members_res = match conn.query_simple(RuntimeRole::member_roles_check_sql()) {
+            Ok(res) => res,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let mut member_roles = BTreeSet::new();
+        for mrow in &members_res.rows {
+            match mrow.get_str(0) {
+                Ok(name) if !name.is_empty() => {
+                    member_roles.insert(name.to_owned());
+                }
+                Ok(_) => {
+                    conn.mark_poisoned();
+                    return Err(PgStoreError::WireProtocol(
+                        "member_roles_check_sql returned empty role name".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    conn.mark_poisoned();
+                    return Err(err);
+                }
+            }
+        }
+
+        let owner_res = match conn.query_simple(RuntimeRole::ownership_check_sql()) {
+            Ok(res) => res,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let Some(owner_row) = owner_res.rows.first() else {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "ownership_check_sql returned no rows".to_owned(),
+            ));
+        };
+        let owned_count = match owner_row.get_u64(0) {
+            Ok(n) => n,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+
+        let posture = RolePosture {
+            current_user,
+            session_user,
+            is_superuser,
+            bypass_rls,
+            can_set_log_min_messages,
+            can_reset_pg_stat_statements,
+            member_roles,
+            owns_munio_objects: owned_count > 0,
+        };
+        if let Err(err) = verify_role_posture(expected_role, &posture) {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+
+        Ok(Self {
+            conn,
+            role: expected_role,
+        })
+    }
+
+    /// Authenticated and verified [`RuntimeRole`] bound to this connection.
+    #[must_use]
+    pub const fn role(&self) -> RuntimeRole {
+        self.role
+    }
+
+    /// Read-only view of the underlying connection for diagnostics and test inspection.
+    #[must_use]
+    pub const fn connection(&self) -> &C {
+        &self.conn
+    }
+
+    /// Current health state of the underlying connection.
+    #[must_use]
+    pub fn health(&self) -> ConnectionHealth {
+        self.conn.health()
+    }
+
+    /// PostgreSQL backend process ID for guard-journal correlation.
+    #[must_use]
+    pub fn backend_pid(&self) -> u32 {
+        self.conn.backend_pid()
+    }
+
+    /// Negotiated PostgreSQL server version.
+    #[must_use]
+    pub fn server_version(&self) -> Option<PgServerVersion> {
+        self.conn.server_version()
+    }
+
+    /// Crate-internal mutable access used exclusively by [`crate::tenant_tx::TenantTx`] and
+    /// live catalog verification.
+    pub(crate) fn conn_mut(&mut self) -> &mut C {
+        &mut self.conn
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +663,7 @@ mod tests {
             can_set_log_min_messages: false,
             can_reset_pg_stat_statements: false,
             member_roles: BTreeSet::from([role.as_str().to_owned()]),
+            owns_munio_objects: false,
         }
     }
 
@@ -520,6 +805,27 @@ mod tests {
             CoreTable::TrustFloorVersions.as_str(),
             "trust_floor_versions"
         );
+        assert_eq!(
+            CoreTable::TrustFloorRestoreFences.as_str(),
+            "trust_floor_restore_fences"
+        );
+        assert_eq!(
+            admitted_operations(RuntimeRole::App, CoreTable::TrustFloorRestoreFences),
+            vec![
+                RoleOperation::Select,
+                RoleOperation::Insert,
+                RoleOperation::Update
+            ]
+        );
+        assert!(
+            admitted_operations(
+                RuntimeRole::WorkerRetention,
+                CoreTable::TrustFloorRestoreFences
+            )
+            .is_empty()
+        );
+        assert!(RuntimeRole::member_roles_check_sql().contains("pg_auth_members"));
+        assert!(RuntimeRole::ownership_check_sql().contains("pg_has_role"));
         assert_eq!(CoreTable::OutboxEvents.as_str(), "outbox_events");
         assert_eq!(
             CoreTable::IdempotencyOutcomes.as_str(),
@@ -598,11 +904,320 @@ mod tests {
             );
         }
 
+        // Schema/table ownership rejected.
+        let mut owner = healthy_posture(RuntimeRole::App);
+        owner.owns_munio_objects = true;
+        assert!(matches!(
+            verify_role_posture(RuntimeRole::App, &owner),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+
         // Benign non-privileged group membership is allowed.
         let mut benign = healthy_posture(RuntimeRole::App);
         benign
             .member_roles
             .insert("munio_connection_pool".to_owned());
         assert!(verify_role_posture(RuntimeRole::App, &benign).is_ok());
+    }
+
+    struct PostureStubConn {
+        health: ConnectionHealth,
+        version: Option<PgServerVersion>,
+        responses: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
+    }
+
+    impl PostureStubConn {
+        fn healthy_for(role: RuntimeRole) -> Self {
+            use crate::wire::{PgRow, QueryResult};
+            let ok = QueryResult::default();
+            Self {
+                health: ConnectionHealth::Healthy,
+                version: Some(PgServerVersion {
+                    major: 17,
+                    minor: 12,
+                    is_prerelease: false,
+                }),
+                responses: vec![
+                    // probe_connection_pooling: BEGIN, SELECT (pid, xid) x2, ROLLBACK
+                    Ok(ok.clone()),
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![
+                            Some("1024".to_owned()),
+                            Some("42".to_owned()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![
+                            Some("1024".to_owned()),
+                            Some("42".to_owned()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    Ok(ok),
+                    // posture_check_sql
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![
+                            Some(role.as_str().to_owned()),
+                            Some(role.as_str().to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    // member_roles_check_sql
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![Some(role.as_str().to_owned())])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    // ownership_check_sql
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                ],
+            }
+        }
+    }
+
+    impl PgConnection for PostureStubConn {
+        fn health(&self) -> ConnectionHealth {
+            self.health
+        }
+
+        fn mark_poisoned(&mut self) {
+            self.health = ConnectionHealth::Poisoned;
+        }
+
+        fn query_simple(&mut self, _sql: &str) -> Result<crate::wire::QueryResult, PgStoreError> {
+            if self.health == ConnectionHealth::Poisoned {
+                return Err(PgStoreError::ConnectionPoisoned);
+            }
+            if self.responses.is_empty() {
+                return Ok(crate::wire::QueryResult::default());
+            }
+            self.responses.remove(0)
+        }
+
+        fn query_params(
+            &mut self,
+            _sql: &str,
+            _params: &[Option<&str>],
+        ) -> Result<crate::wire::QueryResult, PgStoreError> {
+            self.query_simple("")
+        }
+
+        fn backend_pid(&self) -> u32 {
+            1024
+        }
+
+        fn server_version(&self) -> Option<PgServerVersion> {
+            self.version
+        }
+    }
+
+    #[test]
+    fn verified_role_connection_establish_enforces_version_pooling_posture_and_ownership()
+    -> Result<(), PgStoreError> {
+        let verified = VerifiedRoleConnection::establish(
+            PostureStubConn::healthy_for(RuntimeRole::App),
+            RuntimeRole::App,
+        )?;
+        assert_eq!(verified.role(), RuntimeRole::App);
+        assert_eq!(verified.health(), ConnectionHealth::Healthy);
+        assert_eq!(verified.backend_pid(), 1024);
+        assert_eq!(verified.server_version().map(|v| v.major), Some(17));
+        assert_eq!(verified.connection().backend_pid(), 1024);
+
+        // Missing server version -> WireProtocol.
+        let mut no_ver = PostureStubConn::healthy_for(RuntimeRole::App);
+        no_ver.version = None;
+        assert!(matches!(
+            VerifiedRoleConnection::establish(no_ver, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        // Unsupported version -> UnsupportedServerVersion.
+        let mut old_ver = PostureStubConn::healthy_for(RuntimeRole::App);
+        old_ver.version = Some(PgServerVersion {
+            major: 15,
+            minor: 19,
+            is_prerelease: false,
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(old_ver, RuntimeRole::App),
+            Err(PgStoreError::UnsupportedServerVersion { .. })
+        ));
+
+        // Already poisoned -> ConnectionPoisoned.
+        let mut poisoned = PostureStubConn::healthy_for(RuntimeRole::App);
+        poisoned.mark_poisoned();
+        assert!(matches!(
+            VerifiedRoleConnection::establish(poisoned, RuntimeRole::App),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+
+        // Statement pooling -> StatementPoolingRefused.
+        let mut stmt_pool = PostureStubConn::healthy_for(RuntimeRole::App);
+        stmt_pool.responses[2] = Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![
+                Some("1025".to_owned()),
+                Some("43".to_owned()),
+            ])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(stmt_pool, RuntimeRole::App),
+            Err(PgStoreError::StatementPoolingRefused)
+        ));
+
+        // Wrong role posture -> RolePostureViolation.
+        let wrong_role = PostureStubConn::healthy_for(RuntimeRole::App);
+        assert!(matches!(
+            VerifiedRoleConnection::establish(wrong_role, RuntimeRole::WorkerOutbox),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+
+        // Owned munio objects -> RolePostureViolation.
+        let mut owned = PostureStubConn::healthy_for(RuntimeRole::App);
+        owned.responses[6] = Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![Some("1".to_owned())])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(owned, RuntimeRole::App),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+
+        // Invalid bool parsing rejected.
+        assert!(parse_pg_bool("true", "f")?);
+        assert!(!parse_pg_bool("FALSE", "f")?);
+        assert!(parse_pg_bool("maybe", "f").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_role_connection_establish_poisons_on_protocol_and_query_errors()
+    -> Result<(), PgStoreError> {
+        // 1. probe_connection_pooling transport error
+        let mut pool_err = PostureStubConn::healthy_for(RuntimeRole::App);
+        pool_err.responses[0] = Err(PgStoreError::TransportIo("begin fail".to_owned()));
+        assert!(matches!(
+            VerifiedRoleConnection::establish(pool_err, RuntimeRole::App),
+            Err(PgStoreError::TransportIo(_))
+        ));
+
+        // 2. posture_check_sql query error and empty row set
+        let mut posture_err = PostureStubConn::healthy_for(RuntimeRole::App);
+        posture_err.responses[4] = Err(PgStoreError::TransportIo("posture fail".to_owned()));
+        assert!(matches!(
+            VerifiedRoleConnection::establish(posture_err, RuntimeRole::App),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        let mut posture_empty = PostureStubConn::healthy_for(RuntimeRole::App);
+        posture_empty.responses[4] = Ok(crate::wire::QueryResult {
+            rows: vec![],
+            command_tag: "SELECT 0".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(posture_empty, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        // 3. Corrupt/NULL columns 0..=5 on posture row
+        let base_cols = [
+            Some("munio_app".to_owned()),
+            Some("munio_app".to_owned()),
+            Some("f".to_owned()),
+            Some("f".to_owned()),
+            Some("f".to_owned()),
+            Some("f".to_owned()),
+        ];
+        for (idx, bad_val) in [
+            (0, None),
+            (1, None),
+            (2, Some("bad".to_owned())),
+            (3, Some("bad".to_owned())),
+            (4, Some("bad".to_owned())),
+            (5, Some("bad".to_owned())),
+        ] {
+            let mut cols = base_cols.clone().to_vec();
+            cols[idx] = bad_val;
+            let mut conn = PostureStubConn::healthy_for(RuntimeRole::App);
+            conn.responses[4] = Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(cols)],
+                command_tag: "SELECT 1".to_owned(),
+            });
+            assert!(matches!(
+                VerifiedRoleConnection::establish(conn, RuntimeRole::App),
+                Err(PgStoreError::WireProtocol(_))
+            ));
+        }
+
+        // 4. member_roles_check_sql error, empty role name, NULL role name, and valid non-empty member
+        let mut mem_err = PostureStubConn::healthy_for(RuntimeRole::App);
+        mem_err.responses[5] = Err(PgStoreError::TransportIo("members fail".to_owned()));
+        assert!(matches!(
+            VerifiedRoleConnection::establish(mem_err, RuntimeRole::App),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        let mut mem_empty_str = PostureStubConn::healthy_for(RuntimeRole::App);
+        mem_empty_str.responses[5] = Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![Some(String::new())])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(mem_empty_str, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        let mut mem_null = PostureStubConn::healthy_for(RuntimeRole::App);
+        mem_null.responses[5] = Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![None])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(mem_null, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        let mut mem_forbidden = PostureStubConn::healthy_for(RuntimeRole::App);
+        mem_forbidden.responses[5] = Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![Some(
+                "pg_read_all_data".to_owned(),
+            )])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(mem_forbidden, RuntimeRole::App),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+
+        // 5. ownership_check_sql error, empty rows, and non-u64 count
+        let mut own_err = PostureStubConn::healthy_for(RuntimeRole::App);
+        own_err.responses[6] = Err(PgStoreError::TransportIo("own fail".to_owned()));
+        assert!(matches!(
+            VerifiedRoleConnection::establish(own_err, RuntimeRole::App),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        let mut own_empty = PostureStubConn::healthy_for(RuntimeRole::App);
+        own_empty.responses[6] = Ok(crate::wire::QueryResult {
+            rows: vec![],
+            command_tag: "SELECT 0".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(own_empty, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        let mut own_nan = PostureStubConn::healthy_for(RuntimeRole::App);
+        own_nan.responses[6] = Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![Some("not-a-num".to_owned())])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+        assert!(matches!(
+            VerifiedRoleConnection::establish(own_nan, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        Ok(())
     }
 }

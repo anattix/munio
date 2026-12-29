@@ -262,6 +262,7 @@ dependencies = [
 name = "munio-store-pg"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "munio-contracts",
  "munio-crypto",
  "munio-kernel",

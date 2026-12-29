@@ -9,6 +9,7 @@ publish.workspace = true
 description = "PostgreSQL multi-tenant RLS transaction wrapper, schema admission, GUC audit controls, and persistence stores for Munio"
 
 [dependencies]
+getrandom = { version = "0.4.4", default-features = false }
 munio-contracts = { path = "../munio-contracts", version = "=0.1.0" }
 munio-crypto = { path = "../munio-crypto", version = "=0.1.0" }
 munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }

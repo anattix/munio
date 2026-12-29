@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Deterministic in-memory PostgreSQL RLS lifecycle and adversarial test suite for
 //! `munio-store-pg`, plus an explicitly `#[ignore]`d live PostgreSQL 15–19 conformance test gated
-//! on `MUNIO_TEST_PG_ADDR` and `MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1`.
+//! on `MUNIO_TEST_PG_SOCKET` and `MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -22,22 +22,19 @@ use munio_store_pg::error::{
     SQLSTATE_UNIQUE_VIOLATION,
 };
 use munio_store_pg::floor_store::{
-    IdempotencyOutcomeRecord, OutboxEventRecord, PgDurableReceiptStore, PgIdempotencyStore,
-    PgMonotonicFloorStore, PgOutboxStore, PgStoreContext,
+    IdempotencyOutcomeRecord, MAX_SERIALIZATION_RETRIES, OutboxEventRecord, PgDurableReceiptStore,
+    PgIdempotencyStore, PgMonotonicFloorStore, PgOutboxStore, PgStoreContext, RestoreFenceState,
 };
 use munio_store_pg::guc_audit::{
-    EVENT_GUC_REBIND_DETECTED, GuardJournalEntry, GuardLogRecord, GuardReconciliationViolation,
-    reconcile_guard_journal,
+    EVENT_GUC_REBIND_DETECTED, GuardAuditSink, GuardJournalEntry, GuardLogRecord,
+    GuardReconciliationViolation, reconcile_guard_journal,
 };
-use munio_store_pg::roles::{CoreTable, RuntimeRole};
+use munio_store_pg::roles::{CoreTable, RuntimeRole, VerifiedRoleConnection};
 use munio_store_pg::schema::{CanonicalPgSchema, validate_schema_admission};
 use munio_store_pg::tenant_tx::{
     QueryTemplate, TenantTx, TxIsolation, compute_salted_context_digest, encode_hex_lower,
 };
-use munio_store_pg::wire::{
-    ConnectionHealth, PgBouncerMode, PgConnection, PgRow, PgServerVersion, QueryResult,
-    TcpPgConnection, enforce_postgres_version_floor, probe_connection_pooling,
-};
+use munio_store_pg::wire::{ConnectionHealth, PgConnection, PgRow, PgServerVersion, QueryResult};
 use munio_tenancy::error::TenancyError;
 use munio_tenancy::identity::{
     ActionScope, AuthAssurance, IdentityVerifier, IssuerId, OrgScope, PrincipalBinding,
@@ -136,15 +133,27 @@ fn sha512(seed: u8) -> Sha512Digest {
     Sha512Digest::from_bytes([seed; 64])
 }
 
+#[derive(Debug, Clone)]
+struct OutboxRow {
+    kind: String,
+    payload_digest: String,
+    status: String,
+    expires_at: i64,
+    claimed_by: Option<String>,
+    lease_expires_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct DbTables {
     // (tenant_id, epoch) -> state_digest_hex
     floors: BTreeMap<(String, u64), String>,
+    // tenant_id -> (fenced, required_epoch, reason, updated_at_epoch)
+    fences: BTreeMap<String, (bool, u64, String, u64)>,
     // (tenant_id, receipt_id) -> (seq, floor_epoch, payload_digest_hex)
     receipts: BTreeMap<(String, String), (u64, u64, String)>,
     next_receipt_seq: u64,
-    // (tenant_id, event_id) -> (kind, payload_digest, status, expires_at)
-    outbox: BTreeMap<(String, String), (String, String, String, i64)>,
+    // (tenant_id, event_id) -> OutboxRow
+    outbox: BTreeMap<(String, String), OutboxRow>,
     // (tenant_id, idempotency_key) -> (req_digest, resp_digest, expires_at)
     idempotency: BTreeMap<(String, String), (String, String, i64)>,
     // tenant_id -> (slug, lifecycle_state, msp_parent_id, revision)
@@ -167,18 +176,20 @@ struct SavepointSnapshot {
 
 #[derive(Debug, Default)]
 struct FaultHooks {
-    // Optional baseline `munio.tenant_id` returned before BEGIN (simulating leaked session GUC).
-    session_baseline_tenant: Option<String>,
+    // Optional baseline GUC `(name, value)` returned before BEGIN (simulating leaked session GUC).
+    session_baseline_guc: Option<(String, String)>,
     // Optional mutation applied to a GUC right before next guarded statement execution.
     tamper_guc_before_next_exec: Option<(String, String)>,
     // Optional mutation applied to a GUC right before pre-commit re-read.
     tamper_guc_before_commit_reread: Option<(String, String)>,
-    // Optional SQLSTATE returned on next INSERT into trust_floor_versions.
-    fail_next_floor_insert_sqlstate: Option<&'static str>,
+    // Countdown of SQLSTATE failures returned on INSERT into trust_floor_versions.
+    fail_floor_inserts_remaining: usize,
+    fail_floor_insert_sqlstate: Option<&'static str>,
 }
 
 /// Deterministic in-memory PostgreSQL RLS + `munio_guc_guard` connection for testing.
 struct MockRlsConn {
+    role: RuntimeRole,
     backend_pid: u32,
     health: ConnectionHealth,
     shared: Arc<Mutex<SharedDb>>,
@@ -187,12 +198,13 @@ struct MockRlsConn {
     staged: DbTables,
     tx_gucs: BTreeMap<String, String>,
     savepoints: Vec<SavepointSnapshot>,
-    hooks: FaultHooks,
+    hooks: std::cell::RefCell<FaultHooks>,
 }
 
 impl MockRlsConn {
-    fn new(shared: Arc<Mutex<SharedDb>>) -> Self {
+    fn new(shared: Arc<Mutex<SharedDb>>, role: RuntimeRole) -> Self {
         Self {
+            role,
             backend_pid: 4242,
             health: ConnectionHealth::Healthy,
             shared,
@@ -201,8 +213,15 @@ impl MockRlsConn {
             staged: DbTables::default(),
             tx_gucs: BTreeMap::new(),
             savepoints: Vec::new(),
-            hooks: FaultHooks::default(),
+            hooks: std::cell::RefCell::new(FaultHooks::default()),
         }
+    }
+
+    fn verified(
+        shared: Arc<Mutex<SharedDb>>,
+        role: RuntimeRole,
+    ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
+        VerifiedRoleConnection::establish(Self::new(shared, role), role)
     }
 
     fn current_tenant_guc(&self) -> Result<&str, PgStoreError> {
@@ -221,7 +240,7 @@ impl MockRlsConn {
     }
 
     fn eval_guc_guard(&mut self, params: &[Option<&str>]) -> Result<(), PgStoreError> {
-        if let Some((k, v)) = self.hooks.tamper_guc_before_next_exec.take() {
+        if let Some((k, v)) = self.hooks.borrow_mut().tamper_guc_before_next_exec.take() {
             self.tx_gucs.insert(k, v);
         }
         let expected_digest = params.first().and_then(|p| *p).unwrap_or("");
@@ -276,7 +295,6 @@ impl MockRlsConn {
             let req_tenant = params[4].unwrap_or("");
             let mut best: Option<(u64, String)> = None;
             for ((t, epoch), digest) in &self.staged.floors {
-                // Enforce RLS predicate: tenant_id = active_tenant AND WHERE tenant_id = req_tenant
                 if t == &active_tenant && t == req_tenant {
                     match &best {
                         Some((best_e, _)) if *epoch <= *best_e => {}
@@ -294,7 +312,20 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::InsertTrustFloor.sql() {
-            if let Some(code) = self.hooks.fail_next_floor_insert_sqlstate.take() {
+            let injected_code = {
+                let mut hooks = self.hooks.borrow_mut();
+                if hooks.fail_floor_inserts_remaining > 0 {
+                    hooks.fail_floor_inserts_remaining -= 1;
+                    Some(
+                        hooks
+                            .fail_floor_insert_sqlstate
+                            .unwrap_or(SQLSTATE_SERIALIZATION_FAILURE),
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(code) = injected_code {
                 return Err(PgStoreError::ServerError {
                     sqlstate: code.to_owned(),
                     message: "injected floor insert failure".to_owned(),
@@ -320,6 +351,57 @@ impl MockRlsConn {
                 });
             }
             self.staged.floors.insert(key, digest);
+            return Ok(QueryResult {
+                rows: Vec::new(),
+                command_tag: "INSERT 0 1".to_owned(),
+            });
+        }
+
+        if sql == QueryTemplate::SelectRestoreFence.sql() {
+            let req_tenant = params[4].unwrap_or("");
+            let rows = if req_tenant == active_tenant {
+                self.staged
+                    .fences
+                    .get(req_tenant)
+                    .map(|(fenced, req_epoch, reason, upd_epoch)| {
+                        vec![PgRow::new(vec![
+                            Some(if *fenced { "t" } else { "f" }.to_owned()),
+                            Some(req_epoch.to_string()),
+                            Some(reason.clone()),
+                            Some(upd_epoch.to_string()),
+                        ])]
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return Ok(QueryResult {
+                rows,
+                command_tag: "SELECT".to_owned(),
+            });
+        }
+
+        if sql == QueryTemplate::UpsertRestoreFence.sql() {
+            let row_tenant = params[4].unwrap_or("").to_owned();
+            if row_tenant != active_tenant {
+                return Err(PgStoreError::ServerError {
+                    sqlstate: "42501".to_owned(),
+                    message: "new row violates row-level security policy".to_owned(),
+                });
+            }
+            let fenced = matches!(params[5].unwrap_or("false"), "t" | "true" | "TRUE" | "1");
+            let req_epoch: u64 = params[6]
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| PgStoreError::WireProtocol("invalid required_epoch".to_owned()))?;
+            let reason = params[7].unwrap_or("").to_owned();
+            let upd_epoch: u64 = params[8]
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| PgStoreError::WireProtocol("invalid updated_at_epoch".to_owned()))?;
+            self.staged
+                .fences
+                .insert(row_tenant, (fenced, req_epoch, reason, upd_epoch));
             return Ok(QueryResult {
                 rows: Vec::new(),
                 command_tag: "INSERT 0 1".to_owned(),
@@ -352,18 +434,28 @@ impl MockRlsConn {
 
         if sql == QueryTemplate::ListReceipts.sql() {
             let req_tenant = params[4].unwrap_or("");
+            let after_seq: u64 = params[5].unwrap_or("0").parse().unwrap_or(0);
+            let limit: usize = params[6].unwrap_or("100").parse().unwrap_or(100);
             let mut items: Vec<(u64, String, u64, String)> = self
                 .staged
                 .receipts
                 .iter()
-                .filter(|((t, _), _)| t == &active_tenant && t == req_tenant)
+                .filter(|((t, _), (seq, _, _))| {
+                    t == &active_tenant && t == req_tenant && *seq > after_seq
+                })
                 .map(|((_, rid), (seq, epoch, dig))| (*seq, rid.clone(), *epoch, dig.clone()))
                 .collect();
             items.sort_by_key(|x| x.0);
             let rows = items
                 .into_iter()
-                .map(|(_, rid, epoch, dig)| {
-                    PgRow::new(vec![Some(rid), Some(epoch.to_string()), Some(dig)])
+                .take(limit)
+                .map(|(seq, rid, epoch, dig)| {
+                    PgRow::new(vec![
+                        Some(seq.to_string()),
+                        Some(rid),
+                        Some(epoch.to_string()),
+                        Some(dig),
+                    ])
                 })
                 .collect();
             return Ok(QueryResult {
@@ -418,9 +510,17 @@ impl MockRlsConn {
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid expires_at".to_owned()))?;
-            self.staged
-                .outbox
-                .insert((row_tenant, event_id), (kind, digest, status, exp));
+            self.staged.outbox.insert(
+                (row_tenant, event_id),
+                OutboxRow {
+                    kind,
+                    payload_digest: digest,
+                    status,
+                    expires_at: exp,
+                    claimed_by: None,
+                    lease_expires_at: None,
+                },
+            );
             return Ok(QueryResult {
                 rows: Vec::new(),
                 command_tag: "INSERT 0 1".to_owned(),
@@ -429,53 +529,76 @@ impl MockRlsConn {
 
         if sql == QueryTemplate::ClaimPendingOutboxEvents.sql() {
             let req_tenant = params[4].unwrap_or("");
-            let limit: usize = params[5].unwrap_or("0").parse().unwrap_or(0);
-            let rows = self
+            let worker_id = params[5].unwrap_or("").to_owned();
+            let now: i64 = params[6].unwrap_or("0").parse().unwrap_or(0);
+            let lease_until: i64 = params[7].unwrap_or("0").parse().unwrap_or(0);
+            let limit: usize = params[8].unwrap_or("0").parse().unwrap_or(0);
+            let eligible_keys: Vec<(String, String)> = self
                 .staged
                 .outbox
                 .iter()
-                .filter(|((t, _), (_, _, status, _))| {
-                    t == &active_tenant && t == req_tenant && status == "pending"
+                .filter(|((t, _), row)| {
+                    t == &active_tenant
+                        && t == req_tenant
+                        && (row.status == "pending"
+                            || (row.status == "claimed"
+                                && row.lease_expires_at.is_some_and(|exp| exp <= now)))
                 })
                 .take(limit)
-                .map(|((_, eid), (kind, dig, status, exp))| {
-                    PgRow::new(vec![
-                        Some(eid.clone()),
-                        Some(kind.clone()),
-                        Some(dig.clone()),
-                        Some(status.clone()),
-                        Some(exp.to_string()),
-                    ])
-                })
+                .map(|(k, _)| k.clone())
                 .collect();
+
+            let mut rows = Vec::with_capacity(eligible_keys.len());
+            for key in eligible_keys {
+                if let Some(entry) = self.staged.outbox.get_mut(&key) {
+                    entry.status = "claimed".to_owned();
+                    entry.claimed_by = Some(worker_id.clone());
+                    entry.lease_expires_at = Some(lease_until);
+                    rows.push(PgRow::new(vec![
+                        Some(key.1),
+                        Some(entry.kind.clone()),
+                        Some(entry.payload_digest.clone()),
+                        Some(entry.status.clone()),
+                        Some(entry.expires_at.to_string()),
+                        entry.claimed_by.clone(),
+                        entry.lease_expires_at.map(|v| v.to_string()),
+                    ]));
+                }
+            }
             return Ok(QueryResult {
                 rows,
-                command_tag: "SELECT".to_owned(),
+                command_tag: "UPDATE".to_owned(),
             });
         }
 
         if sql == QueryTemplate::MarkOutboxEventDelivered.sql() {
             let req_tenant = params[4].unwrap_or("");
             let eid = params[5].unwrap_or("");
+            let worker_id = params[6].unwrap_or("");
+            let mut rows = Vec::new();
             if req_tenant == active_tenant
                 && let Some(entry) = self
                     .staged
                     .outbox
                     .get_mut(&(req_tenant.to_owned(), eid.to_owned()))
+                && entry.status == "claimed"
+                && entry.claimed_by.as_deref() == Some(worker_id)
             {
-                entry.2 = "delivered".to_owned();
+                entry.status = "delivered".to_owned();
+                entry.lease_expires_at = None;
+                rows.push(PgRow::new(vec![Some(eid.to_owned())]));
             }
             return Ok(QueryResult {
-                rows: Vec::new(),
-                command_tag: "UPDATE 1".to_owned(),
+                rows,
+                command_tag: "UPDATE".to_owned(),
             });
         }
 
         if sql == QueryTemplate::PurgeExpiredOutboxEvents.sql() {
             let req_tenant = params[4].unwrap_or("");
             let now: i64 = params[5].unwrap_or("0").parse().unwrap_or(0);
-            self.staged.outbox.retain(|(t, _), (_, _, _, exp)| {
-                !(t == &active_tenant && t == req_tenant && *exp <= now)
+            self.staged.outbox.retain(|(t, _), row| {
+                !(t == &active_tenant && t == req_tenant && row.expires_at <= now)
             });
             return Ok(QueryResult {
                 rows: Vec::new(),
@@ -519,7 +642,10 @@ impl MockRlsConn {
             let key = params[5].unwrap_or("").to_owned();
             let req_d = params[6].unwrap_or("").to_owned();
             let resp_d = params[7].unwrap_or("").to_owned();
-            let exp: i64 = params[8].unwrap_or("0").parse().unwrap_or(0);
+            let exp: i64 = params[8]
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| PgStoreError::WireProtocol("invalid expires_at".to_owned()))?;
             self.staged
                 .idempotency
                 .insert((row_tenant, key), (req_d, resp_d, exp));
@@ -597,6 +723,7 @@ impl PgConnection for MockRlsConn {
         Some(PgServerVersion {
             major: 17,
             minor: 12,
+            is_prerelease: false,
         })
     }
 
@@ -612,18 +739,43 @@ impl PgConnection for MockRlsConn {
         if self.health == ConnectionHealth::Poisoned {
             return Err(PgStoreError::ConnectionPoisoned);
         }
-        if sql == "SELECT COALESCE(current_setting('munio.tenant_id', true), '')" {
-            let val = self
-                .hooks
-                .session_baseline_tenant
-                .clone()
-                .unwrap_or_default();
+        if sql == RuntimeRole::posture_check_sql() {
+            let r = self.role.as_str().to_owned();
             return Ok(QueryResult {
-                rows: vec![PgRow::new(vec![Some(val)])],
+                rows: vec![PgRow::new(vec![
+                    Some(r.clone()),
+                    Some(r),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                ])],
                 command_tag: "SELECT 1".to_owned(),
             });
         }
-        if sql == TxIsolation::ReadCommitted.begin_sql()
+        if sql == RuntimeRole::member_roles_check_sql() {
+            return Ok(QueryResult {
+                rows: Vec::new(),
+                command_tag: "SELECT 0".to_owned(),
+            });
+        }
+        if sql == RuntimeRole::ownership_check_sql() {
+            return Ok(QueryResult {
+                rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            });
+        }
+        if sql == "SELECT pg_backend_pid()::bigint, txid_current()::bigint" {
+            return Ok(QueryResult {
+                rows: vec![PgRow::new(vec![
+                    Some(self.backend_pid.to_string()),
+                    Some(self.current_xid.clone()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            });
+        }
+        if sql == "BEGIN"
+            || sql == TxIsolation::ReadCommitted.begin_sql()
             || sql == TxIsolation::Serializable.begin_sql()
         {
             self.in_tx = true;
@@ -707,7 +859,26 @@ impl PgConnection for MockRlsConn {
             });
         }
         if sql == munio_store_pg::tenant_tx::pre_commit_guc_reread_sql() {
-            if let Some((k, v)) = self.hooks.tamper_guc_before_commit_reread.take() {
+            if !self.in_tx {
+                let leaked = self.hooks.borrow().session_baseline_guc.clone();
+                let cols = ContextGucStatement::ALL
+                    .iter()
+                    .map(|stmt| match &leaked {
+                        Some((name, val)) if name == stmt.guc_name() => Some(val.clone()),
+                        _ => Some(String::new()),
+                    })
+                    .collect();
+                return Ok(QueryResult {
+                    rows: vec![PgRow::new(cols)],
+                    command_tag: "SELECT 1".to_owned(),
+                });
+            }
+            if let Some((k, v)) = self
+                .hooks
+                .borrow_mut()
+                .tamper_guc_before_commit_reread
+                .take()
+            {
                 self.tx_gucs.insert(k, v);
             }
             let cols = ContextGucStatement::ALL
@@ -756,7 +927,7 @@ impl PgConnection for MockRlsConn {
 #[test]
 fn tenant_reuse_a_to_b_enforces_isolation_and_baseline_hygiene() -> Result<(), PgStoreError> {
     let shared = Arc::new(Mutex::new(SharedDb::default()));
-    let mut conn = MockRlsConn::new(Arc::clone(&shared));
+    let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
     let ta = tenant_a()?;
     let tb = tenant_b()?;
     let ctx_a = resolved_context_for(&ta, "req-a")?;
@@ -767,7 +938,6 @@ fn tenant_reuse_a_to_b_enforces_isolation_and_baseline_hygiene() -> Result<(), P
     {
         let mut tx = TenantTx::begin(
             &mut conn,
-            RuntimeRole::App,
             &ctx_a,
             &act,
             None,
@@ -788,26 +958,31 @@ fn tenant_reuse_a_to_b_enforces_isolation_and_baseline_hygiene() -> Result<(), P
     {
         let mut tx = TenantTx::begin(
             &mut conn,
-            RuntimeRole::App,
             &ctx_b,
             &act,
             None,
             &salt_bytes(0x22),
             TxIsolation::ReadCommitted,
         )?;
-        let res = tx.execute(QueryTemplate::ListReceipts, &[Some(tb.as_str())])?;
+        let res = tx.execute(
+            QueryTemplate::ListReceipts,
+            &[Some(tb.as_str()), Some("0"), Some("100")],
+        )?;
         assert!(res.rows.is_empty());
         // Even if tenant B attempts to query tenant A's UUID, RLS filters it to zero rows.
-        let cross = tx.execute(QueryTemplate::ListReceipts, &[Some(ta.as_str())])?;
+        let cross = tx.execute(
+            QueryTemplate::ListReceipts,
+            &[Some(ta.as_str()), Some("0"), Some("100")],
+        )?;
         assert!(cross.rows.is_empty());
         let _ = tx.commit()?;
     }
 
-    // Stale non-empty baseline munio.tenant_id poisons connection and aborts before BEGIN.
-    conn.hooks.session_baseline_tenant = Some(ta.as_str().to_owned());
+    // Stale non-empty baseline on ANY of the 8 munio.* GUCs poisons connection before BEGIN.
+    conn.connection().hooks.borrow_mut().session_baseline_guc =
+        Some(("munio.principal_id".to_owned(), "stale-actor".to_owned()));
     let err = TenantTx::begin(
         &mut conn,
-        RuntimeRole::App,
         &ctx_b,
         &act,
         None,
@@ -816,7 +991,13 @@ fn tenant_reuse_a_to_b_enforces_isolation_and_baseline_hygiene() -> Result<(), P
     )
     .err()
     .ok_or_else(|| PgStoreError::InvalidInput("expected baseline failure".to_owned()))?;
-    assert!(matches!(err, PgStoreError::NonEmptySessionBaseline { .. }));
+    assert!(matches!(
+        err,
+        PgStoreError::NonEmptySessionBaseline {
+            guc_name: "munio.principal_id",
+            ..
+        }
+    ));
     assert_eq!(conn.health(), ConnectionHealth::Poisoned);
     Ok(())
 }
@@ -830,10 +1011,9 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
 
     // 1. Valid post-binding savepoint rolls back staged write while keeping GUCs intact.
     {
-        let mut conn = MockRlsConn::new(Arc::clone(&shared));
+        let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
         let mut tx = TenantTx::begin(
             &mut conn,
-            RuntimeRole::App,
             &ctx_a,
             &act,
             None,
@@ -847,7 +1027,10 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
             &[Some(ta.as_str()), Some("rcpt-sp"), Some("1"), Some(&dig)],
         )?;
         tx.rollback_to_savepoint("sp_after_bind")?;
-        let after = tx.execute(QueryTemplate::ListReceipts, &[Some(ta.as_str())])?;
+        let after = tx.execute(
+            QueryTemplate::ListReceipts,
+            &[Some(ta.as_str()), Some("0"), Some("100")],
+        )?;
         assert!(after.rows.is_empty());
         tx.release_savepoint("sp_after_bind")?;
         let _ = tx.commit()?;
@@ -855,10 +1038,9 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
 
     // 2. Pre-binding savepoint rollback fails closed and poisons the connection.
     {
-        let mut conn = MockRlsConn::new(Arc::clone(&shared));
+        let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
         let mut tx = TenantTx::begin(
             &mut conn,
-            RuntimeRole::App,
             &ctx_a,
             &act,
             None,
@@ -873,18 +1055,20 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
         assert_eq!(conn.health(), ConnectionHealth::Poisoned);
     }
 
-    // 3. Dropping an active TenantTx without commit/rollback rolls back and poisons connection.
+    // 3. Dropping an active TenantTx without commit/rollback rolls back, records audit sink
+    //    entries, and poisons the connection.
     {
-        let mut conn = MockRlsConn::new(Arc::clone(&shared));
+        let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
+        let sink = GuardAuditSink::new();
         {
-            let mut tx = TenantTx::begin(
+            let mut tx = TenantTx::begin_with_audit_sink(
                 &mut conn,
-                RuntimeRole::App,
                 &ctx_a,
                 &act,
                 None,
                 &salt_bytes(0x43),
                 TxIsolation::Serializable,
+                Some(&sink),
             )?;
             let dig = sha512(0x22).to_hex();
             tx.execute(
@@ -898,6 +1082,7 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
             )?;
         }
         assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        assert_eq!(sink.snapshot()?.len(), 1);
         let db = shared
             .lock()
             .map_err(|_| PgStoreError::ConnectionPoisoned)?;
@@ -906,10 +1091,9 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
 
     // 4. Role enforcement across all runtime roles.
     {
-        let mut conn = MockRlsConn::new(Arc::clone(&shared));
+        let mut resolver_conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::Resolver)?;
         let err = TenantTx::begin(
-            &mut conn,
-            RuntimeRole::Resolver,
+            &mut resolver_conn,
             &ctx_a,
             &act,
             None,
@@ -927,9 +1111,9 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
         ));
 
         for readonly_role in [RuntimeRole::ReadonlyReporting, RuntimeRole::WorkerBackup] {
+            let mut ro_conn = MockRlsConn::verified(Arc::clone(&shared), readonly_role)?;
             let mut tx = TenantTx::begin(
-                &mut conn,
-                readonly_role,
+                &mut ro_conn,
                 &ctx_a,
                 &act,
                 None,
@@ -947,11 +1131,12 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
             let _ = tx.rollback()?;
         }
 
-        // WorkerRetention is denied delete on trust_floor_versions/durable_receipts (via insert check)
-        // and permitted DELETE on outbox_events and idempotency_outcomes.
+        // WorkerRetention is denied INSERT on trust_floor_versions and permitted DELETE on
+        // outbox_events and idempotency_outcomes.
+        let mut ret_conn =
+            MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::WorkerRetention)?;
         let mut tx = TenantTx::begin(
-            &mut conn,
-            RuntimeRole::WorkerRetention,
+            &mut ret_conn,
             &ctx_a,
             &act,
             None,
@@ -990,43 +1175,57 @@ fn guc_guard_mu001_precommit_rebind_and_journal_reconciliation() -> Result<(), P
     let ctx_a = resolved_context_for(&ta, "req-guard")?;
     let act = action_write()?;
 
-    // 1. Mid-tx GUC tampering caught in-band by munio_guc_guard (MU001) -> poisons connection.
+    // 1. Mid-tx GUC tampering caught in-band by munio_guc_guard (MU001) -> records entry in
+    //    durable GuardAuditSink AND poisons connection.
     {
-        let mut conn = MockRlsConn::new(Arc::clone(&shared));
-        conn.hooks.tamper_guc_before_next_exec =
+        let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
+        conn.connection()
+            .hooks
+            .borrow_mut()
+            .tamper_guc_before_next_exec =
             Some(("munio.tenant_id".to_owned(), tb.as_str().to_owned()));
-        let mut tx = TenantTx::begin(
+        let sink = GuardAuditSink::new();
+        let mut tx = TenantTx::begin_with_audit_sink(
             &mut conn,
-            RuntimeRole::App,
             &ctx_a,
             &act,
             None,
             &salt_bytes(0x51),
             TxIsolation::ReadCommitted,
+            Some(&sink),
         )?;
         assert!(matches!(
-            tx.execute(QueryTemplate::ListReceipts, &[Some(ta.as_str())]),
+            tx.execute(
+                QueryTemplate::ListReceipts,
+                &[Some(ta.as_str()), Some("0"), Some("100")],
+            ),
             Err(PgStoreError::InBandGuardMismatch { .. })
         ));
         drop(tx);
         assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        assert_eq!(sink.snapshot()?.len(), 1);
     }
 
     // 2. Tampering before COMMIT caught by pre-commit 8-GUC re-read -> emits GucRebindAlert.
     {
-        let mut conn = MockRlsConn::new(Arc::clone(&shared));
-        conn.hooks.tamper_guc_before_commit_reread =
+        let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
+        conn.connection()
+            .hooks
+            .borrow_mut()
+            .tamper_guc_before_commit_reread =
             Some(("munio.policy_revision".to_owned(), "999".to_owned()));
         let mut tx = TenantTx::begin(
             &mut conn,
-            RuntimeRole::App,
             &ctx_a,
             &act,
             None,
             &salt_bytes(0x52),
             TxIsolation::ReadCommitted,
         )?;
-        let _ = tx.execute(QueryTemplate::ListReceipts, &[Some(ta.as_str())])?;
+        let _ = tx.execute(
+            QueryTemplate::ListReceipts,
+            &[Some(ta.as_str()), Some("0"), Some("100")],
+        )?;
         match tx.commit() {
             Err(PgStoreError::GucRebindDetected(alert)) => {
                 assert_eq!(alert.event_name(), EVENT_GUC_REBIND_DETECTED);
@@ -1041,17 +1240,19 @@ fn guc_guard_mu001_precommit_rebind_and_journal_reconciliation() -> Result<(), P
     // 3. Clean run reconciles 1-to-1; forged server log entry (rebind-and-restore or
     //    read-then-rollback) is caught deterministically by reconcile_guard_journal.
     let shared_clean = Arc::new(Mutex::new(SharedDb::default()));
-    let mut conn = MockRlsConn::new(Arc::clone(&shared_clean));
+    let mut conn = MockRlsConn::verified(Arc::clone(&shared_clean), RuntimeRole::App)?;
     let mut tx = TenantTx::begin(
         &mut conn,
-        RuntimeRole::App,
         &ctx_a,
         &act,
         None,
         &salt_bytes(0x53),
         TxIsolation::ReadCommitted,
     )?;
-    let _ = tx.execute(QueryTemplate::ListReceipts, &[Some(ta.as_str())])?;
+    let _ = tx.execute(
+        QueryTemplate::ListReceipts,
+        &[Some(ta.as_str()), Some("0"), Some("100")],
+    )?;
     let xid = tx.virtual_xid().to_owned();
     let expected_journal: Vec<GuardJournalEntry> = tx.commit()?;
 
@@ -1062,8 +1263,6 @@ fn guc_guard_mu001_precommit_rebind_and_journal_reconciliation() -> Result<(), P
         .clone();
     assert!(reconcile_guard_journal(&expected_journal, &server_logs).is_empty());
 
-    // Simulate an unjournaled extra statement (e.g., attacker executed a tampered query and
-    // restored GUCs or rolled back before commit).
     let tampered_digest = try_sha256(b"tampered")?.to_hex();
     server_logs.push(GuardLogRecord {
         backend_pid: 4242,
@@ -1081,8 +1280,8 @@ fn guc_guard_mu001_precommit_rebind_and_journal_reconciliation() -> Result<(), P
 }
 
 #[test]
-fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Result<(), PgStoreError>
-{
+fn monotonic_floor_store_anchor_first_crash_replay_and_persistent_fencing()
+-> Result<(), PgStoreError> {
     let shared = Arc::new(Mutex::new(SharedDb::default()));
     let ta = tenant_a()?;
     let ctx_a = PgStoreContext::new(
@@ -1092,9 +1291,13 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
         None,
         salt_bytes(0x61),
     )?;
-    let mut store = PgMonotonicFloorStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_a);
+    let mut store = PgMonotonicFloorStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?,
+        ctx_a.clone(),
+    )?;
 
     assert_eq!(store.current_floor(&ta)?, None);
+    assert!(!store.is_execution_fenced()?);
 
     // Direct compare_and_advance fails closed without anchor acknowledgement.
     let cp1 = FloorCheckpoint {
@@ -1149,8 +1352,36 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
     );
     assert_eq!(store.current_floor(&ta)?, Some(cp1.clone()));
 
-    // Crash cutpoint simulation: epoch 2 acknowledged by anchor, first PG write fails with 40001
-    // (serialization conflict); replay succeeds idempotently on retry.
+    // Idempotent anchored reconciliation: re-committing the exact already-persisted (epoch, digest)
+    // succeeds cleanly, while a conflicting digest for epoch 1 is rejected.
+    assert_eq!(
+        store.commit_anchored_advance(&pending1, &ack1)?,
+        AdvanceOutcome::Committed
+    );
+    let pending1_bad = PendingAdvance {
+        tenant_id: ta.clone(),
+        trust_root_id: 7,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: sha512(0xEE),
+    };
+    let ack1_bad = AnchorAckState::AssertedVerified(AnchorAckRecord {
+        tenant_id: ta.clone(),
+        trust_root_id: 7,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: sha512(0xEE),
+    });
+    assert!(matches!(
+        store.commit_anchored_advance(&pending1_bad, &ack1_bad),
+        Err(PgStoreError::ConflictingDuplicate {
+            kind: "trust_floor_version",
+            ..
+        })
+    ));
+
+    // Crash cutpoint simulation: epoch 2 acknowledged by anchor.
+    // First test persistent 40001 exceeding MAX_SERIALIZATION_RETRIES -> returns SerializationConflict.
     let cp2 = FloorCheckpoint {
         tenant_id: ta.clone(),
         epoch: 2,
@@ -1165,9 +1396,17 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
         checkpoint_digest: sha512(0x02),
     });
 
-    // Inject 40001 via a dedicated store instance sharing the same DB.
-    let mut failing_conn = MockRlsConn::new(Arc::clone(&shared));
-    failing_conn.hooks.fail_next_floor_insert_sqlstate = Some(SQLSTATE_SERIALIZATION_FAILURE);
+    let exhaust_conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
+    exhaust_conn
+        .connection()
+        .hooks
+        .borrow_mut()
+        .fail_floor_inserts_remaining = MAX_SERIALIZATION_RETRIES + 1;
+    exhaust_conn
+        .connection()
+        .hooks
+        .borrow_mut()
+        .fail_floor_insert_sqlstate = Some(SQLSTATE_SERIALIZATION_FAILURE);
     let ctx_retry = PgStoreContext::new(
         RuntimeRole::App,
         resolved_context_for(&ta, "req-floor-retry")?,
@@ -1175,21 +1414,34 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
         None,
         salt_bytes(0x62),
     )?;
-    let mut retry_store = PgMonotonicFloorStore::new(failing_conn, ctx_retry);
+    let mut exhaust_store = PgMonotonicFloorStore::try_new(exhaust_conn, ctx_retry.clone())?;
     assert!(matches!(
-        retry_store.commit_anchored_advance(&pending2, &ack2),
+        exhaust_store.commit_anchored_advance(&pending2, &ack2),
         Err(PgStoreError::SerializationConflict)
     ));
-    // Local floor is still at epoch 1; replaying pending2 with ack2 succeeds cleanly.
     assert_eq!(store.current_floor(&ta)?, Some(cp1));
+
+    // Transient single 40001 is automatically retried and succeeds on attempt 2 without poisoning.
+    let transient_conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
+    transient_conn
+        .connection()
+        .hooks
+        .borrow_mut()
+        .fail_floor_inserts_remaining = 1;
+    transient_conn
+        .connection()
+        .hooks
+        .borrow_mut()
+        .fail_floor_insert_sqlstate = Some(SQLSTATE_SERIALIZATION_FAILURE);
+    let mut transient_store = PgMonotonicFloorStore::try_new(transient_conn, ctx_retry)?;
     assert_eq!(
-        store.commit_anchored_advance(&pending2, &ack2)?,
+        transient_store.commit_anchored_advance(&pending2, &ack2)?,
         AdvanceOutcome::Committed
     );
     assert_eq!(store.current_floor(&ta)?, Some(cp2));
 
-    // Restore admission: backup is at epoch 2, anchor is at epoch 3 -> ReplayRequired engages
-    // execution fence, blocking ordinary writes until complete_anchored_replay succeeds.
+    // Restore admission: backup is at epoch 2, anchor is at epoch 3 -> ReplayRequired persists
+    // execution fence in `munio.trust_floor_restore_fences`, surviving store reconstruction!
     let restore_read = RestoreAnchorRead::AssertedFreshVerified {
         tenant_id: ta.clone(),
         anchor_epoch: 3,
@@ -1203,7 +1455,23 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
     };
     let decision = store.admit_restore(&ta, 2, &sha512(0x02), &restore_read)?;
     assert_eq!(decision, RestoreDecision::ReplayRequired);
-    assert!(store.is_execution_fenced());
+    assert!(store.is_execution_fenced()?);
+
+    // Reconstruct a brand-new store instance (simulating process restart): fence STILL holds!
+    let mut restarted_store = PgMonotonicFloorStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?,
+        ctx_a,
+    )?;
+    assert_eq!(
+        restarted_store.restore_fence_state()?,
+        Some(RestoreFenceState {
+            fenced: true,
+            required_epoch: 3,
+            reason: "restore_replay_required".to_owned(),
+            updated_at_epoch: 2,
+        })
+    );
+    assert!(restarted_store.is_execution_fenced()?);
 
     // Ordinary advance is refused while fenced.
     let cp3 = FloorCheckpoint {
@@ -1212,11 +1480,11 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
         state_digest: sha512(0x03),
     };
     assert!(matches!(
-        store.prepare_advance(&cp3, 7, 1),
+        restarted_store.prepare_advance(&cp3, 7, 1),
         Err(PgStoreError::ExecutionFenced(_))
     ));
 
-    // Complete anchored replay lifts the fence and persists epoch 3.
+    // Complete anchored replay atomically persists epoch 3 AND lifts the fence.
     let pending3 = PendingAdvance {
         tenant_id: ta.clone(),
         trust_root_id: 7,
@@ -1231,23 +1499,23 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_restore_fencing() -> Resu
         sequence: 3,
         checkpoint_digest: sha512(0x03),
     });
-    store.complete_anchored_replay(&pending3, &ack3)?;
-    assert!(!store.is_execution_fenced());
-    assert_eq!(store.current_floor(&ta)?, Some(cp3));
+    restarted_store.complete_anchored_replay(&pending3, &ack3)?;
+    assert!(!restarted_store.is_execution_fenced()?);
+    assert_eq!(restarted_store.current_floor(&ta)?, Some(cp3));
 
-    // Guard journal emitted by the store reconciles 1-to-1 against server logs.
-    let journal = store.drain_journal()?;
-    assert!(!journal.is_empty());
+    assert!(!store.drain_journal()?.is_empty());
+    assert!(!restarted_store.drain_journal()?.is_empty());
     Ok(())
 }
 
 #[test]
-fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result<(), PgStoreError> {
+fn receipt_pagination_outbox_leases_and_idempotency_enforce_contracts() -> Result<(), PgStoreError>
+{
     let shared = Arc::new(Mutex::new(SharedDb::default()));
     let ta = tenant_a()?;
     let tb = tenant_b()?;
 
-    // 1. PgDurableReceiptStore: insert -> replay -> conflicting duplicate -> list & cross-tenant rejection.
+    // 1. PgDurableReceiptStore: insert -> replay -> conflict -> keyset pagination -> cross-tenant.
     let ctx_app = PgStoreContext::new(
         RuntimeRole::App,
         resolved_context_for(&ta, "req-rcpt")?,
@@ -1255,13 +1523,23 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
         None,
         salt_bytes(0x71),
     )?;
-    let mut rcpt_store = PgDurableReceiptStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_app);
-    let rid =
+    let mut rcpt_store = PgDurableReceiptStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?,
+        ctx_app,
+    )?;
+    let rid1 =
         ReceiptId::parse("rcpt-001").map_err(|e| PgStoreError::InvalidInput(e.to_string()))?;
-    let r1 = ReceiptRecord::new(rid.clone(), ta.clone(), 1, sha512(0x10));
+    let rid2 =
+        ReceiptId::parse("rcpt-002").map_err(|e| PgStoreError::InvalidInput(e.to_string()))?;
+    let rid3 =
+        ReceiptId::parse("rcpt-003").map_err(|e| PgStoreError::InvalidInput(e.to_string()))?;
+    let r1 = ReceiptRecord::new(rid1.clone(), ta.clone(), 1, sha512(0x10));
+    let r2 = ReceiptRecord::new(rid2.clone(), ta.clone(), 2, sha512(0x20));
+    let r3 = ReceiptRecord::new(rid3.clone(), ta.clone(), 3, sha512(0x30));
+
     assert!(rcpt_store.append_idempotent(r1.clone())?);
     assert!(!rcpt_store.append_idempotent(r1.clone())?);
-    let r1_conflict = ReceiptRecord::new(rid.clone(), ta.clone(), 1, sha512(0x99));
+    let r1_conflict = ReceiptRecord::new(rid1.clone(), ta.clone(), 1, sha512(0x99));
     assert!(matches!(
         rcpt_store.append_idempotent(r1_conflict),
         Err(PgStoreError::ConflictingDuplicate {
@@ -1269,15 +1547,28 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
             ..
         })
     ));
-    assert!(rcpt_store.contains(&ta, &rid)?);
-    assert_eq!(rcpt_store.list_receipts(&ta)?, vec![r1]);
+    assert!(rcpt_store.append_idempotent(r2.clone())?);
+    assert!(rcpt_store.append_idempotent(r3.clone())?);
+
+    // Keyset pagination with page size 2 yields 2 + 1 across two pages.
+    let (page1, cursor1) = rcpt_store.list_receipts_page(&ta, 0, 2)?;
+    assert_eq!(page1, vec![r1.clone(), r2.clone()]);
+    let next_seq =
+        cursor1.ok_or_else(|| PgStoreError::InvalidInput("expected cursor".to_owned()))?;
+    let (page2, cursor2) = rcpt_store.list_receipts_page(&ta, next_seq, 2)?;
+    assert_eq!(page2, vec![r3.clone()]);
+    assert_eq!(cursor2, None);
+
+    assert!(rcpt_store.contains(&ta, &rid1)?);
+    assert_eq!(rcpt_store.list_receipts(&ta)?, vec![r1, r2, r3]);
     assert!(matches!(
-        rcpt_store.contains(&tb, &rid),
+        rcpt_store.contains(&tb, &rid1),
         Err(PgStoreError::InvalidInput(_))
     ));
     assert!(!rcpt_store.drain_journal()?.is_empty());
 
-    // 2. PgOutboxStore: App enqueues, WorkerOutbox claims & delivers, WorkerRetention purges.
+    // 2. PgOutboxStore: App enqueues, WorkerOutbox leases exclusively, wrong worker cannot
+    //    mark delivered, expired lease can be reclaimed, WorkerRetention purges.
     let ctx_outbox_app = PgStoreContext::new(
         RuntimeRole::App,
         resolved_context_for(&ta, "req-ob-app")?,
@@ -1285,7 +1576,10 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
         None,
         salt_bytes(0x72),
     )?;
-    let mut outbox_app = PgOutboxStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_outbox_app);
+    let mut outbox_app = PgOutboxStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?,
+        ctx_outbox_app,
+    )?;
     let ev = OutboxEventRecord {
         tenant_id: ta.clone(),
         event_id: "evt-1".to_owned(),
@@ -1293,9 +1587,10 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
         payload_digest: sha512(0x55).to_hex(),
         status: "pending".to_owned(),
         expires_at_unix_secs: 500,
+        claimed_by: None,
+        lease_expires_at_unix_secs: None,
     };
     outbox_app.enqueue(&ev)?;
-    // App cannot purge expired outbox rows (DELETE is reserved for munio_worker_retention).
     assert!(matches!(
         outbox_app.purge_expired(600),
         Err(PgStoreError::RoleOperationDenied {
@@ -1311,12 +1606,34 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
         None,
         salt_bytes(0x73),
     )?;
-    let mut outbox_worker =
-        PgOutboxStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_outbox_worker);
-    let claimed = outbox_worker.claim_pending(10)?;
-    assert_eq!(claimed, vec![ev]);
-    outbox_worker.mark_delivered("evt-1")?;
-    assert!(outbox_worker.claim_pending(10)?.is_empty());
+    let mut worker_a = PgOutboxStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::WorkerOutbox)?,
+        ctx_outbox_worker.clone(),
+    )?;
+    let mut worker_b = PgOutboxStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::WorkerOutbox)?,
+        ctx_outbox_worker,
+    )?;
+
+    // Worker A leases evt-1 at t=100 for 30s (expires at t=130).
+    let claimed_a = worker_a.claim_pending("worker-a", 100, 30, 10)?;
+    assert_eq!(claimed_a.len(), 1);
+    assert_eq!(claimed_a[0].status, "claimed");
+    assert_eq!(claimed_a[0].claimed_by.as_deref(), Some("worker-a"));
+    assert_eq!(claimed_a[0].lease_expires_at_unix_secs, Some(130));
+
+    // Worker B cannot claim evt-1 while lease is active (t=110) nor mark it delivered.
+    assert!(worker_b.claim_pending("worker-b", 110, 30, 10)?.is_empty());
+    assert!(!worker_b.mark_delivered("worker-b", "evt-1")?);
+
+    // Once lease expires (t=130), Worker B reclaims evt-1 and marks it delivered.
+    let reclaimed_b = worker_b.claim_pending("worker-b", 130, 30, 10)?;
+    assert_eq!(reclaimed_b.len(), 1);
+    assert_eq!(reclaimed_b[0].claimed_by.as_deref(), Some("worker-b"));
+    assert!(!worker_a.mark_delivered("worker-a", "evt-1")?);
+    assert!(worker_b.mark_delivered("worker-b", "evt-1")?);
+    assert!(!worker_b.mark_delivered("worker-b", "evt-1")?);
+    assert!(worker_b.claim_pending("worker-b", 200, 30, 10)?.is_empty());
 
     let ctx_retention = PgStoreContext::new(
         RuntimeRole::WorkerRetention,
@@ -1325,8 +1642,10 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
         None,
         salt_bytes(0x74),
     )?;
-    let mut outbox_ret =
-        PgOutboxStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_retention.clone());
+    let mut outbox_ret = PgOutboxStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::WorkerRetention)?,
+        ctx_retention.clone(),
+    )?;
     outbox_ret.purge_expired(600)?;
 
     // 3. PgIdempotencyStore: insert -> exact replay -> conflicting duplicate -> retention purge.
@@ -1337,7 +1656,10 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
         None,
         salt_bytes(0x75),
     )?;
-    let mut idem_app = PgIdempotencyStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_idem_app);
+    let mut idem_app = PgIdempotencyStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?,
+        ctx_idem_app,
+    )?;
     let rec = IdempotencyOutcomeRecord {
         tenant_id: ta.clone(),
         idempotency_key: "idem-key-1".to_owned(),
@@ -1356,8 +1678,10 @@ fn receipt_outbox_and_idempotency_stores_enforce_contracts_and_roles() -> Result
             ..
         })
     ));
-    let mut idem_ret =
-        PgIdempotencyStore::new(MockRlsConn::new(Arc::clone(&shared)), ctx_retention);
+    let mut idem_ret = PgIdempotencyStore::try_new(
+        MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::WorkerRetention)?,
+        ctx_retention,
+    )?;
     idem_ret.purge_expired(500)?;
     Ok(())
 }
@@ -1377,16 +1701,35 @@ fn canonical_schema_and_all_closed_templates_pass_admission() -> Result<(), PgSt
     Ok(())
 }
 
-/// Live PostgreSQL 15–19 conformance test verifying version floor, statement-pooling rejection,
-/// canonical DDL application, real `munio.munio_guc_guard` execution, `TenantTx` isolation, and
-/// `MU001` enforcement against a disposable PostgreSQL instance.
+/// Live PostgreSQL 15–19 conformance test verifying:
+/// - version floor enforcement and statement-pooling probe
+/// - canonical DDL installation with non-superuser, non-owner SCRAM-SHA-256 runtime roles
+/// - live `verify_installed_catalog_rls_posture` catalog verification
+/// - real `PgMonotonicFloorStore`, `PgDurableReceiptStore`, `PgOutboxStore`, and
+///   `PgIdempotencyStore` lifecycles across separate runtime roles (`munio_app`,
+///   `munio_worker_outbox`, `munio_worker_retention`)
+/// - cross-tenant RLS isolation and live `MU001` in-band `munio_guc_guard` rejection
+/// - 1-to-1 reconciliation of application `GuardJournalEntry` records against PostgreSQL server
+///   logs (`MUNIO_TEST_PG_LOG_PATH`) parsed by `parse_guard_log_line`.
+#[cfg(unix)]
 #[test]
-#[ignore = "requires disposable live PostgreSQL instance (MUNIO_TEST_PG_ADDR + MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
+#[ignore = "requires disposable live PostgreSQL 15-19 Unix socket (MUNIO_TEST_PG_SOCKET + MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
 fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
-    let addr = std::env::var("MUNIO_TEST_PG_ADDR").map_err(|_| {
-        PgStoreError::InvalidInput("MUNIO_TEST_PG_ADDR must be set for live PG test".to_owned())
-    })?;
-    let user = std::env::var("MUNIO_TEST_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use munio_store_pg::guc_audit::parse_guard_log_line;
+    use munio_store_pg::schema::verify_installed_catalog_rls_posture;
+    use munio_store_pg::scram::ScramSecret;
+    use munio_store_pg::wire::{
+        PgBouncerMode, PgStreamConnection, PgUnixAuth, enforce_postgres_version_floor,
+        probe_connection_pooling,
+    };
+
+    let socket_path = std::env::var("MUNIO_TEST_PG_SOCKET")
+        .unwrap_or_else(|_| "/var/run/postgresql/.s.PGSQL.5432".to_owned());
+    let bootstrap_user =
+        std::env::var("MUNIO_TEST_PG_USER").unwrap_or_else(|_| "postgres".to_owned());
     let database =
         std::env::var("MUNIO_TEST_PG_DB").unwrap_or_else(|_| "munio_rls_test".to_owned());
     let destructive_ok = std::env::var("MUNIO_ALLOW_DESTRUCTIVE_PG_TEST")
@@ -1399,48 +1742,366 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         ));
     }
 
-    let mut conn = TcpPgConnection::connect(&addr, &user, &database, "munio-live-test")?;
-    let version = conn.server_version().ok_or_else(|| {
-        PgStoreError::WireProtocol("server did not report server_version_num".to_owned())
+    let mut admin_conn = PgStreamConnection::connect_unix_socket(
+        std::path::Path::new(&socket_path),
+        &bootstrap_user,
+        &database,
+        "munio-live-bootstrap",
+        PgUnixAuth::Peer,
+    )?;
+    let version = admin_conn.server_version().ok_or_else(|| {
+        PgStoreError::WireProtocol("server did not report server_version".to_owned())
     })?;
     enforce_postgres_version_floor(version)?;
-    let pool_mode = probe_connection_pooling(&mut conn)?;
+    let pool_mode = probe_connection_pooling(&mut admin_conn)?;
     assert_eq!(pool_mode, PgBouncerMode::TransactionOrSession);
 
-    // Ensure disposable schema and all 8 runtime roles exist cleanly.
-    let _ = conn.query_simple("DROP SCHEMA IF EXISTS \"munio\" CASCADE")?;
+    // Build an ephemeral test-only password for disposable local SCRAM-SHA-256 role logins.
+    let role_pw = format!("munio-rls-live-{}-{}", std::process::id(), version.major);
+
+    // Reset disposable schema and create/configure all 8 non-superuser, non-owner runtime roles.
+    let _ = admin_conn.query_simple("DROP SCHEMA IF EXISTS \"munio\" CASCADE")?;
     for &role in RuntimeRole::ALL {
-        let create_role = format!(
-            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN CREATE ROLE \"{r}\" NOLOGIN NOSUPERUSER NOBYPASSRLS; END IF; END $$;",
-            r = role.as_str()
+        let sql = format!(
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN \
+                 CREATE ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{pw}'; \
+               ELSE \
+                 ALTER ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{pw}'; \
+               END IF; \
+             END $$;",
+            r = role.as_str(),
+            pw = role_pw
         );
-        let _ = conn.query_simple(&create_role)?;
+        let _ = admin_conn.query_simple(&sql)?;
     }
 
     let schema = CanonicalPgSchema::build()?;
-    let _ = conn.query_simple(schema.full_ddl())?;
+    let _ = admin_conn.query_simple(schema.full_ddl())?;
 
-    // Seed tenant A row and verify TenantTx + munio_guc_guard under live PostgreSQL.
     let ta = tenant_a()?;
-    let seed = format!(
-        "INSERT INTO \"munio\".\"tenants\" (tenant_id, slug, lifecycle_state, msp_parent_id, revision) VALUES ('{}', 'tenant-a', 'active', NULL, 1)",
-        ta.as_str()
-    );
-    let _ = conn.query_simple(&seed)?;
+    let tb = tenant_b()?;
+    for (tid, slug) in [(&ta, "tenant-a"), (&tb, "tenant-b")] {
+        let seed = format!(
+            "INSERT INTO \"munio\".\"tenants\" (tenant_id, slug, lifecycle_state, msp_parent_id, revision) \
+             VALUES ('{}', '{slug}', 'active', NULL, 1)",
+            tid.as_str()
+        );
+        let _ = admin_conn.query_simple(&seed)?;
+    }
 
-    let ctx_a = resolved_context_for(&ta, "live-req-a")?;
+    let connect_verified = |role: RuntimeRole| -> Result<VerifiedRoleConnection<_>, PgStoreError> {
+        let raw = PgStreamConnection::connect_unix_socket(
+            std::path::Path::new(&socket_path),
+            role.as_str(),
+            &database,
+            "munio-live-runtime",
+            PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
+        )?;
+        VerifiedRoleConnection::establish(raw, role)
+    };
+
+    // 1. Live PostgreSQL catalog RLS verification using verified non-owner `munio_app` connection.
+    let mut catalog_conn = connect_verified(RuntimeRole::App)?;
+    let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+    verify_installed_catalog_rls_posture(
+        &mut catalog_conn,
+        &tables,
+        RuntimeRole::TENANT_RUNTIME_ROLES,
+        &[],
+    )?;
+
+    let mut clean_pids = BTreeSet::new();
+    let mut clean_journal: Vec<GuardJournalEntry> = Vec::new();
     let act = action_write()?;
-    let mut tx = TenantTx::begin(
-        &mut conn,
+    let ctx_a = resolved_context_for(&ta, "live-req-a")?;
+    let ctx_b = resolved_context_for(&tb, "live-req-b")?;
+
+    // 2. Live PgMonotonicFloorStore lifecycle (advance + idempotent replay + persistent fence).
+    let floor_conn = connect_verified(RuntimeRole::App)?;
+    clean_pids.insert(floor_conn.backend_pid());
+    let floor_ctx = PgStoreContext::new(
         RuntimeRole::App,
-        &ctx_a,
+        ctx_a.clone(),
+        act.clone(),
+        None,
+        salt_bytes(0x81),
+    )?;
+    let mut floor_store = PgMonotonicFloorStore::try_new(floor_conn, floor_ctx)?;
+    let cp1 = FloorCheckpoint {
+        tenant_id: ta.clone(),
+        epoch: 1,
+        state_digest: sha512(0x11),
+    };
+    let pending1 = floor_store.prepare_advance(&cp1, 7, 1)?;
+    let ack1 = AnchorAckState::AssertedVerified(AnchorAckRecord {
+        tenant_id: ta.clone(),
+        trust_root_id: 7,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: sha512(0x11),
+    });
+    assert_eq!(
+        floor_store.commit_anchored_advance(&pending1, &ack1)?,
+        AdvanceOutcome::Committed
+    );
+    assert_eq!(floor_store.current_floor(&ta)?, Some(cp1));
+    assert_eq!(
+        floor_store.commit_anchored_advance(&pending1, &ack1)?,
+        AdvanceOutcome::Committed
+    );
+
+    let restore_read = RestoreAnchorRead::AssertedFreshVerified {
+        tenant_id: ta.clone(),
+        anchor_epoch: 2,
+        anchor_digest: sha512(0x22),
+        replay_chain: AssertedReplayChain::AssertedComplete {
+            origin: AnchoredCheckpoint {
+                epoch: 1,
+                digest: sha512(0x11),
+            },
+        },
+    };
+    assert_eq!(
+        floor_store.admit_restore(&ta, 1, &sha512(0x11), &restore_read)?,
+        RestoreDecision::ReplayRequired
+    );
+    assert!(floor_store.is_execution_fenced()?);
+    let pending2 = PendingAdvance {
+        tenant_id: ta.clone(),
+        trust_root_id: 7,
+        role_id: 1,
+        sequence: 2,
+        checkpoint_digest: sha512(0x22),
+    };
+    let ack2 = AnchorAckState::AssertedVerified(AnchorAckRecord {
+        tenant_id: ta.clone(),
+        trust_root_id: 7,
+        role_id: 1,
+        sequence: 2,
+        checkpoint_digest: sha512(0x22),
+    });
+    floor_store.complete_anchored_replay(&pending2, &ack2)?;
+    assert!(!floor_store.is_execution_fenced()?);
+    clean_journal.extend(floor_store.drain_journal()?);
+
+    // 3. Live PgDurableReceiptStore + cross-tenant isolation.
+    let rcpt_conn_a = connect_verified(RuntimeRole::App)?;
+    clean_pids.insert(rcpt_conn_a.backend_pid());
+    let mut rcpt_a = PgDurableReceiptStore::try_new(
+        rcpt_conn_a,
+        PgStoreContext::new(
+            RuntimeRole::App,
+            ctx_a.clone(),
+            act.clone(),
+            None,
+            salt_bytes(0x82),
+        )?,
+    )?;
+    let rid1 =
+        ReceiptId::parse("live-rcpt-1").map_err(|e| PgStoreError::InvalidInput(e.to_string()))?;
+    let rid2 =
+        ReceiptId::parse("live-rcpt-2").map_err(|e| PgStoreError::InvalidInput(e.to_string()))?;
+    assert!(rcpt_a.append_idempotent(ReceiptRecord::new(
+        rid1.clone(),
+        ta.clone(),
+        2,
+        sha512(0x31),
+    ))?);
+    assert!(rcpt_a.append_idempotent(ReceiptRecord::new(rid2, ta.clone(), 2, sha512(0x32),))?);
+    let (first_page, first_cursor) = rcpt_a.list_receipts_page(&ta, 0, 1)?;
+    assert_eq!(first_page.len(), 1);
+    let (second_page, second_cursor) =
+        rcpt_a.list_receipts_page(&ta, first_cursor.unwrap_or(0), 2)?;
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_cursor, None);
+    clean_journal.extend(rcpt_a.drain_journal()?);
+
+    let mut tenant_b_conn = connect_verified(RuntimeRole::App)?;
+    clean_pids.insert(tenant_b_conn.backend_pid());
+    let mut tx_b = TenantTx::begin(
+        &mut tenant_b_conn,
+        &ctx_b,
         &act,
         None,
-        &salt_bytes(0x88),
-        TxIsolation::Serializable,
+        &salt_bytes(0x83),
+        TxIsolation::ReadCommitted,
     )?;
-    let rows = tx.execute(QueryTemplate::SelectTenantById, &[Some(ta.as_str())])?;
-    assert_eq!(rows.rows.len(), 1);
-    let _ = tx.commit()?;
+    let cross_rows = tx_b.execute(
+        QueryTemplate::ListReceipts,
+        &[Some(ta.as_str()), Some("0"), Some("100")],
+    )?;
+    assert!(cross_rows.rows.is_empty());
+    clean_journal.extend(tx_b.commit()?);
+
+    // 4. Live PgOutboxStore across munio_app -> munio_worker_outbox -> munio_worker_retention.
+    let ob_app_conn = connect_verified(RuntimeRole::App)?;
+    clean_pids.insert(ob_app_conn.backend_pid());
+    let mut ob_app = PgOutboxStore::try_new(
+        ob_app_conn,
+        PgStoreContext::new(
+            RuntimeRole::App,
+            ctx_a.clone(),
+            act.clone(),
+            None,
+            salt_bytes(0x84),
+        )?,
+    )?;
+    ob_app.enqueue(&OutboxEventRecord {
+        tenant_id: ta.clone(),
+        event_id: "live-evt-1".to_owned(),
+        event_kind: "policy.applied".to_owned(),
+        payload_digest: sha512(0x41).to_hex(),
+        status: "pending".to_owned(),
+        expires_at_unix_secs: 500,
+        claimed_by: None,
+        lease_expires_at_unix_secs: None,
+    })?;
+    clean_journal.extend(ob_app.drain_journal()?);
+
+    let ob_wk_conn = connect_verified(RuntimeRole::WorkerOutbox)?;
+    clean_pids.insert(ob_wk_conn.backend_pid());
+    let mut ob_wk = PgOutboxStore::try_new(
+        ob_wk_conn,
+        PgStoreContext::new(
+            RuntimeRole::WorkerOutbox,
+            ctx_a.clone(),
+            act.clone(),
+            None,
+            salt_bytes(0x85),
+        )?,
+    )?;
+    let claimed = ob_wk.claim_pending("live-worker-1", 100, 30, 5)?;
+    assert_eq!(claimed.len(), 1);
+    assert!(!ob_wk.mark_delivered("other-worker", "live-evt-1")?);
+    assert!(ob_wk.mark_delivered("live-worker-1", "live-evt-1")?);
+    clean_journal.extend(ob_wk.drain_journal()?);
+
+    let ret_conn = connect_verified(RuntimeRole::WorkerRetention)?;
+    clean_pids.insert(ret_conn.backend_pid());
+    let mut ob_ret = PgOutboxStore::try_new(
+        ret_conn,
+        PgStoreContext::new(
+            RuntimeRole::WorkerRetention,
+            ctx_a.clone(),
+            act.clone(),
+            None,
+            salt_bytes(0x86),
+        )?,
+    )?;
+    ob_ret.purge_expired(600)?;
+    clean_journal.extend(ob_ret.drain_journal()?);
+
+    // 5. Live PgIdempotencyStore across munio_app + munio_worker_retention.
+    let idem_app_conn = connect_verified(RuntimeRole::App)?;
+    clean_pids.insert(idem_app_conn.backend_pid());
+    let mut idem_app = PgIdempotencyStore::try_new(
+        idem_app_conn,
+        PgStoreContext::new(
+            RuntimeRole::App,
+            ctx_a.clone(),
+            act.clone(),
+            None,
+            salt_bytes(0x87),
+        )?,
+    )?;
+    let idem_rec = IdempotencyOutcomeRecord {
+        tenant_id: ta.clone(),
+        idempotency_key: "live-idem-1".to_owned(),
+        request_digest: sha512(0x51).to_hex(),
+        response_digest: sha512(0x52).to_hex(),
+        expires_at_unix_secs: 400,
+    };
+    assert!(idem_app.record_idempotent(&idem_rec)?);
+    assert!(!idem_app.record_idempotent(&idem_rec)?);
+    clean_journal.extend(idem_app.drain_journal()?);
+
+    let idem_ret_conn = connect_verified(RuntimeRole::WorkerRetention)?;
+    clean_pids.insert(idem_ret_conn.backend_pid());
+    let mut idem_ret = PgIdempotencyStore::try_new(
+        idem_ret_conn,
+        PgStoreContext::new(
+            RuntimeRole::WorkerRetention,
+            ctx_a,
+            act,
+            None,
+            salt_bytes(0x88),
+        )?,
+    )?;
+    idem_ret.purge_expired(500)?;
+    clean_journal.extend(idem_ret.drain_journal()?);
+
+    // 6. Live MU001 in-band guard mismatch verification on a dedicated raw `munio_app` connection.
+    let mut mu001_conn = PgStreamConnection::connect_unix_socket(
+        std::path::Path::new(&socket_path),
+        RuntimeRole::App.as_str(),
+        &database,
+        "munio-live-mu001-probe",
+        PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
+    )?;
+    let mu001_pid = mu001_conn.backend_pid();
+    let _ = mu001_conn.query_simple("BEGIN")?;
+    let bogus_digest = "0".repeat(64);
+    let mu001_res = mu001_conn.query_params(
+        QueryTemplate::SelectTenantById.sql(),
+        &[
+            Some(bogus_digest.as_str()),
+            Some("live-mu001-salt"),
+            Some("1"),
+            Some(bogus_digest.as_str()),
+            Some(ta.as_str()),
+        ],
+    );
+    assert!(
+        matches!(
+            mu001_res,
+            Err(PgStoreError::ServerError { ref sqlstate, .. })
+                if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH
+        ),
+        "expected live MU001 mismatch, got {mu001_res:?}"
+    );
+    let _ = mu001_conn.query_simple("ROLLBACK");
+
+    // 7. Reconcile every application GuardJournalEntry 1-to-1 against PostgreSQL server logs.
+    let require_live = std::env::var("MUNIO_REQUIRE_LIVE_PG")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    if let Ok(log_path) = std::env::var("MUNIO_TEST_PG_LOG_PATH") {
+        let mut matched_logs = Vec::new();
+        let mut saw_mu001_log = false;
+        for _ in 0..30 {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                matched_logs.clear();
+                saw_mu001_log = false;
+                for line in contents.lines() {
+                    if let Some(rec) = parse_guard_log_line(line) {
+                        if clean_pids.contains(&rec.backend_pid) {
+                            matched_logs.push(rec);
+                        } else if rec.backend_pid == mu001_pid {
+                            saw_mu001_log = true;
+                        }
+                    }
+                }
+                if matched_logs.len() >= clean_journal.len() && saw_mu001_log {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            saw_mu001_log,
+            "expected MU001 probe log record for backend_pid={mu001_pid} in {log_path}"
+        );
+        let violations = reconcile_guard_journal(&clean_journal, &matched_logs);
+        assert!(
+            violations.is_empty(),
+            "live PG guard log reconciliation failed: {violations:?}"
+        );
+    } else if require_live {
+        return Err(PgStoreError::InvalidInput(
+            "MUNIO_TEST_PG_LOG_PATH must be set when MUNIO_REQUIRE_LIVE_PG=1".to_owned(),
+        ));
+    }
+
     Ok(())
 }

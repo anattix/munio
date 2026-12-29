@@ -39,21 +39,30 @@ pub enum PgStoreError {
         /// Server diagnostic message.
         message: String,
     },
-    /// PostgreSQL server version is below the minimum supported security floor.
+    /// PostgreSQL server version is outside the supported stable security floor (`15.20+`,
+    /// `16.16+`, `17.12+`, `18.7+`, `19.0+` — non-prerelease only).
     UnsupportedServerVersion {
         /// Reported server major version.
         major: u32,
         /// Reported server minor version.
         minor: u32,
+        /// Whether the server reported a prerelease (`beta`/`rc`/`devel`) version string.
+        is_prerelease: bool,
         /// Human-readable minimum supported floor for this release line.
         minimum_floor: &'static str,
     },
+    /// PostgreSQL authentication failed, was downgraded, or advertised an unsupported method.
+    AuthenticationFailed(String),
+    /// Verified TLS was required on TCP transport but refused or unavailable.
+    TlsRequired(String),
     /// Connection pooler routes statements independently across backends (statement pooling).
     StatementPoolingRefused,
     /// Pooler or connection is already poisoned and must be discarded instead of reused.
     ConnectionPoisoned,
-    /// Session baseline before binding contained a non-empty `munio.tenant_id` GUC value.
+    /// Session baseline before binding contained a non-empty `munio.*` context GUC value.
     NonEmptySessionBaseline {
+        /// Canonical GUC name that carried residual session state.
+        guc_name: &'static str,
         /// Observed unexpected baseline value length (never logs raw tenant identifiers).
         observed_len: usize,
     },
@@ -102,6 +111,8 @@ pub enum PgStoreError {
     },
     /// Static schema admission rejected a DDL script or query template.
     SchemaAdmissionFailed(Vec<SchemaAdmissionViolation>),
+    /// Live PostgreSQL catalog RLS/view/function verification failed.
+    CatalogVerificationFailed(Vec<String>),
     /// RLS DDL construction failed validation.
     RlsDdl(RlsDdlError),
     /// Transaction encountered a serialization conflict (`40001`) and must be retried by caller.
@@ -132,6 +143,8 @@ impl PgStoreError {
             self,
             Self::WireProtocol(_)
                 | Self::TransportIo(_)
+                | Self::AuthenticationFailed(_)
+                | Self::TlsRequired(_)
                 | Self::StatementPoolingRefused
                 | Self::ConnectionPoisoned
                 | Self::NonEmptySessionBaseline { .. }
@@ -148,6 +161,8 @@ impl PgStoreError {
         matches!(
             self,
             Self::UnsupportedServerVersion { .. }
+                | Self::AuthenticationFailed(_)
+                | Self::TlsRequired(_)
                 | Self::StatementPoolingRefused
                 | Self::NonEmptySessionBaseline { .. }
                 | Self::RolePostureViolation { .. }
@@ -157,6 +172,7 @@ impl PgStoreError {
                 | Self::GucRebindDetected(_)
                 | Self::InBandGuardMismatch { .. }
                 | Self::SchemaAdmissionFailed(_)
+                | Self::CatalogVerificationFailed(_)
                 | Self::AnchorAcknowledgementRequired
                 | Self::ExecutionFenced(_)
         )
@@ -174,20 +190,27 @@ impl fmt::Display for PgStoreError {
             Self::UnsupportedServerVersion {
                 major,
                 minor,
+                is_prerelease,
                 minimum_floor,
             } => write!(
                 f,
-                "postgresql server {major}.{minor} is below required security floor {minimum_floor}"
+                "postgresql server {major}.{minor}{} is outside required security floor {minimum_floor}",
+                if *is_prerelease { " (prerelease)" } else { "" }
             ),
+            Self::AuthenticationFailed(msg) => write!(f, "postgresql authentication failed: {msg}"),
+            Self::TlsRequired(msg) => write!(f, "postgresql verified TLS required: {msg}"),
             Self::StatementPoolingRefused => {
                 f.write_str("connection pooler statement pooling mode is refused")
             }
             Self::ConnectionPoisoned => {
                 f.write_str("postgresql connection is poisoned and must be discarded")
             }
-            Self::NonEmptySessionBaseline { observed_len } => write!(
+            Self::NonEmptySessionBaseline {
+                guc_name,
+                observed_len,
+            } => write!(
                 f,
-                "non-empty munio.tenant_id session baseline before transaction binding (len={observed_len})"
+                "non-empty {guc_name} session baseline before transaction binding (len={observed_len})"
             ),
             Self::InvalidTenantId(err) => write!(f, "invalid canonical tenant id: {err}"),
             Self::TenancyScope(err) => write!(f, "tenancy scope authorization failed: {err}"),
@@ -235,6 +258,11 @@ impl fmt::Display for PgStoreError {
                 f,
                 "static schema admission failed with {} violation(s)",
                 violations.len()
+            ),
+            Self::CatalogVerificationFailed(issues) => write!(
+                f,
+                "live PostgreSQL catalog verification failed with {} issue(s)",
+                issues.len()
             ),
             Self::RlsDdl(err) => write!(f, "RLS DDL validation error: {err}"),
             Self::SerializationConflict => f.write_str("postgresql serialization conflict (40001)"),
@@ -312,11 +340,35 @@ mod tests {
                 PgStoreError::UnsupportedServerVersion {
                     major: 15,
                     minor: 19,
+                    is_prerelease: false,
                     minimum_floor: "15.20",
                 },
                 false,
                 true,
                 "15.19",
+            ),
+            (
+                PgStoreError::UnsupportedServerVersion {
+                    major: 19,
+                    minor: 0,
+                    is_prerelease: true,
+                    minimum_floor: "19.0",
+                },
+                false,
+                true,
+                "prerelease",
+            ),
+            (
+                PgStoreError::AuthenticationFailed("scram mismatch".to_owned()),
+                true,
+                true,
+                "scram mismatch",
+            ),
+            (
+                PgStoreError::TlsRequired("server declined SSLRequest".to_owned()),
+                true,
+                true,
+                "SSLRequest",
             ),
             (
                 PgStoreError::StatementPoolingRefused,
@@ -326,7 +378,10 @@ mod tests {
             ),
             (PgStoreError::ConnectionPoisoned, true, false, "poisoned"),
             (
-                PgStoreError::NonEmptySessionBaseline { observed_len: 36 },
+                PgStoreError::NonEmptySessionBaseline {
+                    guc_name: "munio.tenant_id",
+                    observed_len: 36,
+                },
                 true,
                 true,
                 "len=36",
@@ -414,6 +469,12 @@ mod tests {
                 false,
                 true,
                 "1 violation",
+            ),
+            (
+                PgStoreError::CatalogVerificationFailed(vec!["rls disabled".to_owned()]),
+                false,
+                true,
+                "1 issue",
             ),
             (
                 PgStoreError::from(RlsDdlError::ReservedRoleName),
