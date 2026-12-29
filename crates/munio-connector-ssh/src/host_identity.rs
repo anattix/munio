@@ -647,16 +647,16 @@ mod tests {
     }
 
     fn runtime_test_nonce(len: usize) -> Vec<u8> {
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-
+        let mut state: u64 = 0x5353_485F_4E4F_4E43;
         let mut out = Vec::with_capacity(len);
-        let mut counter = 0u64;
         while out.len() < len {
-            let block = RandomState::new().hash_one(counter).to_le_bytes();
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let block = (z ^ (z >> 31)).to_le_bytes();
             let remaining = len.saturating_sub(out.len());
             out.extend(block.into_iter().take(remaining));
-            counter = counter.wrapping_add(1);
         }
         out
     }

@@ -17,19 +17,20 @@
 //!   probing, mid-flight `ConnectionLost`, and distinct exit status / exit signal / stdout
 //!   truncation handling.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use munio_approver_verify::subject::ImpactClass;
 use munio_approver_verify::verifier::TrustedEpochFloors;
 use munio_connector_ssh::{
     AdapterPlatform, ChannelLimits, ChannelOutput, ExitOutcome, FixedSignedAdapter,
     OPENSSH_CERT_TYPE_HOST, OpenSshCertificate, SshAuthMechanism, SshAuthProvider, SshAuthToken,
-    SshConnector, SshConnectorConfig, SshEndpoint, SshError, SshHostCaPolicy, SshHostCaVerifier,
-    SshHostIdentityPolicy, SshKexInit, SshKexProbeResult, SshPublicKeyAuth, SshTransport,
-    SshTransportObservation, SshTransportPolicy, SshUserCertificateAuth,
+    SshClock, SshConnector, SshConnectorConfig, SshEndpoint, SshError, SshHostCaPolicy,
+    SshHostCaVerifier, SshHostIdentityPolicy, SshKexInit, SshKexProbeResult, SshPublicKeyAuth,
+    SshTransport, SshTransportObservation, SshTransportPolicy, SshUserCertificateAuth,
 };
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
+use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha512;
 use munio_crypto::registry::CryptoProfile;
 use munio_execution::{
@@ -309,15 +310,60 @@ fn make_cred(tenant: &TenantId, mat: Sha512Digest) -> Result<BoundCredential, Ex
     )
 }
 
-fn adapter_json(bin_digest: Sha512Digest, op: &str, status: &str, extra: &str) -> String {
-    format!(
-        r#"{{"adapter_binary_sha512":"{}","operation":"{}","target_id":"target-linux-01","step_id":"action-apply-pkg","plan_digest":"{}","status":"{}"{}}}"#,
-        bin_digest.to_hex(),
-        op,
-        digest(0x33).to_hex(),
-        status,
-        extra
-    )
+struct FixedClock(u64);
+
+impl SshClock for FixedClock {
+    fn now_unix(&self) -> Result<u64, SshError> {
+        Ok(self.0)
+    }
+}
+
+fn deterministic_test_nonce(len: usize) -> Vec<u8> {
+    let mut state: u64 = 0x5353_485F_494E_5447;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let block = (z ^ (z >> 31)).to_le_bytes();
+        let remaining = len.saturating_sub(out.len());
+        out.extend(block.into_iter().take(remaining));
+    }
+    out
+}
+
+fn adapter_json(
+    bin_digest: Sha512Digest,
+    op: &str,
+    status: &str,
+    extra: &[(&str, JsonValue)],
+) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        String::from("adapter_binary_sha512"),
+        JsonValue::String(bin_digest.to_hex()),
+    );
+    obj.insert(String::from("operation"), JsonValue::String(op.to_owned()));
+    obj.insert(
+        String::from("plan_digest"),
+        JsonValue::String(digest(0x33).to_hex()),
+    );
+    obj.insert(String::from("status"), JsonValue::String(status.to_owned()));
+    obj.insert(
+        String::from("step_id"),
+        JsonValue::String(String::from("action-apply-pkg")),
+    );
+    obj.insert(
+        String::from("target_id"),
+        JsonValue::String(String::from("target-linux-01")),
+    );
+    for (k, v) in extra {
+        obj.insert((*k).to_owned(), v.clone());
+    }
+    JsonValue::Object(obj)
+        .to_canonical_string()
+        .unwrap_or_default()
 }
 
 #[test]
@@ -353,12 +399,12 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
         &[SSH_PQ_KEX_PREFERRED, "curve25519-sha256"],
         Some(host_key_blob),
     );
-    server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", ""));
+    server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", &[]));
     server.push_json_stdout(adapter_json(
         bin_digest,
         "verify-postcondition",
         "verified",
-        "",
+        &[],
     ));
     let boot_a = digest(0xA1);
     let boot_b = digest(0xB2);
@@ -366,16 +412,16 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
         bin_digest,
         "invoke-step",
         "reboot_required",
-        &format!(r#","pre_reboot_boot_digest":"{}""#, boot_a.to_hex()),
+        &[("pre_reboot_boot_digest", JsonValue::String(boot_a.to_hex()))],
     ));
     server.push_json_stdout(adapter_json(
         bin_digest,
         "probe-boot-identity",
         "ok",
-        &format!(
-            r#","boot_digest":"{}","effect_already_applied":true"#,
-            boot_b.to_hex()
-        ),
+        &[
+            ("boot_digest", JsonValue::String(boot_b.to_hex())),
+            ("effect_already_applied", JsonValue::Bool(true)),
+        ],
     ));
 
     let mut connector = SshConnector::new(
@@ -385,7 +431,7 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
-        1_700_000_100,
+        FixedClock(1_700_000_100),
     );
 
     // 1. Non-secret KEXINIT probe acquires zero credentials.
@@ -507,7 +553,7 @@ fn classical_only_peer_fails_lim_ssh_pq_before_credential_acquisition()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
-        1_700_000_100,
+        FixedClock(1_700_000_100),
     );
 
     let probe = connector.probe_kexinit()?;
@@ -590,7 +636,7 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
-        1_700_000_100,
+        FixedClock(1_700_000_100),
     );
 
     let probe = connector.probe_kexinit()?;
@@ -637,20 +683,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
     let ca_pin = try_sha512(&ca_key_blob)?;
     let valid_sig = b"valid-ca-signature".to_vec();
 
-    let host_cert_nonce = {
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-
-        let mut out = Vec::with_capacity(32);
-        let mut counter = 0u64;
-        while out.len() < 32 {
-            let block = RandomState::new().hash_one(counter).to_le_bytes();
-            let remaining = 32usize.saturating_sub(out.len());
-            out.extend(block.into_iter().take(remaining));
-            counter = counter.wrapping_add(1);
-        }
-        out
-    };
+    let host_cert_nonce = deterministic_test_nonce(32);
     let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
         &host_cert_nonce,
         &[0x41; 32],
@@ -725,7 +758,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         MockCaVerifier {
             expected_sig: valid_sig.clone(),
         },
-        1_700_000_500,
+        FixedClock(1_700_000_500),
     );
     assert!(matches!(
         old_win_conn.acquire(&appraisal, &cred),
@@ -739,7 +772,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         &[SSH_PQ_KEX_PREFERRED],
         Some(host_cert_blob),
     );
-    good_win_server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", ""));
+    good_win_server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", &[]));
     let mut good_win_conn = SshConnector::new(
         cfg,
         good_win_server,
@@ -747,7 +780,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         MockCaVerifier {
             expected_sig: valid_sig,
         },
-        1_700_000_500,
+        FixedClock(1_700_000_500),
     );
     let mut session = good_win_conn.acquire(&appraisal, &cred)?;
     assert!(!session.is_jea_equivalent());
@@ -798,7 +831,7 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
         &[SSH_PQ_KEX_PREFERRED],
         Some(host_key_blob),
     );
-    server.push_json_stdout(adapter_json(tampered_bin, "invoke-step", "applied", ""));
+    server.push_json_stdout(adapter_json(tampered_bin, "invoke-step", "applied", &[]));
     server
         .scripted_outputs
         .push_back(Err(SshError::ConnectionLost("peer reset mid-step")));
@@ -810,7 +843,7 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
-        1_700_000_100,
+        FixedClock(1_700_000_100),
     );
     let profile = build_profile(&tenant, "linux02.example:22", host_pin)?;
     let appraisal = appraise_ssh(

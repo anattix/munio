@@ -1,7 +1,22 @@
-//! Pure-Rust SSH agentless connector for Munio.
+//! SSH-2.0 agentless connector policy layer, wire/host-identity/adapter contract, and pluggable
+//! transport/auth/Host-CA seam for Munio.
 //!
-//! This crate implements [`munio_execution::AgentlessConnector`] over SSH-2.0
-//! (`#![forbid(unsafe_code)]`, zero native C `-sys` dependencies):
+//! This crate implements [`munio_execution::AgentlessConnector`] over pluggable SSH-2.0 backend
+//! traits (`#![forbid(unsafe_code)]`, zero native C `-sys` dependencies). It enforces policy,
+//! framing, certificate verification rules, credential binding, and adapter response verification;
+//! concrete network/cryptographic backends are supplied separately through the traits below:
+//! - [`SshTransport`]: executes live TCP/SSH-2.0 transport handshakes, non-secret
+//!   `SSH_MSG_KEXINIT` probes, client authentication exchanges, bounded RFC 4254 exec channels,
+//!   and session teardown, returning raw wire observations for re-verification.
+//! - [`SshAuthProvider`]: produces ephemeral session-bound public-key or short-lived user
+//!   certificate authentication material (`SshAuthToken`) bound to [`munio_execution::BoundCredential`]
+//!   and the live SSH session hash.
+//! - [`SshHostCaVerifier`]: verifies the cryptographic OpenSSH Host CA signature over the parsed
+//!   certificate's signed prefix bytes against the pinned CA public-key wire blob.
+//! - [`SshClock`]: supplies a fresh trusted Unix timestamp on every session acquisition (default
+//!   [`SystemSshClock`]).
+//!
+//! Enforced security invariants:
 //! - Bounded RFC 4251 / RFC 4253 binary wire encoding/decoding, `SSH-2.0` identification banner
 //!   validation (including Windows OpenSSH `>= 7.9` floor detection with explicit non-JEA
 //!   posture), and `SSH_MSG_KEXINIT` first-match negotiation enforcing the RFC 10042
@@ -10,14 +25,15 @@
 //! - Zero-TOFU host identity verification requiring either a pre-enrolled host public-key
 //!   SHA-512 pin or a pinned OpenSSH Host CA root with clean-room OpenSSH certificate v01
 //!   wire parsing, exact principal checking, conservative clock-uncertainty validity windows,
-//!   fail-closed critical option handling, and cryptographic CA signature verification
+//!   fail-closed critical option handling, and delegated cryptographic CA signature verification
 //!   ([`host_identity`]).
 //! - Client authentication policy permitting only public-key and short-lived user-certificate
 //!   authentication bound to [`munio_execution::BoundCredential`] and session hash, with
-//!   zeroized ephemeral token custody via `munio-custody` and unconditional refusal of password,
-//!   keyboard-interactive, and `none` authentication ([`auth`]).
-//! - Fixed signed adapter path validation and canonical MCJ-1 structured stdin/stdout framing
-//!   with adapter binary SHA-512 verification and zero shell interpolation ([`adapter`]).
+//!   zeroized ephemeral token custody dropped immediately after `authenticate` completes and
+//!   unconditional refusal of password, keyboard-interactive, and `none` authentication ([`auth`]).
+//! - Fixed signed adapter path validation and exact canonical MCJ-1 structured stdin/stdout
+//!   framing with unknown-field rejection, adapter binary SHA-512 verification, and zero shell
+//!   interpolation ([`adapter`]).
 //! - Bounded RFC 4254 exec channel state machine preserving distinct exit status, exit signal,
 //!   stdout truncation, and stderr truncation accounting ([`channel`]).
 //! - Transport policy bound to [`munio_execution::VerifiedTransportAppraisal`], non-secret
@@ -48,7 +64,7 @@ pub use channel::{
     ChannelLimits, ChannelOutput, ChannelState, ExitOutcome, MAX_EXIT_SIGNAL_BYTES,
     MAX_SSH_STDERR_BYTES, MAX_SSH_STDOUT_BYTES, SshExecChannelFsm,
 };
-pub use connector::{SshConnector, SshConnectorConfig, SshSession};
+pub use connector::{SshClock, SshConnector, SshConnectorConfig, SshSession, SystemSshClock};
 pub use error::SshError;
 pub use host_identity::{
     MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS, MAX_HOST_CERT_VALIDITY_SECS,

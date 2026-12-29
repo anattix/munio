@@ -333,10 +333,54 @@ fn require_digest_field(
         .map_err(|_| SshError::Integrity("ssh adapter response contains malformed SHA-512 digest"))
 }
 
+const BASE_ADAPTER_RESPONSE_KEYS: [&str; 6] = [
+    "adapter_binary_sha512",
+    "operation",
+    "plan_digest",
+    "status",
+    "step_id",
+    "target_id",
+];
+
+const REBOOT_ADAPTER_RESPONSE_KEYS: [&str; 7] = [
+    "adapter_binary_sha512",
+    "operation",
+    "plan_digest",
+    "pre_reboot_boot_digest",
+    "status",
+    "step_id",
+    "target_id",
+];
+
+const BOOT_PROBE_ADAPTER_RESPONSE_KEYS: [&str; 8] = [
+    "adapter_binary_sha512",
+    "boot_digest",
+    "effect_already_applied",
+    "operation",
+    "plan_digest",
+    "status",
+    "step_id",
+    "target_id",
+];
+
+fn reject_unknown_fields(
+    map: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+) -> Result<(), SshError> {
+    if map.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(SshError::Adapter(
+            "ssh adapter response contains unexpected JSON object fields",
+        ));
+    }
+    Ok(())
+}
+
 /// Parse and verify structured JSON stdout emitted by `adapter` for `(operation, input)`.
 ///
 /// Enforces:
-/// - Valid UTF-8 canonical JSON object;
+/// - Valid UTF-8 whose bytes (after stripping at most a single trailing `\n` or `\r\n` line
+///   terminator) equal `val.to_canonical_string()` byte-for-byte (strict canonical MCJ-1 JSON);
+/// - Exact per-`(operation, status)` object key set with fail-closed rejection of unknown keys;
 /// - `adapter_binary_sha512 == adapter.expected_binary_sha512()`;
 /// - `operation == operation.subcommand()`, `target_id == input.target_id`,
 ///   `step_id == input.step_id`, `plan_digest == input.plan_digest`;
@@ -344,8 +388,9 @@ fn require_digest_field(
 ///
 /// # Errors
 ///
-/// Returns [`SshError::Adapter`] on malformed JSON/schema or [`SshError::Integrity`] on
-/// mismatched adapter digest, target/step/plan binding, or invalid evidence/boot digests.
+/// Returns [`SshError::Adapter`] on malformed, non-canonical, or unexpected-field JSON/schema,
+/// or [`SshError::Integrity`] on mismatched adapter digest, target/step/plan binding, or invalid
+/// evidence/boot digests.
 pub fn parse_adapter_response(
     adapter: &FixedSignedAdapter,
     operation: TypedSshOperation,
@@ -354,8 +399,20 @@ pub fn parse_adapter_response(
 ) -> Result<AdapterResponse, SshError> {
     let text = std::str::from_utf8(stdout)
         .map_err(|_| SshError::Adapter("ssh adapter stdout is not valid UTF-8"))?;
-    let val = mcj1::parse(text.trim())
+    let raw_json = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    let val = mcj1::parse(raw_json)
         .map_err(|_| SshError::Adapter("ssh adapter stdout is not valid JSON"))?;
+    let canonical = val
+        .to_canonical_string()
+        .map_err(|_| SshError::Adapter("failed to canonicalize ssh adapter response"))?;
+    if raw_json != canonical {
+        return Err(SshError::Adapter(
+            "ssh adapter stdout must match canonical MCJ-1 JSON byte-for-byte",
+        ));
+    }
     let JsonValue::Object(map) = &val else {
         return Err(SshError::Adapter(
             "ssh adapter stdout must be a JSON object",
@@ -390,20 +447,20 @@ pub fn parse_adapter_response(
         ));
     }
 
-    let canonical_bytes = val
-        .to_canonical_string()
-        .map(String::into_bytes)
-        .map_err(|_| SshError::Adapter("failed to canonicalize ssh adapter response"))?;
-    let evidence_digest = try_sha512(&canonical_bytes)
+    let evidence_digest = try_sha512(canonical.as_bytes())
         .map_err(|_| SshError::Integrity("failed to hash ssh adapter evidence"))?;
 
     let status = require_string_field(map, "status")?;
     match operation {
         TypedSshOperation::InvokeStep => match status {
-            "applied" => Ok(AdapterResponse::Step(ConnectorStepResult::Applied {
-                evidence_digest,
-            })),
+            "applied" => {
+                reject_unknown_fields(map, &BASE_ADAPTER_RESPONSE_KEYS)?;
+                Ok(AdapterResponse::Step(ConnectorStepResult::Applied {
+                    evidence_digest,
+                }))
+            }
             "reboot_required" => {
+                reject_unknown_fields(map, &REBOOT_ADAPTER_RESPONSE_KEYS)?;
                 let pre_reboot_boot_digest = require_digest_field(map, "pre_reboot_boot_digest")?;
                 if pre_reboot_boot_digest.as_bytes().iter().all(|&b| b == 0) {
                     return Err(SshError::Integrity(
@@ -414,16 +471,25 @@ pub fn parse_adapter_response(
                     pre_reboot_boot_digest,
                 }))
             }
-            "failed" => Ok(AdapterResponse::Step(ConnectorStepResult::Failed)),
+            "failed" => {
+                reject_unknown_fields(map, &BASE_ADAPTER_RESPONSE_KEYS)?;
+                Ok(AdapterResponse::Step(ConnectorStepResult::Failed))
+            }
             _ => Err(SshError::Adapter(
                 "ssh adapter invoke-step returned unrecognized status",
             )),
         },
         TypedSshOperation::VerifyPostcondition => match status {
-            "verified" => Ok(AdapterResponse::Postcondition(
-                PostconditionResult::Verified { evidence_digest },
-            )),
-            "failed" => Ok(AdapterResponse::Postcondition(PostconditionResult::Failed)),
+            "verified" => {
+                reject_unknown_fields(map, &BASE_ADAPTER_RESPONSE_KEYS)?;
+                Ok(AdapterResponse::Postcondition(
+                    PostconditionResult::Verified { evidence_digest },
+                ))
+            }
+            "failed" => {
+                reject_unknown_fields(map, &BASE_ADAPTER_RESPONSE_KEYS)?;
+                Ok(AdapterResponse::Postcondition(PostconditionResult::Failed))
+            }
             _ => Err(SshError::Adapter(
                 "ssh adapter verify-postcondition returned unrecognized status",
             )),
@@ -434,6 +500,7 @@ pub fn parse_adapter_response(
                     "ssh adapter probe-boot-identity returned non-ok status",
                 ));
             }
+            reject_unknown_fields(map, &BOOT_PROBE_ADAPTER_RESPONSE_KEYS)?;
             let boot_digest = require_digest_field(map, "boot_digest")?;
             if boot_digest.as_bytes().iter().all(|&b| b == 0) {
                 return Err(SshError::Integrity(
@@ -658,41 +725,145 @@ mod tests {
                 .is_err()
         );
 
-        let make_resp = |op: &str, status: &str, extra: &str| {
-            format!(
-                r#"{{"adapter_binary_sha512":"{}","operation":"{}","target_id":"{}","step_id":"{}","plan_digest":"{}","status":"{}"{}}}"#,
-                adapter.expected_binary_sha512().to_hex(),
-                op,
-                input.target_id,
-                input.step_id,
-                input.plan_digest.to_hex(),
-                status,
-                extra
-            )
+        let make_resp_with_extra = |op: &str, status: &str, extra: &[(&str, JsonValue)]| {
+            let mut obj = BTreeMap::new();
+            obj.insert(
+                String::from("adapter_binary_sha512"),
+                JsonValue::String(adapter.expected_binary_sha512().to_hex()),
+            );
+            obj.insert(String::from("operation"), JsonValue::String(op.to_owned()));
+            obj.insert(
+                String::from("plan_digest"),
+                JsonValue::String(input.plan_digest.to_hex()),
+            );
+            obj.insert(String::from("status"), JsonValue::String(status.to_owned()));
+            obj.insert(
+                String::from("step_id"),
+                JsonValue::String(input.step_id.clone()),
+            );
+            obj.insert(
+                String::from("target_id"),
+                JsonValue::String(input.target_id.clone()),
+            );
+            for (k, v) in extra {
+                obj.insert((*k).to_owned(), v.clone());
+            }
+            JsonValue::Object(obj)
+                .to_canonical_string()
+                .unwrap_or_default()
         };
 
-        // Applied.
-        let r1 = parse_adapter_response(
-            &adapter,
-            TypedSshOperation::InvokeStep,
-            &input,
-            make_resp("invoke-step", "applied", "").as_bytes(),
+        // Applied (bare, single trailing LF, and single trailing CRLF all accepted).
+        let applied_canonical = make_resp_with_extra("invoke-step", "applied", &[]);
+        for suffix in ["", "\n", "\r\n"] {
+            let r1 = parse_adapter_response(
+                &adapter,
+                TypedSshOperation::InvokeStep,
+                &input,
+                format!("{applied_canonical}{suffix}").as_bytes(),
+            );
+            assert!(matches!(
+                r1,
+                Ok(AdapterResponse::Step(ConnectorStepResult::Applied { .. }))
+            ));
+        }
+
+        // Non-canonical JSON (unsorted keys, whitespace padding, double newline) rejected.
+        let unsorted_keys = format!(
+            r#"{{"target_id":"{}","adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"{}","status":"applied","step_id":"{}"}}"#,
+            input.target_id,
+            adapter.expected_binary_sha512().to_hex(),
+            input.plan_digest.to_hex(),
+            input.step_id,
         );
-        assert!(matches!(
-            r1,
-            Ok(AdapterResponse::Step(ConnectorStepResult::Applied { .. }))
-        ));
+        for non_canonical in [
+            unsorted_keys,
+            format!(" {applied_canonical}"),
+            format!("{applied_canonical} "),
+            format!("{applied_canonical}\n\n"),
+            applied_canonical.replace(':', ": "),
+        ] {
+            assert!(
+                matches!(
+                    parse_adapter_response(
+                        &adapter,
+                        TypedSshOperation::InvokeStep,
+                        &input,
+                        non_canonical.as_bytes(),
+                    ),
+                    Err(SshError::Adapter(_))
+                ),
+                "must reject non-canonical stdout: {non_canonical:?}"
+            );
+        }
+
+        // Unknown extra keys rejected across every (operation, status) combination.
+        let boot_hex = sample_digest(0x77).to_hex();
+        for (op, status, extra) in [
+            (
+                TypedSshOperation::InvokeStep,
+                "applied",
+                vec![("extra", JsonValue::String("sneaky".to_owned()))],
+            ),
+            (
+                TypedSshOperation::InvokeStep,
+                "failed",
+                vec![("extra", JsonValue::Bool(true))],
+            ),
+            (
+                TypedSshOperation::InvokeStep,
+                "reboot_required",
+                vec![
+                    (
+                        "pre_reboot_boot_digest",
+                        JsonValue::String(boot_hex.clone()),
+                    ),
+                    ("extra", JsonValue::String("sneaky".to_owned())),
+                ],
+            ),
+            (
+                TypedSshOperation::VerifyPostcondition,
+                "verified",
+                vec![("extra", JsonValue::String("sneaky".to_owned()))],
+            ),
+            (
+                TypedSshOperation::VerifyPostcondition,
+                "failed",
+                vec![("extra", JsonValue::String("sneaky".to_owned()))],
+            ),
+            (
+                TypedSshOperation::ProbeBootIdentity,
+                "ok",
+                vec![
+                    ("boot_digest", JsonValue::String(boot_hex.clone())),
+                    ("effect_already_applied", JsonValue::Bool(true)),
+                    ("extra", JsonValue::String("sneaky".to_owned())),
+                ],
+            ),
+        ] {
+            let payload = make_resp_with_extra(op.subcommand(), status, &extra);
+            assert!(
+                matches!(
+                    parse_adapter_response(&adapter, op, &input, payload.as_bytes()),
+                    Err(SshError::Adapter(_))
+                ),
+                "must reject unknown fields for {:?}/{status}",
+                op
+            );
+        }
 
         // Reboot required (valid + zero-digest rejected).
-        let boot_hex = sample_digest(0x77).to_hex();
         let r2 = parse_adapter_response(
             &adapter,
             TypedSshOperation::InvokeStep,
             &input,
-            make_resp(
+            make_resp_with_extra(
                 "invoke-step",
                 "reboot_required",
-                &format!(r#","pre_reboot_boot_digest":"{boot_hex}""#),
+                &[(
+                    "pre_reboot_boot_digest",
+                    JsonValue::String(boot_hex.clone()),
+                )],
             )
             .as_bytes(),
         );
@@ -709,10 +880,13 @@ mod tests {
                 &adapter,
                 TypedSshOperation::InvokeStep,
                 &input,
-                make_resp(
+                make_resp_with_extra(
                     "invoke-step",
                     "reboot_required",
-                    &format!(r#","pre_reboot_boot_digest":"{zero_hex}""#),
+                    &[(
+                        "pre_reboot_boot_digest",
+                        JsonValue::String(zero_hex.clone()),
+                    )],
                 )
                 .as_bytes(),
             ),
@@ -724,31 +898,31 @@ mod tests {
             &adapter,
             TypedSshOperation::InvokeStep,
             &input,
-            make_resp("invoke-step", "failed", "").as_bytes(),
+            make_resp_with_extra("invoke-step", "failed", &[]).as_bytes(),
         );
         assert_eq!(r3, Ok(AdapterResponse::Step(ConnectorStepResult::Failed)));
 
         // Postcondition verified / failed / unknown.
-        let p1 = parse_adapter_response(
+        let post_verified = parse_adapter_response(
             &adapter,
             TypedSshOperation::VerifyPostcondition,
             &input,
-            make_resp("verify-postcondition", "verified", "").as_bytes(),
+            make_resp_with_extra("verify-postcondition", "verified", &[]).as_bytes(),
         );
         assert!(matches!(
-            p1,
+            post_verified,
             Ok(AdapterResponse::Postcondition(
                 PostconditionResult::Verified { .. }
             ))
         ));
-        let p2 = parse_adapter_response(
+        let post_failed = parse_adapter_response(
             &adapter,
             TypedSshOperation::VerifyPostcondition,
             &input,
-            make_resp("verify-postcondition", "failed", "").as_bytes(),
+            make_resp_with_extra("verify-postcondition", "failed", &[]).as_bytes(),
         );
         assert_eq!(
-            p2,
+            post_failed,
             Ok(AdapterResponse::Postcondition(PostconditionResult::Failed))
         );
         assert!(
@@ -756,7 +930,7 @@ mod tests {
                 &adapter,
                 TypedSshOperation::VerifyPostcondition,
                 &input,
-                make_resp("verify-postcondition", "unknown", "").as_bytes(),
+                make_resp_with_extra("verify-postcondition", "unknown", &[]).as_bytes(),
             )
             .is_err()
         );
@@ -766,10 +940,13 @@ mod tests {
             &adapter,
             TypedSshOperation::ProbeBootIdentity,
             &input,
-            make_resp(
+            make_resp_with_extra(
                 "probe-boot-identity",
                 "ok",
-                &format!(r#","boot_digest":"{boot_hex}","effect_already_applied":true"#),
+                &[
+                    ("boot_digest", JsonValue::String(boot_hex.clone())),
+                    ("effect_already_applied", JsonValue::Bool(true)),
+                ],
             )
             .as_bytes(),
         );
@@ -785,10 +962,13 @@ mod tests {
                 &adapter,
                 TypedSshOperation::ProbeBootIdentity,
                 &input,
-                make_resp(
+                make_resp_with_extra(
                     "probe-boot-identity",
                     "ok",
-                    &format!(r#","boot_digest":"{zero_hex}","effect_already_applied":false"#),
+                    &[
+                        ("boot_digest", JsonValue::String(zero_hex)),
+                        ("effect_already_applied", JsonValue::Bool(false)),
+                    ],
                 )
                 .as_bytes(),
             )
@@ -799,7 +979,7 @@ mod tests {
                 &adapter,
                 TypedSshOperation::ProbeBootIdentity,
                 &input,
-                make_resp("probe-boot-identity", "error", "").as_bytes(),
+                make_resp_with_extra("probe-boot-identity", "error", &[]).as_bytes(),
             )
             .is_err()
         );
@@ -808,10 +988,10 @@ mod tests {
                 &adapter,
                 TypedSshOperation::ProbeBootIdentity,
                 &input,
-                make_resp(
+                make_resp_with_extra(
                     "probe-boot-identity",
                     "ok",
-                    &format!(r#","boot_digest":"{boot_hex}""#),
+                    &[("boot_digest", JsonValue::String(boot_hex))],
                 )
                 .as_bytes(),
             )
@@ -820,11 +1000,11 @@ mod tests {
 
         // Tampered adapter binary digest rejected.
         let wrong_bin = format!(
-            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","target_id":"{}","step_id":"{}","plan_digest":"{}","status":"applied"}}"#,
+            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"{}","status":"applied","step_id":"{}","target_id":"{}"}}"#,
             sample_digest(0x99).to_hex(),
-            input.target_id,
-            input.step_id,
             input.plan_digest.to_hex(),
+            input.step_id,
+            input.target_id,
         );
         assert!(matches!(
             parse_adapter_response(
@@ -842,15 +1022,15 @@ mod tests {
                 &adapter,
                 TypedSshOperation::InvokeStep,
                 &input,
-                make_resp("verify-postcondition", "applied", "").as_bytes(),
+                make_resp_with_extra("verify-postcondition", "applied", &[]).as_bytes(),
             ),
             Err(SshError::Integrity(_))
         ));
         let wrong_target = format!(
-            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","target_id":"other-host","step_id":"{}","plan_digest":"{}","status":"applied"}}"#,
+            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"{}","status":"applied","step_id":"{}","target_id":"other-host"}}"#,
             adapter.expected_binary_sha512().to_hex(),
-            input.step_id,
             input.plan_digest.to_hex(),
+            input.step_id,
         );
         assert!(matches!(
             parse_adapter_response(
@@ -862,10 +1042,10 @@ mod tests {
             Err(SshError::Integrity(_))
         ));
         let wrong_step = format!(
-            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","target_id":"{}","step_id":"other-action","plan_digest":"{}","status":"applied"}}"#,
+            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"{}","status":"applied","step_id":"other-action","target_id":"{}"}}"#,
             adapter.expected_binary_sha512().to_hex(),
-            input.target_id,
             input.plan_digest.to_hex(),
+            input.target_id,
         );
         assert!(matches!(
             parse_adapter_response(
@@ -877,11 +1057,11 @@ mod tests {
             Err(SshError::Integrity(_))
         ));
         let wrong_plan = format!(
-            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","target_id":"{}","step_id":"{}","plan_digest":"{}","status":"applied"}}"#,
+            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"{}","status":"applied","step_id":"{}","target_id":"{}"}}"#,
             adapter.expected_binary_sha512().to_hex(),
-            input.target_id,
-            input.step_id,
             sample_digest(0xEE).to_hex(),
+            input.step_id,
+            input.target_id,
         );
         assert!(matches!(
             parse_adapter_response(
@@ -893,10 +1073,10 @@ mod tests {
             Err(SshError::Integrity(_))
         ));
         let bad_hex_plan = format!(
-            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","target_id":"{}","step_id":"{}","plan_digest":"not-a-hex-digest","status":"applied"}}"#,
+            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"not-a-hex-digest","status":"applied","step_id":"{}","target_id":"{}"}}"#,
             adapter.expected_binary_sha512().to_hex(),
-            input.target_id,
             input.step_id,
+            input.target_id,
         );
         assert!(matches!(
             parse_adapter_response(
@@ -908,11 +1088,11 @@ mod tests {
             Err(SshError::Integrity(_))
         ));
         let missing_status = format!(
-            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","target_id":"{}","step_id":"{}","plan_digest":"{}"}}"#,
+            r#"{{"adapter_binary_sha512":"{}","operation":"invoke-step","plan_digest":"{}","step_id":"{}","target_id":"{}"}}"#,
             adapter.expected_binary_sha512().to_hex(),
-            input.target_id,
-            input.step_id,
             input.plan_digest.to_hex(),
+            input.step_id,
+            input.target_id,
         );
         assert!(matches!(
             parse_adapter_response(
@@ -928,7 +1108,7 @@ mod tests {
                 &adapter,
                 TypedSshOperation::InvokeStep,
                 &input,
-                make_resp("invoke-step", "unexpected", "").as_bytes(),
+                make_resp_with_extra("invoke-step", "unexpected", &[]).as_bytes(),
             ),
             Err(SshError::Adapter(_))
         ));
@@ -937,7 +1117,7 @@ mod tests {
                 &adapter,
                 TypedSshOperation::InvokeStep,
                 &input,
-                make_resp("invoke-step", "reboot_required", "").as_bytes(),
+                make_resp_with_extra("invoke-step", "reboot_required", &[]).as_bytes(),
             ),
             Err(SshError::Adapter(_))
         ));
@@ -973,9 +1153,9 @@ mod tests {
 
         let mut obj = BTreeMap::new();
         let plan_d = sample_digest(0xA1);
-        let p1 = sample_digest(0xB2);
-        let p2 = sample_digest(0xC3);
-        insert_sealed_refs_json(&mut obj, plan_d, &[p1, p2]);
+        let payload_first = sample_digest(0xB2);
+        let payload_second = sample_digest(0xC3);
+        insert_sealed_refs_json(&mut obj, plan_d, &[payload_first, payload_second]);
         assert_eq!(
             obj.get("sealed_plan_digest"),
             Some(&JsonValue::String(plan_d.to_hex()))
@@ -983,8 +1163,8 @@ mod tests {
         assert_eq!(
             obj.get("sealed_payload_digests"),
             Some(&JsonValue::Array(vec![
-                JsonValue::String(p1.to_hex()),
-                JsonValue::String(p2.to_hex()),
+                JsonValue::String(payload_first.to_hex()),
+                JsonValue::String(payload_second.to_hex()),
             ]))
         );
 

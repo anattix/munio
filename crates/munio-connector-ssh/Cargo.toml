@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Pure-Rust SSH agentless connector enforcing RFC 10042 hybrid-PQ KEX floors, zero-TOFU host key and OpenSSH Host CA pinning, bounded RFC 4251/4253/4254 framing, and non-interpolated fixed signed adapter execution"
+description = "SSH-2.0 agentless connector policy, wire/host-identity/adapter contract, and pluggable transport/auth/Host-CA seam enforcing RFC 10042 hybrid-PQ KEX floors, zero-TOFU pinning, bounded RFC 4251/4253/4254 framing, and non-interpolated fixed signed adapter execution"
 
 [lints]
 workspace = true

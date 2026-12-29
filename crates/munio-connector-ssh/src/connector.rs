@@ -3,6 +3,8 @@
 //! authentication, fixed signed adapter execution over canonical MCJ-1 stdin, and distinct exit
 //! status / signal / truncation accounting.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
     ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
@@ -13,8 +15,7 @@ use crate::adapter::{
     AdapterResponse, FixedSignedAdapter, TypedSshOperation, parse_adapter_response,
 };
 use crate::auth::{
-    SshAuthMechanism, SshAuthProvider, SshAuthToken, validate_auth_mechanism,
-    verify_credential_binding,
+    SshAuthMechanism, SshAuthProvider, validate_auth_mechanism, verify_credential_binding,
 };
 use crate::channel::{ChannelLimits, ChannelOutput, ExitOutcome};
 use crate::error::SshError;
@@ -22,6 +23,37 @@ use crate::host_identity::{SshHostCaVerifier, SshHostIdentityPolicy};
 use crate::transport::{
     SshEndpoint, SshKexProbeResult, SshTransport, SshTransportPolicy, VerifiedSshHandshake,
 };
+
+/// Trusted Unix time source queried freshly on every [`SshConnector::acquire`] call.
+///
+/// Production implementations must return a fresh trusted Unix timestamp in seconds on every call
+/// (never a timestamp cached at connector construction) so OpenSSH Host CA validity windows,
+/// short-lived user certificates, and step-bound credentials cannot be validated against stale
+/// time across repeated acquisitions.
+pub trait SshClock {
+    /// Sample the current trusted Unix timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if a valid Unix timestamp cannot be obtained.
+    fn now_unix(&self) -> Result<u64, SshError>;
+}
+
+/// Default production [`SshClock`] backed by [`SystemTime::now`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SystemSshClock;
+
+fn system_time_to_unix_secs(now: SystemTime) -> Result<u64, SshError> {
+    now.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| SshError::Validation("system clock precedes Unix epoch"))
+}
+
+impl SshClock for SystemSshClock {
+    fn now_unix(&self) -> Result<u64, SshError> {
+        system_time_to_unix_secs(SystemTime::now())
+    }
+}
 
 /// Validated configuration for [`SshConnector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,13 +128,13 @@ impl SshConnectorConfig {
 
 /// Active authenticated SSH-2.0 session handle managed by [`SshConnector`].
 ///
-/// Session-bound ephemeral authentication material ([`SshAuthToken`]) is automatically scrubbed
-/// on release or drop.
+/// Ephemeral session-bound authentication material ([`crate::auth::SshAuthToken`]) is zeroized and
+/// dropped immediately when [`SshTransport::authenticate`] returns and is never retained for the
+/// lifetime of the session.
 pub struct SshSession<C> {
     conn: C,
     endpoint: SshEndpoint,
     handshake: VerifiedSshHandshake,
-    auth_token: SshAuthToken,
     last_channel_output: Option<ChannelOutput>,
 }
 
@@ -129,39 +161,46 @@ impl<C> SshSession<C> {
     }
 }
 
-/// Concrete pure-Rust SSH [`AgentlessConnector`] parameterized by pluggable transport,
-/// session-bound auth provider, and Host CA signature verifier.
-pub struct SshConnector<T, A, V> {
+/// SSH-2.0 [`AgentlessConnector`] policy layer parameterized by pluggable transport,
+/// session-bound auth provider, Host CA signature verifier, and trusted fresh clock source.
+pub struct SshConnector<T, A, V, C = SystemSshClock> {
     config: SshConnectorConfig,
     transport: T,
     auth_provider: A,
     ca_verifier: V,
-    now_unix: u64,
+    clock: C,
 }
 
-impl<T, A, V> SshConnector<T, A, V> {
-    /// Construct a new [`SshConnector`] with a validated [`SshConnectorConfig`].
+impl<T, A, V, C> SshConnector<T, A, V, C> {
+    /// Construct a new [`SshConnector`] with a validated [`SshConnectorConfig`] and fresh
+    /// [`SshClock`] time source.
     #[must_use]
     pub const fn new(
         config: SshConnectorConfig,
         transport: T,
         auth_provider: A,
         ca_verifier: V,
-        now_unix: u64,
+        clock: C,
     ) -> Self {
         Self {
             config,
             transport,
             auth_provider,
             ca_verifier,
-            now_unix,
+            clock,
         }
     }
 
-    /// Update the connector's current trusted Unix timestamp (used for Host CA and short-lived
-    /// user-certificate validity windows).
-    pub const fn set_now_unix(&mut self, now_unix: u64) {
-        self.now_unix = now_unix;
+    /// Borrow the trusted clock source.
+    #[must_use]
+    pub const fn clock_ref(&self) -> &C {
+        &self.clock
+    }
+
+    /// Mutably borrow the trusted clock source.
+    #[must_use]
+    pub const fn clock_mut(&mut self) -> &mut C {
+        &mut self.clock
     }
 
     /// Borrow the validated connector configuration.
@@ -189,7 +228,7 @@ impl<T, A, V> SshConnector<T, A, V> {
     }
 }
 
-impl<T, A, V> SshConnector<T, A, V>
+impl<T, A, V, C> SshConnector<T, A, V, C>
 where
     T: SshTransport,
 {
@@ -243,11 +282,12 @@ where
     }
 }
 
-impl<T, A, V> AgentlessConnector for SshConnector<T, A, V>
+impl<T, A, V, C> AgentlessConnector for SshConnector<T, A, V, C>
 where
     T: SshTransport,
     A: SshAuthProvider,
     V: SshHostCaVerifier,
+    C: SshClock,
 {
     type Session = SshSession<T::Connection>;
 
@@ -260,6 +300,11 @@ where
         appraisal: &VerifiedTransportAppraisal,
         credential: &BoundCredential,
     ) -> Result<Self::Session, ExecutionError> {
+        let now_unix = self
+            .clock
+            .now_unix()
+            .map_err(SshError::into_execution_error)?;
+
         let policy = SshTransportPolicy::from_appraisal(
             self.config.endpoint(),
             appraisal,
@@ -277,7 +322,7 @@ where
             &policy,
             self.config.host_identity_policy(),
             self.config.adapter().platform(),
-            self.now_unix,
+            now_unix,
             &self.ca_verifier,
         ) {
             Ok(h) => h,
@@ -288,7 +333,7 @@ where
         };
 
         if let Err(err) =
-            verify_credential_binding(self.config.auth_mechanism(), credential, self.now_unix)
+            verify_credential_binding(self.config.auth_mechanism(), credential, now_unix)
         {
             self.transport.close(conn);
             return Err(err.into_execution_error());
@@ -306,11 +351,11 @@ where
             }
         };
 
-        if let Err(err) =
+        let auth_res =
             self.transport
-                .authenticate(&mut conn, self.config.auth_mechanism(), &auth_token)
-        {
-            drop(auth_token);
+                .authenticate(&mut conn, self.config.auth_mechanism(), &auth_token);
+        drop(auth_token);
+        if let Err(err) = auth_res {
             self.transport.close(conn);
             return Err(err.into_execution_error());
         }
@@ -319,7 +364,6 @@ where
             conn,
             endpoint: self.config.endpoint().clone(),
             handshake,
-            auth_token,
             last_channel_output: None,
         })
     }
@@ -376,16 +420,16 @@ where
     }
 
     fn release(&mut self, session: Self::Session) {
-        let SshSession {
-            conn, auth_token, ..
-        } = session;
-        drop(auth_token);
+        let SshSession { conn, .. } = session;
         self.transport.close(conn);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
     use munio_approver_verify::subject::ImpactClass;
     use munio_approver_verify::verifier::TrustedEpochFloors;
     use munio_contracts::digest::Sha512Digest;
@@ -399,9 +443,44 @@ mod tests {
 
     use super::*;
     use crate::adapter::AdapterPlatform;
-    use crate::auth::SshPublicKeyAuth;
+    use crate::auth::{SshAuthToken, SshPublicKeyAuth, SshUserCertificateAuth};
     use crate::transport::SshTransportObservation;
     use crate::wire::SshKexInit;
+
+    struct StubClock {
+        now: Cell<u64>,
+        advance_secs: u64,
+        fail: bool,
+    }
+
+    impl StubClock {
+        const fn fixed(now: u64) -> Self {
+            Self {
+                now: Cell::new(now),
+                advance_secs: 0,
+                fail: false,
+            }
+        }
+
+        const fn advancing(start: u64, advance_secs: u64) -> Self {
+            Self {
+                now: Cell::new(start),
+                advance_secs,
+                fail: false,
+            }
+        }
+    }
+
+    impl SshClock for StubClock {
+        fn now_unix(&self) -> Result<u64, SshError> {
+            if self.fail {
+                return Err(SshError::Validation("clock unavailable"));
+            }
+            let current = self.now.get();
+            self.now.set(current.saturating_add(self.advance_secs));
+            Ok(current)
+        }
+    }
 
     fn digest(b: u8) -> Sha512Digest {
         Sha512Digest::from_bytes([b; 64])
@@ -616,7 +695,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
-            1_700_000_100,
+            StubClock::fixed(1_700_000_100),
         );
         assert_eq!(conn_bad.transport(), ConnectorTransport::Ssh);
         assert!(conn_bad.probe_kexinit().is_ok());
@@ -651,7 +730,7 @@ mod tests {
                     fail: false,
                 },
                 StubCaVerifier,
-                1_700_000_100,
+                StubClock::fixed(1_700_000_100),
             );
             assert!(matches!(
                 c.acquire(&appraisal, &wrong_cred),
@@ -675,7 +754,7 @@ mod tests {
                     fail: true,
                 },
                 StubCaVerifier,
-                1_700_000_100,
+                StubClock::fixed(1_700_000_100),
             );
             assert!(matches!(
                 c.acquire(&appraisal, &cred),
@@ -698,7 +777,7 @@ mod tests {
                     fail: false,
                 },
                 StubCaVerifier,
-                1_700_000_100,
+                StubClock::fixed(1_700_000_100),
             );
             assert!(matches!(
                 c.acquire(&appraisal, &cred),
@@ -716,9 +795,9 @@ mod tests {
             sealed_refs: None,
         };
         let mut c = SshConnector::new(
-            cfg,
+            cfg.clone(),
             StubTransport {
-                obs: good_obs,
+                obs: good_obs.clone(),
                 next_output: Ok(ChannelOutput {
                     stdout: b"{}".to_vec(),
                     stderr: Vec::new(),
@@ -734,9 +813,10 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
-            1_700_000_100,
+            StubClock::fixed(1_700_000_100),
         );
-        c.set_now_unix(1_700_000_200);
+        c.clock_mut().now.set(1_700_000_200);
+        assert_eq!(c.clock_ref().now.get(), 1_700_000_200);
         assert_eq!(c.config().endpoint().port(), 22);
         let mut sess = c.acquire(&appraisal, &cred)?;
         assert!(!sess.is_jea_equivalent());
@@ -831,6 +911,82 @@ mod tests {
 
         c.release(sess);
         assert_eq!(c.transport_ref().closed, 1);
+
+        // 4. Repeated acquisitions observe fresh advancing time (first succeeds, second expires).
+        let advancing_cfg = SshConnectorConfig::new(
+            cfg.endpoint().clone(),
+            cfg.host_identity_policy().clone(),
+            SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
+                username: "munio_svc".to_owned(),
+                cert_algorithm: "ssh-ed25519-cert-v01@openssh.com".to_owned(),
+                cert_sha512: digest(0x55),
+                ca_public_key_sha512: digest(0x66),
+                valid_after_unix: 1_700_000_000,
+                valid_before_unix: 1_700_003_000,
+            }),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+        )?;
+        let mut advancing_conn = SshConnector::new(
+            advancing_cfg,
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::advancing(1_700_000_100, 3_500),
+        );
+        let first_session = advancing_conn.acquire(&appraisal, &cred)?;
+        advancing_conn.release(first_session);
+        assert!(matches!(
+            advancing_conn.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(advancing_conn.auth_provider_ref().calls, 1);
+        assert_eq!(advancing_conn.transport_ref().closed, 2);
+
+        // 5. Failing clock fails closed before connect.
+        let mut broken_clock = SshConnector::new(
+            cfg,
+            StubTransport {
+                obs: good_obs,
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock {
+                now: Cell::new(0),
+                advance_secs: 0,
+                fail: true,
+            },
+        );
+        assert!(matches!(
+            broken_clock.acquire(&appraisal, &cred),
+            Err(ExecutionError::Validation(_))
+        ));
+        assert_eq!(broken_clock.transport_ref().closed, 0);
+
+        // 6. SystemSshClock returns post-epoch Unix seconds and helper rejects pre-epoch times.
+        let sys_now = SystemSshClock.now_unix()?;
+        assert!(sys_now > 1_700_000_000);
+        let before_epoch = UNIX_EPOCH.checked_sub(Duration::from_secs(1));
+        if let Some(pre) = before_epoch {
+            assert!(matches!(
+                system_time_to_unix_secs(pre),
+                Err(SshError::Validation(_))
+            ));
+        }
         Ok(())
     }
 }
