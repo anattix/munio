@@ -44,6 +44,23 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `--target <branch|tag>` for operator-run live branch/tag ruleset drift verification, enforced
     `required_linear_history` and `required_review_thread_resolution: true` as mandatory
     branch-ruleset invariants, and enabled both in `.github/rulesets/branches.json`.
+- **Native Rust OpenTofu `tfplugin6` provider (`munio-tofu-provider`, `terraform-provider-munio`):**
+  - Added clean-room Apache-2.0 OpenTofu `tfplugin6` provider crate depending strictly on the
+    public API contract boundary (`munio-contracts` and `munio-crypto`), with non-bypassable
+    6-field `go-plugin` AutoMTLS handshake negotiation, protobuf wire framing and `DynamicValue`
+    canonical MCJ-1 encoding, gRPC health state machine, strict HTTPS/certificate-pin/opaque
+    credential-reference provider configuration validation, raw-secret-in-state prevention, and
+    six bounded Kani proofs registered in `ci/gates.toml`.
+  - Implemented the full `tfplugin6` lifecycle (`GetProviderSchema`, `ValidateProviderConfig`,
+    `ConfigureProvider`, `ValidateResourceConfig`, `ValidateDataResourceConfig`,
+    `PlanResourceChange`, `ApplyResourceChange`, `ReadResource`, `ImportResourceState`,
+    `UpgradeResourceState`, `ReadDataSource`, `StopProvider`) across all eight managed resource
+    families (`munio_policy_revision`, `munio_assignment`, `munio_campaign`, `munio_ring_template`,
+    `munio_maintenance_window`, `munio_entitlement`, `munio_connector_binding`,
+    `munio_template_revision`) and all four data sources (`munio_capabilities`, `munio_assets`,
+    `munio_plan`, `munio_evidence`) with immutable-revision replacement, optimistic CAS updates,
+    approval-gated and clinical-safety-checked destructive prune semantics, drift detection, and
+    cross-tenant import refusal.
 - **Pinned NIST OSCAL 1.2.3 released-schema conformance harness (`munio-policy`):**
   - Vendored the verbatim released NIST OSCAL `v1.2.3` Draft-07 JSON Schemas (`assessment-results`
     and `assessment-plan`) with pinned SHA-256 provenance metadata under
