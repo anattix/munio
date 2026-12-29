@@ -911,6 +911,19 @@ pub(crate) fn validate_identity_separation(
     if !is_valid_github_app_slug(slug) {
         return Err("invalid-metadata-publisher-slug".to_owned());
     }
+    let Some(gatekeeper_slug) = identities.gatekeeper_slug.as_deref() else {
+        return Err("missing-gatekeeper-slug".to_owned());
+    };
+    if slug.eq_ignore_ascii_case(gatekeeper_slug) {
+        return Err("publisher-shares-gatekeeper-slug".to_owned());
+    }
+    for declared in identities.other_apps.values() {
+        if let Some(other_slug) = declared.slug.as_deref()
+            && slug.eq_ignore_ascii_case(other_slug)
+        {
+            return Err("publisher-shares-app-slug".to_owned());
+        }
+    }
     let Some(provisioned) = publisher.provisioned else {
         return Err("missing-metadata-publisher-provisioned".to_owned());
     };
@@ -925,6 +938,11 @@ pub(crate) fn validate_identity_separation(
             || publisher_app_id == GITHUB_ACTIONS_INTEGRATION_ID
         {
             return Err("publisher-shares-gatekeeper-id".to_owned());
+        }
+        for declared in identities.other_apps.values() {
+            if declared.app_id == Some(publisher_app_id) {
+                return Err("publisher-shares-app-id".to_owned());
+            }
         }
     }
     let Some(permissions) = publisher.permissions.as_deref() else {
@@ -6646,7 +6664,7 @@ notes = "Delta review completed."
 
     #[test]
     fn identity_separation_enforces_distinct_metadata_publisher_contract() {
-        use crate::evidence::{IdentityRegistry, MetadataPublisherIdentity};
+        use crate::evidence::{DeclaredAppIdentity, IdentityRegistry, MetadataPublisherIdentity};
 
         let valid_publisher = || MetadataPublisherIdentity {
             slug: Some("anattix-munio-metadata-publisher".to_owned()),
@@ -6660,11 +6678,23 @@ notes = "Delta review completed."
                 "contents:read".to_owned(),
             ]),
         };
-        let valid_registry = || IdentityRegistry {
-            gatekeeper_app_id: Some(5_978_459),
-            gatekeeper_check_context: Some("munio/gatekeeper".to_owned()),
-            metadata_publisher: Some(valid_publisher()),
-            ..IdentityRegistry::default()
+        let valid_registry = || {
+            let mut other_apps = BTreeMap::new();
+            other_apps.insert(
+                "observer".to_owned(),
+                DeclaredAppIdentity {
+                    slug: Some("Anattix-Munio-Observer".to_owned()),
+                    app_id: Some(8_111_222),
+                },
+            );
+            IdentityRegistry {
+                gatekeeper_slug: Some("Anattix-Munio-Gatekeeper".to_owned()),
+                gatekeeper_app_id: Some(5_978_459),
+                gatekeeper_check_context: Some("munio/gatekeeper".to_owned()),
+                metadata_publisher: Some(valid_publisher()),
+                other_apps,
+                ..IdentityRegistry::default()
+            }
         };
 
         assert_eq!(validate_identity_separation(&valid_registry()), Ok(()));
@@ -6726,6 +6756,46 @@ notes = "Delta review completed."
             );
         }
 
+        // Missing gatekeeper slug and shared App slug collisions fail closed in both
+        // provisioning states (case-insensitively).
+        let mut no_gk_slug = valid_registry();
+        no_gk_slug.gatekeeper_slug = None;
+        assert_eq!(
+            validate_identity_separation(&no_gk_slug),
+            Err("missing-gatekeeper-slug".to_owned())
+        );
+
+        let mut shared_gk_slug_unprov = valid_registry();
+        if let Some(p) = shared_gk_slug_unprov.metadata_publisher.as_mut() {
+            p.slug = Some("anattix-munio-gatekeeper".to_owned());
+            p.provisioned = Some(false);
+            p.app_id = None;
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gk_slug_unprov),
+            Err("publisher-shares-gatekeeper-slug".to_owned())
+        );
+
+        let mut shared_gk_slug_prov = valid_registry();
+        if let Some(p) = shared_gk_slug_prov.metadata_publisher.as_mut() {
+            p.slug = Some("anattix-munio-gatekeeper".to_owned());
+            p.provisioned = Some(true);
+            p.app_id = Some(9_123_456);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gk_slug_prov),
+            Err("publisher-shares-gatekeeper-slug".to_owned())
+        );
+
+        let mut shared_other_slug = valid_registry();
+        if let Some(p) = shared_other_slug.metadata_publisher.as_mut() {
+            p.slug = Some("anattix-munio-observer".to_owned());
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_other_slug),
+            Err("publisher-shares-app-slug".to_owned())
+        );
+
         // Provisioned flag and app_id separation checks.
         let mut no_prov = valid_registry();
         if let Some(p) = no_prov.metadata_publisher.as_mut() {
@@ -6767,6 +6837,16 @@ notes = "Delta review completed."
                 "expected shared id rejection for {shared_id}"
             );
         }
+
+        let mut shared_other_id = valid_registry();
+        if let Some(p) = shared_other_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(8_111_222);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_other_id),
+            Err("publisher-shares-app-id".to_owned())
+        );
 
         // Permissions presence, check/status denylist, allowlist, and duplicate checks.
         let mut no_perms = valid_registry();

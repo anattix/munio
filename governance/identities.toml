@@ -47,6 +47,7 @@ registered = [
   "release-audit",
   "qualified-advice",
   "gatekeeper-service",
+  "metadata-publisher",
   "observation-service",
   "admin-collector",
   "release-dispatch",

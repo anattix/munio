@@ -22,6 +22,10 @@ and Architecture Decision Records `ADR-0001` through `ADR-0006`.
 - **Delegated Publisher & Signer (`gatekeeper-service`):** `anattix-munio-gatekeeper` (App ID
   `5978459`), responsible for posting the consolidated `munio/gatekeeper` check and executing
   signed merges and releases after verified authorization.
+- **Metadata Publisher (`metadata-publisher`):** `anattix-munio-metadata-publisher`, a distinct
+  non-gatekeeper GitHub App strictly limited to repository metadata maintenance (`metadata:read`,
+  `issues:write`, `pull_requests:read`, `contents:read`), with zero `checks:*` or `statuses:*`
+  authority and no required check context.
 - **Observation & Audit (`observation-service`, `admin-collector`):** Separated read/observation
   identities verifying repository protection baselines against drift.
 

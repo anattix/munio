@@ -11149,6 +11149,72 @@ permissions = [\"metadata:read\", \"issues:write\", \"pull_requests:read\", \"co
         Err("publisher-required-context".to_owned())
     );
 
+    // Sharing the gatekeeper App slug fails closed in both unprovisioned and provisioned states.
+    let shared_gk_slug_unprov = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "slug = \"anattix-munio-metadata-publisher\"",
+            "slug = \"anattix-munio-gatekeeper\"",
+        ),
+    );
+    fs::write(&id_path, &shared_gk_slug_unprov)
+        .map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-gatekeeper-slug".to_owned())
+    );
+
+    let shared_gk_slug_prov = orig.replace(
+        pub_block,
+        &pub_block
+            .replace(
+                "slug = \"anattix-munio-metadata-publisher\"",
+                "slug = \"anattix-munio-gatekeeper\"",
+            )
+            .replace(
+                "provisioned = false",
+                "provisioned = true\napp_id = 9123456",
+            ),
+    );
+    fs::write(&id_path, &shared_gk_slug_prov).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-gatekeeper-slug".to_owned())
+    );
+
+    // Sharing another declared App's slug or App ID fails closed.
+    let shared_observer_slug = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "slug = \"anattix-munio-metadata-publisher\"",
+            "slug = \"anattix-munio-observer\"",
+        ),
+    );
+    fs::write(&id_path, &shared_observer_slug)
+        .map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-app-slug".to_owned())
+    );
+
+    let shared_observer_id = orig
+        .replace(
+            pub_block,
+            &pub_block.replace(
+                "provisioned = false",
+                "provisioned = true\napp_id = 9123456",
+            ),
+        )
+        .replace(
+            "[apps.observer]\nslug = \"anattix-munio-observer\"\nprovisioned = false",
+            "[apps.observer]\nslug = \"anattix-munio-observer\"\nprovisioned = true\napp_id = 9123456",
+        );
+    fs::write(&id_path, &shared_observer_id).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-app-id".to_owned())
+    );
+
     // Sharing the gatekeeper App ID or the GitHub Actions integration ID fails closed.
     for shared_id in [5_978_459_u64, 15_368_u64] {
         let with_shared = orig.replace(
