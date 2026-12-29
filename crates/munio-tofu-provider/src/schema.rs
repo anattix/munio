@@ -1096,6 +1096,24 @@ fn validate_attribute_type(
 mod kani_proofs {
     use super::*;
 
+    fn check_credential_ref_case<const N: usize, const M: usize>(
+        prefix: &[u8; N],
+        tail_byte: u8,
+        scheme_admitted: bool,
+        clean_tail: bool,
+    ) {
+        assert!(validate_credential_source_ref_bytes(prefix).is_err());
+        let mut with_tail = [0u8; M];
+        with_tail[..N].copy_from_slice(prefix);
+        with_tail[N] = tail_byte;
+        let res = validate_credential_source_ref_bytes(&with_tail);
+        if scheme_admitted && clean_tail {
+            assert!(res.is_ok());
+        } else {
+            assert!(res.is_err());
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(18)]
     #[kani::solver(cadical)]
@@ -1105,49 +1123,20 @@ mod kani_proofs {
         let tail_byte: u8 = kani::any();
         kani::assume(tail_byte.is_ascii());
         let clean_tail = !tail_byte.is_ascii_control() && !tail_byte.is_ascii_whitespace();
-        let mut buf = [0u8; 16];
-        let (prefix_len, scheme_admitted): (usize, bool) = match case_idx {
-            0 => {
-                buf[..6].copy_from_slice(b"env://");
-                (6, true)
-            }
-            1 => {
-                buf[..7].copy_from_slice(b"file://");
-                (7, true)
-            }
-            2 => {
-                buf[..10].copy_from_slice(b"openbao://");
-                (10, true)
-            }
-            3 => {
-                buf[..13].copy_from_slice(b"os-keyring://");
-                (13, true)
-            }
-            4 => {
-                buf[..9].copy_from_slice(b"spiffe://");
-                (9, true)
-            }
-            5 => {
-                buf[..6].copy_from_slice(b"raw://");
-                (6, false)
-            }
-            _ => {
-                buf[..7].copy_from_slice(b"Bearer ");
-                (7, false)
-            }
-        };
+        let scheme_admitted = case_idx < 5;
+
         kani::cover!(scheme_admitted && clean_tail);
         kani::cover!(scheme_admitted && !clean_tail);
         kani::cover!(!scheme_admitted && clean_tail);
 
-        assert!(validate_credential_source_ref_bytes(&buf[..prefix_len]).is_err());
-
-        buf[prefix_len] = tail_byte;
-        let res = validate_credential_source_ref_bytes(&buf[..=prefix_len]);
-        if scheme_admitted && clean_tail {
-            assert!(res.is_ok());
-        } else {
-            assert!(res.is_err());
+        match case_idx {
+            0 => check_credential_ref_case::<6, 7>(b"env://", tail_byte, true, clean_tail),
+            1 => check_credential_ref_case::<7, 8>(b"file://", tail_byte, true, clean_tail),
+            2 => check_credential_ref_case::<10, 11>(b"openbao://", tail_byte, true, clean_tail),
+            3 => check_credential_ref_case::<13, 14>(b"os-keyring://", tail_byte, true, clean_tail),
+            4 => check_credential_ref_case::<9, 10>(b"spiffe://", tail_byte, true, clean_tail),
+            5 => check_credential_ref_case::<6, 7>(b"raw://", tail_byte, false, clean_tail),
+            _ => check_credential_ref_case::<7, 8>(b"Bearer ", tail_byte, false, clean_tail),
         }
     }
 
