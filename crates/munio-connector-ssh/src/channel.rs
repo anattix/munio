@@ -87,6 +87,79 @@ pub struct ChannelOutput {
     pub exit: ExitOutcome,
 }
 
+impl ChannelOutput {
+    /// Enforce configured stdout/stderr byte ceilings and `exit-signal` sanitization on a
+    /// transport-returned [`ChannelOutput`] before retaining or parsing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if `limits` are invalid or [`SshError::Channel`] if
+    /// stdout/stderr exceed `limits` or `exit` contains invalid `exit-signal` metadata.
+    pub fn validate(&self, limits: ChannelLimits) -> Result<(), SshError> {
+        limits.validate()?;
+        if self.stdout.len() > limits.max_stdout_bytes {
+            return Err(SshError::Channel(
+                "ssh channel stdout exceeds configured limit",
+            ));
+        }
+        if self.stderr.len() > limits.max_stderr_bytes {
+            return Err(SshError::Channel(
+                "ssh channel stderr exceeds configured limit",
+            ));
+        }
+        if let ExitOutcome::ExitSignal {
+            signal_name,
+            error_message,
+            ..
+        } = &self.exit
+        {
+            validate_exit_signal(signal_name, error_message)?;
+        }
+        Ok(())
+    }
+}
+
+fn is_disallowed_exit_signal_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp < 0x20
+        || cp == 0x7F
+        || (0x80..=0x9F).contains(&cp)
+        || matches!(
+            cp,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        )
+}
+
+/// Validate RFC 4254 `exit-signal` metadata (`signal_name` and diagnostic `error_message`),
+/// rejecting ASCII control bytes (`< 0x20`, `0x7F`), C1 controls (`U+0080..=U+009F`), and
+/// Unicode bidirectional formatting/override characters.
+///
+/// # Errors
+///
+/// Returns [`SshError::Channel`] if `signal_name` or `error_message` violates length or
+/// printable-character rules.
+pub fn validate_exit_signal(signal_name: &str, error_message: &str) -> Result<(), SshError> {
+    if signal_name.is_empty()
+        || signal_name.len() > MAX_EXIT_SIGNAL_BYTES
+        || !signal_name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(SshError::Channel("invalid ssh exit-signal name"));
+    }
+    if error_message.len() > MAX_EXIT_SIGNAL_BYTES {
+        return Err(SshError::Channel(
+            "ssh exit-signal diagnostic message exceeds bound",
+        ));
+    }
+    if error_message.chars().any(is_disallowed_exit_signal_char) {
+        return Err(SshError::Channel(
+            "ssh exit-signal diagnostic message contains disallowed control or bidi characters",
+        ));
+    }
+    Ok(())
+}
+
 /// Lifecycle state of an RFC 4254 SSH exec channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelState {
@@ -268,19 +341,7 @@ impl SshExecChannelFsm {
                 "duplicate ssh exit-status or exit-signal received",
             ));
         }
-        if signal_name.is_empty()
-            || signal_name.len() > MAX_EXIT_SIGNAL_BYTES
-            || !signal_name
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        {
-            return Err(SshError::Channel("invalid ssh exit-signal name"));
-        }
-        if error_message.len() > MAX_EXIT_SIGNAL_BYTES {
-            return Err(SshError::Channel(
-                "ssh exit-signal diagnostic message exceeds bound",
-            ));
-        }
+        validate_exit_signal(signal_name, error_message)?;
         self.exit = ExitOutcome::ExitSignal {
             signal_name: signal_name.to_owned(),
             core_dumped,
@@ -506,6 +567,67 @@ mod tests {
         // Closing before exec started fails.
         let fsm3 = SshExecChannelFsm::new(ChannelLimits::default())?;
         assert!(fsm3.finish_on_close().is_err());
+
+        // Exit-signal error_message rejects ASCII controls (NUL, LF, CR, ESC, DEL), C1 controls,
+        // and Unicode bidirectional overrides/isolates while accepting normal printable text.
+        assert_eq!(validate_exit_signal("TERM", "graceful shutdown ok"), Ok(()));
+        for disallowed_cp in [
+            0x00u32, 0x0A, 0x0D, 0x1B, 0x7F, 0x80, 0x85, 0x9F, 0x061C, 0x200E, 0x200F, 0x202A,
+            0x202E, 0x2066, 0x2069,
+        ] {
+            if let Some(ch) = char::from_u32(disallowed_cp) {
+                let msg = format!("bad{ch}msg");
+                assert!(
+                    validate_exit_signal("KILL", &msg).is_err(),
+                    "must reject U+{disallowed_cp:04X}"
+                );
+            }
+        }
+
+        // ChannelOutput::validate enforces configured stdout/stderr ceilings and exit-signal rules.
+        let tight = ChannelLimits {
+            max_stdout_bytes: 4,
+            max_stderr_bytes: 3,
+        };
+        let valid_out = ChannelOutput {
+            stdout: b"abcd".to_vec(),
+            stderr: b"xyz".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitStatus(0),
+        };
+        assert_eq!(valid_out.validate(tight), Ok(()));
+
+        let over_stdout = ChannelOutput {
+            stdout: b"abcde".to_vec(),
+            ..valid_out.clone()
+        };
+        assert!(matches!(
+            over_stdout.validate(tight),
+            Err(SshError::Channel(_))
+        ));
+
+        let over_stderr = ChannelOutput {
+            stderr: b"wxyz".to_vec(),
+            ..valid_out.clone()
+        };
+        assert!(matches!(
+            over_stderr.validate(tight),
+            Err(SshError::Channel(_))
+        ));
+
+        let bad_sig_out = ChannelOutput {
+            exit: ExitOutcome::ExitSignal {
+                signal_name: "KILL".to_owned(),
+                core_dumped: false,
+                error_message: "esc\x1b[31m".to_owned(),
+            },
+            ..valid_out
+        };
+        assert!(matches!(
+            bad_sig_out.validate(tight),
+            Err(SshError::Channel(_))
+        ));
         Ok(())
     }
 }

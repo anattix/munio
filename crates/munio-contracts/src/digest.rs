@@ -455,6 +455,16 @@ pub const HIGHWATER_RESET_AUDIT_SHA512_PROFILE: &str =
 /// audit records (`.munio-highwater-reset-audit`).
 pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512: &[u8] =
     b"munio:trust-anchor:highwater-reset-audit:sha512:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 SSH fixed-adapter response evidence SHA-512
+/// digests (domain tag without trailing NUL).
+pub const SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE: &str =
+    "munio:connector-ssh:adapter-evidence:mcj1:sha512:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 SSH fixed-adapter response evidence SHA-512
+/// digests.
+pub const DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512: &[u8] =
+    b"munio:connector-ssh:adapter-evidence:mcj1:sha512:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -739,6 +749,11 @@ pub const DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG: DomainTag<'static> =
 /// Validated [`DomainTag`] for hash-chained high-water manual-reset audit SHA-512 digests.
 pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_HIGHWATER_RESET_AUDIT_SHA512);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 SSH fixed-adapter response evidence SHA-512
+/// digests.
+pub const DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512);
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
@@ -791,6 +806,7 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_BOUND_ANCHOR_KEY_SHA512_TAG,
     DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG,
     DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG,
+    DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1583,6 +1599,14 @@ mod tests {
                 profile: HIGHWATER_RESET_AUDIT_SHA512_PROFILE,
                 prefix: DOMAIN_HIGHWATER_RESET_AUDIT_SHA512,
                 tag: DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512",
+                tag_name: "DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG",
+                profile: SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE,
+                prefix: DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512,
+                tag: DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
             },
         ];
 

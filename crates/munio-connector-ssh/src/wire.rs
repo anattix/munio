@@ -9,6 +9,31 @@ use crate::error::SshError;
 /// RFC 4253 §7.1 `SSH_MSG_KEXINIT` message type byte.
 pub const SSH_MSG_KEXINIT: u8 = 20;
 
+/// OpenSSH strict-KEX client extension marker (CVE-2023-48795 Terrapin mitigation).
+pub const SSH_STRICT_KEX_CLIENT_EXT: &str = "kex-strict-c-v00@openssh.com";
+
+/// OpenSSH strict-KEX server extension marker (CVE-2023-48795 Terrapin mitigation).
+pub const SSH_STRICT_KEX_SERVER_EXT: &str = "kex-strict-s-v00@openssh.com";
+
+/// RFC 8308 client extension-info signaling marker.
+pub const SSH_EXT_INFO_CLIENT: &str = "ext-info-c";
+
+/// RFC 8308 server extension-info signaling marker.
+pub const SSH_EXT_INFO_SERVER: &str = "ext-info-s";
+
+/// Returns `true` if `name` is an RFC 8308 / OpenSSH KEXINIT signaling marker rather than a
+/// selectable key-exchange algorithm.
+#[must_use]
+pub fn is_kex_signaling_marker(name: &str) -> bool {
+    matches!(
+        name,
+        SSH_STRICT_KEX_CLIENT_EXT
+            | SSH_STRICT_KEX_SERVER_EXT
+            | SSH_EXT_INFO_CLIENT
+            | SSH_EXT_INFO_SERVER
+    )
+}
+
 /// RFC 4253 §4.2 maximum identification string length excluding trailing `CRLF` (`253` bytes,
 /// yielding `<= 255` bytes with `CRLF`).
 pub const MAX_SSH_BANNER_BYTES: usize = 253;
@@ -179,6 +204,32 @@ impl<'a> SshWireReader<'a> {
         std::str::from_utf8(raw).map_err(|_| SshError::Wire("ssh string is not valid UTF-8"))
     }
 
+    fn visit_name_list_bytes(
+        &mut self,
+        mut on_entry: impl FnMut(&'a [u8]),
+    ) -> Result<(), SshError> {
+        let max_bytes = MAX_SSH_NAMELIST_ENTRIES * (MAX_SSH_ALGORITHM_NAME_BYTES + 1);
+        let bytes = self.read_bytes_bounded(max_bytes)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut start = 0usize;
+        let mut count = 0usize;
+        for idx in 0..=bytes.len() {
+            if idx == bytes.len() || bytes[idx] == b',' {
+                let item = &bytes[start..idx];
+                validate_algorithm_name_bytes(item)?;
+                if count == MAX_SSH_NAMELIST_ENTRIES {
+                    return Err(SshError::Wire("ssh name-list exceeds entry ceiling"));
+                }
+                on_entry(item);
+                count += 1;
+                start = idx + 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Read and validate an RFC 4251 `name-list` (`comma`-separated non-empty printable ASCII
     /// algorithm names bounded by [`MAX_SSH_NAMELIST_ENTRIES`]).
     ///
@@ -188,19 +239,10 @@ impl<'a> SshWireReader<'a> {
     /// bytes, exceeds [`MAX_SSH_ALGORITHM_NAME_BYTES`], or if the list exceeds
     /// [`MAX_SSH_NAMELIST_ENTRIES`] entries.
     pub fn read_name_list(&mut self) -> Result<Vec<String>, SshError> {
-        let max_bytes = MAX_SSH_NAMELIST_ENTRIES * (MAX_SSH_ALGORITHM_NAME_BYTES + 1);
-        let raw = self.read_utf8_bounded(max_bytes)?;
-        if raw.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut names = Vec::new();
-        for item in raw.split(',') {
-            validate_algorithm_name(item)?;
-            if names.len() == MAX_SSH_NAMELIST_ENTRIES {
-                return Err(SshError::Wire("ssh name-list exceeds entry ceiling"));
-            }
-            names.push(item.to_owned());
-        }
+        self.visit_name_list_bytes(|item| {
+            names.push(item.iter().copied().map(char::from).collect());
+        })?;
         Ok(names)
     }
 
@@ -281,16 +323,25 @@ impl SshWireWriter {
         if names.len() > MAX_SSH_NAMELIST_ENTRIES {
             return Err(SshError::Wire("ssh name-list exceeds entry ceiling"));
         }
-        let mut joined = String::new();
+        let mut total_bytes = 0usize;
         for (idx, item) in names.iter().enumerate() {
             let s = item.as_ref();
             validate_algorithm_name(s)?;
             if idx > 0 {
-                joined.push(',');
+                total_bytes += 1;
             }
-            joined.push_str(s);
+            total_bytes += s.len();
         }
-        self.write_bytes(joined.as_bytes())
+        let len = u32::try_from(total_bytes)
+            .map_err(|_| SshError::Wire("ssh length exceeds u32 range"))?;
+        self.write_u32(len);
+        for (idx, item) in names.iter().enumerate() {
+            if idx > 0 {
+                self.buf.push(b',');
+            }
+            self.buf.extend_from_slice(item.as_ref().as_bytes());
+        }
+        Ok(())
     }
 
     /// Consume the writer and return the encoded bytes.
@@ -300,6 +351,23 @@ impl SshWireWriter {
     }
 }
 
+fn validate_algorithm_name_bytes(bytes: &[u8]) -> Result<(), SshError> {
+    if bytes.is_empty() || bytes.len() > MAX_SSH_ALGORITHM_NAME_BYTES {
+        return Err(SshError::Wire(
+            "ssh algorithm name must be 1..=64 printable ASCII bytes",
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| (0x21..=0x7E).contains(&b) && b != b',')
+    {
+        return Err(SshError::Wire(
+            "ssh algorithm name contains invalid characters",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a single RFC 4251 §6 SSH algorithm name.
 ///
 /// # Errors
@@ -307,20 +375,7 @@ impl SshWireWriter {
 /// Returns [`SshError::Wire`] if empty, longer than [`MAX_SSH_ALGORITHM_NAME_BYTES`], or
 /// containing commas, whitespace, or non-printable ASCII bytes.
 pub fn validate_algorithm_name(name: &str) -> Result<(), SshError> {
-    if name.is_empty() || name.len() > MAX_SSH_ALGORITHM_NAME_BYTES {
-        return Err(SshError::Wire(
-            "ssh algorithm name must be 1..=64 printable ASCII bytes",
-        ));
-    }
-    if !name
-        .bytes()
-        .all(|b| (0x21..=0x7E).contains(&b) && b != b',')
-    {
-        return Err(SshError::Wire(
-            "ssh algorithm name contains invalid characters",
-        ));
-    }
-    Ok(())
+    validate_algorithm_name_bytes(name.as_bytes())
 }
 
 /// Validated RFC 4253 §4.2 `SSH-2.0` identification banner.
@@ -563,6 +618,22 @@ fn first_common_str<'a>(client: &'a [&'a str], server: &[&str]) -> Option<&'a st
     None
 }
 
+#[expect(
+    clippy::needless_range_loop,
+    reason = "Explicit integer range avoids slice::Iter pointer-pair loop unwinding during formal verification and avoids mutable index increment operators"
+)]
+fn first_common_kex<'a>(client: &'a [&'a str], server: &[&str]) -> Option<&'a str> {
+    for i in 0..client.len() {
+        if is_kex_signaling_marker(client[i]) {
+            continue;
+        }
+        if slice_contains_str(server, client[i]) {
+            return Some(client[i]);
+        }
+    }
+    None
+}
+
 fn check_non_kex_algorithm(
     alg: &str,
     modern_admitted: &[&str],
@@ -610,7 +681,18 @@ fn negotiate_kexinit_slices<'a>(
     admitted_kex: &[&str],
     legacy_non_kex_allowlist: &[&str],
 ) -> Result<NegotiatedRefs<'a>, SshError> {
-    let Some(kex) = first_common_str(client.kex, server.kex) else {
+    if !slice_contains_str(client.kex, SSH_STRICT_KEX_CLIENT_EXT) {
+        return Err(SshError::Wire(
+            "client SSH_MSG_KEXINIT missing mandatory strict-KEX extension marker",
+        ));
+    }
+    if !slice_contains_str(server.kex, SSH_STRICT_KEX_SERVER_EXT) {
+        return Err(SshError::Wire(
+            "server SSH_MSG_KEXINIT missing mandatory strict-KEX extension marker",
+        ));
+    }
+
+    let Some(kex) = first_common_kex(client.kex, server.kex) else {
         return Err(SshError::TransportFloorRefused(
             "peer does not offer any admitted SSH key-exchange algorithm",
         ));
@@ -821,12 +903,18 @@ pub fn negotiate_kexinit(
 mod kani_proofs {
     use super::*;
 
+    fn is_valid_single_alg_byte(b: u8) -> bool {
+        (0x21..=0x7E).contains(&b) && b != b','
+    }
+
     #[kani::proof]
     #[kani::unwind(8)]
     fn kani_ssh_wire_u32_and_namelist_roundtrip_no_panic() {
         let val: u32 = kani::any();
         let flag: bool = kani::any();
-        let mut w = SshWireWriter::new();
+        let mut w = SshWireWriter {
+            buf: Vec::with_capacity(8),
+        };
         w.write_u32(val);
         w.write_bool(flag);
         let bytes = w.into_bytes();
@@ -837,82 +925,180 @@ mod kani_proofs {
         assert!(dec_flag == Ok(flag));
         assert!(r.finish().is_ok());
 
-        let b0: u8 = kani::any();
-        let b1: u8 = kani::any();
-        let raw = [b0, b1];
-        if let Ok(s) = std::str::from_utf8(&raw) {
-            let valid = validate_algorithm_name(s).is_ok();
-            let expected = (0x21..=0x7E).contains(&b0)
-                && b0 != b','
-                && (0x21..=0x7E).contains(&b1)
-                && b1 != b',';
-            assert!(valid == expected);
-            kani::cover!(valid, "ssh algorithm name reaches acceptance");
-            kani::cover!(!valid, "ssh algorithm name reaches rejection");
+        // Empty name-list round-trip (concrete length 0).
+        let mut empty_writer = SshWireWriter {
+            buf: Vec::with_capacity(4),
+        };
+        assert!(empty_writer.write_name_list::<&str>(&[]).is_ok());
+        let empty_encoded = empty_writer.into_bytes();
+        let mut empty_reader = SshWireReader::new(&empty_encoded);
+        let mut empty_count = 0usize;
+        assert!(
+            empty_reader
+                .visit_name_list_bytes(|_| empty_count += 1)
+                .is_ok()
+        );
+        assert!(empty_reader.finish().is_ok());
+        assert!(empty_count == 0);
+        kani::cover!(empty_count == 0, "empty name-list round-trips");
+
+        // Symbolic 2-entry name-list write/read round-trip over printable ASCII (`0x20..=0x7E`,
+        // including space `0x20` and comma `,` rejection) plus direct non-ASCII/control rejection.
+        const PRINTABLE_ASCII: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+        let i0: usize = kani::any();
+        let i1: usize = kani::any();
+        kani::assume(i0 < PRINTABLE_ASCII.len() && i1 < PRINTABLE_ASCII.len());
+        let b0 = PRINTABLE_ASCII.as_bytes()[i0];
+        let b1 = PRINTABLE_ASCII.as_bytes()[i1];
+        let s0 = &PRINTABLE_ASCII[i0..=i0];
+        let s1 = &PRINTABLE_ASCII[i1..=i1];
+
+        let mut nl_writer = SshWireWriter {
+            buf: Vec::with_capacity(8),
+        };
+        let write_res = nl_writer.write_name_list(&[s0, s1]);
+        let expected_ok = is_valid_single_alg_byte(b0) && is_valid_single_alg_byte(b1);
+        assert!(write_res.is_ok() == expected_ok);
+        kani::cover!(write_res.is_ok(), "multi-entry name-list round-trips");
+        kani::cover!(write_res.is_err(), "invalid name-list byte rejected");
+
+        if write_res.is_ok() {
+            let encoded = nl_writer.into_bytes();
+            assert!(encoded.len() == 7);
+            let mut nl_reader = SshWireReader::new(&encoded);
+            let mut seen_bytes = [0u8; 2];
+            let mut seen_len = 0usize;
+            let decoded = nl_reader.visit_name_list_bytes(|item| {
+                assert!(seen_len < 2);
+                assert!(item.len() == 1);
+                seen_bytes[seen_len] = item[0];
+                seen_len += 1;
+            });
+            assert!(decoded.is_ok());
+            assert!(nl_reader.finish().is_ok());
+            assert!(seen_len == 2);
+            assert!(seen_bytes[0] == b0);
+            assert!(seen_bytes[1] == b1);
         }
+
+        // Also prove raw arbitrary byte (full 0..=255 range, including control & non-ASCII)
+        // validation matches the exact RFC 4251 algorithm-name predicate.
+        let raw_byte: u8 = kani::any();
+        let raw_ok = validate_algorithm_name_bytes(&[raw_byte]).is_ok();
+        assert!(raw_ok == is_valid_single_alg_byte(raw_byte));
+        kani::cover!(!raw_ok && raw_byte >= 0x80, "non-ASCII byte rejected");
+        kani::cover!(!raw_ok && raw_byte < 0x20, "control byte rejected");
     }
 
     #[kani::proof]
-    #[kani::unwind(30)]
+    #[kani::unwind(32)]
     fn kani_ssh_kexinit_negotiation_never_selects_unadmitted_kex_or_none_cipher() {
-        let kex_idx: u8 = kani::any();
-        kani::assume(kex_idx < 3);
+        let client_has_strict: bool = kani::any();
+        let server_has_strict: bool = kani::any();
+        let ck_choice: u8 = kani::any();
+        kani::assume(ck_choice < 4);
+        let sk_choice: u8 = kani::any();
+        kani::assume(sk_choice < 4);
         let cipher_idx: u8 = kani::any();
-        kani::assume(cipher_idx < 3);
+        kani::assume(cipher_idx < 4);
+        let mac_idx: u8 = kani::any();
+        kani::assume(mac_idx < 2);
 
-        let check = |server_kex: &'static str, cipher: &'static str, expect_ok: bool| {
-            let client_kex = [SSH_PQ_KEX_PREFERRED, "curve25519-sha256"];
-            let server_kex_list = [server_kex];
-            let hk = ["ssh-ed25519"];
-            let c2s = [cipher];
-            let s2c = ["aes256-gcm@openssh.com"];
-            let empty: [&str; 0] = [];
-            let comp = ["none"];
-            let client_slices = KexInitSlices {
-                kex: &client_kex,
-                host_key: &hk,
-                enc_c2s: &c2s,
-                enc_s2c: &s2c,
-                mac_c2s: &empty,
-                mac_s2c: &empty,
-                comp_c2s: &comp,
-                comp_s2c: &comp,
-            };
-            let server_slices = KexInitSlices {
-                kex: &server_kex_list,
-                host_key: &hk,
-                enc_c2s: &c2s,
-                enc_s2c: &s2c,
-                mac_c2s: &empty,
-                mac_s2c: &empty,
-                comp_c2s: &comp,
-                comp_s2c: &comp,
-            };
-            let res = negotiate_kexinit_slices(
-                &client_slices,
-                &server_slices,
-                &[SSH_PQ_KEX_PREFERRED],
-                &["curve25519-sha256", "none", "arcfour"],
-            );
-            assert!(res.is_ok() == expect_ok);
-            res.is_ok()
+        let client_primary = match ck_choice {
+            0 => SSH_PQ_KEX_PREFERRED,
+            1 => "curve25519-sha256",
+            2 => SSH_EXT_INFO_CLIENT,
+            _ => SSH_PQ_KEX_LATTICE_ONLY,
+        };
+        let server_primary = match sk_choice {
+            0 => SSH_PQ_KEX_PREFERRED,
+            1 => "curve25519-sha256",
+            2 => SSH_EXT_INFO_CLIENT,
+            _ => SSH_PQ_KEX_LATTICE_ONLY,
+        };
+        let cipher = match cipher_idx {
+            0 => "aes256-gcm@openssh.com",
+            1 => "aes256-ctr",
+            2 => "none",
+            _ => "arcfour",
+        };
+        let mac = if mac_idx == 0 {
+            "hmac-sha2-512-etm@openssh.com"
+        } else {
+            "hmac-md5"
         };
 
-        let accepted = match (kex_idx, cipher_idx) {
-            (0, 0) => check(SSH_PQ_KEX_PREFERRED, "aes256-gcm@openssh.com", true),
-            (0, 1) => check(SSH_PQ_KEX_PREFERRED, "none", false),
-            (0, _) => check(SSH_PQ_KEX_PREFERRED, "arcfour", false),
-            (1, 0) => check("curve25519-sha256", "aes256-gcm@openssh.com", false),
-            (1, 1) => check("curve25519-sha256", "none", false),
-            (1, _) => check("curve25519-sha256", "arcfour", false),
-            (_, 0) => check(SSH_PQ_KEX_LATTICE_ONLY, "aes256-gcm@openssh.com", false),
-            (_, 1) => check(SSH_PQ_KEX_LATTICE_ONLY, "none", false),
-            (_, _) => check(SSH_PQ_KEX_LATTICE_ONLY, "arcfour", false),
+        let client_strict_slot = if client_has_strict {
+            SSH_STRICT_KEX_CLIENT_EXT
+        } else {
+            SSH_EXT_INFO_CLIENT
         };
-        kani::cover!(accepted, "pq kex with aead cipher reaches acceptance");
+        let server_strict_slot = if server_has_strict {
+            SSH_STRICT_KEX_SERVER_EXT
+        } else {
+            SSH_EXT_INFO_SERVER
+        };
+        let client_kex_arr = [client_primary, SSH_PQ_KEX_PREFERRED, client_strict_slot];
+        let server_kex_arr = [server_primary, server_strict_slot];
+        let client_kex: &[&str] = &client_kex_arr;
+        let server_kex: &[&str] = &server_kex_arr;
+
+        let hk = ["ssh-ed25519"];
+        let c2s = [cipher];
+        let s2c = ["aes256-gcm@openssh.com"];
+        let macs = [mac];
+        let comp = ["none"];
+        let client_slices = KexInitSlices {
+            kex: client_kex,
+            host_key: &hk,
+            enc_c2s: &c2s,
+            enc_s2c: &s2c,
+            mac_c2s: &macs,
+            mac_s2c: &macs,
+            comp_c2s: &comp,
+            comp_s2c: &comp,
+        };
+        let server_slices = KexInitSlices {
+            kex: server_kex,
+            host_key: &hk,
+            enc_c2s: &c2s,
+            enc_s2c: &s2c,
+            mac_c2s: &macs,
+            mac_s2c: &macs,
+            comp_c2s: &comp,
+            comp_s2c: &comp,
+        };
+        let res = negotiate_kexinit_slices(
+            &client_slices,
+            &server_slices,
+            &[SSH_PQ_KEX_PREFERRED],
+            &["curve25519-sha256", "none", "arcfour", "hmac-md5"],
+        );
+
+        let accepted = res.is_ok();
+        if let Ok(refs) = res {
+            assert!(client_has_strict);
+            assert!(server_has_strict);
+            assert!(!is_kex_signaling_marker(refs.kex));
+            assert!(refs.kex == SSH_PQ_KEX_PREFERRED);
+            assert!(refs.enc_c2s != "none" && refs.enc_c2s != "arcfour");
+            assert!(refs.mac_c2s != Some("hmac-md5"));
+        }
         kani::cover!(
-            !accepted,
-            "unadmitted kex or forbidden cipher reaches rejection"
+            accepted && cipher_idx == 0,
+            "strict-kex pq negotiation with aead cipher reaches acceptance"
+        );
+        kani::cover!(
+            accepted && cipher_idx == 1,
+            "strict-kex pq negotiation with non-aead cipher and etm mac reaches acceptance"
+        );
+        kani::cover!(
+            !accepted && !server_has_strict,
+            "missing strict-kex marker reaches rejection"
+        );
+        kani::cover!(
+            !accepted && server_has_strict && cipher_idx >= 2,
+            "prohibited cipher reaches rejection even with strict-kex"
         );
     }
 }
@@ -921,10 +1107,13 @@ mod kani_proofs {
 mod tests {
     use super::*;
 
-    fn sample_kexinit() -> SshKexInit {
+    fn sample_client_kexinit() -> SshKexInit {
         SshKexInit {
             cookie: [0xAB; 16],
-            kex_algorithms: vec![SSH_PQ_KEX_PREFERRED.to_owned()],
+            kex_algorithms: vec![
+                SSH_PQ_KEX_PREFERRED.to_owned(),
+                SSH_STRICT_KEX_CLIENT_EXT.to_owned(),
+            ],
             server_host_key_algorithms: vec!["ssh-ed25519".to_owned()],
             encryption_c2s: vec!["chacha20-poly1305@openssh.com".to_owned()],
             encryption_s2c: vec!["aes256-gcm@openssh.com".to_owned()],
@@ -936,6 +1125,15 @@ mod tests {
             languages_s2c: Vec::new(),
             first_kex_packet_follows: false,
         }
+    }
+
+    fn sample_server_kexinit() -> SshKexInit {
+        let mut s = sample_client_kexinit();
+        s.kex_algorithms = vec![
+            SSH_PQ_KEX_PREFERRED.to_owned(),
+            SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+        ];
+        s
     }
 
     #[test]
@@ -1077,7 +1275,14 @@ mod tests {
 
     #[test]
     fn kexinit_encode_decode_and_negotiation_paths() {
-        let client = sample_kexinit();
+        assert!(is_kex_signaling_marker(SSH_STRICT_KEX_CLIENT_EXT));
+        assert!(is_kex_signaling_marker(SSH_STRICT_KEX_SERVER_EXT));
+        assert!(is_kex_signaling_marker(SSH_EXT_INFO_CLIENT));
+        assert!(is_kex_signaling_marker(SSH_EXT_INFO_SERVER));
+        assert!(!is_kex_signaling_marker(SSH_PQ_KEX_PREFERRED));
+
+        let client = sample_client_kexinit();
+        let server = sample_server_kexinit();
         let encoded = client.encode();
         assert!(encoded.is_ok());
         if let Ok(bytes) = encoded {
@@ -1101,8 +1306,48 @@ mod tests {
             assert!(SshKexInit::decode(&trail).is_err());
         }
 
+        // Strict-KEX markers are mandatory on both client and server.
+        let mut no_client_strict = client.clone();
+        no_client_strict.kex_algorithms = vec![SSH_PQ_KEX_PREFERRED.to_owned()];
+        assert!(matches!(
+            negotiate_kexinit(&no_client_strict, &server, &[SSH_PQ_KEX_PREFERRED], &[]),
+            Err(SshError::Wire(_))
+        ));
+        let mut no_server_strict = server.clone();
+        no_server_strict.kex_algorithms = vec![SSH_PQ_KEX_PREFERRED.to_owned()];
+        assert!(matches!(
+            negotiate_kexinit(&client, &no_server_strict, &[SSH_PQ_KEX_PREFERRED], &[]),
+            Err(SshError::Wire(_))
+        ));
+
+        // Signaling markers placed first are skipped during KEX selection.
+        let mut with_markers_c = client.clone();
+        with_markers_c.kex_algorithms = vec![
+            SSH_EXT_INFO_CLIENT.to_owned(),
+            SSH_STRICT_KEX_CLIENT_EXT.to_owned(),
+            SSH_PQ_KEX_PREFERRED.to_owned(),
+        ];
+        let mut with_markers_s = server.clone();
+        with_markers_s.kex_algorithms = vec![
+            SSH_EXT_INFO_CLIENT.to_owned(),
+            SSH_EXT_INFO_SERVER.to_owned(),
+            SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+            SSH_PQ_KEX_PREFERRED.to_owned(),
+        ];
+        let neg_markers = negotiate_kexinit(
+            &with_markers_c,
+            &with_markers_s,
+            &[SSH_PQ_KEX_PREFERRED],
+            &[],
+        );
+        assert!(
+            neg_markers
+                .as_ref()
+                .is_ok_and(|n| n.kex == SSH_PQ_KEX_PREFERRED)
+        );
+
         // AEAD success path.
-        let negotiated = negotiate_kexinit(&client, &client, &[SSH_PQ_KEX_PREFERRED], &[]);
+        let negotiated = negotiate_kexinit(&client, &server, &[SSH_PQ_KEX_PREFERRED], &[]);
         assert!(negotiated.is_ok());
         if let Ok(n) = negotiated {
             assert_eq!(n.kex, SSH_PQ_KEX_PREFERRED);
@@ -1113,10 +1358,14 @@ mod tests {
         }
 
         // Non-AEAD cipher requires admitted MAC.
-        let mut non_aead = client.clone();
-        non_aead.encryption_c2s = vec!["aes256-ctr".to_owned()];
-        non_aead.encryption_s2c = vec!["aes256-ctr".to_owned()];
-        let neg_non_aead = negotiate_kexinit(&non_aead, &non_aead, &[SSH_PQ_KEX_PREFERRED], &[]);
+        let mut non_aead_c = client.clone();
+        non_aead_c.encryption_c2s = vec!["aes256-ctr".to_owned()];
+        non_aead_c.encryption_s2c = vec!["aes256-ctr".to_owned()];
+        let mut non_aead_s = server.clone();
+        non_aead_s.encryption_c2s = vec!["aes256-ctr".to_owned()];
+        non_aead_s.encryption_s2c = vec!["aes256-ctr".to_owned()];
+        let neg_non_aead =
+            negotiate_kexinit(&non_aead_c, &non_aead_s, &[SSH_PQ_KEX_PREFERRED], &[]);
         assert!(neg_non_aead.is_ok());
         if let Ok(n) = neg_non_aead {
             assert_eq!(n.mac_c2s.as_deref(), Some("hmac-sha2-512-etm@openssh.com"));
@@ -1124,9 +1373,17 @@ mod tests {
         }
 
         // sntrup is tagged lattice_only_pq when explicitly admitted.
-        let mut sntrup = client.clone();
-        sntrup.kex_algorithms = vec![SSH_PQ_KEX_LATTICE_ONLY.to_owned()];
-        let neg_sntrup = negotiate_kexinit(&sntrup, &sntrup, &[SSH_PQ_KEX_LATTICE_ONLY], &[]);
+        let mut sntrup_c = client.clone();
+        sntrup_c.kex_algorithms = vec![
+            SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+            SSH_STRICT_KEX_CLIENT_EXT.to_owned(),
+        ];
+        let mut sntrup_s = server.clone();
+        sntrup_s.kex_algorithms = vec![
+            SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+            SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+        ];
+        let neg_sntrup = negotiate_kexinit(&sntrup_c, &sntrup_s, &[SSH_PQ_KEX_LATTICE_ONLY], &[]);
         assert!(neg_sntrup.is_ok());
         if let Ok(n) = neg_sntrup {
             assert!(n.lattice_only_pq);
@@ -1134,19 +1391,25 @@ mod tests {
 
         // Legacy non-KEX allowlist permits named legacy cipher/MAC/host-key (deduplicated)
         // while still rejecting classical KEX and prohibited algorithms.
-        let mut legacy = client.clone();
-        legacy.server_host_key_algorithms = vec!["rsa-sha2-512".to_owned()];
-        legacy.encryption_c2s = vec!["aes128-ctr".to_owned()];
-        legacy.encryption_s2c = vec!["aes128-ctr".to_owned()];
-        legacy.mac_c2s = vec!["hmac-sha2-256".to_owned()];
-        legacy.mac_s2c = vec!["hmac-sha2-256".to_owned()];
-        assert!(negotiate_kexinit(&legacy, &legacy, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
+        let mut legacy_c = client.clone();
+        legacy_c.server_host_key_algorithms = vec!["rsa-sha2-512".to_owned()];
+        legacy_c.encryption_c2s = vec!["aes128-ctr".to_owned()];
+        legacy_c.encryption_s2c = vec!["aes128-ctr".to_owned()];
+        legacy_c.mac_c2s = vec!["hmac-sha2-256".to_owned()];
+        legacy_c.mac_s2c = vec!["hmac-sha2-256".to_owned()];
+        let mut legacy_s = server.clone();
+        legacy_s.server_host_key_algorithms = vec!["rsa-sha2-512".to_owned()];
+        legacy_s.encryption_c2s = vec!["aes128-ctr".to_owned()];
+        legacy_s.encryption_s2c = vec!["aes128-ctr".to_owned()];
+        legacy_s.mac_c2s = vec!["hmac-sha2-256".to_owned()];
+        legacy_s.mac_s2c = vec!["hmac-sha2-256".to_owned()];
+        assert!(negotiate_kexinit(&legacy_c, &legacy_s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
         let allow = vec![
             "rsa-sha2-512".to_owned(),
             "aes128-ctr".to_owned(),
             "hmac-sha2-256".to_owned(),
         ];
-        let neg_legacy = negotiate_kexinit(&legacy, &legacy, &[SSH_PQ_KEX_PREFERRED], &allow);
+        let neg_legacy = negotiate_kexinit(&legacy_c, &legacy_s, &[SSH_PQ_KEX_PREFERRED], &allow);
         assert!(neg_legacy.is_ok());
         if let Ok(n) = neg_legacy {
             assert_eq!(
@@ -1162,10 +1425,12 @@ mod tests {
         // Prohibited `none` cipher rejected even if in legacy allowlist.
         let mut none_c = client.clone();
         none_c.encryption_c2s = vec!["none".to_owned()];
+        let mut none_s = server.clone();
+        none_s.encryption_c2s = vec!["none".to_owned()];
         assert!(
             negotiate_kexinit(
                 &none_c,
-                &none_c,
+                &none_s,
                 &[SSH_PQ_KEX_PREFERRED],
                 &["none".to_owned()]
             )
@@ -1173,47 +1438,57 @@ mod tests {
         );
 
         // Compression != none rejected.
-        let mut zlib = client.clone();
-        zlib.compression_c2s = vec!["zlib@openssh.com".to_owned()];
-        assert!(negotiate_kexinit(&zlib, &zlib, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
+        let mut zlib_c = client.clone();
+        zlib_c.compression_c2s = vec!["zlib@openssh.com".to_owned()];
+        let mut zlib_s = server.clone();
+        zlib_s.compression_c2s = vec!["zlib@openssh.com".to_owned()];
+        assert!(negotiate_kexinit(&zlib_c, &zlib_s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
         // Missing common algorithms rejected across all lists.
-        let mut no_kex = client.clone();
-        no_kex.kex_algorithms = vec!["curve25519-sha256".to_owned()];
+        let mut no_kex_c = client.clone();
+        no_kex_c.kex_algorithms = vec![
+            "curve25519-sha256".to_owned(),
+            SSH_STRICT_KEX_CLIENT_EXT.to_owned(),
+        ];
+        let mut no_kex_s = server.clone();
+        no_kex_s.kex_algorithms = vec![
+            "curve25519-sha256".to_owned(),
+            SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+        ];
         assert!(matches!(
-            negotiate_kexinit(&client, &no_kex, &[SSH_PQ_KEX_PREFERRED], &[]),
+            negotiate_kexinit(&client, &no_kex_s, &[SSH_PQ_KEX_PREFERRED], &[]),
             Err(SshError::TransportFloorRefused(_))
         ));
         assert!(matches!(
-            negotiate_kexinit(&no_kex, &no_kex, &[SSH_PQ_KEX_PREFERRED], &[]),
+            negotiate_kexinit(&no_kex_c, &no_kex_s, &[SSH_PQ_KEX_PREFERRED], &[]),
             Err(SshError::TransportFloorRefused(_))
         ));
 
-        let mut no_hk = client.clone();
+        let mut no_hk = server.clone();
         no_hk.server_host_key_algorithms = vec!["other".to_owned()];
         assert!(negotiate_kexinit(&client, &no_hk, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
-        let mut no_c2s = client.clone();
+        let mut no_c2s = server.clone();
         no_c2s.encryption_c2s = vec!["other".to_owned()];
         assert!(negotiate_kexinit(&client, &no_c2s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
-        let mut no_s2c = client.clone();
+        let mut no_s2c = server.clone();
         no_s2c.encryption_s2c = vec!["other".to_owned()];
         assert!(negotiate_kexinit(&client, &no_s2c, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
-        let mut no_mac_c2s = non_aead.clone();
+        let mut no_mac_c2s = non_aead_s.clone();
         no_mac_c2s.mac_c2s = vec!["other".to_owned()];
-        assert!(negotiate_kexinit(&non_aead, &no_mac_c2s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
+        assert!(negotiate_kexinit(&non_aead_c, &no_mac_c2s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
-        let mut no_mac_s2c = non_aead.clone();
+        let mut no_mac_s2c = non_aead_s;
         no_mac_s2c.mac_s2c = vec!["other".to_owned()];
-        assert!(negotiate_kexinit(&non_aead, &no_mac_s2c, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
+        assert!(negotiate_kexinit(&non_aead_c, &no_mac_s2c, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
-        let mut no_comp_c2s = client.clone();
+        let mut no_comp_c2s = server.clone();
         no_comp_c2s.compression_c2s = vec!["other".to_owned()];
         assert!(negotiate_kexinit(&client, &no_comp_c2s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 
-        let mut no_comp_s2c = client.clone();
+        let mut no_comp_s2c = server;
         no_comp_s2c.compression_s2c = vec!["other".to_owned()];
         assert!(negotiate_kexinit(&client, &no_comp_s2c, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
 

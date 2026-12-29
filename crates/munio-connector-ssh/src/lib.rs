@@ -19,27 +19,35 @@
 //! Enforced security invariants:
 //! - Bounded RFC 4251 / RFC 4253 binary wire encoding/decoding, `SSH-2.0` identification banner
 //!   validation (including Windows OpenSSH `>= 7.9` floor detection with explicit non-JEA
-//!   posture), and `SSH_MSG_KEXINIT` first-match negotiation enforcing the RFC 10042
+//!   posture), mandatory OpenSSH strict-KEX (`kex-strict-c-v00@openssh.com` /
+//!   `kex-strict-s-v00@openssh.com`) signaling and transport framing verification, and
+//!   `SSH_MSG_KEXINIT` first-match negotiation enforcing the RFC 10042
 //!   `mlkem768x25519-sha256` hybrid-PQ KEX floor without offering `sntrup761x25519-sha512` by
 //!   default ([`wire`]).
 //! - Zero-TOFU host identity verification requiring either a pre-enrolled host public-key
 //!   SHA-512 pin or a pinned OpenSSH Host CA root with clean-room OpenSSH certificate v01
 //!   wire parsing, exact principal checking, conservative clock-uncertainty validity windows,
-//!   fail-closed critical option handling, and delegated cryptographic CA signature verification
-//!   ([`host_identity`]).
-//! - Client authentication policy permitting only public-key and short-lived user-certificate
-//!   authentication bound to [`munio_execution::BoundCredential`] and session hash, with
+//!   fail-closed critical option handling, delegated cryptographic CA signature verification,
+//!   and exchange-hash (`H`) host signature binding to the verified host or certificate subject
+//!   key ([`host_identity`], [`transport`]).
+//! - Client authentication policy permitting only public-key and short-lived OpenSSH user
+//!   certificate blobs (parsed directly from wire bytes for type, CA pin, principals, critical
+//!   options, and lifetime) bound to [`munio_execution::BoundCredential`] and session hash, with
 //!   zeroized ephemeral token custody dropped immediately after `authenticate` completes and
 //!   unconditional refusal of password, keyboard-interactive, and `none` authentication ([`auth`]).
 //! - Fixed signed adapter path validation and exact canonical MCJ-1 structured stdin/stdout
-//!   framing with unknown-field rejection, adapter binary SHA-512 verification, and zero shell
-//!   interpolation ([`adapter`]).
-//! - Bounded RFC 4254 exec channel state machine preserving distinct exit status, exit signal,
-//!   stdout truncation, and stderr truncation accounting ([`channel`]).
+//!   framing with unknown-field rejection, self-reported adapter binary SHA-512 matching under
+//!   the trusted-host model (independent remote binary attestation is outside the SSH stdout
+//!   protocol boundary), domain-separated evidence digesting, and zero shell interpolation
+//!   ([`adapter`]).
+//! - Bounded RFC 4254 exec channel state machine and post-transport output validation preserving
+//!   distinct exit status, exit signal (rejecting control and Unicode bidi characters), stdout
+//!   truncation, and stderr truncation accounting ([`channel`]).
 //! - Transport policy bound to [`munio_execution::VerifiedTransportAppraisal`], non-secret
-//!   KEXINIT capability probing, post-connect drift re-verification, independent postcondition
-//!   verification, post-reboot boot-identity probing, and fail-closed `ConnectionLost` reporting
-//!   ([`transport`], [`connector`]).
+//!   KEXINIT capability probing, exact client `SSH_MSG_KEXINIT` verification, fresh post-connect
+//!   and pre-auth clock revalidation, independent postcondition verification, post-reboot
+//!   boot-identity probing, and fail-closed `ConnectionLost` reporting ([`transport`],
+//!   [`connector`]).
 
 #![forbid(unsafe_code)]
 
@@ -62,22 +70,25 @@ pub use auth::{
 };
 pub use channel::{
     ChannelLimits, ChannelOutput, ChannelState, ExitOutcome, MAX_EXIT_SIGNAL_BYTES,
-    MAX_SSH_STDERR_BYTES, MAX_SSH_STDOUT_BYTES, SshExecChannelFsm,
+    MAX_SSH_STDERR_BYTES, MAX_SSH_STDOUT_BYTES, SshExecChannelFsm, validate_exit_signal,
 };
 pub use connector::{SshClock, SshConnector, SshConnectorConfig, SshSession, SystemSshClock};
 pub use error::SshError;
 pub use host_identity::{
     MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS, MAX_HOST_CERT_VALIDITY_SECS,
     OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
-    SshHostCaVerifier, SshHostIdentityPolicy, verify_host_identity,
+    SshHostCaVerifier, SshHostIdentityPolicy, VerifiedHostIdentity, encode_ed25519_public_key_blob,
+    extract_ssh_key_type, verify_host_identity,
 };
 pub use transport::{
     DEFAULT_SSH_PORT, SshEndpoint, SshKexProbeResult, SshTransport, SshTransportObservation,
-    SshTransportPolicy,
+    SshTransportPolicy, VerifiedExchangeHashSignature, VerifiedSshHandshake,
 };
 pub use wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,
     ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, MAX_SSH_BANNER_BYTES,
-    MAX_SSH_NAMELIST_ENTRIES, MAX_SSH_STRING_BYTES, NegotiatedAlgorithms, SSH_MSG_KEXINIT,
-    SshBanner, SshKexInit, SshWireReader, SshWireWriter, negotiate_kexinit,
+    MAX_SSH_NAMELIST_ENTRIES, MAX_SSH_STRING_BYTES, NegotiatedAlgorithms, SSH_EXT_INFO_CLIENT,
+    SSH_EXT_INFO_SERVER, SSH_MSG_KEXINIT, SSH_STRICT_KEX_CLIENT_EXT, SSH_STRICT_KEX_SERVER_EXT,
+    SshBanner, SshKexInit, SshWireReader, SshWireWriter, is_kex_signaling_marker,
+    negotiate_kexinit,
 };

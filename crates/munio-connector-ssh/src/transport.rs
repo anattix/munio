@@ -12,11 +12,13 @@ use crate::adapter::{AdapterPlatform, MIN_WINDOWS_OPENSSH_VERSION};
 use crate::auth::{SshAuthMechanism, SshAuthToken};
 use crate::channel::{ChannelLimits, ChannelOutput};
 use crate::error::SshError;
-use crate::host_identity::{SshHostCaVerifier, SshHostIdentityPolicy, verify_host_identity};
+use crate::host_identity::{
+    SshHostCaVerifier, SshHostIdentityPolicy, check_cert_validity_window, verify_host_identity,
+};
 use crate::wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,
-    ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, SshBanner, SshKexInit,
-    negotiate_kexinit,
+    ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, SSH_STRICT_KEX_CLIENT_EXT, SshBanner,
+    SshKexInit, is_kex_signaling_marker, negotiate_kexinit,
 };
 
 /// Standard SSH listener port (`22`).
@@ -187,15 +189,18 @@ impl SshKexProbeResult {
 
 fn select_probe_kex(server_kex: &[String]) -> Option<String> {
     // Prefer RFC 10042 hybrid-PQ KEX, then sntrup (which execution labels lattice-only PQ), then
-    // the peer's first offered classical KEX so centralized floor appraisal can report exact
-    // refusal or evaluate an authorized AgentlessTransportException.
+    // the peer's first offered non-marker classical KEX so centralized floor appraisal can report
+    // exact refusal or evaluate an authorized AgentlessTransportException.
     if server_kex.iter().any(|k| k == SSH_PQ_KEX_PREFERRED) {
         return Some(SSH_PQ_KEX_PREFERRED.to_owned());
     }
     if server_kex.iter().any(|k| k == SSH_PQ_KEX_LATTICE_ONLY) {
         return Some(SSH_PQ_KEX_LATTICE_ONLY.to_owned());
     }
-    server_kex.first().cloned()
+    server_kex
+        .iter()
+        .find(|k| !is_kex_signaling_marker(k))
+        .cloned()
 }
 
 /// Transport policy derived strictly from a verified [`VerifiedTransportAppraisal`].
@@ -206,6 +211,7 @@ pub struct SshTransportPolicy {
     admitted_kex: Vec<&'static str>,
     legacy_non_kex_allowlist: Vec<String>,
     pinned_host_identity: Sha512Digest,
+    expect_host_cert: bool,
     exception_applied: bool,
 }
 
@@ -252,6 +258,10 @@ impl SshTransportPolicy {
             admitted_kex,
             legacy_non_kex_allowlist: appraisal.legacy_algorithm_allowlist().to_vec(),
             pinned_host_identity: appraisal_pin,
+            expect_host_cert: matches!(
+                host_identity_policy,
+                SshHostIdentityPolicy::PinnedHostCa(_)
+            ),
             exception_applied: appraisal.exception_applied(),
         })
     }
@@ -287,16 +297,29 @@ impl SshTransportPolicy {
         self.pinned_host_identity
     }
 
+    /// Returns `true` when host identity verification expects an OpenSSH Host CA certificate
+    /// (`PinnedHostCa`) rather than a direct pinned host public key (`PinnedHostKey`).
+    #[must_use]
+    pub const fn expects_host_certificate(&self) -> bool {
+        self.expect_host_cert
+    }
+
     /// Returns `true` if a quorum-verified transport downgrade exception is active.
     #[must_use]
     pub const fn exception_applied(&self) -> bool {
         self.exception_applied
     }
 
-    /// Build the exact client `SSH_MSG_KEXINIT` packet corresponding to this policy.
+    /// Build the exact client `SSH_MSG_KEXINIT` packet corresponding to this policy, including the
+    /// mandatory OpenSSH strict-KEX client extension marker.
     #[must_use]
     pub fn build_client_kexinit(&self, cookie: [u8; 16]) -> SshKexInit {
-        build_kexinit_for_policy(&self.offered_kex, &self.legacy_non_kex_allowlist, cookie)
+        build_kexinit_for_policy(
+            &self.offered_kex,
+            &self.legacy_non_kex_allowlist,
+            self.expect_host_cert,
+            cookie,
+        )
     }
 }
 
@@ -337,10 +360,15 @@ fn derive_offered_kex(
 fn build_kexinit_for_policy(
     offered_kex: &[&'static str],
     legacy_non_kex_allowlist: &[String],
+    expect_host_cert: bool,
     cookie: [u8; 16],
 ) -> SshKexInit {
+    let mut kex_algorithms: Vec<String> = offered_kex.iter().map(|&s| s.to_owned()).collect();
+    kex_algorithms.push(SSH_STRICT_KEX_CLIENT_EXT.to_owned());
+
     let mut host_keys: Vec<String> = ADMITTED_SSH_HOST_KEY_ALGORITHMS
         .iter()
+        .filter(|&&s| s.ends_with("-cert-v01@openssh.com") == expect_host_cert)
         .map(|&s| s.to_owned())
         .collect();
     let mut ciphers: Vec<String> = ADMITTED_SSH_AEAD_CIPHERS
@@ -354,7 +382,9 @@ fn build_kexinit_for_policy(
         .collect();
 
     for legacy in legacy_non_kex_allowlist {
-        if !host_keys.contains(legacy) {
+        if legacy.ends_with("-cert-v01@openssh.com") == expect_host_cert
+            && !host_keys.contains(legacy)
+        {
             host_keys.push(legacy.clone());
         }
         if !ciphers.contains(legacy) {
@@ -367,7 +397,7 @@ fn build_kexinit_for_policy(
 
     SshKexInit {
         cookie,
-        kex_algorithms: offered_kex.iter().map(|&s| s.to_owned()).collect(),
+        kex_algorithms,
         server_host_key_algorithms: host_keys,
         encryption_c2s: ciphers.clone(),
         encryption_s2c: ciphers,
@@ -381,23 +411,121 @@ fn build_kexinit_for_policy(
     }
 }
 
+/// Cryptographically verified SSH exchange-hash (`H`) host signature reported by an
+/// [`SshTransport`] backend.
+///
+/// Binds the server's live proof of possession over exchange hash `H` to the verified pinned host
+/// key (under `PinnedHostKey`) or verified OpenSSH host certificate subject key (under
+/// `PinnedHostCa`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedExchangeHashSignature {
+    /// SSH signature algorithm verified over exchange hash `H` (for example `"ssh-ed25519"` or
+    /// `"rsa-sha2-512"`).
+    pub signature_algorithm: String,
+    /// Public-key wire blob that verified the exchange-hash signature.
+    pub signer_public_key_blob: Vec<u8>,
+}
+
 /// Concrete live SSH handshake properties reported by an [`SshTransport`] immediately after key
 /// exchange and **before** any client authentication occurs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshTransportObservation {
     /// Raw peer `SSH-2.0` identification banner line.
     pub server_banner: String,
-    /// Client `SSH_MSG_KEXINIT` sent on the wire.
+    /// Client `SSH_MSG_KEXINIT` sent on the wire (verified against
+    /// [`SshTransportPolicy::build_client_kexinit`]).
     pub client_kexinit: SshKexInit,
     /// Server `SSH_MSG_KEXINIT` received from the wire.
     pub server_kexinit: SshKexInit,
+    /// `true` iff the transport enforced OpenSSH strict-KEX packet sequence rules during initial
+    /// key exchange (rejecting stray pre-`NEWKEYS` packets and resetting sequence counters at
+    /// `NEWKEYS`).
+    pub strict_kex_enforced: bool,
     /// Actual negotiated KEX algorithm reported by the transport (`observed_ssh_kex`).
     pub observed_ssh_kex: String,
     /// Raw SSH host public-key or OpenSSH host-certificate wire blob presented by the peer.
     pub presented_host_key_blob: Option<Vec<u8>>,
+    /// Verified host signature over the SSH exchange hash (`H`), binding the peer's live key
+    /// possession to `presented_host_key_blob`.
+    pub exchange_hash_signature: Option<VerifiedExchangeHashSignature>,
     /// SHA-512 hash of the negotiated SSH exchange hash (`session_id`), used to bind client
     /// authentication tokens to the live session.
     pub session_id_sha512: Sha512Digest,
+}
+
+fn verify_host_key_and_signature_binding(
+    expect_host_cert: bool,
+    negotiated_host_key: &str,
+    wire_key_type: &str,
+    sig_alg: &str,
+) -> Result<(), SshError> {
+    if expect_host_cert {
+        match (negotiated_host_key, wire_key_type, sig_alg) {
+            (
+                "ssh-ed25519-cert-v01@openssh.com",
+                "ssh-ed25519-cert-v01@openssh.com",
+                "ssh-ed25519",
+            )
+            | (
+                "sk-ssh-ed25519-cert-v01@openssh.com",
+                "sk-ssh-ed25519-cert-v01@openssh.com",
+                "sk-ssh-ed25519@openssh.com",
+            )
+            | (
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp256",
+            )
+            | (
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp384",
+            )
+            | (
+                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp521",
+            )
+            | (
+                "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+            )
+            | (
+                "rsa-sha2-512-cert-v01@openssh.com",
+                "ssh-rsa-cert-v01@openssh.com",
+                "rsa-sha2-512",
+            )
+            | (
+                "rsa-sha2-256-cert-v01@openssh.com",
+                "ssh-rsa-cert-v01@openssh.com",
+                "rsa-sha2-256",
+            ) => Ok(()),
+            _ => Err(SshError::HostCertificateInvalid(
+                "negotiated host certificate algorithm, wire cert type, and exchange-hash signature algorithm are inconsistent",
+            )),
+        }
+    } else {
+        match (negotiated_host_key, wire_key_type, sig_alg) {
+            ("ssh-ed25519", "ssh-ed25519", "ssh-ed25519")
+            | (
+                "sk-ssh-ed25519@openssh.com",
+                "sk-ssh-ed25519@openssh.com",
+                "sk-ssh-ed25519@openssh.com",
+            )
+            | ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256")
+            | ("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384")
+            | ("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521")
+            | (
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+            )
+            | ("rsa-sha2-512", "ssh-rsa", "rsa-sha2-512")
+            | ("rsa-sha2-256", "ssh-rsa", "rsa-sha2-256") => Ok(()),
+            _ => Err(SshError::HostKeyMismatch),
+        }
+    }
 }
 
 /// Verified post-handshake transport summary bound to an active SSH session.
@@ -415,6 +543,7 @@ pub struct VerifiedSshHandshake {
     pub negotiated_legacy_algorithms: Vec<String>,
     /// Verified session identifier digest.
     pub session_id_sha512: Sha512Digest,
+    cert_validity_window: Option<(u64, u64, u64, u64)>,
 }
 
 impl VerifiedSshHandshake {
@@ -435,6 +564,11 @@ impl VerifiedSshHandshake {
         now_unix: u64,
         ca_verifier: &V,
     ) -> Result<Self, SshError> {
+        if !obs.strict_kex_enforced {
+            return Err(SshError::Wire(
+                "SSH transport did not enforce strict-KEX packet sequence framing",
+            ));
+        }
         let banner = SshBanner::parse(&obs.server_banner)?;
         if platform == AdapterPlatform::WindowsOpenSsh {
             let Some(ver) = banner.parse_openssh_version() else {
@@ -451,6 +585,13 @@ impl VerifiedSshHandshake {
         if obs.session_id_sha512.as_bytes().iter().all(|&b| b == 0) {
             return Err(SshError::Wire(
                 "ssh handshake session_id_sha512 must not be all-zero",
+            ));
+        }
+
+        let expected_client_kexinit = policy.build_client_kexinit(obs.client_kexinit.cookie);
+        if obs.client_kexinit != expected_client_kexinit {
+            return Err(SshError::TransportFloorRefused(
+                "observed client SSH_MSG_KEXINIT deviates from verified transport policy",
             ));
         }
 
@@ -474,24 +615,64 @@ impl VerifiedSshHandshake {
             ));
         }
 
-        let verified_host_identity = verify_host_identity(
+        let verified_host = verify_host_identity(
             host_identity_policy,
             obs.presented_host_key_blob.as_deref(),
             now_unix,
             ca_verifier,
         )?;
-        if verified_host_identity != policy.pinned_host_identity() {
+        if verified_host.appraisal_digest != policy.pinned_host_identity() {
             return Err(SshError::HostKeyMismatch);
         }
+
+        let Some(sig) = obs.exchange_hash_signature.as_ref() else {
+            return Err(SshError::Wire(
+                "ssh handshake missing verified exchange-hash host signature",
+            ));
+        };
+        if sig.signer_public_key_blob.is_empty()
+            || sig.signer_public_key_blob != verified_host.exchange_hash_signer_blob
+        {
+            return Err(SshError::HostKeyMismatch);
+        }
+        verify_host_key_and_signature_binding(
+            policy.expects_host_certificate(),
+            &negotiated.server_host_key,
+            &verified_host.wire_key_type,
+            &sig.signature_algorithm,
+        )?;
 
         Ok(Self {
             banner,
             observed_ssh_kex: obs.observed_ssh_kex.clone(),
             lattice_only_pq: negotiated.lattice_only_pq,
-            verified_host_identity,
+            verified_host_identity: verified_host.appraisal_digest,
             negotiated_legacy_algorithms: negotiated.legacy_algorithms_used,
             session_id_sha512: obs.session_id_sha512,
+            cert_validity_window: verified_host.cert_validity_window,
         })
+    }
+
+    /// Re-verify the OpenSSH Host CA certificate validity window at a fresh `now_unix` timestamp
+    /// (for example immediately prior to `authenticate` after credential signing completes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::HostCertificateInvalid`] if the host certificate is no longer active
+    /// under conservative clock uncertainty.
+    pub fn revalidate_host_cert_at(&self, now_unix: u64) -> Result<(), SshError> {
+        if let Some((valid_after, valid_before, max_validity_secs, clock_uncertainty_secs)) =
+            self.cert_validity_window
+        {
+            check_cert_validity_window(
+                valid_after,
+                valid_before,
+                max_validity_secs,
+                now_unix,
+                clock_uncertainty_secs,
+            )?;
+        }
+        Ok(())
     }
 
     /// Convert this verified live handshake into `munio-execution`'s
@@ -681,7 +862,10 @@ mod tests {
             }
         }
 
-        kex.kex_algorithms = vec!["curve25519-sha256".to_owned()];
+        kex.kex_algorithms = vec![
+            crate::wire::SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+            "curve25519-sha256".to_owned(),
+        ];
         if let Ok(bytes) = kex.encode() {
             let probe =
                 SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_for_Windows_8.1", &bytes, None);
@@ -736,25 +920,63 @@ mod tests {
             Ok(vec![SSH_PQ_KEX_PREFERRED, "curve25519-sha256"])
         );
 
-        let kex = build_kexinit_for_policy(
+        let kex_plain = build_kexinit_for_policy(
             &[SSH_PQ_KEX_PREFERRED],
-            &["ssh-rsa".to_owned(), "ssh-ed25519".to_owned()],
+            &[
+                "rsa-sha2-512".to_owned(),
+                "rsa-sha2-512-cert-v01@openssh.com".to_owned(),
+                "ssh-ed25519".to_owned(),
+            ],
+            false,
             [0x22; 16],
         );
-        assert_eq!(kex.kex_algorithms, vec![SSH_PQ_KEX_PREFERRED.to_owned()]);
+        assert_eq!(
+            kex_plain.kex_algorithms,
+            vec![
+                SSH_PQ_KEX_PREFERRED.to_owned(),
+                SSH_STRICT_KEX_CLIENT_EXT.to_owned()
+            ]
+        );
         assert!(
-            kex.server_host_key_algorithms
-                .contains(&"ssh-rsa".to_owned())
+            kex_plain
+                .server_host_key_algorithms
+                .contains(&"rsa-sha2-512".to_owned())
+        );
+        assert!(
+            kex_plain
+                .server_host_key_algorithms
+                .iter()
+                .all(|s| !s.ends_with("-cert-v01@openssh.com"))
         );
         assert_eq!(
-            kex.server_host_key_algorithms
+            kex_plain
+                .server_host_key_algorithms
                 .iter()
                 .filter(|s| s.as_str() == "ssh-ed25519")
                 .count(),
             1
         );
-        assert!(kex.encryption_c2s.contains(&"ssh-rsa".to_owned()));
-        assert!(kex.mac_c2s.contains(&"ssh-rsa".to_owned()));
+
+        let kex_cert = build_kexinit_for_policy(
+            &[SSH_PQ_KEX_PREFERRED],
+            &[
+                "rsa-sha2-512".to_owned(),
+                "rsa-sha2-512-cert-v01@openssh.com".to_owned(),
+            ],
+            true,
+            [0x22; 16],
+        );
+        assert!(
+            kex_cert
+                .server_host_key_algorithms
+                .iter()
+                .all(|s| s.ends_with("-cert-v01@openssh.com"))
+        );
+        assert!(
+            kex_cert
+                .server_host_key_algorithms
+                .contains(&"rsa-sha2-512-cert-v01@openssh.com".to_owned())
+        );
     }
 
     #[test]
@@ -770,6 +992,9 @@ mod tests {
             appraise_transport_floor,
         };
 
+        use crate::host_identity::encode_ed25519_public_key_blob;
+        use crate::wire::SSH_STRICT_KEX_SERVER_EXT;
+
         struct NoopCaVerifier;
         impl SshHostCaVerifier for NoopCaVerifier {
             fn verify_host_cert_signature(
@@ -783,7 +1008,7 @@ mod tests {
         }
 
         let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
-        let host_blob = b"ssh-ed25519-unit-host-key".to_vec();
+        let host_blob = encode_ed25519_public_key_blob(&[0x5A; 32])?;
         let host_pin = try_sha512(&host_blob)?;
         let other_pin = Sha512Digest::from_bytes([0x99; 64]);
         let endpoint = SshEndpoint::parse("linux01.example:22")?;
@@ -896,13 +1121,24 @@ mod tests {
         assert!(exc_policy.exception_applied());
 
         // 3. VerifiedSshHandshake::verify error paths and Windows OpenSSH floor (including exact 7.9).
+        assert!(!policy.expects_host_certificate());
         let client_kex = policy.build_client_kexinit([0x11; 16]);
+        let mut server_kex = client_kex.clone();
+        server_kex.kex_algorithms = vec![
+            SSH_PQ_KEX_PREFERRED.to_owned(),
+            SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+        ];
         let base_obs = SshTransportObservation {
             server_banner: "SSH-2.0-OpenSSH_for_Windows_7.9".to_owned(),
-            client_kexinit: client_kex.clone(),
-            server_kexinit: client_kex,
+            client_kexinit: client_kex,
+            server_kexinit: server_kex,
+            strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
-            presented_host_key_blob: Some(host_blob),
+            presented_host_key_blob: Some(host_blob.clone()),
+            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
+                signature_algorithm: "ssh-ed25519".to_owned(),
+                signer_public_key_blob: host_blob,
+            }),
             session_id_sha512: Sha512Digest::from_bytes([0x44; 64]),
         };
         let verified_win = VerifiedSshHandshake::verify(
@@ -914,8 +1150,118 @@ mod tests {
             &NoopCaVerifier,
         )?;
         assert_eq!(verified_win.observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
+        assert_eq!(verified_win.revalidate_host_cert_at(1_700_000_100), Ok(()));
         let props = verified_win.to_negotiated_properties(&endpoint);
         assert_eq!(props.host_endpoint, "linux01.example:22");
+
+        // Strict-KEX enforcement disabled rejected.
+        let mut no_strict_flag = base_obs.clone();
+        no_strict_flag.strict_kex_enforced = false;
+        assert!(matches!(
+            VerifiedSshHandshake::verify(
+                &no_strict_flag,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+            ),
+            Err(SshError::Wire(_))
+        ));
+
+        // Client KEXINIT deviating from policy rejected.
+        let mut drifted_client = base_obs.clone();
+        drifted_client
+            .client_kexinit
+            .kex_algorithms
+            .push("curve25519-sha256".to_owned());
+        assert!(matches!(
+            VerifiedSshHandshake::verify(
+                &drifted_client,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+            ),
+            Err(SshError::TransportFloorRefused(_))
+        ));
+
+        // Missing or mismatched exchange-hash signature rejected.
+        let mut missing_sig = base_obs.clone();
+        missing_sig.exchange_hash_signature = None;
+        assert!(matches!(
+            VerifiedSshHandshake::verify(
+                &missing_sig,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+            ),
+            Err(SshError::Wire(_))
+        ));
+
+        let mut wrong_signer = base_obs.clone();
+        wrong_signer.exchange_hash_signature = Some(VerifiedExchangeHashSignature {
+            signature_algorithm: "ssh-ed25519".to_owned(),
+            signer_public_key_blob: encode_ed25519_public_key_blob(&[0xBB; 32])?,
+        });
+        assert_eq!(
+            VerifiedSshHandshake::verify(
+                &wrong_signer,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+            ),
+            Err(SshError::HostKeyMismatch)
+        );
+
+        let mut wrong_sig_alg = base_obs.clone();
+        wrong_sig_alg.exchange_hash_signature = Some(VerifiedExchangeHashSignature {
+            signature_algorithm: "rsa-sha2-512".to_owned(),
+            signer_public_key_blob: base_obs.presented_host_key_blob.clone().unwrap_or_default(),
+        });
+        assert_eq!(
+            VerifiedSshHandshake::verify(
+                &wrong_sig_alg,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+            ),
+            Err(SshError::HostKeyMismatch)
+        );
+
+        // Verify host key & signature binding matrix covers RSA SHA-2 mapping and rejects SHA-1.
+        assert_eq!(
+            verify_host_key_and_signature_binding(
+                true,
+                "rsa-sha2-512-cert-v01@openssh.com",
+                "ssh-rsa-cert-v01@openssh.com",
+                "rsa-sha2-512"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_host_key_and_signature_binding(false, "rsa-sha2-256", "ssh-rsa", "rsa-sha2-256"),
+            Ok(())
+        );
+        assert!(
+            verify_host_key_and_signature_binding(
+                true,
+                "rsa-sha2-512-cert-v01@openssh.com",
+                "ssh-rsa-cert-v01@openssh.com",
+                "ssh-rsa"
+            )
+            .is_err()
+        );
+        assert!(
+            verify_host_key_and_signature_binding(false, "ssh-rsa", "ssh-rsa", "ssh-rsa").is_err()
+        );
 
         // Windows non-OpenSSH banner rejected.
         let mut non_openssh = base_obs.clone();
@@ -978,13 +1324,17 @@ mod tests {
         ));
 
         // Verified host identity differs from policy.pinned_host_identity() rejected.
-        let alt_blob = b"different-host-key-blob".to_vec();
+        let alt_blob = encode_ed25519_public_key_blob(&[0x7C; 32])?;
         let alt_pin = try_sha512(&alt_blob)?;
         let alt_host_policy = SshHostIdentityPolicy::PinnedHostKey {
             expected_sha512: alt_pin,
         };
         let mut alt_obs = base_obs;
-        alt_obs.presented_host_key_blob = Some(alt_blob);
+        alt_obs.presented_host_key_blob = Some(alt_blob.clone());
+        alt_obs.exchange_hash_signature = Some(VerifiedExchangeHashSignature {
+            signature_algorithm: "ssh-ed25519".to_owned(),
+            signer_public_key_blob: alt_blob,
+        });
         assert_eq!(
             VerifiedSshHandshake::verify(
                 &alt_obs,

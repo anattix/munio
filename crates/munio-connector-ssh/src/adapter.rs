@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use munio_contracts::digest::Sha512Digest;
+use munio_contracts::digest::{DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG, Sha512Digest};
 use munio_contracts::ids::is_canonical_identifier;
 use munio_contracts::mcj1::{self, JsonValue};
-use munio_crypto::digest::try_sha512;
+use munio_crypto::digest::try_sha512_domain;
 use munio_execution::{
     AgentlessStepInput, ConnectorStepResult, PostconditionResult, RebootBootObservation,
 };
@@ -175,7 +175,11 @@ impl FixedSignedAdapter {
         &self.path
     }
 
-    /// Expected SHA-512 digest of the signed remote adapter binary.
+    /// Expected SHA-512 digest of the enrolled remote adapter binary.
+    ///
+    /// Note: Under the trusted-host execution model, `adapter_binary_sha512` in stdout responses
+    /// is self-reported by the adapter and compared against this enrolled digest; it is **not**
+    /// independent cryptographic remote binary attestation.
     #[must_use]
     pub const fn expected_binary_sha512(&self) -> Sha512Digest {
         self.expected_binary_sha512
@@ -381,9 +385,12 @@ fn reject_unknown_fields(
 /// - Valid UTF-8 whose bytes (after stripping at most a single trailing `\n` or `\r\n` line
 ///   terminator) equal `val.to_canonical_string()` byte-for-byte (strict canonical MCJ-1 JSON);
 /// - Exact per-`(operation, status)` object key set with fail-closed rejection of unknown keys;
-/// - `adapter_binary_sha512 == adapter.expected_binary_sha512()`;
+/// - `adapter_binary_sha512 == adapter.expected_binary_sha512()` (self-reported binary digest
+///   checked under the trusted-host execution model; not independent remote binary attestation);
 /// - `operation == operation.subcommand()`, `target_id == input.target_id`,
 ///   `step_id == input.step_id`, `plan_digest == input.plan_digest`;
+/// - Domain-separated evidence SHA-512 digest computed with
+///   [`DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG`];
 /// - Exact status variant for `operation` with non-zero digests.
 ///
 /// # Errors
@@ -422,7 +429,7 @@ pub fn parse_adapter_response(
     let reported_bin = require_digest_field(map, "adapter_binary_sha512")?;
     if reported_bin != adapter.expected_binary_sha512() {
         return Err(SshError::Integrity(
-            "ssh adapter binary SHA-512 attestation does not match enrolled digest",
+            "ssh adapter self-reported binary SHA-512 digest does not match enrolled digest",
         ));
     }
     if require_string_field(map, "operation")? != operation.subcommand() {
@@ -447,8 +454,9 @@ pub fn parse_adapter_response(
         ));
     }
 
-    let evidence_digest = try_sha512(canonical.as_bytes())
-        .map_err(|_| SshError::Integrity("failed to hash ssh adapter evidence"))?;
+    let evidence_digest =
+        try_sha512_domain(DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG, canonical.as_bytes())
+            .map_err(|_| SshError::Integrity("failed to hash ssh adapter evidence"))?;
 
     let status = require_string_field(map, "status")?;
     match operation {
@@ -753,8 +761,16 @@ mod tests {
                 .unwrap_or_default()
         };
 
-        // Applied (bare, single trailing LF, and single trailing CRLF all accepted).
+        // Applied (bare, single trailing LF, and single trailing CRLF all accepted) with
+        // domain-separated evidence digest verified against known-answer digest.
         let applied_canonical = make_resp_with_extra("invoke-step", "applied", &[]);
+        let expected_applied_digest = try_sha512_domain(
+            DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
+            applied_canonical.as_bytes(),
+        );
+        let raw_unseparated_digest = munio_crypto::digest::try_sha512(applied_canonical.as_bytes());
+        assert!(expected_applied_digest.is_ok());
+        assert!(raw_unseparated_digest.is_ok());
         for suffix in ["", "\n", "\r\n"] {
             let r1 = parse_adapter_response(
                 &adapter,
@@ -764,7 +780,10 @@ mod tests {
             );
             assert!(matches!(
                 r1,
-                Ok(AdapterResponse::Step(ConnectorStepResult::Applied { .. }))
+                Ok(AdapterResponse::Step(ConnectorStepResult::Applied {
+                    evidence_digest
+                })) if Ok(evidence_digest) == expected_applied_digest
+                    && Ok(evidence_digest) != raw_unseparated_digest
             ));
         }
 
@@ -902,18 +921,23 @@ mod tests {
         );
         assert_eq!(r3, Ok(AdapterResponse::Step(ConnectorStepResult::Failed)));
 
-        // Postcondition verified / failed / unknown.
+        // Postcondition verified / failed / unknown (also verify domain-separated evidence digest).
+        let post_verified_canonical = make_resp_with_extra("verify-postcondition", "verified", &[]);
+        let expected_post_digest = try_sha512_domain(
+            DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
+            post_verified_canonical.as_bytes(),
+        );
         let post_verified = parse_adapter_response(
             &adapter,
             TypedSshOperation::VerifyPostcondition,
             &input,
-            make_resp_with_extra("verify-postcondition", "verified", &[]).as_bytes(),
+            post_verified_canonical.as_bytes(),
         );
         assert!(matches!(
             post_verified,
             Ok(AdapterResponse::Postcondition(
-                PostconditionResult::Verified { .. }
-            ))
+                PostconditionResult::Verified { evidence_digest }
+            )) if Ok(evidence_digest) == expected_post_digest
         ));
         let post_failed = parse_adapter_response(
             &adapter,

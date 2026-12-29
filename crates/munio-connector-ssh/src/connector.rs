@@ -257,6 +257,7 @@ where
             &stdin_bytes,
             *self.config.channel_limits(),
         )?;
+        output.validate(*self.config.channel_limits())?;
         session.last_channel_output = Some(output.clone());
 
         if output.stdout_truncated {
@@ -300,11 +301,6 @@ where
         appraisal: &VerifiedTransportAppraisal,
         credential: &BoundCredential,
     ) -> Result<Self::Session, ExecutionError> {
-        let now_unix = self
-            .clock
-            .now_unix()
-            .map_err(SshError::into_execution_error)?;
-
         let policy = SshTransportPolicy::from_appraisal(
             self.config.endpoint(),
             appraisal,
@@ -317,12 +313,20 @@ where
             .connect(&policy)
             .map_err(SshError::into_execution_error)?;
 
+        let now_after_connect = match self.clock.now_unix() {
+            Ok(ts) => ts,
+            Err(err) => {
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
+
         let handshake = match VerifiedSshHandshake::verify(
             &obs,
             &policy,
             self.config.host_identity_policy(),
             self.config.adapter().platform(),
-            now_unix,
+            now_after_connect,
             &self.ca_verifier,
         ) {
             Ok(h) => h,
@@ -333,7 +337,7 @@ where
         };
 
         if let Err(err) =
-            verify_credential_binding(self.config.auth_mechanism(), credential, now_unix)
+            verify_credential_binding(self.config.auth_mechanism(), credential, now_after_connect)
         {
             self.transport.close(conn);
             return Err(err.into_execution_error());
@@ -350,6 +354,29 @@ where
                 return Err(err.into_execution_error());
             }
         };
+
+        let now_before_auth = match self.clock.now_unix() {
+            Ok(ts) => ts,
+            Err(err) => {
+                drop(auth_token);
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
+
+        if let Err(err) = handshake.revalidate_host_cert_at(now_before_auth) {
+            drop(auth_token);
+            self.transport.close(conn);
+            return Err(err.into_execution_error());
+        }
+
+        if let Err(err) =
+            verify_credential_binding(self.config.auth_mechanism(), credential, now_before_auth)
+        {
+            drop(auth_token);
+            self.transport.close(conn);
+            return Err(err.into_execution_error());
+        }
 
         let auth_res =
             self.transport
@@ -444,13 +471,18 @@ mod tests {
     use super::*;
     use crate::adapter::AdapterPlatform;
     use crate::auth::{SshAuthToken, SshPublicKeyAuth, SshUserCertificateAuth};
-    use crate::transport::SshTransportObservation;
-    use crate::wire::SshKexInit;
+    use crate::host_identity::{
+        OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
+        encode_ed25519_public_key_blob,
+    };
+    use crate::transport::{SshTransportObservation, VerifiedExchangeHashSignature};
+    use crate::wire::{SSH_STRICT_KEX_SERVER_EXT, SshKexInit};
 
     struct StubClock {
         now: Cell<u64>,
         advance_secs: u64,
-        fail: bool,
+        fail_after: Option<usize>,
+        calls: Cell<usize>,
     }
 
     impl StubClock {
@@ -458,7 +490,8 @@ mod tests {
             Self {
                 now: Cell::new(now),
                 advance_secs: 0,
-                fail: false,
+                fail_after: None,
+                calls: Cell::new(0),
             }
         }
 
@@ -466,14 +499,26 @@ mod tests {
             Self {
                 now: Cell::new(start),
                 advance_secs,
-                fail: false,
+                fail_after: None,
+                calls: Cell::new(0),
+            }
+        }
+
+        const fn failing_at(call_index: usize, start: u64) -> Self {
+            Self {
+                now: Cell::new(start),
+                advance_secs: 0,
+                fail_after: Some(call_index),
+                calls: Cell::new(0),
             }
         }
     }
 
     impl SshClock for StubClock {
         fn now_unix(&self) -> Result<u64, SshError> {
-            if self.fail {
+            let idx = self.calls.get();
+            self.calls.set(idx + 1);
+            if self.fail_after == Some(idx) {
                 return Err(SshError::Validation("clock unavailable"));
             }
             let current = self.now.get();
@@ -529,9 +574,11 @@ mod tests {
 
         fn connect(
             &mut self,
-            _: &SshTransportPolicy,
+            policy: &SshTransportPolicy,
         ) -> Result<(Self::Connection, SshTransportObservation), SshError> {
-            Ok((1, self.obs.clone()))
+            let mut obs = self.obs.clone();
+            obs.client_kexinit = policy.build_client_kexinit(obs.client_kexinit.cookie);
+            Ok((1, obs))
         }
 
         fn authenticate(
@@ -561,11 +608,13 @@ mod tests {
         }
     }
 
-    fn base_kex(kex_list: &[&str]) -> SshKexInit {
+    fn base_server_kex(kex_list: &[&str], host_keys: &[&str]) -> SshKexInit {
+        let mut kex_algorithms: Vec<String> = kex_list.iter().map(|&s| s.to_owned()).collect();
+        kex_algorithms.push(SSH_STRICT_KEX_SERVER_EXT.to_owned());
         SshKexInit {
             cookie: [0x11; 16],
-            kex_algorithms: kex_list.iter().map(|&s| s.to_owned()).collect(),
-            server_host_key_algorithms: vec!["ssh-ed25519".to_owned()],
+            kex_algorithms,
+            server_host_key_algorithms: host_keys.iter().map(|&s| s.to_owned()).collect(),
             encryption_c2s: vec!["chacha20-poly1305@openssh.com".to_owned()],
             encryption_s2c: vec!["chacha20-poly1305@openssh.com".to_owned()],
             mac_c2s: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
@@ -642,7 +691,7 @@ mod tests {
     #[test]
     fn connector_enforces_handshake_before_auth_and_distinct_channel_outcomes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let host_blob = b"ssh-ed25519-host-key-wire-blob".to_vec();
+        let host_blob = encode_ed25519_public_key_blob(&[0x42; 32])?;
         let host_pin = try_sha512(&host_blob)?;
         let endpoint = SshEndpoint::parse("linux01.example:22")?;
         let adapter = FixedSignedAdapter::new(
@@ -674,12 +723,18 @@ mod tests {
         let cred = make_credential(digest(0x55))?;
 
         // 1. Wrong host key closes connection and NEVER invokes auth provider.
+        let wrong_host_blob = encode_ed25519_public_key_blob(&[0x99; 32])?;
         let bad_obs = SshTransportObservation {
             server_banner: "SSH-2.0-OpenSSH_10.0".to_owned(),
-            client_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
-            server_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
+            client_kexinit: base_server_kex(&[SSH_PQ_KEX_PREFERRED], &["ssh-ed25519"]),
+            server_kexinit: base_server_kex(&[SSH_PQ_KEX_PREFERRED], &["ssh-ed25519"]),
+            strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
-            presented_host_key_blob: Some(b"wrong-host-key".to_vec()),
+            presented_host_key_blob: Some(wrong_host_blob.clone()),
+            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
+                signature_algorithm: "ssh-ed25519".to_owned(),
+                signer_public_key_blob: wrong_host_blob,
+            }),
             session_id_sha512: digest(0x77),
         };
         let mut conn_bad = SshConnector::new(
@@ -710,10 +765,15 @@ mod tests {
         // 2. Credential binding mismatch / auth provider failure / wire auth failure all close conn.
         let good_obs = SshTransportObservation {
             server_banner: "SSH-2.0-OpenSSH_10.0".to_owned(),
-            client_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
-            server_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
+            client_kexinit: base_server_kex(&[SSH_PQ_KEX_PREFERRED], &["ssh-ed25519"]),
+            server_kexinit: base_server_kex(&[SSH_PQ_KEX_PREFERRED], &["ssh-ed25519"]),
+            strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
-            presented_host_key_blob: Some(host_blob),
+            presented_host_key_blob: Some(host_blob.clone()),
+            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
+                signature_algorithm: "ssh-ed25519".to_owned(),
+                signer_public_key_blob: host_blob,
+            }),
             session_id_sha512: digest(0x77),
         };
         if let Ok(wrong_cred) = make_credential(digest(0xEE)) {
@@ -894,6 +954,39 @@ mod tests {
             Err(ExecutionError::Connector(_))
         ));
 
+        // Hostile transport returning oversized stdout or malformed ExitSignal fails closed
+        // BEFORE mutating session.last_channel_output.
+        let prev_output = sess.last_channel_output().cloned();
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: vec![b'x'; cfg.channel_limits().max_stdout_bytes + 1],
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitStatus(0),
+        });
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert_eq!(sess.last_channel_output(), prev_output.as_ref());
+
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitSignal {
+                signal_name: "KILL".to_owned(),
+                core_dumped: false,
+                error_message: format!("bad{}msg", char::from_u32(0x202E).unwrap_or(' ')),
+            },
+        });
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert_eq!(sess.last_channel_output(), prev_output.as_ref());
+
         // Mid-flight connection lost maps to ConnectionLost for step & postcondition, Err for boot probe.
         c.transport_mut().next_output = Err(SshError::ConnectionLost("tcp reset"));
         assert_eq!(
@@ -912,23 +1005,42 @@ mod tests {
         c.release(sess);
         assert_eq!(c.transport_ref().closed, 1);
 
-        // 4. Repeated acquisitions observe fresh advancing time (first succeeds, second expires).
+        // 4. Fresh post-connect & pre-auth clock sampling rejects user cert that expires during
+        // acquire_auth_token (between post-connect check and pre-auth revalidation).
+        let user_ca_key = b"ssh-ed25519-user-ca-key";
+        let user_ca_pin = try_sha512(user_ca_key)?;
+        let user_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
+            &[0xA1; 32],
+            &[0x55; 32],
+            11,
+            OPENSSH_CERT_TYPE_USER,
+            "user-cert-advancing",
+            &["munio_svc"],
+            1_700_000_000,
+            1_700_003_000,
+            &[],
+            &[],
+            user_ca_key,
+            b"user-ca-sig",
+        )?;
+        let user_cert_sha512 = try_sha512(&user_cert_blob)?;
+        let user_cred = make_credential(user_cert_sha512)?;
         let advancing_cfg = SshConnectorConfig::new(
             cfg.endpoint().clone(),
             cfg.host_identity_policy().clone(),
             SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
                 username: "munio_svc".to_owned(),
                 cert_algorithm: "ssh-ed25519-cert-v01@openssh.com".to_owned(),
-                cert_sha512: digest(0x55),
-                ca_public_key_sha512: digest(0x66),
-                valid_after_unix: 1_700_000_000,
-                valid_before_unix: 1_700_003_000,
+                cert_blob: user_cert_blob,
+                ca_public_key_sha512: user_ca_pin,
             }),
             cfg.adapter().clone(),
             *cfg.channel_limits(),
         )?;
-        let mut advancing_conn = SshConnector::new(
-            advancing_cfg,
+        // First clock read (post-connect) = 1_700_000_100 (valid); second read (pre-auth) =
+        // 1_700_003_600 (expired) -> must reject BEFORE transport.authenticate and close conn.
+        let mut mid_acquire_expiring = SshConnector::new(
+            advancing_cfg.clone(),
             StubTransport {
                 obs: good_obs.clone(),
                 next_output: Err(SshError::Transport("unused")),
@@ -942,17 +1054,109 @@ mod tests {
             StubCaVerifier,
             StubClock::advancing(1_700_000_100, 3_500),
         );
-        let first_session = advancing_conn.acquire(&appraisal, &cred)?;
-        advancing_conn.release(first_session);
         assert!(matches!(
-            advancing_conn.acquire(&appraisal, &cred),
+            mid_acquire_expiring.acquire(&appraisal, &user_cred),
             Err(ExecutionError::AuthDenied(_))
         ));
-        assert_eq!(advancing_conn.auth_provider_ref().calls, 1);
-        assert_eq!(advancing_conn.transport_ref().closed, 2);
+        assert_eq!(mid_acquire_expiring.auth_provider_ref().calls, 1);
+        assert_eq!(mid_acquire_expiring.transport_ref().closed, 1);
 
-        // 5. Failing clock fails closed before connect.
-        let mut broken_clock = SshConnector::new(
+        // Host CA cert expiring between post-connect verification and pre-auth revalidation is
+        // also rejected before transport.authenticate.
+        let host_ca_key = b"ssh-ed25519-host-ca-key";
+        let host_ca_pin = try_sha512(host_ca_key)?;
+        let host_subj_pk = [0x61; 32];
+        let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
+            &[0xB2; 32],
+            &host_subj_pk,
+            12,
+            OPENSSH_CERT_TYPE_HOST,
+            "host-cert-advancing",
+            &["linux01.example"],
+            1_700_000_000,
+            1_700_003_000,
+            &[],
+            &[],
+            host_ca_key,
+            b"host-ca-sig",
+        )?;
+        let host_ca_appraisal = make_appraisal(host_ca_pin)?;
+        let host_ca_cfg = SshConnectorConfig::new(
+            cfg.endpoint().clone(),
+            SshHostIdentityPolicy::PinnedHostCa(SshHostCaPolicy {
+                ca_key_sha512: host_ca_pin,
+                expected_principal: "linux01.example".to_owned(),
+                max_cert_validity_secs: 3_600,
+                clock_uncertainty_secs: 30,
+            }),
+            cfg.auth_mechanism().clone(),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+        )?;
+        let host_ca_obs = SshTransportObservation {
+            server_banner: "SSH-2.0-OpenSSH_10.0".to_owned(),
+            client_kexinit: base_server_kex(
+                &[SSH_PQ_KEX_PREFERRED],
+                &["ssh-ed25519-cert-v01@openssh.com"],
+            ),
+            server_kexinit: base_server_kex(
+                &[SSH_PQ_KEX_PREFERRED],
+                &["ssh-ed25519-cert-v01@openssh.com"],
+            ),
+            strict_kex_enforced: true,
+            observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
+            presented_host_key_blob: Some(host_cert_blob),
+            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
+                signature_algorithm: "ssh-ed25519".to_owned(),
+                signer_public_key_blob: encode_ed25519_public_key_blob(&host_subj_pk)?,
+            }),
+            session_id_sha512: digest(0x77),
+        };
+        let mut expiring_host_cert_conn = SshConnector::new(
+            host_ca_cfg,
+            StubTransport {
+                obs: host_ca_obs,
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::advancing(1_700_000_100, 3_500),
+        );
+        assert!(matches!(
+            expiring_host_cert_conn.acquire(&host_ca_appraisal, &cred),
+            Err(ExecutionError::HostKeyMismatch)
+        ));
+        assert_eq!(expiring_host_cert_conn.auth_provider_ref().calls, 1);
+        assert_eq!(expiring_host_cert_conn.transport_ref().closed, 1);
+
+        // 5. Failing clock (both post-connect and pre-auth) fails closed and closes connection.
+        let mut broken_clock_post = SshConnector::new(
+            cfg.clone(),
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::failing_at(0, 1_700_000_100),
+        );
+        assert!(matches!(
+            broken_clock_post.acquire(&appraisal, &cred),
+            Err(ExecutionError::Validation(_))
+        ));
+        assert_eq!(broken_clock_post.transport_ref().closed, 1);
+
+        let mut broken_clock_pre_auth = SshConnector::new(
             cfg,
             StubTransport {
                 obs: good_obs,
@@ -965,17 +1169,13 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
-            StubClock {
-                now: Cell::new(0),
-                advance_secs: 0,
-                fail: true,
-            },
+            StubClock::failing_at(1, 1_700_000_100),
         );
         assert!(matches!(
-            broken_clock.acquire(&appraisal, &cred),
+            broken_clock_pre_auth.acquire(&appraisal, &cred),
             Err(ExecutionError::Validation(_))
         ));
-        assert_eq!(broken_clock.transport_ref().closed, 0);
+        assert_eq!(broken_clock_pre_auth.transport_ref().closed, 1);
 
         // 6. SystemSshClock returns post-epoch Unix seconds and helper rejects pre-epoch times.
         let sys_now = SystemSshClock.now_unix()?;
