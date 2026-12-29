@@ -227,7 +227,7 @@ where
                     "Linux Unix-socket write returned zero bytes before frame completed",
                 ));
             }
-            Ok(n) => written += n,
+            Ok(n) => written = written.saturating_add(n),
             Err(err) => match classify_write_io_error_kind(err.kind()) {
                 WriteIoDisposition::RetryInterrupted => continue,
                 WriteIoDisposition::TimedOut => return Err(LinuxHostError::DeadlineExceeded),

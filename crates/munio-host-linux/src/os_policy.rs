@@ -424,7 +424,7 @@ pub fn write_all_chunked_with_ctx<W: Write>(
                     "staged Linux file write returned zero bytes",
                 ));
             }
-            Ok(n) => offset += n,
+            Ok(n) => offset = offset.saturating_add(n),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 return Err(LinuxHostError::SystemOperationFailed(
