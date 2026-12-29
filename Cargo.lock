@@ -298,6 +298,7 @@ name = "munio-trust-anchor"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "munio-app",
  "munio-contracts",
  "munio-crypto",
  "munio-custody",

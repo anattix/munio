@@ -21,6 +21,9 @@ pub enum TrustAnchorError {
     TenantMismatch,
     /// Acknowledgement or replay coordinate did not match the expected checkpoint coordinate.
     CoordinateMismatch,
+    /// Pending advance trust-root or role coordinate did not match the client's bound anchor
+    /// coordinates before transport submission.
+    PendingCoordinateRefused,
     /// Candidate checkpoint regressed sequence, floor vector, or key-set epoch.
     SequenceRegression {
         /// Latest committed anchor sequence.
@@ -119,6 +122,9 @@ impl fmt::Display for TrustAnchorError {
             Self::StaleNonce => f.write_str("trust-anchor fresh-head nonce mismatch"),
             Self::TenantMismatch => f.write_str("trust-anchor tenant mismatch"),
             Self::CoordinateMismatch => f.write_str("trust-anchor checkpoint coordinate mismatch"),
+            Self::PendingCoordinateRefused => {
+                f.write_str("trust-anchor pending coordinate refused before submission")
+            }
             Self::SequenceRegression { current, candidate } => write!(
                 f,
                 "trust-anchor sequence regression: candidate {candidate} behind current {current}"
@@ -198,6 +204,7 @@ impl FreshnessAnchorError for TrustAnchorError {
             Self::Conflict { .. } => FreshnessAnchorErrorKind::Conflict,
             Self::InvalidInput(_)
             | Self::TenantMismatch
+            | Self::PendingCoordinateRefused
             | Self::SequenceRegression { .. }
             | Self::SequenceJump { .. }
             | Self::EpochExhausted
@@ -233,7 +240,7 @@ mod tests {
 
     #[test]
     fn error_display_and_kind_cover_every_variant() {
-        let cases: [(TrustAnchorError, &str, FreshnessAnchorErrorKind); 26] = [
+        let cases: [(TrustAnchorError, &str, FreshnessAnchorErrorKind); 27] = [
             (
                 TrustAnchorError::InvalidInput("bad"),
                 "invalid trust-anchor input: bad",
@@ -263,6 +270,11 @@ mod tests {
                 TrustAnchorError::CoordinateMismatch,
                 "trust-anchor checkpoint coordinate mismatch",
                 FreshnessAnchorErrorKind::Uncertain,
+            ),
+            (
+                TrustAnchorError::PendingCoordinateRefused,
+                "trust-anchor pending coordinate refused before submission",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::SequenceRegression {

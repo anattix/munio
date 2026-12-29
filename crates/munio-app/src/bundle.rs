@@ -244,16 +244,18 @@ pub fn seal_unprotected_recipient_envelope(
 
 /// Authenticate and open a non-protected `mne2-x25519-mlkem768-01` recipient envelope.
 ///
-/// Does not accept a caller-asserted [`PayloadClass`]: first verifies the envelope's
-/// cryptographic transcript, direction binding, and AEAD tags via [`open_envelope`], then requires
-/// and strips the authenticated [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] from
-/// `envelope.public_header`. Envelopes lacking that exact authenticated class binding fail closed
-/// with [`AppError::PolicyRefused`] (`envelope_class_header_invalid`).
+/// Does not accept a caller-asserted [`PayloadClass`]: first requires and strips
+/// [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] from `envelope.public_header` before invoking any
+/// cryptographic decryption provider (avoiding plaintext materialization for wrong-class headers),
+/// then verifies the envelope's full cryptographic transcript, direction binding, and AEAD tags
+/// (which bind the complete `envelope.public_header` including its class prefix) via
+/// [`open_envelope`]. Envelopes lacking that exact authenticated class binding fail closed with
+/// [`AppError::PolicyRefused`] (`envelope_class_header_invalid`).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::PolicyRefused`] if envelope authentication, decryption, or authenticated
-/// non-protected class header validation fails.
+/// Returns [`AppError::PolicyRefused`] if the non-protected class header prefix is absent or if
+/// envelope authentication or decryption fails.
 pub fn open_unprotected_recipient_envelope(
     envelope: &EncryptedEnvelope,
     expected_sender_id: &str,
@@ -263,6 +265,16 @@ pub fn open_unprotected_recipient_envelope(
     kem_providers: &[&dyn KemComponent],
     aead: &dyn AeadCipher,
 ) -> Result<OpenedUnprotectedEnvelope, AppError> {
+    let Some(public_header) = envelope
+        .public_header
+        .strip_prefix(UNPROTECTED_ENVELOPE_HEADER_PREFIX)
+    else {
+        return Err(AppError::policy_refused(
+            "envelope_class_header_invalid",
+            "envelope public_header is missing the unprotected class binding prefix",
+        ));
+    };
+
     let plaintext = open_envelope(
         envelope,
         EnvelopeSuite::Mne2X25519MlKem768,
@@ -274,16 +286,6 @@ pub fn open_unprotected_recipient_envelope(
         aead,
     )
     .map_err(|err| AppError::policy_refused("envelope_open_failed", err.to_string()))?;
-
-    let Some(public_header) = envelope
-        .public_header
-        .strip_prefix(UNPROTECTED_ENVELOPE_HEADER_PREFIX)
-    else {
-        return Err(AppError::policy_refused(
-            "envelope_class_header_invalid",
-            "authenticated envelope public_header is missing the unprotected class binding prefix",
-        ));
-    };
 
     Ok(OpenedUnprotectedEnvelope {
         payload_class: PayloadClass::Unprotected,
@@ -794,7 +796,42 @@ mod tests {
         }
 
         // An untagged mne2 envelope (sealed without UNPROTECTED_ENVELOPE_HEADER_PREFIX) must fail
-        // closed at open_unprotected_recipient_envelope even though raw open_envelope succeeds.
+        // closed BEFORE any KEM or AEAD decryption provider is invoked.
+        struct CountingAead<'a> {
+            inner: &'a dyn AeadCipher,
+            open_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl AeadCipher for CountingAead<'_> {
+            fn suite_id(&self) -> &str {
+                self.inner.suite_id()
+            }
+            fn seal(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                plaintext: &[u8],
+            ) -> Result<(Vec<u8>, [u8; AEAD_TAG_LEN]), CustodyEnvelopeError> {
+                self.inner.seal(key, nonce, aad, plaintext)
+            }
+            fn open(
+                &self,
+                key: &SecretBytes<32>,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                ciphertext: &[u8],
+                tag: &[u8; AEAD_TAG_LEN],
+            ) -> Result<SecretVec, CustodyEnvelopeError> {
+                let _ = self
+                    .open_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.open(key, nonce, aad, ciphertext, tag)
+            }
+        }
+        let counting_aead = CountingAead {
+            inner: &aead,
+            open_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
         let untagged_env = seal_envelope(
             EnvelopeSuite::Mne2X25519MlKem768,
             "sender-1",
@@ -813,18 +850,47 @@ mod tests {
             &pub_keys,
             &sec_keys,
             &kems,
-            &aead,
+            &counting_aead,
         ) else {
             return Err("expected untagged mne2 envelope to fail closed".into());
         };
         assert_eq!(untagged_err.code(), "envelope_class_header_invalid");
         assert_eq!(untagged_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert_eq!(
+            counting_aead
+                .open_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "wrong-class envelope must be rejected before calling AEAD decryption"
+        );
 
-        // Tampering with the public_header prefix after sealing fails authenticated decryption.
-        let mut tampered_env = env.clone();
-        tampered_env.public_header[0] ^= 0x01;
+        // Tampering with the prefix byte rejects pre-decryption; tampering with bytes after the
+        // prefix (or forging the prefix onto an untagged envelope) fails AEAD authentication.
+        let mut tampered_prefix = env.clone();
+        tampered_prefix.public_header[0] ^= 0x01;
+        let Err(tampered_prefix_err) = open_unprotected_recipient_envelope(
+            &tampered_prefix,
+            "sender-1",
+            "receiver-1",
+            &pub_keys,
+            &sec_keys,
+            &kems,
+            &counting_aead,
+        ) else {
+            return Err("expected tampered prefix to fail closed before decryption".into());
+        };
+        assert_eq!(tampered_prefix_err.code(), "envelope_class_header_invalid");
+        assert_eq!(
+            counting_aead
+                .open_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let mut tampered_body_hdr = env.clone();
+        tampered_body_hdr.public_header[UNPROTECTED_ENVELOPE_HEADER_PREFIX.len()] ^= 0x01;
         let Err(tampered_err) = open_unprotected_recipient_envelope(
-            &tampered_env,
+            &tampered_body_hdr,
             "sender-1",
             "receiver-1",
             &pub_keys,

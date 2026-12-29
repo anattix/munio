@@ -219,17 +219,18 @@ pub trait DurableReceiptStore {
 }
 
 /// Maximum admissible monotonic floor epoch (`u64::MAX - 2`) accepted by
-/// [`AssertedAnchorCheckpoint`].
+/// [`AssertedAnchorCheckpoint`] and floor reconciliation/storage layers.
 ///
-/// Matches `munio_kernel::trust::MAX_RECONCILABLE_FLOOR` so ordinary checked-successor advances
-/// (`max_trusted + 1 < u64::MAX`) always retain headroom below the reserved `u64::MAX` sentinel.
-pub const MAX_ADMITTED_ANCHOR_EPOCH: u64 = u64::MAX - 2;
+/// Leaving strictly positive headroom below `u64::MAX - 1` and the reserved `u64::MAX` sentinel
+/// guarantees that ordinary checked-successor advances (`max_trusted + 1 < u64::MAX`) always
+/// retain room below the reserved sentinel without prematurely exhausting the epoch space.
+pub const MAX_ADMITTED_FLOOR_EPOCH: u64 = u64::MAX - 2;
 
 /// Error returned when wrapping an anchor observation with an out-of-range epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnchorCheckpointError {
-    /// Anchor checkpoint epoch was `0` or exceeded [`MAX_ADMITTED_ANCHOR_EPOCH`].
+    /// Anchor checkpoint epoch was `0` or exceeded [`MAX_ADMITTED_FLOOR_EPOCH`].
     InvalidEpoch,
 }
 
@@ -237,7 +238,7 @@ impl fmt::Display for AnchorCheckpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidEpoch => {
-                f.write_str("asserted anchor epoch must be in 1..=MAX_ADMITTED_ANCHOR_EPOCH")
+                f.write_str("asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH")
             }
         }
     }
@@ -252,7 +253,7 @@ impl core::error::Error for AnchorCheckpointError {}
 /// `AssertedAnchorCheckpoint` distinguishes an external anchor observation produced by an
 /// authenticated [`FreshnessAnchor`] verification boundary from an arbitrary raw
 /// [`FloorCheckpoint`]. Constructing this wrapper enforces **only** epoch bounds
-/// (`1..=MAX_ADMITTED_ANCHOR_EPOCH`); it is not cryptographic proof by itself. Cryptographic
+/// (`1..=MAX_ADMITTED_FLOOR_EPOCH`); it is not cryptographic proof by itself. Cryptographic
 /// authenticity (signature and trust-root verification) and freshness (bound challenge-nonce head
 /// verification) remain strictly the responsibility of the [`FreshnessAnchor`] adapter that
 /// constructs it.
@@ -261,14 +262,14 @@ pub struct AssertedAnchorCheckpoint(FloorCheckpoint);
 
 impl AssertedAnchorCheckpoint {
     /// Wrap a checkpoint verified at the [`FreshnessAnchor`] boundary after checking its epoch
-    /// bounds (`1..=MAX_ADMITTED_ANCHOR_EPOCH`).
+    /// bounds (`1..=MAX_ADMITTED_FLOOR_EPOCH`).
     ///
     /// # Errors
     ///
     /// Returns [`AnchorCheckpointError::InvalidEpoch`] if `checkpoint.epoch == 0` or
-    /// `checkpoint.epoch > MAX_ADMITTED_ANCHOR_EPOCH`.
+    /// `checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH`.
     pub fn asserted_verified(checkpoint: FloorCheckpoint) -> Result<Self, AnchorCheckpointError> {
-        if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_ANCHOR_EPOCH {
+        if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH {
             return Err(AnchorCheckpointError::InvalidEpoch);
         }
         Ok(Self(checkpoint))
@@ -567,8 +568,8 @@ mod tests {
             FreshnessAnchorErrorKind::Uncertain
         );
 
-        assert_eq!(MAX_ADMITTED_ANCHOR_EPOCH, 0xffff_ffff_ffff_fffd);
-        for bad_epoch in [0, MAX_ADMITTED_ANCHOR_EPOCH + 1, u64::MAX] {
+        assert_eq!(MAX_ADMITTED_FLOOR_EPOCH, 0xffff_ffff_ffff_fffd);
+        for bad_epoch in [0, MAX_ADMITTED_FLOOR_EPOCH + 1, u64::MAX] {
             let bad = FloorCheckpoint {
                 tenant_id: tenant_id.clone(),
                 epoch: bad_epoch,
@@ -581,9 +582,9 @@ mod tests {
         }
         assert_eq!(
             format!("{}", AnchorCheckpointError::InvalidEpoch),
-            "asserted anchor epoch must be in 1..=MAX_ADMITTED_ANCHOR_EPOCH"
+            "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH"
         );
-        for ok_epoch in [1, MAX_ADMITTED_ANCHOR_EPOCH] {
+        for ok_epoch in [1, MAX_ADMITTED_FLOOR_EPOCH] {
             let cp = FloorCheckpoint {
                 tenant_id: tenant_id.clone(),
                 epoch: ok_epoch,

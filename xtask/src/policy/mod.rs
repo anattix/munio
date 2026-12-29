@@ -28,7 +28,8 @@ pub(crate) use custody_seal::{
     validate_custody_seal_source_usage,
 };
 pub(crate) use dependency_firewalls::{
-    validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
+    validate_no_legacy_kernel_anchor_imports, validate_production_feature_firewalls,
+    validate_workspace_dependency_firewalls,
 };
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
 pub(crate) use legal::{run_notice, validate_license_text, validate_notice};
@@ -3135,6 +3136,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_approver_boundary(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_custody_protected_backend_seal(&cargo_metadata_json)?;
     validate_workspace_dependency_firewalls(&cargo_metadata_json)?;
+    validate_no_legacy_kernel_anchor_imports(&cargo_metadata_json)?;
     validate_production_feature_firewalls(&cargo_metadata_json)?;
     validate_workspace_dependency_firewalls(&cargo_metadata_all_features_json)?;
     validate_workspace_unsafe_boundary(

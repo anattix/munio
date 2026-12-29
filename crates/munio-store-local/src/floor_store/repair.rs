@@ -14,8 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::FloorCheckpoint;
-use munio_kernel::trust::PendingAdvance;
+use munio_contracts::ports::{FloorCheckpoint, PendingAdvance};
 
 use crate::LocalStoreError;
 use crate::staging::{

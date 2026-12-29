@@ -2,6 +2,7 @@
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
+use munio_contracts::ports::AnchorAckRecord;
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, GovernanceTrustRootBinding, SignatureDomain, SignatureSuite,
     VerifiedProfileException, VerifiedProfileSelection,
@@ -11,9 +12,9 @@ use munio_crypto::verify::{
     CoSignatureEnvelope, TrustedComponentKey, verify_cosignature_envelope_with_policy,
 };
 use munio_kernel::trust::{
-    AnchorAckRecord, AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorReceiptObservation,
-    FloorVector, ReconcileOutcome, RestoreAnchorRead, RestoreDecision, RestoredFloorObservation,
-    reconcile, restore_admission,
+    AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorReceiptObservation, FloorVector,
+    ReconcileOutcome, RestoreAnchorRead, RestoreDecision, RestoredFloorObservation, reconcile,
+    restore_admission,
 };
 
 #[cfg(doc)]
@@ -1576,7 +1577,9 @@ impl<'a> AnchorVerifier<'a> {
                 | AnchorTransportError::TimeoutUncertain(_)
                 | AnchorTransportError::LockContention(_),
             ) => AnchorRead::Missing,
-            Err(AnchorTransportError::Protocol(_)) => AnchorRead::Unverifiable,
+            Err(AnchorTransportError::PreCommitRejected(_) | AnchorTransportError::Protocol(_)) => {
+                AnchorRead::Unverifiable
+            }
             Ok(head) => {
                 match self.verify_fresh_head(&head, challenge, pin_scope, signing_epoch_floor_store)
                 {
@@ -1699,7 +1702,9 @@ impl<'a> AnchorVerifier<'a> {
                 | AnchorTransportError::TimeoutUncertain(_)
                 | AnchorTransportError::LockContention(_),
             ) => RestoreAnchorRead::Missing,
-            Err(AnchorTransportError::Protocol(_)) => RestoreAnchorRead::Unverifiable,
+            Err(AnchorTransportError::PreCommitRejected(_) | AnchorTransportError::Protocol(_)) => {
+                RestoreAnchorRead::Unverifiable
+            }
             Ok(head) => {
                 let expected_tenant = challenge.tenant_id().clone();
                 match self.verify_fresh_head(
@@ -1782,7 +1787,9 @@ impl<'a> AnchorVerifier<'a> {
                 | AnchorTransportError::TimeoutUncertain(_)
                 | AnchorTransportError::LockContention(_),
             ) => RestoreAnchorRead::Missing,
-            Err(AnchorTransportError::Protocol(_)) => RestoreAnchorRead::Unverifiable,
+            Err(AnchorTransportError::PreCommitRejected(_) | AnchorTransportError::Protocol(_)) => {
+                RestoreAnchorRead::Unverifiable
+            }
             Ok(head) => match self.verify_fresh_head_signature_only(
                 head,
                 challenge.tenant_id(),
@@ -1845,7 +1852,10 @@ impl<'a> AnchorVerifier<'a> {
                                         | AnchorTransportError::TimeoutUncertain(_)
                                         | AnchorTransportError::LockContention(_),
                                     ) => RestoreReplayEvidence::NotProvided,
-                                    Err(AnchorTransportError::Protocol(_)) => {
+                                    Err(
+                                        AnchorTransportError::PreCommitRejected(_)
+                                        | AnchorTransportError::Protocol(_),
+                                    ) => {
                                         return RestoreAnchorRead::Unverifiable;
                                     }
                                 }

@@ -2069,7 +2069,9 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         1,
     )?;
 
-    // 1. Mismatched trust_root_id or role_id fails closed before any anchor mutation.
+    // 1. Mismatched trust_root_id or role_id fails closed before any anchor mutation with a
+    //    confirmed pre-submission refusal (`PendingCoordinateRefused`) so callers can withdraw
+    //    their pending intent safely.
     let bad_root = PendingAdvance {
         tenant_id: t.clone(),
         trust_root_id: 8,
@@ -2079,7 +2081,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
     };
     assert!(matches!(
         FreshnessAnchor::acknowledge_pending(&mut client, &bad_root),
-        Err(TrustAnchorError::CoordinateMismatch)
+        Err(TrustAnchorError::PendingCoordinateRefused)
     ));
     let bad_role = PendingAdvance {
         tenant_id: t.clone(),
@@ -2090,7 +2092,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
     };
     assert!(matches!(
         FreshnessAnchor::acknowledge_pending(&mut client, &bad_role),
-        Err(TrustAnchorError::CoordinateMismatch)
+        Err(TrustAnchorError::PendingCoordinateRefused)
     ));
     assert_eq!(FreshnessAnchor::latest_anchor(&client, &t)?, None);
 
@@ -2288,5 +2290,203 @@ fn verified_freshness_anchor_client_rejects_validly_signed_conflicting_ack_at_ad
     };
     assert_eq!(err, TrustAnchorError::Conflict { sequence: 1 });
     assert_eq!(err.kind(), FreshnessAnchorErrorKind::Conflict);
+    Ok(())
+}
+
+#[test]
+fn verified_client_through_app_withdraws_pending_on_local_coordinate_refusal_and_allows_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    use munio_app::trust::advance_trust_floor_anchor_first;
+    use munio_contracts::ids::MunioExitCode;
+    use munio_contracts::ports::{AnchoredFloorStore, MonotonicFloorStore};
+
+    #[derive(Default)]
+    struct StrictPendingFloorStore {
+        floors: BTreeMap<TenantId, FloorCheckpoint>,
+        pending: Vec<PendingAdvance>,
+    }
+
+    impl MonotonicFloorStore for StrictPendingFloorStore {
+        type Error = &'static str;
+
+        fn current_floor(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            Ok(self.floors.get(tenant_id).cloned())
+        }
+
+        fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
+            Err("unanchored compare_and_advance disabled")
+        }
+    }
+
+    impl AnchoredFloorStore for StrictPendingFloorStore {
+        fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error> {
+            if self.pending.iter().any(|existing| {
+                existing.tenant_id == pending.tenant_id
+                    && existing.sequence == pending.sequence
+                    && existing != pending
+            }) {
+                return Err("conflicting pending intent at same tenant and sequence");
+            }
+            if !self.pending.iter().any(|existing| existing == pending) {
+                self.pending.push(pending.clone());
+            }
+            Ok(())
+        }
+
+        fn withdraw_pending_intent(
+            &mut self,
+            pending: &PendingAdvance,
+        ) -> Result<bool, Self::Error> {
+            if self.pending.iter().any(|existing| {
+                existing.tenant_id == pending.tenant_id
+                    && existing.sequence == pending.sequence
+                    && existing != pending
+            }) {
+                return Err("conflicting pending intent on withdraw");
+            }
+            let before = self.pending.len();
+            self.pending.retain(|existing| existing != pending);
+            Ok(self.pending.len() != before)
+        }
+
+        fn commit_anchored_advance(
+            &mut self,
+            pending: &PendingAdvance,
+            ack: &AnchorAckState,
+            next: FloorCheckpoint,
+            latest_anchor: Option<&AssertedAnchorCheckpoint>,
+        ) -> Result<(), Self::Error> {
+            if !self.pending.iter().any(|existing| existing == pending) {
+                return Err("pending intent required");
+            }
+            if munio_kernel::trust::commit_advance(pending, ack) != AdvanceOutcome::Committed {
+                return Err("anchor not committed");
+            }
+            let current = self.floors.get(&next.tenant_id);
+            if munio_kernel::trust::evaluate_trust_floor(
+                current,
+                latest_anchor.map(AssertedAnchorCheckpoint::checkpoint),
+                &next,
+            )
+            .is_err()
+            {
+                return Err("kernel floor check refused");
+            }
+            self.floors.insert(next.tenant_id.clone(), next.clone());
+            self.pending
+                .retain(|p| !(p.tenant_id == next.tenant_id && p.sequence <= next.epoch));
+            Ok(())
+        }
+    }
+
+    let dir = HermeticTempDir::new("munio-ta-app-coord-refusal-retry")?;
+    let anchor_dir = dir.path().join("anchor");
+    let hw_dir = dir.path().join("highwater");
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let gov = distinct_gov_keys(suite, "app-coord-gov");
+    let (sk, pk) = DeterministicCrypto::epoch1_keypair(suite, "app-coord-anc");
+    let auth = FileAnchorAuthority::open(
+        &anchor_dir,
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_high_water_store(open_test_high_water(&hw_dir)?)
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                pk.clone(),
+                Arc::new(DeterministicCrypto),
+            )),
+        DeterministicCrypto,
+    )?;
+    let verifier = AnchorVerifier::new(test_policy(&gov), &pk, &DeterministicCrypto);
+    let mut client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        auth,
+        verifier,
+        CountingNonce(AtomicU64::new(0)),
+        7,
+        3,
+        1,
+    )?;
+    let mut store = StrictPendingFloorStore::default();
+    let t = tenant("95959595-9595-4959-8959-959595959595")?;
+    let d_wrong = Sha512Digest::from_bytes([0x61; 64]);
+    let d_fixed = Sha512Digest::from_bytes([0x62; 64]);
+
+    // 1. Wrong trust_root_id fails closed before submission with PolicyRefused and withdraws the
+    //    exact pending intent so sequence 1 is not wedged.
+    let bad_root = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 99,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: d_wrong,
+    };
+    let bad_root_cp = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d_wrong,
+    };
+    let Err(root_err) =
+        advance_trust_floor_anchor_first(&mut store, &mut client, &bad_root, bad_root_cp)
+    else {
+        return Err(
+            "expected trust_root_id refusal through advance_trust_floor_anchor_first".into(),
+        );
+    };
+    assert_eq!(root_err.code(), "anchor_acknowledge_refused");
+    assert_eq!(root_err.exit_code(), MunioExitCode::PolicyRefused);
+    assert!(store.pending.is_empty());
+    assert_eq!(store.floors.get(&t), None);
+    assert_eq!(FreshnessAnchor::latest_anchor(&client, &t)?, None);
+
+    // 2. Wrong role_id behaves identically and leaves zero orphaned pending records.
+    let bad_role = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 44,
+        sequence: 1,
+        checkpoint_digest: d_wrong,
+    };
+    let bad_role_cp = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d_wrong,
+    };
+    let Err(role_err) =
+        advance_trust_floor_anchor_first(&mut store, &mut client, &bad_role, bad_role_cp)
+    else {
+        return Err("expected role_id refusal through advance_trust_floor_anchor_first".into());
+    };
+    assert_eq!(role_err.code(), "anchor_acknowledge_refused");
+    assert_eq!(role_err.exit_code(), MunioExitCode::PolicyRefused);
+    assert!(store.pending.is_empty());
+    assert_eq!(FreshnessAnchor::latest_anchor(&client, &t)?, None);
+
+    // 3. Corrected intent at the same (tenant_id, sequence = 1) succeeds end-to-end against the
+    //    real VerifiedFreshnessAnchorClient and FileAnchorAuthority.
+    let good = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: d_fixed,
+    };
+    let good_cp = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d_fixed,
+    };
+    let report = advance_trust_floor_anchor_first(&mut store, &mut client, &good, good_cp.clone())?;
+    assert_eq!(report.previous_epoch, 0);
+    assert_eq!(report.committed_epoch, 1);
+    assert_eq!(report.state_digest, d_fixed);
+    assert_eq!(report.outcome, AdvanceOutcome::Committed);
+    assert_eq!(store.floors.get(&t), Some(&good_cp));
+    assert!(store.pending.is_empty());
+    assert_eq!(
+        FreshnessAnchor::latest_anchor(&client, &t)?.map(|cp| cp.checkpoint().clone()),
+        Some(good_cp)
+    );
     Ok(())
 }

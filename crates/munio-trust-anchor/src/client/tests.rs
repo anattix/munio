@@ -3,14 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use munio_contracts::ports::{
-    AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+    PendingAdvance,
 };
 use munio_crypto::registry::{AssuranceLabel, CryptoProfile, SignatureDomain, SignatureSuite};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{CoSignatureEnvelope, TrustedComponentKey};
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorRead, AnchoredCheckpoint, AssertedReplayChain,
-    FloorVector, PendingAdvance, RestoreAnchorRead, RestoreDecision, restore_admission,
+    AdvanceOutcome, AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorVector,
+    RestoreAnchorRead, RestoreDecision, restore_admission,
 };
 
 use super::coordinator::{
@@ -19600,5 +19601,215 @@ fn signing_epoch_atomic_ratchet_rejects_interleaved_floor_advance_on_all_client_
         restore_store.inner.signing_epoch_floors.get(&scope),
         Some(&6)
     );
+    Ok(())
+}
+
+#[test]
+fn append_transport_pre_commit_rejection_vs_ambiguous_protocol_error_classification()
+-> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    use super::transport_client::map_append_transport_to_anchor_error;
+
+    // 1. Direct unit classification of `map_append_transport_to_anchor_error`:
+    //    - Positively confirmed `PreCommitRejected` carrying a ConfirmedRefusal or Conflict
+    //      preserves the underlying variant.
+    assert_eq!(
+        map_append_transport_to_anchor_error(AnchorTransportError::PreCommitRejected(
+            TrustAnchorError::SequenceJump {
+                expected: 1,
+                candidate: 3,
+            }
+        )),
+        TrustAnchorError::SequenceJump {
+            expected: 1,
+            candidate: 3,
+        }
+    );
+    assert_eq!(
+        map_append_transport_to_anchor_error(AnchorTransportError::PreCommitRejected(
+            TrustAnchorError::Conflict { sequence: 1 }
+        )),
+        TrustAnchorError::Conflict { sequence: 1 }
+    );
+    //    - Even `PreCommitRejected` wrapping an Uncertain-kind error degrades to OutcomeUncertain.
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::PreCommitRejected(
+            TrustAnchorError::SigningFailed
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    //    - Ambiguous `Protocol(...)` without pre-commit confirmation ALWAYS degrades to
+    //      `OutcomeUncertain`, even when the inner variant is `SequenceJump` or `Conflict`.
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::Protocol(
+            TrustAnchorError::SequenceJump {
+                expected: 1,
+                candidate: 3,
+            }
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::Protocol(
+            TrustAnchorError::Conflict { sequence: 1 }
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    assert_eq!(
+        map_append_transport_to_anchor_error(AnchorTransportError::LockContention(
+            "busy".to_owned()
+        )),
+        TrustAnchorError::LockContention
+    );
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::TimeoutUncertain(
+            "timed out".to_owned()
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::Unavailable("down".to_owned())),
+        TrustAnchorError::Io(_)
+    ));
+
+    // 2. End-to-end through `VerifiedFreshnessAnchorClient::acknowledge_pending`:
+    //    - Confirmed pre-commit rejection from real `FileAnchorAuthority` (sequence jump) surfaces
+    //      `ConfirmedRefusal` (`SequenceJump`), NOT `Uncertain`.
+    let dir = TempDir::new("munio-ta-precommit-vs-ambiguous")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (_, gov) = DeterministicAnchorCrypto::keypair_for_suite(suite, "precommit-gov");
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "precommit-anc");
+    let auth = FileAnchorAuthority::open(
+        dir.path(),
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk.clone())],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+    let pk_e1 = [EpochTrustedKeys::new(1, pk.clone())];
+    let verifier =
+        AnchorVerifier::new(test_hybrid_policy(&gov), &pk_e1, &DeterministicAnchorCrypto);
+    let tenant = TenantId::parse("a5a5a5a5-a5a5-4a5a-8a5a-a5a5a5a5a5a5")
+        .map_err(|_| TrustAnchorError::InvalidInput("tenant"))?;
+    let d_jump = Sha512Digest::from_bytes([0xaa; 64]);
+
+    let mut real_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        auth,
+        verifier,
+        SeqNonce(AtomicU64::new(0)),
+        7,
+        3,
+        1,
+    )?;
+    let jump_pending = PendingAdvance {
+        tenant_id: tenant.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 5,
+        checkpoint_digest: d_jump,
+    };
+    let jump_err = match FreshnessAnchor::acknowledge_pending(&mut real_client, &jump_pending) {
+        Err(err) => err,
+        Ok(other) => {
+            return Err(TrustAnchorError::Io(format!(
+                "expected confirmed pre-commit SequenceJump, got {other:?}"
+            )));
+        }
+    };
+    assert_eq!(
+        jump_err,
+        TrustAnchorError::SequenceJump {
+            expected: 1,
+            candidate: 5,
+        }
+    );
+    assert_eq!(jump_err.kind(), FreshnessAnchorErrorKind::ConfirmedRefusal);
+
+    //    - Ambiguous post-submission `AnchorTransportError::Protocol(SequenceJump)` from a
+    //      transport without pre-commit confirmation MUST map to `AnchorAckState::Uncertain`
+    //      instead of returning a `ConfirmedRefusal` that would withdraw the pending intent.
+    struct AmbiguousProtocolAppendTransport<'a> {
+        head_source: &'a FileAnchorAuthority<DeterministicAnchorCrypto>,
+        inner_err: TrustAnchorError,
+    }
+    impl AnchorTransport for AmbiguousProtocolAppendTransport<'_> {
+        fn append_checkpoint(
+            &mut self,
+            _record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            Err(AnchorTransportError::Protocol(self.inner_err.clone()))
+        }
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            AnchorTransport::read_fresh_head(self.head_source, tenant_id, nonce)
+        }
+        fn read_rollover_marker(
+            &self,
+            _tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            Ok(None)
+        }
+        fn lookup_by_digest(
+            &self,
+            _tenant_id: &TenantId,
+            _checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(None)
+        }
+        fn replay_from(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence_inclusive: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+        fn replay_range(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence_inclusive: u64,
+            _max_entries: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    for ambiguous_inner in [
+        TrustAnchorError::SequenceJump {
+            expected: 1,
+            candidate: 5,
+        },
+        TrustAnchorError::Conflict { sequence: 1 },
+    ] {
+        let mut ambiguous_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+            AmbiguousProtocolAppendTransport {
+                head_source: &real_client.transport,
+                inner_err: ambiguous_inner,
+            },
+            verifier,
+            SeqNonce(AtomicU64::new(0)),
+            7,
+            3,
+            1,
+        )?;
+        let ack_state = FreshnessAnchor::acknowledge_pending(
+            &mut ambiguous_client,
+            &PendingAdvance {
+                tenant_id: tenant.clone(),
+                trust_root_id: 7,
+                role_id: 3,
+                sequence: 1,
+                checkpoint_digest: d_jump,
+            },
+        )?;
+        assert_eq!(ack_state, AnchorAckState::Uncertain);
+    }
     Ok(())
 }

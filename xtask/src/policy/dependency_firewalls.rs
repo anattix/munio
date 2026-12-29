@@ -15,8 +15,18 @@
 //! - `xtask` and workspace product crates are mutually isolated.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::Path;
 
-use super::custody_seal::{CargoMetadataGraph, MetadataPackage, parse_cargo_metadata_graph};
+use super::custody_seal::{
+    CargoMetadataGraph, CustodySealSourceBudget, MetadataPackage, canonical_or_raw_path,
+    classify_rust_source_extension, parse_cargo_metadata_graph, read_custody_seal_source_bounded,
+};
+use super::rust_lexer::{RustToken, next_rust_token, strip_rust_bom_and_shebang};
+
+const KERNEL_CRATE: &str = "munio-kernel";
+const LEGACY_KERNEL_ANCHOR_TYPES: [&str; 3] =
+    ["AnchorAckRecord", "AnchorAckState", "PendingAdvance"];
 
 const STORE_LOCAL_CRATE: &str = "munio-store-local";
 const TRUST_ANCHOR_CRATE: &str = "munio-trust-anchor";
@@ -937,6 +947,223 @@ fn validate_workspace_dependency_firewalls_with_registry(
         .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
     let graph = parse_cargo_metadata_graph(&parsed)?;
     validate_dependency_firewalls_graph(&graph, enforce_crate_registry)
+}
+
+fn tokenize_firewall_rust_source(source: &str) -> Result<Vec<RustToken<'_>>, String> {
+    let mut rest = strip_rust_bom_and_shebang(source);
+    let mut tokens = Vec::new();
+    while let Some((tok, next_rest)) = next_rust_token(rest)? {
+        tokens.push(tok);
+        rest = next_rest;
+    }
+    Ok(tokens)
+}
+
+fn is_legacy_kernel_anchor_type(ident: &str) -> bool {
+    LEGACY_KERNEL_ANCHOR_TYPES.contains(&ident)
+}
+
+fn validate_no_legacy_kernel_anchor_source(
+    source: &str,
+    is_kernel_crate: bool,
+) -> Result<(), String> {
+    let tokens = tokenize_firewall_rust_source(source)?;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(
+            tok,
+            RustToken::Ident {
+                text: "munio_kernel",
+                ..
+            }
+        ) && matches!(tokens.get(idx + 1), Some(RustToken::Punct(':')))
+            && matches!(tokens.get(idx + 2), Some(RustToken::Punct(':')))
+        {
+            let mut cursor = idx + 3;
+            let mut brace_depth: usize = 0;
+            let mut after_as = false;
+            while let Some(&cur) = tokens.get(cursor) {
+                match cur {
+                    RustToken::Punct('{') => {
+                        brace_depth += 1;
+                        after_as = false;
+                    }
+                    RustToken::Punct('}') => {
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        brace_depth -= 1;
+                        after_as = false;
+                        if brace_depth == 0 {
+                            break;
+                        }
+                    }
+                    RustToken::Ident {
+                        text: "as",
+                        raw: false,
+                    } => {
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        after_as = true;
+                    }
+                    RustToken::Ident { text, .. } => {
+                        if !after_as && is_legacy_kernel_anchor_type(text) {
+                            return Err("legacy-kernel-anchor-type-import".to_owned());
+                        }
+                        after_as = false;
+                    }
+                    RustToken::Punct(':' | '*') => {
+                        after_as = false;
+                    }
+                    RustToken::Punct(',') if brace_depth > 0 => {
+                        after_as = false;
+                    }
+                    _ => {
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        after_as = false;
+                    }
+                }
+                cursor += 1;
+            }
+        }
+
+        if is_kernel_crate
+            && matches!(
+                tok,
+                RustToken::Ident {
+                    text: "pub",
+                    raw: false
+                }
+            )
+        {
+            let mut cursor = idx + 1;
+            if matches!(tokens.get(cursor), Some(RustToken::Punct('('))) {
+                let mut paren_depth: usize = 1;
+                cursor += 1;
+                while paren_depth > 0 {
+                    let Some(&cur) = tokens.get(cursor) else {
+                        break;
+                    };
+                    match cur {
+                        RustToken::Punct('(') => paren_depth += 1,
+                        RustToken::Punct(')') => paren_depth -= 1,
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+            }
+            match tokens.get(cursor) {
+                Some(RustToken::Ident {
+                    text: "use",
+                    raw: false,
+                }) => {
+                    cursor += 1;
+                    while let Some(&cur) = tokens.get(cursor) {
+                        if cur == RustToken::Punct(';') {
+                            break;
+                        }
+                        if let RustToken::Ident { text, .. } = cur
+                            && is_legacy_kernel_anchor_type(text)
+                        {
+                            return Err("legacy-kernel-anchor-type-reexport".to_owned());
+                        }
+                        cursor += 1;
+                    }
+                }
+                Some(RustToken::Ident {
+                    text: "struct" | "enum" | "type",
+                    raw: false,
+                }) => {
+                    if let Some(RustToken::Ident { text, .. }) = tokens.get(cursor + 1)
+                        && is_legacy_kernel_anchor_type(text)
+                    {
+                        return Err("legacy-kernel-anchor-type-reexport".to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn scan_dir_for_legacy_kernel_anchor_imports(
+    dir: &Path,
+    cargo_target_dir: Option<&Path>,
+    is_kernel_crate: bool,
+    budget: &mut CustodySealSourceBudget,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|_| "unreadable-legacy-anchor-import-source-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-legacy-anchor-import-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-legacy-anchor-import-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-legacy-anchor-import-scan".to_owned());
+        }
+        if file_type.is_dir() {
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if let Some(target_dir) = cargo_target_dir
+                && canonical_or_raw_path(&path) == target_dir
+            {
+                continue;
+            }
+            scan_dir_for_legacy_kernel_anchor_imports(
+                &path,
+                cargo_target_dir,
+                is_kernel_crate,
+                budget,
+            )?;
+        } else if file_type.is_file() && classify_rust_source_extension(&path)? {
+            let content = read_custody_seal_source_bounded(&path, budget)?;
+            validate_no_legacy_kernel_anchor_source(&content, is_kernel_crate)?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforce that canonical anchor-port DTOs (`AnchorAckRecord`, `AnchorAckState`, `PendingAdvance`)
+/// are owned exclusively by `munio-contracts::ports` and never re-exported from `munio-kernel` or
+/// imported/referenced via `munio_kernel::...` paths anywhere in the workspace.
+pub(crate) fn validate_no_legacy_kernel_anchor_imports(
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let graph = parse_cargo_metadata_graph(&parsed)?;
+    let cargo_target_dir = graph
+        .target_directory
+        .map(|target| canonical_or_raw_path(&target));
+    let mut budget = CustodySealSourceBudget::default_limits();
+
+    for pkg in &graph.packages {
+        if !graph.workspace_members.contains(pkg.id) {
+            continue;
+        }
+        let Some(manifest_path) = pkg.manifest_path else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(pkg_dir) = Path::new(manifest_path).parent() else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        scan_dir_for_legacy_kernel_anchor_imports(
+            pkg_dir,
+            cargo_target_dir.as_deref(),
+            pkg.name == KERNEL_CRATE,
+            &mut budget,
+        )?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3271,5 +3498,223 @@ mod tests {
             validate_graph_only(app_external),
             Err("firewall-app-disallowed-external-dep".to_owned())
         );
+    }
+
+    #[test]
+    fn no_legacy_kernel_anchor_source_enforces_canonical_contracts_ports_ownership()
+    -> Result<(), String> {
+        let allowed_consumer = r#"
+            // munio_kernel::trust::AnchorAckRecord
+            use munio_contracts::ports::{AnchorAckRecord, AnchorAckState, PendingAdvance};
+            use munio_kernel::trust::{self, TrustFloor};
+            use munio_kernel::trust::TrustFloor as AnchorAckRecordAlias;
+            use munio_kernel::trust::Other as AnchorAckRecord;
+            use munio_kernel::trust::{Other as PendingAdvance, TrustFloor as Floor};
+            pub use munio_contracts::ports::AnchorAckRecord as ReexportedOutsideKernel;
+            pub struct AnchorAckRecord;
+            pub enum AnchorAckState {}
+            pub type PendingAdvance = ();
+            fn f(munio_kernel: u8) -> &'static str {
+                let _ = munio_kernel;
+                let _ = munio_kernel::trust::TrustFloor::new;
+                "munio_kernel::trust::AnchorAckRecord"
+            }
+        "#;
+        validate_no_legacy_kernel_anchor_source(allowed_consumer, false)?;
+
+        let allowed_kernel = r#"
+            use munio_contracts::ports::{AnchorAckRecord, AnchorAckState, PendingAdvance};
+            pub use munio_contracts::ports::FloorCheckpoint;
+            pub(crate) use crate::trust::TrustFloor;
+            pub fn commit(_p: &PendingAdvance, _a: &AnchorAckState) -> Option<AnchorAckRecord> {
+                None
+            }
+        "#;
+        validate_no_legacy_kernel_anchor_source(allowed_kernel, true)?;
+
+        for forbidden_import in [
+            "use munio_kernel::trust::AnchorAckRecord;",
+            "use munio_kernel::trust::AnchorAckState as Ack;",
+            "use munio_kernel::trust::{self, PendingAdvance};",
+            "use munio_kernel::{trust::{AnchorAckRecord, TrustFloor}};",
+            "use munio_kernel::trust::{Other, PendingAdvance as PA};",
+            "fn g() { let _ = munio_kernel::trust::AnchorAckState::Absent; }",
+            "use munio_kernel::AnchorAckRecord;",
+        ] {
+            assert_eq!(
+                validate_no_legacy_kernel_anchor_source(forbidden_import, false),
+                Err("legacy-kernel-anchor-type-import".to_owned()),
+                "expected rejection for: {forbidden_import}"
+            );
+            assert_eq!(
+                validate_no_legacy_kernel_anchor_source(forbidden_import, true),
+                Err("legacy-kernel-anchor-type-import".to_owned()),
+                "expected kernel rejection for: {forbidden_import}"
+            );
+        }
+
+        for forbidden_reexport in [
+            "pub use munio_contracts::ports::AnchorAckRecord;",
+            "pub(crate) use munio_contracts::ports::{AnchorAckState, PendingAdvance};",
+            "pub(in crate::trust) use munio_contracts::ports::PendingAdvance;",
+            "pub struct AnchorAckRecord;",
+            "pub(super) enum AnchorAckState {}",
+            "pub type PendingAdvance = ();",
+        ] {
+            assert_eq!(
+                validate_no_legacy_kernel_anchor_source(forbidden_reexport, true),
+                Err("legacy-kernel-anchor-type-reexport".to_owned()),
+                "expected kernel re-export rejection for: {forbidden_reexport}"
+            );
+            validate_no_legacy_kernel_anchor_source(forbidden_reexport, false)?;
+        }
+
+        // Unclosed paren in malformed `pub(` does not panic or loop infinitely.
+        validate_no_legacy_kernel_anchor_source("pub(crate", true)?;
+        // Unbalanced closing brace at top-level after `munio_kernel::` terminates cleanly.
+        validate_no_legacy_kernel_anchor_source("fn f() { let _ = munio_kernel::trust; }", false)?;
+        // Non-path punctuation inside nested braced tree still catches later legacy symbol.
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_source(
+                "use munio_kernel::{trust::{self; PendingAdvance}};",
+                false
+            ),
+            Err("legacy-kernel-anchor-type-import".to_owned())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_legacy_kernel_anchor_imports_scans_workspace_and_rejects_violations() -> Result<(), String>
+    {
+        use crate::policy::test_support::create_private_temp_dir;
+
+        let tmp = create_private_temp_dir("legacy-kernel-anchor-imports")?;
+        let root = tmp.path();
+        let contracts_dir = root.join("crates/munio-contracts");
+        let kernel_dir = root.join("crates/munio-kernel");
+        let app_dir = root.join("crates/munio-app");
+        let target_dir = app_dir.join("target_skip");
+        let git_dir = app_dir.join(".git");
+        fs::create_dir_all(contracts_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(kernel_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(app_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&git_dir).map_err(|e| e.to_string())?;
+
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "pub struct AnchorAckRecord;\npub enum AnchorAckState {}\npub struct PendingAdvance;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            kernel_dir.join("src/lib.rs"),
+            "use munio_contracts::ports::{AnchorAckRecord, AnchorAckState, PendingAdvance};\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            app_dir.join("src/lib.rs"),
+            "use munio_contracts::ports::PendingAdvance;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            app_dir.join("README.md"),
+            "use munio_kernel::trust::AnchorAckRecord;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            target_dir.join("gen.rs"),
+            "use munio_kernel::trust::AnchorAckRecord;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            git_dir.join("hook.rs"),
+            "use munio_kernel::trust::AnchorAckRecord;\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        let metadata = format!(
+            concat!(
+                "{{\"workspace_root\":\"{root}\",\"target_directory\":\"{target}\",",
+                "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-kernel#0.1.0\",\"munio-app#0.1.0\"],",
+                "\"packages\":[",
+                "{{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"manifest_path\":\"{contracts}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-kernel#0.1.0\",\"name\":\"munio-kernel\",\"source\":null,\"manifest_path\":\"{kernel}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"manifest_path\":\"{app}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"ext#1.0.0\",\"name\":\"ext\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{{}},\"dependencies\":[]}}",
+                "],\"resolve\":{{\"nodes\":[",
+                "{{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"munio-kernel#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"munio-app#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"ext#1.0.0\",\"dependencies\":[],\"features\":[]}}",
+                "]}}}}"
+            ),
+            root = esc(root),
+            target = esc(&target_dir),
+            contracts = esc(&contracts_dir.join("Cargo.toml")),
+            kernel = esc(&kernel_dir.join("Cargo.toml")),
+            app = esc(&app_dir.join("Cargo.toml")),
+        );
+
+        validate_no_legacy_kernel_anchor_imports(&metadata)?;
+
+        // Consumer importing legacy kernel path fails closed.
+        fs::write(
+            app_dir.join("src/lib.rs"),
+            "use munio_kernel::trust::AnchorAckRecord;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_imports(&metadata),
+            Err("legacy-kernel-anchor-type-import".to_owned())
+        );
+        fs::write(
+            app_dir.join("src/lib.rs"),
+            "use munio_contracts::ports::PendingAdvance;\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // `munio-kernel` re-exporting a canonical anchor type fails closed.
+        fs::write(
+            kernel_dir.join("src/lib.rs"),
+            "pub use munio_contracts::ports::AnchorAckState;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_imports(&metadata),
+            Err("legacy-kernel-anchor-type-reexport".to_owned())
+        );
+        fs::write(
+            kernel_dir.join("src/lib.rs"),
+            "use munio_contracts::ports::AnchorAckState;\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Missing `manifest_path` or invalid JSON fails closed.
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_imports("{bad"),
+            Err("invalid-cargo-metadata-json".to_owned())
+        );
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_imports(&clean_workspace_metadata()),
+            Err("invalid-cargo-metadata-json".to_owned())
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                contracts_dir.join("src/lib.rs"),
+                app_dir.join("src/link.rs"),
+            )
+            .map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_no_legacy_kernel_anchor_imports(&metadata),
+                Err("symlink-in-legacy-anchor-import-scan".to_owned())
+            );
+        }
+
+        Ok(())
     }
 }

@@ -551,7 +551,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
         let ack = self
             .transport
             .append_checkpoint(record)
-            .map_err(map_transport_to_anchor_error)?;
+            .map_err(map_append_transport_to_anchor_error)?;
         let (ack_anchor_id, verified_ack) = self
             .verifier
             .verify_ack_with_anchor_id_signature_only(&ack)?;
@@ -1056,7 +1056,30 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
 
 pub(super) fn map_transport_to_anchor_error(err: AnchorTransportError) -> TrustAnchorError {
     match err {
-        AnchorTransportError::Protocol(inner) => inner,
+        AnchorTransportError::PreCommitRejected(inner) | AnchorTransportError::Protocol(inner) => {
+            inner
+        }
+        AnchorTransportError::LockContention(_) => TrustAnchorError::LockContention,
+        AnchorTransportError::TimeoutUncertain(msg) => TrustAnchorError::OutcomeUncertain(msg),
+        AnchorTransportError::Unavailable(msg) => TrustAnchorError::Io(msg),
+    }
+}
+
+pub(super) fn map_append_transport_to_anchor_error(err: AnchorTransportError) -> TrustAnchorError {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    match err {
+        AnchorTransportError::PreCommitRejected(inner) => match inner.kind() {
+            FreshnessAnchorErrorKind::ConfirmedRefusal | FreshnessAnchorErrorKind::Conflict => {
+                inner
+            }
+            FreshnessAnchorErrorKind::Uncertain => TrustAnchorError::OutcomeUncertain(format!(
+                "anchor transport reported pre-commit rejection with uncertain error: {inner}"
+            )),
+        },
+        AnchorTransportError::Protocol(inner) => TrustAnchorError::OutcomeUncertain(format!(
+            "ambiguous anchor append protocol error without pre-commit confirmation: {inner}"
+        )),
         AnchorTransportError::LockContention(_) => TrustAnchorError::LockContention,
         AnchorTransportError::TimeoutUncertain(msg) => TrustAnchorError::OutcomeUncertain(msg),
         AnchorTransportError::Unavailable(msg) => TrustAnchorError::Io(msg),
@@ -1107,7 +1130,7 @@ impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
         pending: &PendingAdvance,
     ) -> Result<AnchorAckState, Self::Error> {
         if pending.trust_root_id != self.trust_root_id || pending.role_id != self.role_id {
-            return Err(TrustAnchorError::CoordinateMismatch);
+            return Err(TrustAnchorError::PendingCoordinateRefused);
         }
         let checkpoint = FloorCheckpoint {
             tenant_id: pending.tenant_id.clone(),

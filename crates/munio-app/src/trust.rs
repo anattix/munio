@@ -8,7 +8,8 @@ use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::ports::{
     AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, DurableReceiptStore,
     FloorCheckpoint, FreshnessAnchor, FreshnessAnchorError, FreshnessAnchorErrorKind,
-    MonotonicFloorStore, PendingAdvance, ReceiptRecord, ReceiptStoreError, ReceiptStoreErrorKind,
+    MAX_ADMITTED_FLOOR_EPOCH, MonotonicFloorStore, PendingAdvance, ReceiptRecord,
+    ReceiptStoreError, ReceiptStoreErrorKind,
 };
 use munio_kernel::trust::{
     AdvanceOutcome, AnchorRead, FloorAdmission, FloorReceiptObservation, FloorVector,
@@ -23,9 +24,10 @@ use crate::error::AppError;
 pub struct FloorAdvanceReport {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
-    /// Previously committed local floor epoch (`0` if uninitialized).
+    /// Previously committed local floor epoch (`0` if uninitialized; equals `committed_epoch`
+    /// when recovering an already-committed durable transition).
     pub previous_epoch: u64,
-    /// Newly committed monotonic floor epoch.
+    /// Newly committed (or idempotently recovered) monotonic floor epoch.
     pub committed_epoch: u64,
     /// Canonical SHA-512 state digest committed at `committed_epoch`.
     pub state_digest: Sha512Digest,
@@ -120,18 +122,110 @@ fn extract_accepted_epoch(admission: FloorAdmission) -> Result<u64, AppError> {
     }
 }
 
-fn withdraw_confirmed_rejected_pending<S>(
+fn report_anchor_rejection_with_cleanup<S>(
     store: &mut S,
     pending: &PendingAdvance,
-) -> Result<(), AppError>
+    primary_is_conflict: bool,
+    primary_code: &'static str,
+    primary_detail: String,
+) -> AppError
 where
     S: AnchoredFloorStore,
     S::Error: Display,
 {
-    let _ = store
-        .withdraw_pending_intent(pending)
-        .map_err(|err| AppError::storage("floor_store_pending_withdraw_failed", err.to_string()))?;
-    Ok(())
+    match store.withdraw_pending_intent(pending) {
+        // `Ok(false)` is a documented idempotent no-match result (for example when concurrent
+        // recovery already removed the intent), not an invariant violation.
+        Ok(_removed) => {
+            if primary_is_conflict {
+                AppError::conflict(primary_code, primary_detail)
+            } else {
+                AppError::policy_refused(primary_code, primary_detail)
+            }
+        }
+        Err(withdraw_err) => {
+            let combined = format!(
+                "{primary_detail}; failed to withdraw rejected pending intent: {withdraw_err}"
+            );
+            if primary_is_conflict {
+                AppError::conflict("anchor_digest_conflict_pending_withdraw_failed", combined)
+            } else {
+                AppError::policy_refused(
+                    "anchor_acknowledge_refused_pending_withdraw_failed",
+                    combined,
+                )
+            }
+        }
+    }
+}
+
+fn recover_already_committed_floor<A>(
+    anchor: &mut A,
+    pending: &PendingAdvance,
+    candidate: FloorCheckpoint,
+    latest_anchor: Option<&AssertedAnchorCheckpoint>,
+) -> Result<FloorAdvanceReport, AppError>
+where
+    A: FreshnessAnchor,
+    A::Error: Display,
+{
+    let Some(anchor_cp) = latest_anchor.map(AssertedAnchorCheckpoint::checkpoint) else {
+        return Err(AppError::policy_refused(
+            "anchor_recovery_missing",
+            "cannot recover already-committed local floor without a fresh anchor checkpoint",
+        ));
+    };
+    if anchor_cp.tenant_id != candidate.tenant_id {
+        return Err(AppError::policy_refused(
+            "anchor_recovery_tenant_mismatch",
+            "fresh anchor checkpoint tenant does not match already-committed local floor",
+        ));
+    }
+    if anchor_cp.epoch < candidate.epoch {
+        return Err(AppError::policy_refused(
+            "anchor_recovery_behind_local",
+            "fresh anchor checkpoint epoch is behind already-committed local floor",
+        ));
+    }
+    if anchor_cp.epoch == candidate.epoch && anchor_cp.state_digest != candidate.state_digest {
+        return Err(AppError::policy_refused(
+            "anchor_recovery_digest_mismatch",
+            "fresh anchor checkpoint digest disagrees with already-committed local floor",
+        ));
+    }
+
+    let ack = match anchor.acknowledge_pending(pending) {
+        Ok(ack) => ack,
+        Err(err) => match err.kind() {
+            FreshnessAnchorErrorKind::Conflict => {
+                return Err(AppError::conflict(
+                    "anchor_digest_conflict",
+                    err.to_string(),
+                ));
+            }
+            FreshnessAnchorErrorKind::ConfirmedRefusal => {
+                return Err(AppError::policy_refused(
+                    "anchor_acknowledge_refused",
+                    err.to_string(),
+                ));
+            }
+            FreshnessAnchorErrorKind::Uncertain => {
+                return Err(AppError::storage(
+                    "anchor_acknowledge_failed",
+                    err.to_string(),
+                ));
+            }
+        },
+    };
+    let outcome = confirm_anchor_commit(pending, &ack)?;
+
+    Ok(FloorAdvanceReport {
+        tenant_id: candidate.tenant_id,
+        previous_epoch: candidate.epoch,
+        committed_epoch: candidate.epoch,
+        state_digest: candidate.state_digest,
+        outcome,
+    })
 }
 
 /// Advance a tenant's monotonic trust floor strictly anchor-first over storage-neutral ports.
@@ -196,6 +290,16 @@ where
         .latest_anchor(&candidate.tenant_id)
         .map_err(|err| AppError::storage("anchor_read_failed", err.to_string()))?;
 
+    // Idempotent recovery branch when an interrupted commit already became durable locally:
+    // verify fresh anchor state and full acknowledgement coordinates before returning recovered
+    // success, while keeping strict successor admission for every new advance.
+    if candidate.epoch >= 1
+        && candidate.epoch <= MAX_ADMITTED_FLOOR_EPOCH
+        && current.as_ref() == Some(&candidate)
+    {
+        return recover_already_committed_floor(anchor, pending, candidate, latest_anchor.as_ref());
+    }
+
     let admission = evaluate_trust_floor(
         current.as_ref(),
         latest_anchor
@@ -204,6 +308,7 @@ where
         &candidate,
     )
     .map_err(|err| AppError::from_kernel_error(&err))?;
+    let committed_epoch = extract_accepted_epoch(admission)?;
 
     // Durable pending intent MUST be persisted before submitting to the external anchor so a
     // crash after anchor acknowledgement retains a recoverable local intent.
@@ -218,15 +323,19 @@ where
         Ok(ack) => ack,
         Err(err) => match err.kind() {
             FreshnessAnchorErrorKind::Conflict => {
-                withdraw_confirmed_rejected_pending(store, pending)?;
-                return Err(AppError::conflict(
+                return Err(report_anchor_rejection_with_cleanup(
+                    store,
+                    pending,
+                    true,
                     "anchor_digest_conflict",
                     err.to_string(),
                 ));
             }
             FreshnessAnchorErrorKind::ConfirmedRefusal => {
-                withdraw_confirmed_rejected_pending(store, pending)?;
-                return Err(AppError::policy_refused(
+                return Err(report_anchor_rejection_with_cleanup(
+                    store,
+                    pending,
+                    false,
                     "anchor_acknowledge_refused",
                     err.to_string(),
                 ));
@@ -241,16 +350,15 @@ where
     };
     let outcome = match confirm_anchor_commit(pending, &ack) {
         Ok(committed) => committed,
-        Err(err) => {
-            if matches!(err, AppError::Conflict { .. }) {
-                withdraw_confirmed_rejected_pending(store, pending)?;
-            }
-            return Err(err);
+        Err(AppError::Conflict { code, detail }) => {
+            return Err(report_anchor_rejection_with_cleanup(
+                store, pending, true, code, detail,
+            ));
         }
+        Err(err) => return Err(err),
     };
 
     let previous_epoch = current.map_or(0, |cp| cp.epoch);
-    let committed_epoch = extract_accepted_epoch(admission)?;
     let tenant_id = candidate.tenant_id.clone();
     let state_digest = candidate.state_digest;
 
@@ -379,8 +487,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fmt;
 
-    use munio_contracts::ports::ReceiptId;
-    use munio_kernel::trust::{AnchorAckRecord, AnchoredCheckpoint, AssertedReplayChain};
+    use munio_contracts::ports::{AnchorAckRecord, ReceiptId};
+    use munio_kernel::trust::{AnchoredCheckpoint, AssertedReplayChain};
 
     use super::*;
 
@@ -737,15 +845,23 @@ mod tests {
         assert!(store.floors.is_empty());
         assert!(store.pending.is_empty());
 
-        // Withdrawal failure during confirmed refusal fails closed with Storage.
+        // Withdrawal failure during confirmed refusal preserves PolicyRefused classification
+        // alongside the explicit cleanup-failure code and both diagnostic details.
         store.fail_withdraw = true;
         let Err(withdraw_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
         else {
             return Err("expected withdraw failure to fail closed".into());
         };
-        assert_eq!(withdraw_err.code(), "floor_store_pending_withdraw_failed");
-        assert_eq!(withdraw_err.exit_code(), MunioExitCode::GeneralError);
+        assert!(matches!(withdraw_err, AppError::PolicyRefused { .. }));
+        assert_eq!(
+            withdraw_err.code(),
+            "anchor_acknowledge_refused_pending_withdraw_failed"
+        );
+        assert_eq!(withdraw_err.exit_code(), MunioExitCode::PolicyRefused);
+        let refusal_msg = withdraw_err.to_string();
+        assert!(refusal_msg.contains("anchor confirmed refusal"));
+        assert!(refusal_msg.contains("withdraw error"));
         store.fail_withdraw = false;
         anchor.fail_ack_err = None;
 
@@ -760,6 +876,25 @@ mod tests {
         assert_eq!(adapter_conflict_err.exit_code(), MunioExitCode::Conflict);
         assert!(store.floors.is_empty());
         assert!(store.pending.is_empty());
+
+        // Withdrawal failure during adapter-level Conflict preserves Conflict classification
+        // alongside the explicit cleanup-failure code and both diagnostic details.
+        store.fail_withdraw = true;
+        let Err(conflict_withdraw_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected conflict withdraw failure to fail closed".into());
+        };
+        assert!(matches!(conflict_withdraw_err, AppError::Conflict { .. }));
+        assert_eq!(
+            conflict_withdraw_err.code(),
+            "anchor_digest_conflict_pending_withdraw_failed"
+        );
+        assert_eq!(conflict_withdraw_err.exit_code(), MunioExitCode::Conflict);
+        let conflict_msg = conflict_withdraw_err.to_string();
+        assert!(conflict_msg.contains("anchor digest conflict"));
+        assert!(conflict_msg.contains("withdraw error"));
+        store.fail_withdraw = false;
         anchor.fail_ack_err = None;
 
         // Absent acknowledgement fails closed as pending AND preserves the pending intent.
@@ -788,7 +923,7 @@ mod tests {
         anchor = MemAnchor::default();
 
         // Conflicting digest in anchor acknowledgement withdraws pending intent and fails closed
-        // with Conflict before local commit.
+        // with Conflict before local commit; withdrawal failure still preserves Conflict.
         anchor.override_digest = Some(digest2);
         let Err(conflict_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
@@ -799,6 +934,33 @@ mod tests {
         assert_eq!(conflict_err.exit_code(), MunioExitCode::Conflict);
         assert!(store.floors.is_empty());
         assert!(store.pending.is_empty());
+
+        anchor = MemAnchor::default();
+        anchor.override_digest = Some(digest2);
+        store.fail_withdraw = true;
+        let Err(ack_conflict_withdraw_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected ack conflict withdraw failure to fail closed".into());
+        };
+        assert!(matches!(
+            ack_conflict_withdraw_err,
+            AppError::Conflict { .. }
+        ));
+        assert_eq!(
+            ack_conflict_withdraw_err.code(),
+            "anchor_digest_conflict_pending_withdraw_failed"
+        );
+        assert_eq!(
+            ack_conflict_withdraw_err.exit_code(),
+            MunioExitCode::Conflict
+        );
+        assert!(
+            ack_conflict_withdraw_err
+                .to_string()
+                .contains("withdraw error")
+        );
+        store.fail_withdraw = false;
         anchor = MemAnchor::default();
 
         // Independent trust_root_id mismatch fails closed before local commit and preserves pending.
@@ -856,13 +1018,40 @@ mod tests {
         assert_eq!(anchor.floors.get(&tid), Some(&cp1));
         assert!(store.pending.is_empty());
 
-        // Downgrade (replaying epoch 1) fails closed.
-        let Err(downgrade) =
-            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1)
-        else {
-            return Err("expected downgrade refusal".into());
+        // Idempotent recovery of the identical already-committed (tenant, epoch, digest) succeeds
+        // once fresh anchor state and full acknowledgement coordinates are verified.
+        let recovered_r1 =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())?;
+        assert_eq!(recovered_r1.previous_epoch, 1);
+        assert_eq!(recovered_r1.committed_epoch, 1);
+        assert_eq!(recovered_r1.state_digest, digest1);
+        assert_eq!(recovered_r1.outcome, AdvanceOutcome::Committed);
+
+        // Replaying the same epoch with a DIFFERENT digest still fails closed as a downgrade.
+        let bad_replay_cp1 = FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 1,
+            state_digest: digest2,
         };
-        assert_eq!(downgrade.exit_code(), MunioExitCode::PolicyRefused);
+        let bad_replay_pending1 = PendingAdvance {
+            tenant_id: tid.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            sequence: 1,
+            checkpoint_digest: digest2,
+        };
+        let Err(same_epoch_diff_digest) = advance_trust_floor_anchor_first(
+            &mut store,
+            &mut anchor,
+            &bad_replay_pending1,
+            bad_replay_cp1,
+        ) else {
+            return Err("expected same-epoch different-digest replay refusal".into());
+        };
+        assert_eq!(
+            same_epoch_diff_digest.exit_code(),
+            MunioExitCode::PolicyRefused
+        );
 
         // Interrupted-commit recovery: epoch 2 acknowledged on anchor, local commit fails once,
         // then retry succeeds with identical pending intent and anchor recovery admission.
@@ -894,6 +1083,14 @@ mod tests {
         assert_eq!(r2.committed_epoch, 2);
         assert_eq!(store.floors.get(&tid), Some(&cp2));
         assert!(store.pending.is_empty());
+
+        // Strict downgrade (replaying epoch 1 after epoch 2 is committed) fails closed.
+        let Err(downgrade) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1)
+        else {
+            return Err("expected strict downgrade refusal".into());
+        };
+        assert_eq!(downgrade.exit_code(), MunioExitCode::PolicyRefused);
 
         // Read error branches on store and anchor.
         store.fail_read = true;
@@ -967,6 +1164,263 @@ mod tests {
         assert_eq!(report.committed_epoch, 1);
         assert_eq!(store.floors.get(&tid), Some(&cp_ok));
         assert!(store.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn already_committed_floor_recovery_verifies_anchor_state_and_coordinates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant("0123456789ab")?;
+        let other_tid = tenant("fedcba987654")?;
+        let d1 = Sha512Digest::from_bytes([0x41; 64]);
+        let d2 = Sha512Digest::from_bytes([0x42; 64]);
+        let cp2 = FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 2,
+            state_digest: d2,
+        };
+        let pending2 = PendingAdvance {
+            tenant_id: tid.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            sequence: 2,
+            checkpoint_digest: d2,
+        };
+        let mut store = MemFloorStore::default();
+        store.floors.insert(tid.clone(), cp2.clone());
+
+        // 1. Missing fresh anchor refuses recovery.
+        let mut anchor = MemAnchor::default();
+        let Err(missing) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected missing anchor refusal".into());
+        };
+        assert_eq!(missing.code(), "anchor_recovery_missing");
+        assert_eq!(missing.exit_code(), MunioExitCode::PolicyRefused);
+
+        // 2. Anchor behind local floor refuses recovery.
+        anchor.floors.insert(
+            tid.clone(),
+            FloorCheckpoint {
+                tenant_id: tid.clone(),
+                epoch: 1,
+                state_digest: d1,
+            },
+        );
+        let Err(behind) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected behind-local anchor refusal".into());
+        };
+        assert_eq!(behind.code(), "anchor_recovery_behind_local");
+        assert_eq!(behind.exit_code(), MunioExitCode::PolicyRefused);
+
+        // 3. Anchor at same epoch with conflicting digest refuses recovery.
+        anchor.floors.insert(
+            tid.clone(),
+            FloorCheckpoint {
+                tenant_id: tid.clone(),
+                epoch: 2,
+                state_digest: d1,
+            },
+        );
+        let Err(digest_mismatch) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected digest mismatch refusal".into());
+        };
+        assert_eq!(digest_mismatch.code(), "anchor_recovery_digest_mismatch");
+        assert_eq!(digest_mismatch.exit_code(), MunioExitCode::PolicyRefused);
+
+        // 4. Anchor returning a foreign tenant checkpoint refuses recovery.
+        struct WrongTenantAnchor {
+            foreign_tenant: TenantId,
+            digest: Sha512Digest,
+        }
+        impl FreshnessAnchor for WrongTenantAnchor {
+            type Error = MemAnchorError;
+            fn latest_anchor(
+                &self,
+                _tenant_id: &TenantId,
+            ) -> Result<Option<AssertedAnchorCheckpoint>, Self::Error> {
+                Ok(Some(
+                    AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+                        tenant_id: self.foreign_tenant.clone(),
+                        epoch: 2,
+                        state_digest: self.digest,
+                    })
+                    .map_err(|_| MemAnchorError::ConfirmedRefusal)?,
+                ))
+            }
+            fn acknowledge_pending(
+                &mut self,
+                _pending: &PendingAdvance,
+            ) -> Result<AnchorAckState, Self::Error> {
+                Err(MemAnchorError::Uncertain)
+            }
+        }
+        let mut wrong_tenant_anchor = WrongTenantAnchor {
+            foreign_tenant: other_tid,
+            digest: d2,
+        };
+        let Err(tenant_mismatch) = advance_trust_floor_anchor_first(
+            &mut store,
+            &mut wrong_tenant_anchor,
+            &pending2,
+            cp2.clone(),
+        ) else {
+            return Err("expected foreign tenant anchor refusal".into());
+        };
+        assert_eq!(tenant_mismatch.code(), "anchor_recovery_tenant_mismatch");
+        assert_eq!(tenant_mismatch.exit_code(), MunioExitCode::PolicyRefused);
+
+        // 5. Anchor matching at epoch 2 still fails closed on ack errors or coordinate mismatch.
+        anchor.floors.insert(tid.clone(), cp2.clone());
+        anchor.fail_ack_err = Some(MemAnchorError::Conflict);
+        let Err(ack_conflict) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected recovery ack conflict".into());
+        };
+        assert_eq!(ack_conflict.code(), "anchor_digest_conflict");
+        assert_eq!(ack_conflict.exit_code(), MunioExitCode::Conflict);
+
+        anchor.fail_ack_err = Some(MemAnchorError::ConfirmedRefusal);
+        let Err(ack_refused) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected recovery ack refusal".into());
+        };
+        assert_eq!(ack_refused.code(), "anchor_acknowledge_refused");
+        assert_eq!(ack_refused.exit_code(), MunioExitCode::PolicyRefused);
+
+        anchor.fail_ack_err = Some(MemAnchorError::Uncertain);
+        let Err(ack_uncertain) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected recovery ack uncertain".into());
+        };
+        assert_eq!(ack_uncertain.code(), "anchor_acknowledge_failed");
+        assert_eq!(ack_uncertain.exit_code(), MunioExitCode::GeneralError);
+        anchor.fail_ack_err = None;
+
+        anchor.override_role_id = Some(99);
+        let Err(coord_mismatch) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected recovery coordinate mismatch refusal".into());
+        };
+        assert_eq!(coord_mismatch.code(), "anchor_commit_mismatch");
+        assert_eq!(coord_mismatch.exit_code(), MunioExitCode::PolicyRefused);
+        anchor.override_role_id = None;
+
+        // 6. Anchor ahead of local floor (epoch 3 > 2) still succeeds when ack verifies exact
+        //    pending coordinates.
+        anchor.floors.insert(
+            tid.clone(),
+            FloorCheckpoint {
+                tenant_id: tid.clone(),
+                epoch: 3,
+                state_digest: d1,
+            },
+        );
+        let recovered =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())?;
+        assert_eq!(recovered.previous_epoch, 2);
+        assert_eq!(recovered.committed_epoch, 2);
+        assert_eq!(recovered.state_digest, d2);
+        assert_eq!(recovered.outcome, AdvanceOutcome::Committed);
+        assert!(store.pending.is_empty());
+
+        // 7. Out-of-range epochs (0 and MAX_ADMITTED_FLOOR_EPOCH + 1) never take the recovery
+        //    shortcut even if the store holds a matching synthetic checkpoint.
+        for bad_epoch in [0u64, MAX_ADMITTED_FLOOR_EPOCH + 1] {
+            let bad_cp = FloorCheckpoint {
+                tenant_id: tid.clone(),
+                epoch: bad_epoch,
+                state_digest: d2,
+            };
+            let bad_pending = PendingAdvance {
+                tenant_id: tid.clone(),
+                trust_root_id: 7,
+                role_id: 3,
+                sequence: bad_epoch,
+                checkpoint_digest: d2,
+            };
+            store.floors.insert(tid.clone(), bad_cp.clone());
+            let Err(err) =
+                advance_trust_floor_anchor_first(&mut store, &mut anchor, &bad_pending, bad_cp)
+            else {
+                return Err("expected out-of-range epoch refusal".into());
+            };
+            assert_eq!(err.exit_code(), MunioExitCode::PolicyRefused);
+        }
+
+        // 8. Documented idempotent absence (`Ok(false)` from withdraw_pending_intent) preserves
+        //    the primary refusal/conflict diagnosis cleanly.
+        struct AbsentWithdrawStore(MemFloorStore);
+        impl MonotonicFloorStore for AbsentWithdrawStore {
+            type Error = &'static str;
+            fn current_floor(
+                &self,
+                tenant_id: &TenantId,
+            ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+                self.0.current_floor(tenant_id)
+            }
+            fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error> {
+                self.0.compare_and_advance(next)
+            }
+        }
+        impl AnchoredFloorStore for AbsentWithdrawStore {
+            fn record_pending_intent(
+                &mut self,
+                pending: &PendingAdvance,
+            ) -> Result<(), Self::Error> {
+                self.0.record_pending_intent(pending)
+            }
+            fn withdraw_pending_intent(
+                &mut self,
+                pending: &PendingAdvance,
+            ) -> Result<bool, Self::Error> {
+                let _ = self.0.withdraw_pending_intent(pending)?;
+                Ok(false)
+            }
+            fn commit_anchored_advance(
+                &mut self,
+                pending: &PendingAdvance,
+                ack: &AnchorAckState,
+                next: FloorCheckpoint,
+                latest_anchor: Option<&AssertedAnchorCheckpoint>,
+            ) -> Result<(), Self::Error> {
+                self.0
+                    .commit_anchored_advance(pending, ack, next, latest_anchor)
+            }
+        }
+        let mut absent_store = AbsentWithdrawStore(MemFloorStore::default());
+        let mut ref_anchor = MemAnchor {
+            fail_ack_err: Some(MemAnchorError::ConfirmedRefusal),
+            ..MemAnchor::default()
+        };
+        let p1 = PendingAdvance {
+            tenant_id: tid.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            sequence: 1,
+            checkpoint_digest: d1,
+        };
+        let c1 = FloorCheckpoint {
+            tenant_id: tid,
+            epoch: 1,
+            state_digest: d1,
+        };
+        let Err(absent_err) =
+            advance_trust_floor_anchor_first(&mut absent_store, &mut ref_anchor, &p1, c1)
+        else {
+            return Err("expected confirmed refusal with idempotent absent withdraw".into());
+        };
+        assert_eq!(absent_err.code(), "anchor_acknowledge_refused");
+        assert_eq!(absent_err.exit_code(), MunioExitCode::PolicyRefused);
         Ok(())
     }
 

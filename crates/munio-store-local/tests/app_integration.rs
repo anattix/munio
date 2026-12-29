@@ -243,6 +243,120 @@ fn local_floor_store_confirmed_refusal_withdraws_pending_and_allows_corrected_re
 }
 
 #[test]
+fn local_floor_store_interrupted_durable_commit_recovers_as_success_on_restart() -> TestResult {
+    use munio_contracts::ports::AnchoredFloorStore;
+
+    struct InterruptAfterDurableCommitStore {
+        inner: LocalFloorStore,
+        fail_after_commit: bool,
+    }
+
+    impl MonotonicFloorStore for InterruptAfterDurableCommitStore {
+        type Error = LocalStoreError;
+
+        fn current_floor(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            self.inner.current_floor(tenant_id)
+        }
+
+        fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error> {
+            self.inner.compare_and_advance(next)
+        }
+    }
+
+    impl AnchoredFloorStore for InterruptAfterDurableCommitStore {
+        fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error> {
+            self.inner.record_pending_intent(pending)
+        }
+
+        fn withdraw_pending_intent(
+            &mut self,
+            pending: &PendingAdvance,
+        ) -> Result<bool, Self::Error> {
+            AnchoredFloorStore::withdraw_pending_intent(&mut self.inner, pending)
+        }
+
+        fn commit_anchored_advance(
+            &mut self,
+            pending: &PendingAdvance,
+            ack: &AnchorAckState,
+            next: FloorCheckpoint,
+            latest_anchor: Option<&AssertedAnchorCheckpoint>,
+        ) -> Result<(), Self::Error> {
+            self.inner
+                .commit_anchored_advance(pending, ack, next, latest_anchor)?;
+            if self.fail_after_commit {
+                return Err(LocalStoreError::Io(std::io::Error::other(
+                    "simulated interruption after durable commit.wal",
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = HermeticTempDir::new("munio-store-app-interrupted-commit-recovery")?;
+    let store_dir = dir.path().join("floors");
+    let mut store = InterruptAfterDurableCommitStore {
+        inner: LocalFloorStore::open(&store_dir)?,
+        fail_after_commit: true,
+    };
+    let t = tenant("91919191-9191-4919-8919-919191919104")?;
+    let d1 = Sha512Digest::from_bytes([0x31; 64]);
+    let p1 = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: d1,
+    };
+    let c1 = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d1,
+    };
+
+    // 1. Cutpoint: anchor acknowledges and LocalFloorStore persists commit durably, then the
+    //    caller observes an error before receiving success.
+    let mut anchor = StubAuthenticatedAnchor::new(AnchorReply::MatchExact);
+    let Err(interrupted) =
+        advance_trust_floor_anchor_first(&mut store, &mut anchor, &p1, c1.clone())
+    else {
+        return Err("expected simulated interruption after durable commit".into());
+    };
+    assert_eq!(interrupted.code(), "floor_store_commit_failed");
+    assert_eq!(interrupted.exit_code(), MunioExitCode::GeneralError);
+    drop(store);
+
+    // 2. Restart: reopen LocalFloorStore from disk and verify floor is already durable while
+    //    pending intent was cleared by commit completion.
+    let mut reopened = LocalFloorStore::open(&store_dir)?;
+    assert_eq!(reopened.current_floor(&t)?, Some(c1.clone()));
+    assert!(reopened.recover_pending()?.is_empty());
+
+    // 3. Recovery fails closed if the fresh anchor is missing or disagrees.
+    let mut missing_anchor = StubAuthenticatedAnchor::new(AnchorReply::MatchExact);
+    let Err(missing) =
+        advance_trust_floor_anchor_first(&mut reopened, &mut missing_anchor, &p1, c1.clone())
+    else {
+        return Err("expected missing anchor to refuse recovery".into());
+    };
+    assert_eq!(missing.code(), "anchor_recovery_missing");
+    assert_eq!(missing.exit_code(), MunioExitCode::PolicyRefused);
+
+    // 4. Retrying the exact same request against the authenticated anchor holding c1 recovers as
+    //    committed success instead of failing with TrustFloorDowngrade.
+    let report = advance_trust_floor_anchor_first(&mut reopened, &mut anchor, &p1, c1.clone())?;
+    assert_eq!(report.previous_epoch, 1);
+    assert_eq!(report.committed_epoch, 1);
+    assert_eq!(report.state_digest, d1);
+    assert_eq!(report.outcome, AdvanceOutcome::Committed);
+    assert_eq!(reopened.current_floor(&t)?, Some(c1));
+    Ok(())
+}
+
+#[test]
 fn local_floor_store_anchor_first_rejects_mismatches_and_recovers_after_uncertain_ack() -> TestResult
 {
     let dir = HermeticTempDir::new("munio-store-app-anchor-first")?;

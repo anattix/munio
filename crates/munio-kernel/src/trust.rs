@@ -2,8 +2,11 @@
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::FloorCheckpoint;
-pub use munio_contracts::ports::{AnchorAckRecord, AnchorAckState, PendingAdvance};
+#[cfg(any(test, kani))]
+use munio_contracts::ports::AnchorAckRecord;
+use munio_contracts::ports::{
+    AnchorAckState, FloorCheckpoint, MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance,
+};
 
 use crate::KernelError;
 
@@ -246,12 +249,13 @@ pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> Advance
     }
 }
 
-/// Maximum admissible reconciled value for any floor vector component (`u64::MAX - 2`).
+/// Maximum admissible reconciled value for any floor vector component
+/// ([`munio_contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`], `u64::MAX - 2`).
 ///
 /// Leaving strictly positive headroom below `u64::MAX - 1` and the reserved `u64::MAX` sentinel
 /// guarantees that ordinary checked-successor advances (`max_trusted + 1 < u64::MAX`) remain
 /// possible after reconciliation without prematurely exhausting the epoch space.
-pub const MAX_RECONCILABLE_FLOOR: u64 = u64::MAX - 2;
+pub const MAX_RECONCILABLE_FLOOR: u64 = MAX_ADMITTED_FLOOR_EPOCH;
 
 /// Maximum caller-supplied `max_receipt_advance` permitted by [`reconcile`].
 ///

@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::ids::TenantId;
+use munio_contracts::ports::PendingAdvance;
 use munio_kernel::KernelError;
-use munio_kernel::trust::PendingAdvance;
 
 use crate::LocalStoreError;
 use crate::staging::{
@@ -164,7 +164,7 @@ impl LocalFloorStore {
     /// Durably record an unacknowledged pending advance intent without modifying the active floor.
     ///
     /// Replays any in-flight WAL first, rejects uncommittable `0` and out-of-range sequences above
-    /// [`super::MAX_ADMITTED_FLOOR_EPOCH`] at intake, enforces tenant-wide monotonic sequence numbering
+    /// [`munio_contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`] at intake, enforces tenant-wide monotonic sequence numbering
     /// (rejecting `pending.sequence <= current_floor.epoch` with
     /// [`KernelError::TrustFloorDowngrade`]) and bounded single-step advances
     /// (`<= current_floor.epoch + MAX_ANCHORED_EPOCH_ADVANCE`), deduplicates identical pending

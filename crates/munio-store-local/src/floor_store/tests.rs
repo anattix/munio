@@ -4,8 +4,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use munio_contracts::digest::Sha512Digest;
+use munio_contracts::ports::{AnchorAckRecord, AnchorCheckpointError, MAX_ADMITTED_FLOOR_EPOCH};
 use munio_kernel::KernelError;
-use munio_kernel::trust::AnchorAckRecord;
 
 use super::wal::checkpoint_from_pending;
 use super::*;
@@ -35,8 +35,12 @@ fn digest(byte: u8) -> Sha512Digest {
     Sha512Digest::from_bytes([byte; 64])
 }
 
-fn asserted_anchor(cp: &FloorCheckpoint) -> Result<AssertedAnchor, LocalStoreError> {
-    AssertedAnchor::asserted_verified(cp.clone())
+fn asserted_anchor(cp: &FloorCheckpoint) -> Result<AssertedAnchorCheckpoint, LocalStoreError> {
+    AssertedAnchorCheckpoint::asserted_verified(cp.clone()).map_err(|_| {
+        LocalStoreError::InvalidInput(
+            "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
+        )
+    })
 }
 
 fn make_pending_and_ack(
@@ -4400,17 +4404,17 @@ fn asserted_anchor_and_epoch_step_bounds_fail_closed_across_intake_commit_and_wa
 -> Result<(), LocalStoreError> {
     let tenant = sample_tenant("f4")?;
 
-    // 1. `AssertedAnchor::asserted_verified` enforces `1..=MAX_ADMITTED_FLOOR_EPOCH`.
+    // 1. `AssertedAnchorCheckpoint::asserted_verified` enforces `1..=MAX_ADMITTED_FLOOR_EPOCH`.
     for bad_epoch in [0u64, MAX_ADMITTED_FLOOR_EPOCH + 1, u64::MAX] {
         let bad_cp = FloorCheckpoint {
             tenant_id: tenant.clone(),
             epoch: bad_epoch,
             state_digest: digest(0x01),
         };
-        assert!(matches!(
-            AssertedAnchor::asserted_verified(bad_cp),
-            Err(LocalStoreError::InvalidInput(_))
-        ));
+        assert_eq!(
+            AssertedAnchorCheckpoint::asserted_verified(bad_cp),
+            Err(AnchorCheckpointError::InvalidEpoch)
+        );
     }
     for ok_epoch in [1u64, MAX_ADMITTED_FLOOR_EPOCH] {
         let ok_cp = FloorCheckpoint {
@@ -4418,7 +4422,7 @@ fn asserted_anchor_and_epoch_step_bounds_fail_closed_across_intake_commit_and_wa
             epoch: ok_epoch,
             state_digest: digest(0x02),
         };
-        let asserted = AssertedAnchor::asserted_verified(ok_cp.clone())?;
+        let asserted = asserted_anchor(&ok_cp)?;
         assert_eq!(asserted.checkpoint(), &ok_cp);
     }
 
@@ -5211,8 +5215,8 @@ fn withdraw_exact_pending_intent_enforces_exact_match_and_archives_prior_journal
     assert_eq!(store.recover_pending()?, vec![p1.clone()]);
 
     // Exact match removes the intent, archives the prior pending journal, and allows
-    // recording and committing a corrected intent at the same sequence via
-    // AssertedAnchor::from_asserted_checkpoint.
+    // recording and committing a corrected intent at the same sequence directly via
+    // `AssertedAnchorCheckpoint`.
     let withdrawal = store.withdraw_exact_pending_intent(&p1)?;
     assert_eq!(
         withdrawal.archived_generation.as_deref(),
@@ -5223,10 +5227,9 @@ fn withdraw_exact_pending_intent_enforces_exact_match_and_archives_prior_journal
     assert!(store.recover_pending()?.is_empty());
 
     store.record_pending_intent(&p1)?;
-    let asserted = munio_contracts::ports::AssertedAnchorCheckpoint::asserted_verified(cp1.clone())
+    let asserted = AssertedAnchorCheckpoint::asserted_verified(cp1.clone())
         .map_err(|_| LocalStoreError::InvalidInput("valid checkpoint"))?;
-    let anchor = AssertedAnchor::from_asserted_checkpoint(asserted.clone());
-    assert_eq!(anchor.checkpoint(), &cp1);
+    assert_eq!(asserted.checkpoint(), &cp1);
     assert!(AnchoredFloorStore::withdraw_pending_intent(
         &mut store, &p1
     )?);

@@ -25,6 +25,7 @@ bootstrap-first-use-discovery = []
 test-support = []
 
 [dev-dependencies]
+munio-app = { version = "0.1.0", path = "../munio-app" }
 munio-test-support = { version = "0.1.0", path = "../munio-test-support" }
 munio-trust-anchor = { path = ".", features = ["test-support"] }
 

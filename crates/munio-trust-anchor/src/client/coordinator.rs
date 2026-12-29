@@ -4,11 +4,8 @@ use core::fmt;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::FloorCheckpoint;
-use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorAckState, PendingAdvance, RestoreDecision,
-    commit_advance, evaluate_trust_floor,
-};
+use munio_contracts::ports::{AnchorAckRecord, AnchorAckState, FloorCheckpoint, PendingAdvance};
+use munio_kernel::trust::{AdvanceOutcome, RestoreDecision, commit_advance, evaluate_trust_floor};
 
 use super::nonce::{CsprngNonceProvider, NonceProvider, NonceTracker, OsRngNonceProvider};
 #[cfg(doc)]
@@ -806,7 +803,9 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                     .map_err(CoordinatorError::LocalStore)?;
                 return Ok(AdvanceOutcome::Pending);
             }
-            Err(AnchorTransportError::Protocol(err)) => {
+            Err(
+                AnchorTransportError::PreCommitRejected(err) | AnchorTransportError::Protocol(err),
+            ) => {
                 return Err(CoordinatorError::Anchor(err));
             }
         };
@@ -1387,7 +1386,10 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                         | AnchorTransportError::TimeoutUncertain(_)
                         | AnchorTransportError::LockContention(_),
                     ) => return Ok(AdvanceOutcome::Pending),
-                    Err(AnchorTransportError::Protocol(err)) => {
+                    Err(
+                        AnchorTransportError::PreCommitRejected(err)
+                        | AnchorTransportError::Protocol(err),
+                    ) => {
                         return Err(CoordinatorError::Anchor(err));
                     }
                 }
@@ -1505,7 +1507,10 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
             Err(AnchorTransportError::Unavailable(_) | AnchorTransportError::LockContention(_)) => {
                 (AnchorAckState::Absent, None)
             }
-            Err(AnchorTransportError::Protocol(TrustAnchorError::Conflict { .. })) => {
+            Err(
+                AnchorTransportError::PreCommitRejected(TrustAnchorError::Conflict { .. })
+                | AnchorTransportError::Protocol(TrustAnchorError::Conflict { .. }),
+            ) => {
                 // Only clear the pending intent after cryptographically verifying that the same
                 // anchor holds a fresh head (at or above the active signing-key-set epoch floor)
                 // hash-chain linked to a differing co-signed checkpoint at `(tenant_id, sequence)`.
@@ -1519,12 +1524,20 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                     .map_err(CoordinatorError::LocalStore)?;
                 return Ok(AdvanceOutcome::Conflict);
             }
-            Err(AnchorTransportError::Protocol(
-                err @ (TrustAnchorError::ChainBroken { .. }
-                | TrustAnchorError::SequenceJump { .. }
-                | TrustAnchorError::SequenceRegression { .. }
-                | TrustAnchorError::HistoryCompacted { .. }),
-            )) => match self.resolve_protocol_rejection(
+            Err(
+                AnchorTransportError::PreCommitRejected(
+                    err @ (TrustAnchorError::ChainBroken { .. }
+                    | TrustAnchorError::SequenceJump { .. }
+                    | TrustAnchorError::SequenceRegression { .. }
+                    | TrustAnchorError::HistoryCompacted { .. }),
+                )
+                | AnchorTransportError::Protocol(
+                    err @ (TrustAnchorError::ChainBroken { .. }
+                    | TrustAnchorError::SequenceJump { .. }
+                    | TrustAnchorError::SequenceRegression { .. }
+                    | TrustAnchorError::HistoryCompacted { .. }),
+                ),
+            ) => match self.resolve_protocol_rejection(
                 local,
                 &record,
                 active_head.map(AnchorHeadPayload::anchor_id),
@@ -1546,7 +1559,9 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                     return Err(resolution_err);
                 }
             },
-            Err(AnchorTransportError::Protocol(err)) => {
+            Err(
+                AnchorTransportError::PreCommitRejected(err) | AnchorTransportError::Protocol(err),
+            ) => {
                 return Err(CoordinatorError::Anchor(err));
             }
         };
