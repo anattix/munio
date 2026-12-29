@@ -1,18 +1,30 @@
 //! Bounded pure-Rust Linux host fact parsers and canonical MCJ-1 fact evidence projection.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 
 use munio_contracts::mcj1::JsonValue;
-use munio_host::FactScope;
+use munio_host::{FactScope, HostStepExecutionContext};
 
 use crate::error::LinuxHostError;
+use crate::os_policy::{CHUNK_IO_BYTES, check_step_ctx};
 
-/// Maximum byte length accepted when parsing any single Linux fact file (`/etc/os-release`,
-/// `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/sys/kernel/random/boot_id`).
+/// Maximum byte length accepted when parsing standard Linux fact files (`/etc/os-release`,
+/// `/proc/meminfo`, `/proc/uptime`, `/proc/sys/kernel/random/boot_id`).
 pub const MAX_LINUX_FACT_FILE_BYTES: usize = 262_144;
 
-/// Maximum line count processed when parsing any Linux fact file.
+/// Maximum line count processed when parsing standard Linux fact files.
 pub const MAX_LINUX_FACT_LINES: usize = 4_096;
+
+/// Dedicated maximum byte length accepted when parsing `/proc/cpuinfo` on high-core-count Linux
+/// servers (8 MiB — accommodates 2,048+ logical CPUs while staying strictly bounded).
+pub const MAX_LINUX_CPUINFO_BYTES: usize = 8_388_608;
+
+/// Dedicated maximum line count processed when parsing `/proc/cpuinfo` on high-core-count hosts.
+pub const MAX_LINUX_CPUINFO_LINES: usize = 131_072;
+
+/// Maximum byte length permitted for any single `/proc/cpuinfo` line during streaming parsing.
+pub const MAX_LINUX_CPUINFO_LINE_BYTES: usize = 16_384;
 
 /// Maximum collection entries (packages, services, interfaces) admitted into a single fact
 /// projection payload.
@@ -145,34 +157,74 @@ fn sanitize_single_line_text(raw: &str) -> Result<String, LinuxHostError> {
 fn unquote_os_release_value(raw: &str) -> Result<String, LinuxHostError> {
     let trimmed = raw.trim();
     if let Some(after_open) = trimmed.strip_prefix('"') {
-        let Some(inner) = after_open.strip_suffix('"') else {
+        let mut out = String::with_capacity(after_open.len());
+        let mut chars = after_open.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(LinuxHostError::InvalidFactPayload(
+                            "dangling escape sequence in /etc/os-release value",
+                        ));
+                    };
+                    if matches!(next, '"' | '\\' | '$' | '`' | '\'') {
+                        out.push(next);
+                    } else {
+                        return Err(LinuxHostError::InvalidFactPayload(
+                            "unsupported backslash escape in /etc/os-release double-quoted value",
+                        ));
+                    }
+                }
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => out.push(ch),
+            }
+        }
+        if !closed {
             return Err(LinuxHostError::InvalidFactPayload(
                 "unterminated double-quoted /etc/os-release value",
             ));
-        };
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                let Some(next) = chars.next() else {
-                    return Err(LinuxHostError::InvalidFactPayload(
-                        "dangling escape sequence in /etc/os-release value",
-                    ));
-                };
-                out.push(next);
-            } else {
-                out.push(ch);
-            }
+        }
+        if chars.next().is_some() {
+            return Err(LinuxHostError::InvalidFactPayload(
+                "unexpected trailing characters after closing double quote in /etc/os-release",
+            ));
         }
         return sanitize_single_line_text(&out);
     }
     if let Some(after_open) = trimmed.strip_prefix('\'') {
-        let Some(inner) = after_open.strip_suffix('\'') else {
+        let mut out = String::with_capacity(after_open.len());
+        let mut chars = after_open.chars();
+        let mut closed = false;
+        for ch in chars.by_ref() {
+            if ch == '\'' {
+                closed = true;
+                break;
+            }
+            out.push(ch);
+        }
+        if !closed {
             return Err(LinuxHostError::InvalidFactPayload(
                 "unterminated single-quoted /etc/os-release value",
             ));
-        };
-        return sanitize_single_line_text(inner);
+        }
+        if chars.next().is_some() {
+            return Err(LinuxHostError::InvalidFactPayload(
+                "unexpected trailing characters after closing single quote in /etc/os-release",
+            ));
+        }
+        return sanitize_single_line_text(&out);
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '"' || c == '\'' || c.is_ascii_whitespace())
+    {
+        return Err(LinuxHostError::InvalidFactPayload(
+            "unquoted /etc/os-release value contains disallowed quote or whitespace",
+        ));
     }
     sanitize_single_line_text(trimmed)
 }
@@ -297,45 +349,175 @@ pub fn parse_meminfo(raw: &str) -> Result<LinuxMemoryFacts, LinuxHostError> {
     Ok(facts)
 }
 
-/// Parse `/proc/cpuinfo` contents into bounded logical CPU count and model summary.
+fn consume_cpuinfo_line(
+    line: &str,
+    logical_cpus: &mut u32,
+    model_name: &mut Option<String>,
+) -> Result<(), LinuxHostError> {
+    let Some((key, rest)) = line.split_once(':') else {
+        return Ok(());
+    };
+    match key.trim() {
+        "processor" => {
+            *logical_cpus =
+                logical_cpus
+                    .checked_add(1)
+                    .ok_or(LinuxHostError::InvalidFactPayload(
+                        "/proc/cpuinfo logical CPU count overflow",
+                    ))?;
+        }
+        "model name" | "Hardware" if model_name.is_none() => {
+            let cleaned = sanitize_single_line_text(rest)?;
+            if !cleaned.is_empty() {
+                *model_name = Some(cleaned);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parse `/proc/cpuinfo` contents into bounded logical CPU count and model summary using dedicated
+/// large-host ceilings ([`MAX_LINUX_CPUINFO_BYTES`] and [`MAX_LINUX_CPUINFO_LINES`]).
 ///
 /// # Errors
 ///
-/// Returns [`LinuxHostError::InvalidFactPayload`] if bounds are exceeded, control bytes appear, or
-/// zero logical `processor` entries are found.
+/// Returns [`LinuxHostError::InvalidFactPayload`] if bounds are exceeded, NUL/control bytes
+/// appear, or zero logical `processor` entries are found.
 pub fn parse_cpuinfo(raw: &str) -> Result<LinuxCpuFacts, LinuxHostError> {
-    check_fact_input_bounds(raw)?;
+    if raw.len() > MAX_LINUX_CPUINFO_BYTES {
+        return Err(LinuxHostError::InvalidFactPayload(
+            "/proc/cpuinfo exceeds maximum byte limit",
+        ));
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err(LinuxHostError::InvalidFactPayload(
+            "/proc/cpuinfo contains NUL byte",
+        ));
+    }
     let mut logical_cpus = 0u32;
     let mut model_name: Option<String> = None;
     let mut lines = 0usize;
     for line in raw.lines() {
         lines += 1;
-        if lines > MAX_LINUX_FACT_LINES {
+        if lines > MAX_LINUX_CPUINFO_LINES {
             return Err(LinuxHostError::InvalidFactPayload(
                 "/proc/cpuinfo exceeds maximum line count",
             ));
         }
-        let Some((key, rest)) = line.split_once(':') else {
-            continue;
-        };
-        match key.trim() {
-            "processor" => {
-                logical_cpus =
-                    logical_cpus
-                        .checked_add(1)
-                        .ok_or(LinuxHostError::InvalidFactPayload(
-                            "/proc/cpuinfo logical CPU count overflow",
-                        ))?;
+        if line.len() > MAX_LINUX_CPUINFO_LINE_BYTES {
+            return Err(LinuxHostError::InvalidFactPayload(
+                "/proc/cpuinfo line exceeds maximum byte length",
+            ));
+        }
+        consume_cpuinfo_line(line, &mut logical_cpus, &mut model_name)?;
+    }
+    if logical_cpus == 0 {
+        return Err(LinuxHostError::InvalidFactPayload(
+            "/proc/cpuinfo contains zero processor entries",
+        ));
+    }
+    Ok(LinuxCpuFacts {
+        logical_cpus,
+        model_name,
+    })
+}
+
+/// Stream-parse `/proc/cpuinfo` from a [`Read`] source in bounded [`CHUNK_IO_BYTES`] chunks
+/// without buffering the entire file in memory, enforcing [`MAX_LINUX_CPUINFO_BYTES`],
+/// [`MAX_LINUX_CPUINFO_LINES`], [`MAX_LINUX_CPUINFO_LINE_BYTES`], and cooperative `ctx`
+/// cancellation/deadlines.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::Cancelled`], [`LinuxHostError::DeadlineExceeded`],
+/// [`LinuxHostError::InvalidFactPayload`], or [`LinuxHostError::SystemOperationFailed`].
+pub fn parse_cpuinfo_reader<R: Read>(
+    reader: &mut R,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<LinuxCpuFacts, LinuxHostError> {
+    let mut logical_cpus = 0u32;
+    let mut model_name: Option<String> = None;
+    let mut total_bytes = 0usize;
+    let mut lines = 0usize;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; CHUNK_IO_BYTES];
+
+    let process_line = |buf: &mut Vec<u8>,
+                        lines: &mut usize,
+                        logical_cpus: &mut u32,
+                        model_name: &mut Option<String>|
+     -> Result<(), LinuxHostError> {
+        *lines += 1;
+        if *lines > MAX_LINUX_CPUINFO_LINES {
+            return Err(LinuxHostError::InvalidFactPayload(
+                "/proc/cpuinfo exceeds maximum line count",
+            ));
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        let line = std::str::from_utf8(buf).map_err(|_| {
+            LinuxHostError::InvalidFactPayload("/proc/cpuinfo line is not valid UTF-8")
+        })?;
+        consume_cpuinfo_line(line, logical_cpus, model_name)?;
+        buf.clear();
+        Ok(())
+    };
+
+    loop {
+        check_step_ctx(ctx)?;
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if !line_buf.is_empty() {
+                    process_line(
+                        &mut line_buf,
+                        &mut lines,
+                        &mut logical_cpus,
+                        &mut model_name,
+                    )?;
+                }
+                break;
             }
-            "model name" | "Hardware" if model_name.is_none() => {
-                let cleaned = sanitize_single_line_text(rest)?;
-                if !cleaned.is_empty() {
-                    model_name = Some(cleaned);
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n);
+                if total_bytes > MAX_LINUX_CPUINFO_BYTES {
+                    return Err(LinuxHostError::InvalidFactPayload(
+                        "/proc/cpuinfo exceeds maximum byte limit",
+                    ));
+                }
+                for &b in &chunk[..n] {
+                    if b == 0 {
+                        return Err(LinuxHostError::InvalidFactPayload(
+                            "/proc/cpuinfo contains NUL byte",
+                        ));
+                    }
+                    if b == b'\n' {
+                        process_line(
+                            &mut line_buf,
+                            &mut lines,
+                            &mut logical_cpus,
+                            &mut model_name,
+                        )?;
+                    } else {
+                        if line_buf.len() >= MAX_LINUX_CPUINFO_LINE_BYTES {
+                            return Err(LinuxHostError::InvalidFactPayload(
+                                "/proc/cpuinfo line exceeds maximum byte length",
+                            ));
+                        }
+                        line_buf.push(b);
+                    }
                 }
             }
-            _ => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(LinuxHostError::SystemOperationFailed(
+                    "failed to read /proc/cpuinfo",
+                ));
+            }
         }
     }
+
     if logical_cpus == 0 {
         return Err(LinuxHostError::InvalidFactPayload(
             "/proc/cpuinfo contains zero processor entries",
@@ -782,6 +964,34 @@ IGNORED_KEY=ignored\n";
         assert!(parse_os_release("ID=a\nNAME=\"bad\x07ctrl\"\n").is_err());
         assert!(parse_os_release("ID=a\0b\nNAME=x\n").is_err());
 
+        // Strict freedesktop os-release quote and escape grammar:
+        // - Double quotes accept only \", \\, \$, \`, and \' escapes; reject unescaped interior
+        //   quotes, trailing garbage, and unknown escape sequences.
+        // - Single quotes preserve backslashes literally and reject interior single quotes or
+        //   trailing garbage.
+        // - Unquoted values reject quotes and whitespace.
+        let escaped = parse_os_release(
+            "ID=custom\nNAME=\"Alpha \\\"Beta\\\" \\\\ \\$1 \\`cmd\\` \\'q\\'\"\nVERSION_ID='raw\\back\\slash'\n",
+        );
+        assert_eq!(
+            escaped,
+            Ok(LinuxOsRelease {
+                id: "custom".to_owned(),
+                name: "Alpha \"Beta\" \\ $1 `cmd` 'q'".to_owned(),
+                version_id: Some("raw\\back\\slash".to_owned()),
+                pretty_name: None,
+                build_id: None,
+            })
+        );
+        assert!(parse_os_release("ID=a\nNAME=\"Example\"suffix\"\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME=\"Example\"extra\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME=\"bad\\z\"\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME='Example'suffix'\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME='Example'extra\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME=unquoted\"quote\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME=unquoted'quote\n").is_err());
+        assert!(parse_os_release("ID=a\nNAME=unquoted with space\n").is_err());
+
         // Empty optional fields must remain None rather than Some("").
         let empty_optionals = parse_os_release(
             "ID=alpine\nNAME=Alpine\nVERSION_ID=\"\"\nPRETTY_NAME=''\nBUILD_ID=\n",
@@ -871,15 +1081,164 @@ IGNORED_KEY=ignored\n";
                 model_name: Some("Raspberry Pi".to_owned()),
             })
         );
+
+        // Representative 512-CPU host (/proc/cpuinfo exceeds generic 256 KiB / 4,096 line fact
+        // limits) parses cleanly via both `parse_cpuinfo` and streaming `parse_cpuinfo_reader`.
+        let mut large_cpuinfo = String::with_capacity(600_000);
+        for cpu_idx in 0..512u32 {
+            large_cpuinfo.push_str(&format!(
+                "processor\t: {cpu_idx}\n\
+                 vendor_id\t: AuthenticAMD\n\
+                 cpu family\t: 25\n\
+                 model\t\t: 17\n\
+                 model name\t: AMD EPYC 9754 128-Core Processor\n\
+                 stepping\t: 1\n\
+                 cpu MHz\t\t: 2250.000\n\
+                 cache size\t: 1024 KB\n\
+                 flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good amd_lbr_v2 nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba perfmon_v2 ibrs ibpb stibp ibrs_enhanced vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx512_bf16 clzero irperf xsaveerptr rdpru wbnoinvd amd_ppin cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif x2avic v_spec_ctrl avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid overflow_recov succor smca fsrm flush_l1d\n\n"
+            ));
+        }
+        assert!(large_cpuinfo.len() > MAX_LINUX_FACT_FILE_BYTES);
+        assert!(large_cpuinfo.lines().count() > MAX_LINUX_FACT_LINES);
+        let expected_large = LinuxCpuFacts {
+            logical_cpus: 512,
+            model_name: Some("AMD EPYC 9754 128-Core Processor".to_owned()),
+        };
+        assert_eq!(parse_cpuinfo(&large_cpuinfo), Ok(expected_large.clone()));
+
+        struct StaticClock(u64);
+        impl munio_execution::host_ipc::HostIpcMonotonicClock for StaticClock {
+            fn now_monotonic_micros(&self) -> u64 {
+                self.0
+            }
+        }
+        struct InterruptedThenData<'a> {
+            interrupted_once: bool,
+            cursor: io::Cursor<&'a [u8]>,
+        }
+        impl Read for InterruptedThenData<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                self.cursor.read(buf)
+            }
+        }
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("io failure"))
+            }
+        }
+
+        let clock = StaticClock(1_000);
+        let cancel_off = std::sync::atomic::AtomicBool::new(false);
+        let ctx = HostStepExecutionContext::new(
+            &clock,
+            100_000,
+            std::time::Duration::from_secs(1),
+            &cancel_off,
+        );
+        let mut eintr_reader = InterruptedThenData {
+            interrupted_once: false,
+            cursor: io::Cursor::new(large_cpuinfo.as_bytes()),
+        };
+        assert_eq!(
+            parse_cpuinfo_reader(&mut eintr_reader, &ctx),
+            Ok(expected_large)
+        );
+        // CRLF + missing trailing newline handling.
+        let mut crlf_cursor = io::Cursor::new(b"processor : 0\r\nmodel name : Test CPU".as_slice());
+        assert_eq!(
+            parse_cpuinfo_reader(&mut crlf_cursor, &ctx),
+            Ok(LinuxCpuFacts {
+                logical_cpus: 1,
+                model_name: Some("Test CPU".to_owned()),
+            })
+        );
+        // Reader error paths: I/O error, NUL, non-UTF-8, oversized line, zero processors, cancelled.
+        assert!(matches!(
+            parse_cpuinfo_reader(&mut FailingReader, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new(b"processor : 0\0".as_slice()), &ctx)
+                .is_err()
+        );
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new([0xffu8, 0xfe].as_slice()), &ctx).is_err()
+        );
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new(b"no_proc : 1\n".as_slice()), &ctx).is_err()
+        );
+        let exact_line = format!(
+            "processor : 0\n{}\n",
+            "a".repeat(MAX_LINUX_CPUINFO_LINE_BYTES)
+        );
+        assert!(parse_cpuinfo(&exact_line).is_ok());
+        assert!(parse_cpuinfo_reader(&mut io::Cursor::new(exact_line.as_bytes()), &ctx).is_ok());
+        let over_line = format!(
+            "processor : 0\n{}\n",
+            "a".repeat(MAX_LINUX_CPUINFO_LINE_BYTES + 1)
+        );
+        assert!(parse_cpuinfo(&over_line).is_err());
+        assert!(parse_cpuinfo_reader(&mut io::Cursor::new(over_line.as_bytes()), &ctx).is_err());
+        assert!(parse_cpuinfo("processor : 0\0").is_err());
+        let cancel_on = std::sync::atomic::AtomicBool::new(true);
+        let cancelled_ctx = HostStepExecutionContext::new(
+            &clock,
+            100_000,
+            std::time::Duration::from_secs(1),
+            &cancel_on,
+        );
+        assert_eq!(
+            parse_cpuinfo_reader(
+                &mut io::Cursor::new(b"processor : 0\n".as_slice()),
+                &cancelled_ctx
+            ),
+            Err(LinuxHostError::Cancelled)
+        );
+        // Exact dedicated cpuinfo line and byte ceilings (+1 fails closed).
         let cpu_exact_lines = format!(
             "processor : 0\n{}",
-            "other : 1\n".repeat(MAX_LINUX_FACT_LINES - 1)
+            "x\n".repeat(MAX_LINUX_CPUINFO_LINES - 1)
         );
         assert!(parse_cpuinfo(&cpu_exact_lines).is_ok());
-        let cpu_too_many_one = format!("{cpu_exact_lines}other : 1\n");
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new(cpu_exact_lines.as_bytes()), &ctx).is_ok()
+        );
+        let cpu_too_many_one = format!("{cpu_exact_lines}x\n");
         assert!(parse_cpuinfo(&cpu_too_many_one).is_err());
-        let cpu_too_many_two = format!("{cpu_exact_lines}other : 1\nother : 1\n");
-        assert!(parse_cpuinfo(&cpu_too_many_two).is_err());
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new(cpu_too_many_one.as_bytes()), &ctx).is_err()
+        );
+        let cpu_header = "processor : 0\n";
+        let cpu_line = format!("{}\n", "b".repeat(8_000));
+        let remaining_bytes = MAX_LINUX_CPUINFO_BYTES - cpu_header.len();
+        let full_lines = remaining_bytes / cpu_line.len();
+        let tail_len = remaining_bytes % cpu_line.len();
+        let mut cpu_exact_bytes = String::with_capacity(MAX_LINUX_CPUINFO_BYTES);
+        cpu_exact_bytes.push_str(cpu_header);
+        for _ in 0..full_lines {
+            cpu_exact_bytes.push_str(&cpu_line);
+        }
+        if tail_len > 0 {
+            cpu_exact_bytes.push_str(&"b".repeat(tail_len));
+        }
+        assert_eq!(cpu_exact_bytes.len(), MAX_LINUX_CPUINFO_BYTES);
+        assert!(parse_cpuinfo(&cpu_exact_bytes).is_ok());
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new(cpu_exact_bytes.as_bytes()), &ctx).is_ok()
+        );
+        let mut cpu_oversized_bytes = cpu_exact_bytes;
+        cpu_oversized_bytes.push('b');
+        assert_eq!(cpu_oversized_bytes.len(), MAX_LINUX_CPUINFO_BYTES + 1);
+        assert!(parse_cpuinfo(&cpu_oversized_bytes).is_err());
+        assert!(
+            parse_cpuinfo_reader(&mut io::Cursor::new(cpu_oversized_bytes.as_bytes()), &ctx)
+                .is_err()
+        );
 
         assert_eq!(parse_uptime_secs("12345.67 45678.90\n"), Ok(12_345));
         assert_eq!(parse_uptime_secs("42 10\n"), Ok(42));

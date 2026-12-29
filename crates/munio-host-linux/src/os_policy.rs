@@ -6,14 +6,19 @@ use std::io::{self, Read, Write};
 use munio_contracts::digest::Sha512Digest;
 use munio_host::HostStepExecutionContext;
 
-use crate::backend::LinuxDirectoryTrustPolicy;
+use crate::backend::LinuxFileModePolicy;
+use crate::confinement::validate_linux_file_mode_bits;
 use crate::error::LinuxHostError;
 
 /// Chunk size (`8 KiB`) used for bounded reads and cooperative chunked writes.
 pub const CHUNK_IO_BYTES: usize = 8_192;
 
+/// Default maximum managed file payload size (`1 MiB`) for confined Linux file reads and staged
+/// writes, kept distinct from [`crate::facts::MAX_LINUX_FACT_FILE_BYTES`].
+pub const DEFAULT_MAX_MANAGED_FILE_BYTES: usize = 1_048_576;
+
 /// Default owner-only file creation mode (`0600`) for managed Linux files when no explicit mode is
-/// specified.
+/// specified and no existing trusted leaf metadata is preserved.
 pub const DEFAULT_MANAGED_FILE_MODE: u32 = 0o600;
 
 /// Unix sticky bit (`01000`), permitted on root-owned shared ancestor directories such as `/tmp`.
@@ -134,19 +139,22 @@ pub fn validate_ancestor_directory_stat(
     }
 }
 
-/// Validate ownership and write permissions of a managed root or intermediate directory under
-/// `dir_trust`.
+/// Validate ownership and strict non-writability of a managed root or intermediate directory.
+///
+/// Managed roots and intermediate directories are **never** allowed to be group- or
+/// world-writable (`0o022`), even when a descendant path matches a writable file-mode exception
+/// root in `FileTargetPolicy` (`group_writable_exception_roots` / `world_writable_exception_roots`
+/// govern leaf file mode validation only).
 ///
 /// # Errors
 ///
 /// Returns [`LinuxHostError::PathConfinement`] if the descriptor is not a directory, is owned by
-/// neither root nor `euid`, or violates `dir_trust`.
+/// neither root nor `euid`, or has group- or world-write bits set.
 pub fn validate_managed_directory_stat(
     is_dir: bool,
     st_uid: u32,
     st_mode: u32,
     euid: u32,
-    dir_trust: LinuxDirectoryTrustPolicy,
 ) -> Result<(), LinuxHostError> {
     if !is_dir {
         return Err(LinuxHostError::PathConfinement(
@@ -158,17 +166,90 @@ pub fn validate_managed_directory_stat(
             "Linux managed directory owner is neither root nor adapter effective UID",
         ));
     }
-    if !dir_trust.allow_world_writable && (st_mode & 0o002) != 0 {
+    if (st_mode & UNIX_GROUP_WORLD_WRITE_MASK) != 0 {
         return Err(LinuxHostError::PathConfinement(
-            "Linux managed directory must not be world-writable without policy exception",
-        ));
-    }
-    if !dir_trust.allow_group_writable && (st_mode & 0o020) != 0 {
-        return Err(LinuxHostError::PathConfinement(
-            "Linux managed directory must not be group-writable without policy exception",
+            "Linux managed directory must not be group- or world-writable",
         ));
     }
     Ok(())
+}
+
+/// Validate ownership and mode authority of an existing confined regular leaf file.
+///
+/// Independently of whether a caller specified optional desired owner/mode fields, a confined
+/// regular leaf file is trusted only when:
+/// - Its owner UID is root (`0`), the adapter effective UID (`euid`), or an explicitly
+///   policy-approved `approved_desired_uid`.
+/// - Its POSIX mode bits (`st_mode & 0o7777`) carry no SUID/SGID/sticky bits and no unauthorized
+///   group- or world-write bits outside `file_mode_policy`.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::PathConfinement`] if the leaf owner or mode bits are untrusted.
+pub fn validate_confined_leaf_authority(
+    st_uid: u32,
+    st_mode: u32,
+    euid: u32,
+    approved_desired_uid: Option<u32>,
+    file_mode_policy: LinuxFileModePolicy,
+) -> Result<(), LinuxHostError> {
+    let trusted_owner = st_uid == 0 || st_uid == euid || approved_desired_uid == Some(st_uid);
+    if !trusted_owner {
+        return Err(LinuxHostError::PathConfinement(
+            "confined Linux target file owner is untrusted",
+        ));
+    }
+    validate_linux_file_mode_bits(
+        st_mode & POSIX_MODE_BITS_MASK,
+        file_mode_policy.allow_group_writable_file,
+        file_mode_policy.allow_world_writable_file,
+    )?;
+    Ok(())
+}
+
+/// Effective target metadata for staging a replacement regular file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedFileMetadata {
+    /// Target POSIX mode bits (`0o000..=0o777`) to apply on the staged descriptor.
+    pub mode: u32,
+    /// Optional target UID to apply via `fchown` (`None` preserves the adapter's effective UID).
+    pub uid: Option<u32>,
+    /// Optional target GID to apply via `fchown` (`None` preserves the adapter's effective GID).
+    pub gid: Option<u32>,
+}
+
+/// Compute effective mode/owner/group metadata for an atomic staged replacement.
+///
+/// When replacing an existing **trusted** regular file (`existing_trusted = Some(obs)`), omitted
+/// desired mode/owner/group fields preserve the existing trusted leaf's metadata (only requesting
+/// `fchown` for preserved UID/GID when they differ from the adapter's effective `euid`/`egid`).
+/// When creating a new file or replacing an **untrusted** leaf (`existing_trusted = None`),
+/// omitted mode falls back to [`DEFAULT_MANAGED_FILE_MODE`] (`0600`) and omitted owner/group
+/// remain the adapter's effective identity.
+#[must_use]
+pub fn resolve_staged_file_metadata(
+    validated_mode: Option<u32>,
+    desired_uid: Option<u32>,
+    desired_gid: Option<u32>,
+    existing_trusted: Option<ObservedFileMetadata>,
+    euid: u32,
+    egid: u32,
+) -> StagedFileMetadata {
+    let mode = validated_mode
+        .unwrap_or_else(|| existing_trusted.map_or(DEFAULT_MANAGED_FILE_MODE, |obs| obs.mode));
+    let uid = desired_uid
+        .or_else(|| existing_trusted.and_then(|obs| (obs.uid != euid).then_some(obs.uid)));
+    let gid = desired_gid
+        .or_else(|| existing_trusted.and_then(|obs| (obs.gid != egid).then_some(obs.gid)));
+    StagedFileMetadata { mode, uid, gid }
+}
+
+/// Return `true` when an `openat2` error code indicates kernel or seccomp unavailability
+/// (`ENOSYS` or `EPERM`) and the caller may fall back to dirfd-anchored `openat` relative to an
+/// already-verified parent directory descriptor.
+#[must_use]
+pub const fn should_fallback_openat2_errno(raw_errno: i32, enosys: i32, eperm: i32) -> bool {
+    raw_errno == enosys || raw_errno == eperm
 }
 
 /// Validate ownership and strict non-writability of a parent directory prior to unlinking a file.
@@ -547,24 +628,95 @@ mod tests {
         assert!(validate_ancestor_directory_stat(true, 0, 0o777, 1000).is_err());
         assert!(validate_ancestor_directory_stat(true, 2000, 0o755, 1000).is_err());
 
-        // Managed directory authority
-        let strict = LinuxDirectoryTrustPolicy::default();
-        assert!(validate_managed_directory_stat(false, 0, 0o755, 1000, strict).is_err());
-        assert!(validate_managed_directory_stat(true, 2000, 0o755, 1000, strict).is_err());
-        assert!(validate_managed_directory_stat(true, 0, 0o755, 1000, strict).is_ok());
-        assert!(validate_managed_directory_stat(true, 1000, 0o700, 1000, strict).is_ok());
-        assert!(validate_managed_directory_stat(true, 1000, 0o757, 1000, strict).is_err());
-        assert!(validate_managed_directory_stat(true, 1000, 0o775, 1000, strict).is_err());
-        let allow_world = LinuxDirectoryTrustPolicy {
-            allow_world_writable: true,
-            allow_group_writable: false,
+        // Managed directory authority is strictly non-writable by group/world.
+        assert!(validate_managed_directory_stat(false, 0, 0o755, 1000).is_err());
+        assert!(validate_managed_directory_stat(true, 2000, 0o755, 1000).is_err());
+        assert!(validate_managed_directory_stat(true, 0, 0o755, 1000).is_ok());
+        assert!(validate_managed_directory_stat(true, 1000, 0o700, 1000).is_ok());
+        assert!(validate_managed_directory_stat(true, 1000, 0o757, 1000).is_err());
+        assert!(validate_managed_directory_stat(true, 1000, 0o775, 1000).is_err());
+        assert!(validate_managed_directory_stat(true, 0, 0o775, 1000).is_err());
+        assert!(validate_managed_directory_stat(true, 0, 0o1777, 1000).is_err());
+
+        // Leaf file authority checks owner + write-bit/special-bit policy independently of desired metadata.
+        let strict_file = LinuxFileModePolicy::default();
+        let group_file = LinuxFileModePolicy {
+            allow_group_writable_file: true,
+            allow_world_writable_file: false,
         };
-        assert!(validate_managed_directory_stat(true, 1000, 0o757, 1000, allow_world).is_ok());
-        let allow_group = LinuxDirectoryTrustPolicy {
-            allow_world_writable: false,
-            allow_group_writable: true,
+        let world_file = LinuxFileModePolicy {
+            allow_group_writable_file: true,
+            allow_world_writable_file: true,
         };
-        assert!(validate_managed_directory_stat(true, 1000, 0o775, 1000, allow_group).is_ok());
+        assert!(validate_confined_leaf_authority(0, 0o644, 1000, None, strict_file).is_ok());
+        assert!(validate_confined_leaf_authority(1000, 0o600, 1000, None, strict_file).is_ok());
+        assert!(validate_confined_leaf_authority(2000, 0o600, 1000, None, strict_file).is_err());
+        assert!(
+            validate_confined_leaf_authority(2000, 0o600, 1000, Some(2000), strict_file).is_ok()
+        );
+        assert!(validate_confined_leaf_authority(1000, 0o660, 1000, None, strict_file).is_err());
+        assert!(validate_confined_leaf_authority(1000, 0o660, 1000, None, group_file).is_ok());
+        assert!(validate_confined_leaf_authority(1000, 0o666, 1000, None, group_file).is_err());
+        assert!(validate_confined_leaf_authority(1000, 0o666, 1000, None, world_file).is_ok());
+        assert!(validate_confined_leaf_authority(1000, 0o4600, 1000, None, world_file).is_err());
+
+        // Staged file metadata preserves trusted leaf mode/uid/gid when omitted and resets untrusted/new.
+        let trusted_obs = ObservedFileMetadata {
+            digest: Sha512Digest::from_bytes([1u8; 64]),
+            mode: 0o644,
+            uid: 0,
+            gid: 42,
+        };
+        assert_eq!(
+            resolve_staged_file_metadata(None, None, None, Some(trusted_obs), 1000, 1000),
+            StagedFileMetadata {
+                mode: 0o644,
+                uid: Some(0),
+                gid: Some(42),
+            }
+        );
+        let self_obs = ObservedFileMetadata {
+            digest: Sha512Digest::from_bytes([1u8; 64]),
+            mode: 0o640,
+            uid: 1000,
+            gid: 1000,
+        };
+        assert_eq!(
+            resolve_staged_file_metadata(None, None, None, Some(self_obs), 1000, 1000),
+            StagedFileMetadata {
+                mode: 0o640,
+                uid: None,
+                gid: None,
+            }
+        );
+        assert_eq!(
+            resolve_staged_file_metadata(
+                Some(0o600),
+                Some(500),
+                Some(501),
+                Some(trusted_obs),
+                1000,
+                1000
+            ),
+            StagedFileMetadata {
+                mode: 0o600,
+                uid: Some(500),
+                gid: Some(501),
+            }
+        );
+        assert_eq!(
+            resolve_staged_file_metadata(None, None, None, None, 1000, 1000),
+            StagedFileMetadata {
+                mode: DEFAULT_MANAGED_FILE_MODE,
+                uid: None,
+                gid: None,
+            }
+        );
+
+        // openat2 fallback decision accepts ENOSYS and EPERM only.
+        assert!(should_fallback_openat2_errno(38, 38, 1));
+        assert!(should_fallback_openat2_errno(1, 38, 1));
+        assert!(!should_fallback_openat2_errno(18, 38, 1));
 
         // Unlink parent directory authority
         assert!(validate_unlink_parent_stat(false, 0, 0o755, 1000).is_err());

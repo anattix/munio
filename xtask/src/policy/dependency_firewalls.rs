@@ -820,6 +820,19 @@ fn validate_dependency_firewalls_graph(
         {
             return Err("firewall-workspace-crate-links-trust-anchor-and-store".to_owned());
         }
+        // Prevent any co-linked binary/library from combining `munio-host-linux` with
+        // `munio-trust-anchor` or a management store (`munio-store-*`), which would unify
+        // `rustix/net` and `rustix/system` into protected authority or store crates.
+        let runtime_closure =
+            non_dev_workspace_closure(pkg_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        if runtime_closure.contains(HOST_LINUX_CRATE)
+            && (runtime_closure.contains(TRUST_ANCHOR_CRATE)
+                || runtime_closure
+                    .iter()
+                    .any(|&dep| is_management_store_crate(dep)))
+        {
+            return Err("firewall-workspace-crate-links-host-linux-and-protected-crate".to_owned());
+        }
     }
 
     // 4. xtask <-> product crates isolation (only pure foundation crates allowed for xtask in
@@ -3044,5 +3057,77 @@ mod tests {
             validate_graph_only(&mgmt_to_host),
             Err("firewall-management-depends-on-host-linux".to_owned())
         );
+
+        // No third workspace binary/crate may co-link `munio-host-linux` with `munio-trust-anchor`
+        // or a management store (`munio-store-local`) in its non-dev closure.
+        let colink_host_and_anchor = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-orchestrator",
+                    &[("munio-host-linux", None), ("munio-trust-anchor", None)],
+                ),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-orchestrator",
+                    &["munio-host-linux", "munio-trust-anchor"],
+                ),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&colink_host_and_anchor),
+            Err("firewall-workspace-crate-links-host-linux-and-protected-crate".to_owned())
+        );
+
+        let colink_host_and_store = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-store-local", &[]),
+                (
+                    "munio-orchestrator",
+                    &[("munio-host-linux", None), ("munio-store-local", None)],
+                ),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-store-local", &[]),
+                (
+                    "munio-orchestrator",
+                    &["munio-host-linux", "munio-store-local"],
+                ),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&colink_host_and_store),
+            Err("firewall-workspace-crate-links-host-linux-and-protected-crate".to_owned())
+        );
+
+        // Dev-only co-dependency does not violate the non-dev co-link check.
+        let dev_only_colink_ok = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-test-harness",
+                    &[
+                        ("munio-host-linux", Some("dev")),
+                        ("munio-trust-anchor", None),
+                    ],
+                ),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-test-harness",
+                    &["munio-host-linux", "munio-trust-anchor"],
+                ),
+            ],
+        );
+        assert_eq!(validate_graph_only(&dev_only_colink_ok), Ok(()));
     }
 }

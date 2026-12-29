@@ -24,11 +24,11 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
-use rustix::process::{Gid, Uid, geteuid, getpid};
+use rustix::process::{Gid, Uid, getegid, geteuid, getpid};
 use rustix::system::uname;
 
 use crate::backend::{
-    LinuxDirectoryTrustPolicy, LinuxFileOpResult, LinuxPackageManager, LinuxPackageOpResult,
+    LinuxFileModePolicy, LinuxFileOpResult, LinuxPackageManager, LinuxPackageOpResult,
     LinuxPolicyBackend, LinuxPolicyOpResult, LinuxPostconditionObservation, LinuxRebootOpResult,
     LinuxServiceManager, LinuxServiceOpResult, LinuxSystemOps,
 };
@@ -36,21 +36,22 @@ use crate::confinement::ResolvedLinuxPath;
 use crate::error::LinuxHostError;
 use crate::facts::{
     LinuxHostFactsInput, LinuxNetworkInterfaceFact, LinuxSecurityPostureFacts,
-    MAX_LINUX_FACT_ENTRIES, MAX_LINUX_FACT_FILE_BYTES, parse_boot_id, parse_cpuinfo, parse_meminfo,
-    parse_os_release, parse_uptime_secs,
+    MAX_LINUX_FACT_ENTRIES, MAX_LINUX_FACT_FILE_BYTES, parse_boot_id, parse_cpuinfo_reader,
+    parse_meminfo, parse_os_release, parse_uptime_secs,
 };
 use crate::ipc::{
     clamp_linux_socket_timeout, peer_identity_from_linux_ucred, read_chunk_with_deadline,
     write_frame_with_deadline,
 };
 use crate::os_policy::{
-    CHUNK_IO_BYTES, DEFAULT_MANAGED_FILE_MODE, DesiredFileMetadata, ObservedFileMetadata,
-    check_step_ctx, existing_file_matches_desired, needs_mode_fixup, normalize_lsm_text,
-    parse_kernel_lockdown_mode, parse_optional_numeric_id, parse_sysfs_mtu, read_bounded_with_ctx,
-    resolve_sysroot_relative_target, split_confined_root_segments, stage_create_mode_bits,
-    validate_ancestor_directory_stat, validate_managed_directory_stat,
-    validate_regular_unshared_stat, validate_reopened_file_identity, validate_unlink_parent_stat,
-    write_all_chunked_with_ctx,
+    CHUNK_IO_BYTES, DEFAULT_MAX_MANAGED_FILE_BYTES, DesiredFileMetadata, ObservedFileMetadata,
+    POSIX_MODE_BITS_MASK, check_step_ctx, existing_file_matches_desired, needs_mode_fixup,
+    normalize_lsm_text, parse_kernel_lockdown_mode, parse_optional_numeric_id, parse_sysfs_mtu,
+    read_bounded_with_ctx, resolve_staged_file_metadata, resolve_sysroot_relative_target,
+    should_fallback_openat2_errno, split_confined_root_segments, stage_create_mode_bits,
+    validate_ancestor_directory_stat, validate_confined_leaf_authority,
+    validate_managed_directory_stat, validate_regular_unshared_stat,
+    validate_reopened_file_identity, validate_unlink_parent_stat, write_all_chunked_with_ctx,
 };
 
 const MAX_OS_RELEASE_SYMLINK_HOPS: usize = 8;
@@ -244,10 +245,21 @@ impl LinuxContentSource for InMemoryLinuxContentSource {
 /// (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` + `O_PATH` verification before data open,
 /// atomic `EnsurePresent` staging via [`LinuxContentSource`], safe `EnsureAbsent` unlinking, and
 /// fail-closed `os-release`/`procfs`/`sysfs` readers).
+///
+/// ## Staging & Crash-Orphan Handling
+///
+/// `EnsurePresent` writes allocate an exclusive hidden staging file named
+/// `.munio-stage-<pid>-<seq>.tmp` in the verified target parent directory using
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, `fsync` the file before `renameat`, and unlink
+/// the staging file on any commit error. If the process is terminated abruptly (`SIGKILL` or power
+/// loss) before `renameat`, the live target file remains untouched and any orphaned
+/// `.munio-stage-<pid>-<seq>.tmp` file is ignored by subsequent operations (different PID or
+/// monotonic counter) and may be safely swept by maintenance tooling once `<pid>` is no longer
+/// alive.
 #[derive(Debug, Clone)]
 pub struct LinuxOsSystemOps<C = NoContentSource> {
     content_source: C,
-    max_file_read_bytes: usize,
+    max_managed_file_bytes: usize,
     system_root_path: String,
 }
 
@@ -259,7 +271,8 @@ impl Default for LinuxOsSystemOps<NoContentSource> {
 
 impl LinuxOsSystemOps<NoContentSource> {
     /// Construct a new [`LinuxOsSystemOps`] with [`NoContentSource`] (fail-closed on
-    /// `EnsurePresent`) and default bounded read limits against `"/"`.
+    /// `EnsurePresent`) and default bounded read/write limits ([`DEFAULT_MAX_MANAGED_FILE_BYTES`])
+    /// against `"/"`.
     #[must_use]
     pub fn new() -> Self {
         Self::with_content_source(NoContentSource)
@@ -272,7 +285,7 @@ impl<C> LinuxOsSystemOps<C> {
     pub fn with_content_source(content_source: C) -> Self {
         Self {
             content_source,
-            max_file_read_bytes: MAX_LINUX_FACT_FILE_BYTES,
+            max_managed_file_bytes: DEFAULT_MAX_MANAGED_FILE_BYTES,
             system_root_path: "/".to_owned(),
         }
     }
@@ -285,33 +298,39 @@ impl<C> LinuxOsSystemOps<C> {
         self
     }
 
-    /// Override the bounded file read limit in bytes.
+    /// Override the bounded managed file read/write limit in bytes (defaults to
+    /// [`DEFAULT_MAX_MANAGED_FILE_BYTES`]).
     #[must_use]
-    pub const fn with_max_file_read_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_file_read_bytes = max_bytes;
+    pub const fn with_max_managed_file_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_managed_file_bytes = max_bytes;
         self
     }
 
     /// Open a confined regular file beneath `resolved.managed_root()` for read-only access:
-    /// walks `/` ancestors with ownership/permission verification, opens the leaf with
-    /// `O_PATH | O_NOFOLLOW | O_CLOEXEC` (preventing FIFO/device open side effects), verifies
-    /// `RegularFile` and `st_nlink == 1`, reopens via `/proc/self/fd/{fd}` with `O_NONBLOCK`, and
-    /// re-verifies `(st_dev, st_ino)` identity while holding the `O_PATH` descriptor open.
+    /// walks `/` ancestors with ownership/permission verification, enforces strict non-writable
+    /// managed root and intermediate directories, opens the leaf relative to the verified parent
+    /// directory with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` +
+    /// `O_PATH | O_NOFOLLOW | O_CLOEXEC` (falling back to dirfd-anchored `openat` only on
+    /// `ENOSYS`/`EPERM`), verifies `RegularFile`, `st_nlink == 1`, and leaf ownership/mode
+    /// authority under `file_mode_policy`, reopens via `/proc/self/fd/{fd}` with `O_NONBLOCK`, and
+    /// re-verifies `(st_dev, st_ino)` and leaf authority while holding the `O_PATH` descriptor
+    /// open.
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] on confinement failure, untrusted directory authority, symlink
-    /// traversal, non-regular file, hard links (`st_nlink != 1`), cancellation, or timeout.
+    /// Returns [`LinuxHostError`] on confinement failure, untrusted directory or leaf authority,
+    /// symlink traversal, non-regular file, hard links (`st_nlink != 1`), cancellation, or
+    /// timeout.
     pub fn open_confined_regular_file_readonly(
         &self,
         resolved: &ResolvedLinuxPath,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<File, LinuxHostError> {
         check_step_ctx(ctx)?;
-        let root_fd = open_confined_directory_root(resolved.managed_root(), dir_trust, ctx)?;
-        let path_fd = open_confined_leaf_opath(&root_fd, resolved, dir_trust, ctx)?;
-        reopen_verified_regular_file_readonly(&path_fd)
+        let root_fd = open_confined_directory_root(resolved.managed_root(), ctx)?;
+        let path_fd = open_confined_leaf_opath(&root_fd, resolved, ctx)?;
+        reopen_verified_regular_file_readonly(&path_fd, None, file_mode_policy)
     }
 
     /// Read a bounded file beneath a confined managed root in 8 KiB chunks while checking `ctx`
@@ -319,24 +338,34 @@ impl<C> LinuxOsSystemOps<C> {
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] on confinement failure, oversized file, cancellation, timeout,
-    /// or I/O error.
+    /// Returns [`LinuxHostError`] on confinement failure, untrusted leaf authority, oversized
+    /// file, cancellation, timeout, or I/O error.
     pub fn read_confined_file_bytes(
         &self,
         resolved: &ResolvedLinuxPath,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<Vec<u8>, LinuxHostError> {
-        let mut file = self.open_confined_regular_file_readonly(resolved, dir_trust, ctx)?;
-        read_bounded_with_ctx(&mut file, self.max_file_read_bytes, ctx)
+        let mut file = self.open_confined_regular_file_readonly(resolved, file_mode_policy, ctx)?;
+        read_bounded_with_ctx(&mut file, self.max_managed_file_bytes, ctx)
     }
 
     /// Remove a confined regular file (`EnsureAbsent`) beneath `resolved.managed_root()` without
     /// opening it for read (so mode `0000` files can be removed and FIFOs cannot block):
-    /// refuses any group- or world-writable parent directory, opens the leaf with
+    /// refuses any group- or world-writable managed/parent directory, opens the leaf relative to
+    /// the verified parent directory with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` +
     /// `O_PATH | O_NOFOLLOW | O_CLOEXEC`, verifies `RegularFile` + `st_nlink == 1`, keeps the
     /// `O_PATH` descriptor open across `unlinkat`, verifies `st_nlink == 0`, and `fsync`s the
     /// parent directory descriptor.
+    ///
+    /// ## Residual POSIX Unlink Race
+    ///
+    /// Linux/POSIX does not expose a descriptor-bound `funlink(fd)` syscall, so `unlinkat` operates
+    /// by leaf name inside the verified non-writable parent directory. Because the parent
+    /// directory is strictly owned by `root` or the adapter's effective UID with `0o022` clear,
+    /// unprivileged actors cannot swap the entry; holding the verified `O_PATH` descriptor across
+    /// `unlinkat` and requiring `fstat(&path_fd).st_nlink == 0` afterward detects any concurrent
+    /// privileged replacement and fails closed with [`LinuxHostError::PathConfinement`].
     ///
     /// # Errors
     ///
@@ -345,18 +374,27 @@ impl<C> LinuxOsSystemOps<C> {
     pub fn remove_confined_regular_file(
         &self,
         resolved: &ResolvedLinuxPath,
-        dir_trust: LinuxDirectoryTrustPolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<bool, LinuxHostError> {
+        self.remove_confined_regular_file_with_metadata(resolved, ctx)
+            .map(|(changed, _)| changed)
+    }
+
+    fn remove_confined_regular_file_with_metadata(
+        &self,
+        resolved: &ResolvedLinuxPath,
+        ctx: &HostStepExecutionContext<'_>,
+    ) -> Result<(bool, Option<u32>), LinuxHostError> {
         check_step_ctx(ctx)?;
-        let root_fd = open_confined_directory_root(resolved.managed_root(), dir_trust, ctx)?;
+        let root_fd = open_confined_directory_root(resolved.managed_root(), ctx)?;
         let (parent_fd, leaf) =
-            open_confined_parent_dir(&root_fd, resolved.relative_components(), dir_trust, ctx)?;
+            open_confined_parent_dir(&root_fd, resolved.relative_components(), ctx)?;
         verify_non_writable_unlink_parent(&parent_fd)?;
 
-        match openat(&parent_fd, leaf, LEAF_OPATH_FLAGS, Mode::empty()) {
-            Ok(path_fd) => {
-                verify_regular_unshared_file(&path_fd)?;
+        match open_confined_leaf_opath_from_parent_optional(&parent_fd, leaf)? {
+            Some(path_fd) => {
+                let before = verify_regular_unshared_file(&path_fd)?;
+                let previous_mode = Some(before.st_mode & POSIX_MODE_BITS_MASK);
                 check_step_ctx(ctx)?;
                 unlinkat(&parent_fd, leaf, AtFlags::empty())
                     .map_err(map_sys("failed to unlink confined Linux file"))?;
@@ -371,12 +409,9 @@ impl<C> LinuxOsSystemOps<C> {
                 fsync(&parent_fd).map_err(map_sys(
                     "failed to fsync Linux parent directory after unlink",
                 ))?;
-                Ok(true)
+                Ok((true, previous_mode))
             }
-            Err(Errno::NOENT) => Ok(false),
-            Err(_) => Err(LinuxHostError::PathConfinement(
-                "confined Linux file O_PATH open refused before unlink",
-            )),
+            None => Ok((false, None)),
         }
     }
 }
@@ -387,7 +422,7 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
         resolved: &ResolvedLinuxPath,
         cmd: &ManageFileCommand,
         validated_mode: Option<u32>,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxFileOpResult, LinuxHostError> {
         check_step_ctx(ctx)?;
@@ -407,11 +442,9 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
             "live Linux fchown requires a numeric GID without ambient NSS lookup",
             "invalid Linux GID sentinel (u32::MAX)",
         )?;
-        let target_uid = target_uid_raw.map(Uid::from_raw);
-        let target_gid = target_gid_raw.map(Gid::from_raw);
 
         let bytes = self.content_source.fetch_content(expected_sha512)?;
-        if bytes.len() > self.max_file_read_bytes {
+        if bytes.len() > self.max_managed_file_bytes {
             return Err(LinuxHostError::InvalidFactPayload(
                 "staged Linux file content exceeds bounded size limit",
             ));
@@ -425,21 +458,43 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
             ));
         }
 
-        let root_fd = open_confined_directory_root(resolved.managed_root(), dir_trust, ctx)?;
+        let root_fd = open_confined_directory_root(resolved.managed_root(), ctx)?;
         let (parent_fd, leaf) =
-            open_confined_parent_dir(&root_fd, resolved.relative_components(), dir_trust, ctx)?;
+            open_confined_parent_dir(&root_fd, resolved.relative_components(), ctx)?;
 
-        // Inspect existing target idempotently via O_PATH without blocking on non-regular files.
-        match openat(&parent_fd, leaf, LEAF_OPATH_FLAGS, Mode::empty()) {
-            Ok(existing_path_fd) => {
-                let existing_stat = verify_regular_unshared_file(&existing_path_fd)?;
-                let mut existing_file = reopen_verified_regular_file_readonly(&existing_path_fd)?;
+        let euid = geteuid().as_raw();
+        let egid = getegid().as_raw();
+        let mut previous_mode: Option<u32> = None;
+        let mut existing_trusted: Option<ObservedFileMetadata> = None;
+
+        // Inspect existing target idempotently via dirfd-anchored openat2 + O_PATH without
+        // blocking on non-regular files.
+        if let Some(existing_path_fd) =
+            open_confined_leaf_opath_from_parent_optional(&parent_fd, leaf)?
+        {
+            let existing_stat = verify_regular_unshared_file(&existing_path_fd)?;
+            let existing_mode = existing_stat.st_mode & POSIX_MODE_BITS_MASK;
+            previous_mode = Some(existing_mode);
+
+            if validate_confined_leaf_authority(
+                existing_stat.st_uid,
+                existing_stat.st_mode,
+                euid,
+                target_uid_raw,
+                file_mode_policy,
+            )
+            .is_ok()
+            {
+                let mut existing_file = reopen_verified_regular_file_readonly(
+                    &existing_path_fd,
+                    target_uid_raw,
+                    file_mode_policy,
+                )?;
                 let existing_bytes =
-                    read_bounded_with_ctx(&mut existing_file, self.max_file_read_bytes, ctx)?;
+                    read_bounded_with_ctx(&mut existing_file, self.max_managed_file_bytes, ctx)?;
                 let existing_digest = try_sha512(&existing_bytes).map_err(map_sys(
                     "existing Linux file digest exceeded SHA-512 length bound",
                 ))?;
-                let existing_mode = existing_stat.st_mode & 0o7777;
                 let observed = ObservedFileMetadata {
                     digest: existing_digest,
                     mode: existing_mode,
@@ -457,28 +512,38 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
                         changed: false,
                         observed_sha512: Some(existing_digest),
                         observed_mode: Some(existing_mode),
+                        previous_mode,
+                        observed_uid: Some(existing_stat.st_uid),
+                        observed_gid: Some(existing_stat.st_gid),
                     });
                 }
+                existing_trusted = Some(observed);
             }
-            Err(Errno::NOENT) => {}
-            Err(_) => {
-                return Err(LinuxHostError::PathConfinement(
-                    "confined Linux target O_PATH inspection refused before staging write",
-                ));
-            }
+            // Existing leaf is a regular unshared file with untrusted owner or unauthorized
+            // mode bits: never short-circuit as idempotent and never preserve its metadata;
+            // stage a clean replacement with safe default or explicit metadata.
         }
 
-        let target_mode = validated_mode.unwrap_or(DEFAULT_MANAGED_FILE_MODE);
-        let (tmp_name, tmp_fd) = create_exclusive_stage_file(&parent_fd, target_mode)?;
+        let staged_meta = resolve_staged_file_metadata(
+            validated_mode,
+            target_uid_raw,
+            target_gid_raw,
+            existing_trusted,
+            euid,
+            egid,
+        );
+        let target_uid = staged_meta.uid.map(Uid::from_raw);
+        let target_gid = staged_meta.gid.map(Gid::from_raw);
+        let (tmp_name, tmp_fd) = create_exclusive_stage_file(&parent_fd, staged_meta.mode)?;
 
-        let commit_res = (|| -> Result<u32, LinuxHostError> {
+        let commit_res = (|| -> Result<(u32, u32, u32), LinuxHostError> {
             let mut tmp_file = File::from(tmp_fd);
             write_all_chunked_with_ctx(&mut tmp_file, &bytes, ctx)?;
 
             let tmp_stat =
                 fstat(&tmp_file).map_err(map_sys("failed to fstat staged Linux file"))?;
-            if needs_mode_fixup(tmp_stat.st_mode, target_mode) {
-                fchmod(&tmp_file, Mode::from_raw_mode(target_mode))
+            if needs_mode_fixup(tmp_stat.st_mode, staged_meta.mode) {
+                fchmod(&tmp_file, Mode::from_raw_mode(staged_meta.mode))
                     .map_err(map_sys("failed to apply target mode to staged Linux file"))?;
             }
             if target_uid.is_some() || target_gid.is_some() {
@@ -498,14 +563,21 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
             fsync(&parent_fd).map_err(map_sys(
                 "failed to fsync Linux parent directory after rename",
             ))?;
-            Ok(final_stat.st_mode & 0o7777)
+            Ok((
+                final_stat.st_mode & POSIX_MODE_BITS_MASK,
+                final_stat.st_uid,
+                final_stat.st_gid,
+            ))
         })();
 
         match commit_res {
-            Ok(final_mode) => Ok(LinuxFileOpResult {
+            Ok((final_mode, final_uid, final_gid)) => Ok(LinuxFileOpResult {
                 changed: true,
                 observed_sha512: Some(actual_sha512),
                 observed_mode: Some(final_mode),
+                previous_mode,
+                observed_uid: Some(final_uid),
+                observed_gid: Some(final_gid),
             }),
             Err(err) => {
                 let _ = unlinkat(&parent_fd, tmp_name.as_str(), AtFlags::empty());
@@ -525,17 +597,13 @@ fn verify_ancestor_directory_authority<Fd: AsFd>(fd: Fd) -> Result<(), LinuxHost
     )
 }
 
-fn verify_managed_directory_authority<Fd: AsFd>(
-    fd: Fd,
-    dir_trust: LinuxDirectoryTrustPolicy,
-) -> Result<(), LinuxHostError> {
+fn verify_managed_directory_authority<Fd: AsFd>(fd: Fd) -> Result<(), LinuxHostError> {
     let stat = fstat(fd).map_err(map_conf("failed to fstat Linux managed directory"))?;
     validate_managed_directory_stat(
         FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
         stat.st_uid,
         stat.st_mode,
         geteuid().as_raw(),
-        dir_trust,
     )
 }
 
@@ -553,7 +621,6 @@ fn verify_non_writable_unlink_parent<Fd: AsFd>(fd: Fd) -> Result<(), LinuxHostEr
 
 fn open_confined_directory_root(
     root_path: &str,
-    dir_trust: LinuxDirectoryTrustPolicy,
     ctx: &HostStepExecutionContext<'_>,
 ) -> Result<OwnedFd, LinuxHostError> {
     let segments = split_confined_root_segments(root_path)?;
@@ -578,14 +645,13 @@ fn open_confined_directory_root(
     let leaf_fd = openat(&cur, *leaf, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()).map_err(map_conf(
         "failed to traverse Linux managed root component without symlinks",
     ))?;
-    verify_managed_directory_authority(&leaf_fd, dir_trust)?;
+    verify_managed_directory_authority(&leaf_fd)?;
     Ok(leaf_fd)
 }
 
 fn open_confined_parent_dir<'a>(
     root_fd: &OwnedFd,
     components: &'a [String],
-    dir_trust: LinuxDirectoryTrustPolicy,
     ctx: &HostStepExecutionContext<'_>,
 ) -> Result<(OwnedFd, &'a str), LinuxHostError> {
     let Some((leaf, parents)) = components.split_last() else {
@@ -595,7 +661,7 @@ fn open_confined_parent_dir<'a>(
     };
     let mut current = openat(root_fd, ".", DIR_OPEN_FLAGS, Mode::empty())
         .map_err(map_conf("failed to duplicate Linux root dirfd"))?;
-    verify_managed_directory_authority(&current, dir_trust)?;
+    verify_managed_directory_authority(&current)?;
     for dir in parents {
         check_step_ctx(ctx)?;
         let next = openat(
@@ -607,37 +673,71 @@ fn open_confined_parent_dir<'a>(
         .map_err(map_conf(
             "confined Linux intermediate directory open refused or symlink encountered",
         ))?;
-        verify_managed_directory_authority(&next, dir_trust)?;
+        verify_managed_directory_authority(&next)?;
         current = next;
     }
     Ok((current, leaf.as_str()))
 }
 
-fn open_confined_leaf_opath(
-    root_fd: &OwnedFd,
-    resolved: &ResolvedLinuxPath,
-    dir_trust: LinuxDirectoryTrustPolicy,
-    ctx: &HostStepExecutionContext<'_>,
-) -> Result<OwnedFd, LinuxHostError> {
-    let rel = resolved.relative_posix_path();
-    // Verify intermediate directory authority even when using openat2 so writable subdirs under
-    // the managed root are never bypassed.
-    let (parent_fd, leaf) =
-        open_confined_parent_dir(root_fd, resolved.relative_components(), dir_trust, ctx)?;
-    match openat2(
-        root_fd,
-        rel.as_str(),
-        LEAF_OPATH_FLAGS,
-        Mode::empty(),
-        CONFINED_RESOLVE_FLAGS,
-    ) {
-        Ok(fd) => Ok(fd),
-        Err(Errno::NOSYS) => openat(&parent_fd, leaf, LEAF_OPATH_FLAGS, Mode::empty())
-            .map_err(map_conf("confined Linux leaf O_PATH open refused")),
+fn open_leaf_opath_from_parent_with<FOpen2, FOpen>(
+    mut do_openat2: FOpen2,
+    mut do_openat: FOpen,
+) -> Result<Option<OwnedFd>, LinuxHostError>
+where
+    FOpen2: FnMut() -> Result<OwnedFd, Errno>,
+    FOpen: FnMut() -> Result<OwnedFd, Errno>,
+{
+    match do_openat2() {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(err)
+            if should_fallback_openat2_errno(
+                err.raw_os_error(),
+                Errno::NOSYS.raw_os_error(),
+                Errno::PERM.raw_os_error(),
+            ) =>
+        {
+            match do_openat() {
+                Ok(fd) => Ok(Some(fd)),
+                Err(Errno::NOENT) => Ok(None),
+                Err(_) => Err(LinuxHostError::PathConfinement(
+                    "confined Linux leaf O_PATH open refused",
+                )),
+            }
+        }
         Err(_) => Err(LinuxHostError::PathConfinement(
             "confined openat2 refused target Linux path",
         )),
     }
+}
+
+fn open_confined_leaf_opath_from_parent_optional(
+    parent_fd: &OwnedFd,
+    leaf: &str,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    open_leaf_opath_from_parent_with(
+        || {
+            openat2(
+                parent_fd,
+                leaf,
+                LEAF_OPATH_FLAGS,
+                Mode::empty(),
+                CONFINED_RESOLVE_FLAGS,
+            )
+        },
+        || openat(parent_fd, leaf, LEAF_OPATH_FLAGS, Mode::empty()),
+    )
+}
+
+fn open_confined_leaf_opath(
+    root_fd: &OwnedFd,
+    resolved: &ResolvedLinuxPath,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<OwnedFd, LinuxHostError> {
+    let (parent_fd, leaf) = open_confined_parent_dir(root_fd, resolved.relative_components(), ctx)?;
+    open_confined_leaf_opath_from_parent_optional(&parent_fd, leaf)?.ok_or(
+        LinuxHostError::PathConfinement("confined Linux leaf O_PATH target does not exist"),
+    )
 }
 
 fn verify_regular_unshared_file<Fd: AsFd>(fd: Fd) -> Result<rustix::fs::Stat, LinuxHostError> {
@@ -649,8 +749,20 @@ fn verify_regular_unshared_file<Fd: AsFd>(fd: Fd) -> Result<rustix::fs::Stat, Li
     Ok(stat)
 }
 
-fn reopen_verified_regular_file_readonly(path_fd: &OwnedFd) -> Result<File, LinuxHostError> {
+fn reopen_verified_regular_file_readonly(
+    path_fd: &OwnedFd,
+    approved_desired_uid: Option<u32>,
+    file_mode_policy: LinuxFileModePolicy,
+) -> Result<File, LinuxHostError> {
+    let euid = geteuid().as_raw();
     let path_stat = verify_regular_unshared_file(path_fd)?;
+    validate_confined_leaf_authority(
+        path_stat.st_uid,
+        path_stat.st_mode,
+        euid,
+        approved_desired_uid,
+        file_mode_policy,
+    )?;
     let proc_fd_path = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
     let data_fd = openat(
         CWD,
@@ -667,6 +779,13 @@ fn reopen_verified_regular_file_readonly(path_fd: &OwnedFd) -> Result<File, Linu
         path_stat.st_ino,
         data_stat.st_dev,
         data_stat.st_ino,
+    )?;
+    validate_confined_leaf_authority(
+        data_stat.st_uid,
+        data_stat.st_mode,
+        euid,
+        approved_desired_uid,
+        file_mode_policy,
     )?;
     Ok(File::from(data_fd))
 }
@@ -703,11 +822,11 @@ fn create_exclusive_stage_file_with_counter(
     ))
 }
 
-fn read_sysroot_regular_utf8_optional(
+fn open_sysroot_regular_file_optional(
     sys_root_fd: &OwnedFd,
     rel_path: &str,
     ctx: &HostStepExecutionContext<'_>,
-) -> Result<Option<String>, LinuxHostError> {
+) -> Result<Option<File>, LinuxHostError> {
     check_step_ctx(ctx)?;
     let path_fd = match openat(sys_root_fd, rel_path, LEAF_OPATH_FLAGS, Mode::empty()) {
         Ok(fd) => fd,
@@ -727,7 +846,28 @@ fn read_sysroot_regular_utf8_optional(
     let proc_fd = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
     let data_fd = openat(CWD, proc_fd.as_str(), REOPEN_RDONLY_FLAGS, Mode::empty())
         .map_err(map_sys("failed to reopen Linux system fact source"))?;
-    let mut data_file = File::from(data_fd);
+    Ok(Some(File::from(data_fd)))
+}
+
+fn open_sysroot_regular_file_required(
+    sys_root_fd: &OwnedFd,
+    rel_path: &str,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<File, LinuxHostError> {
+    open_sysroot_regular_file_optional(sys_root_fd, rel_path, ctx)?.ok_or(
+        LinuxHostError::SystemOperationFailed("required Linux system fact source is missing"),
+    )
+}
+
+fn read_sysroot_regular_utf8_optional(
+    sys_root_fd: &OwnedFd,
+    rel_path: &str,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<String>, LinuxHostError> {
+    let Some(mut data_file) = open_sysroot_regular_file_optional(sys_root_fd, rel_path, ctx)?
+    else {
+        return Ok(None);
+    };
     let raw = read_bounded_with_ctx(&mut data_file, MAX_LINUX_FACT_FILE_BYTES, ctx)?;
     let text = String::from_utf8(raw)
         .map_err(|_| LinuxHostError::InvalidFactPayload("Linux fact source is not valid UTF-8"))?;
@@ -987,8 +1127,9 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
         if need_hw {
             let mem_raw = read_sysroot_regular_utf8_required(&sys_root_fd, "proc/meminfo", ctx)?;
             input.memory = Some(parse_meminfo(&mem_raw)?);
-            let cpu_raw = read_sysroot_regular_utf8_required(&sys_root_fd, "proc/cpuinfo", ctx)?;
-            input.cpu = Some(parse_cpuinfo(&cpu_raw)?);
+            let mut cpu_file =
+                open_sysroot_regular_file_required(&sys_root_fd, "proc/cpuinfo", ctx)?;
+            input.cpu = Some(parse_cpuinfo_reader(&mut cpu_file, ctx)?);
         }
         if scope == FactScope::NetworkInterfaces {
             input.network_interfaces = Some(collect_network_interfaces(&sys_root_fd, ctx)?);
@@ -1004,21 +1145,29 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
         resolved: &ResolvedLinuxPath,
         cmd: &ManageFileCommand,
         validated_mode: Option<u32>,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxFileOpResult, LinuxHostError> {
         match cmd.operation {
             FileOperation::EnsureAbsent => {
-                let changed = self.remove_confined_regular_file(resolved, dir_trust, ctx)?;
+                let (changed, previous_mode) =
+                    self.remove_confined_regular_file_with_metadata(resolved, ctx)?;
                 Ok(LinuxFileOpResult {
                     changed,
                     observed_sha512: None,
                     observed_mode: None,
+                    previous_mode,
+                    observed_uid: None,
+                    observed_gid: None,
                 })
             }
-            FileOperation::EnsurePresent => {
-                self.write_confined_regular_file(resolved, cmd, validated_mode, dir_trust, ctx)
-            }
+            FileOperation::EnsurePresent => self.write_confined_regular_file(
+                resolved,
+                cmd,
+                validated_mode,
+                file_mode_policy,
+                ctx,
+            ),
         }
     }
 
@@ -1074,7 +1223,7 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
         &mut self,
         cmd: &VerifyPostconditionCommand,
         resolved_file: Option<&ResolvedLinuxPath>,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxPostconditionObservation, LinuxHostError> {
         check_step_ctx(ctx)?;
@@ -1085,7 +1234,7 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
                         "file-digest verification requires a confined Linux path",
                     ));
                 };
-                let bytes = self.read_confined_file_bytes(resolved, dir_trust, ctx)?;
+                let bytes = self.read_confined_file_bytes(resolved, file_mode_policy, ctx)?;
                 let digest = try_sha512(&bytes).map_err(map_sys(
                     "file digest computation exceeded SHA-512 length bound",
                 ))?;
@@ -1143,6 +1292,7 @@ mod tests {
 
     use super::*;
     use crate::confinement::resolve_managed_linux_path;
+    use crate::os_policy::DEFAULT_MANAGED_FILE_MODE;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1169,7 +1319,7 @@ mod tests {
         }
     }
 
-    fn test_temp_dir(label: &str) -> Result<TempDirGuard, Box<dyn std::error::Error>> {
+    fn test_temp_dir_any(label: &str) -> Result<TempDirGuard, Box<dyn std::error::Error>> {
         let base = std::env::var_os("MUNIO_TEST_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -1177,6 +1327,82 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         mkdir_owner_only(&dir)?;
         Ok(TempDirGuard(dir))
+    }
+
+    fn test_temp_dir_trusted_ancestors(
+        label: &str,
+        ctx: &HostStepExecutionContext<'_>,
+    ) -> Result<Option<TempDirGuard>, Box<dyn std::error::Error>> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(env_dir) = std::env::var_os("MUNIO_TEST_TMPDIR") {
+            candidates.push(PathBuf::from(env_dir));
+        }
+        let sys_tmp = std::env::temp_dir();
+        if !candidates.contains(&sys_tmp) {
+            candidates.push(sys_tmp);
+        }
+        let fallback_tmp = PathBuf::from("/tmp");
+        if !candidates.contains(&fallback_tmp) {
+            candidates.push(fallback_tmp);
+        }
+
+        for base in candidates {
+            let dir = base.join(format!("munio-host-linux-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            if mkdir_owner_only(&dir).is_err() {
+                continue;
+            }
+            let guard = TempDirGuard(dir.clone());
+            let Some(dir_str) = dir.to_str() else {
+                continue;
+            };
+            if open_confined_directory_root(dir_str, ctx).is_ok() {
+                return Ok(Some(guard));
+            }
+        }
+        eprintln!(
+            "munio-host-linux test notice: no writable temp directory with trusted ancestor chain; skipping confined host-filesystem assertion for `{label}`"
+        );
+        Ok(None)
+    }
+
+    fn self_fchown_supported(dir: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+        let probe = dir.join(".munio-fchown-probe");
+        let _ = fs::remove_file(&probe);
+        let fd = openat(
+            CWD,
+            probe.as_os_str(),
+            STAGE_CREATE_FLAGS,
+            Mode::from_raw_mode(0o600),
+        )?;
+        let res = fchown(&fd, Some(geteuid()), Some(getegid()));
+        drop(fd);
+        let _ = fs::remove_file(&probe);
+        match res {
+            Ok(()) => Ok(true),
+            Err(Errno::PERM | Errno::NOSYS) => Ok(false),
+            Err(err) => Err(format!("unexpected self-fchown error: {err}").into()),
+        }
+    }
+
+    fn ensure_mode_bits_or_skip<Fd: AsFd>(
+        fd: Fd,
+        desired_mode: u32,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let current = fstat(&fd)?.st_mode & POSIX_MODE_BITS_MASK;
+        if current == desired_mode {
+            return Ok(true);
+        }
+        match fchmod(&fd, Mode::from_raw_mode(desired_mode)) {
+            Ok(()) => Ok(true),
+            Err(Errno::PERM | Errno::NOSYS) => {
+                eprintln!(
+                    "munio-host-linux test notice: fchmod({desired_mode:04o}) denied by sandbox; skipping mode-mutation sub-assertion"
+                );
+                Ok(false)
+            }
+            Err(err) => Err(format!("unexpected fchmod error: {err}").into()),
+        }
     }
 
     #[test]
@@ -1236,7 +1462,9 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let ctx = HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancel);
 
-        let root_dir = test_temp_dir("confinement")?;
+        let Some(root_dir) = test_temp_dir_trusted_ancestors("confinement", &ctx)? else {
+            return Ok(());
+        };
         let managed = root_dir.0.join("managed");
         mkdir_owner_only(&managed)?;
         let sub = managed.join("conf.d");
@@ -1254,7 +1482,9 @@ mod tests {
             .ok_or("target file path must be valid UTF-8")?;
         let target_hpath = HostFilePath::parse(target_str)?;
         let target_resolved = resolve_managed_linux_path(&target_hpath, &policy, false)?;
-        let dir_trust = LinuxDirectoryTrustPolicy::default();
+        let file_mode_policy = LinuxFileModePolicy::default();
+        let euid_raw = geteuid().as_raw();
+        let egid_raw = getegid().as_raw();
 
         // 1. Default NoContentSource fails closed on EnsurePresent.
         let mut no_src_ops = LinuxOsSystemOps::default();
@@ -1273,7 +1503,7 @@ mod tests {
                 &target_resolved,
                 &present_cmd,
                 Some(0o640),
-                dir_trust,
+                file_mode_policy,
                 &ctx
             ),
             Err(LinuxHostError::SystemOperationFailed(_))
@@ -1302,7 +1532,7 @@ mod tests {
                     group_id: None,
                 },
                 None,
-                dir_trust,
+                file_mode_policy,
                 &ctx
             ),
             Err(LinuxHostError::PathConfinement(_))
@@ -1319,18 +1549,18 @@ mod tests {
                     group_id: None,
                 },
                 None,
-                dir_trust,
+                file_mode_policy,
                 &ctx
             ),
             Err(LinuxHostError::SystemOperationFailed(_))
         ));
 
-        // Exact max_file_read_bytes boundary succeeds; max + 1 fails closed before touching disk.
+        // Exact max_managed_file_bytes boundary succeeds; max + 1 fails closed before touching disk.
         let mut tiny_write_src = InMemoryLinuxContentSource::new();
         let exact_d = tiny_write_src.insert_bytes(b"abcd".to_vec())?;
         let big_d = tiny_write_src.insert_bytes(b"abcde".to_vec())?;
         let mut tiny_write_ops =
-            LinuxOsSystemOps::with_content_source(tiny_write_src).with_max_file_read_bytes(4);
+            LinuxOsSystemOps::with_content_source(tiny_write_src).with_max_managed_file_bytes(4);
         assert!(matches!(
             tiny_write_ops.apply_file_operation(
                 &target_resolved,
@@ -1343,7 +1573,7 @@ mod tests {
                     group_id: None,
                 },
                 None,
-                dir_trust,
+                file_mode_policy,
                 &ctx
             ),
             Err(LinuxHostError::InvalidFactPayload(_))
@@ -1359,18 +1589,22 @@ mod tests {
                 group_id: None,
             },
             None,
-            dir_trust,
+            file_mode_policy,
             &ctx,
         )?;
         assert!(exact_res.changed);
         assert_eq!(exact_res.observed_mode, Some(DEFAULT_MANAGED_FILE_MODE));
+        assert_eq!(exact_res.previous_mode, None);
+        assert_eq!(exact_res.observed_uid, Some(euid_raw));
+        assert_eq!(exact_res.observed_gid, Some(egid_raw));
         assert_eq!(
-            tiny_write_ops.read_confined_file_bytes(&target_resolved, dir_trust, &ctx),
+            tiny_write_ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
             Ok(b"abcd".to_vec())
         );
 
         // Opened confined file descriptor must carry FD_CLOEXEC.
-        let opened = ops.open_confined_regular_file_readonly(&target_resolved, dir_trust, &ctx)?;
+        let opened =
+            ops.open_confined_regular_file_readonly(&target_resolved, file_mode_policy, &ctx)?;
         assert!(fcntl_getfd(&opened)?.contains(FdFlags::CLOEXEC));
         drop(opened);
 
@@ -1388,48 +1622,223 @@ mod tests {
         let symlink_target = HostFilePath::parse(symlink_target_str)?;
         let symlink_resolved = resolve_managed_linux_path(&symlink_target, &symlink_policy, false)?;
         assert!(matches!(
-            ops.open_confined_regular_file_readonly(&symlink_resolved, dir_trust, &ctx),
+            ops.open_confined_regular_file_readonly(&symlink_resolved, file_mode_policy, &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
         fs::remove_file(&root_link)?;
 
-        // Mode 0640 is preserved under both umask 0002 and umask 0022 while verifying self UID/GID fchown.
-        let my_uid = getuid().as_raw().to_string();
-        let my_gid = getgid().as_raw().to_string();
-        let owned_cmd = ManageFileCommand {
-            owner_id: Some(my_uid),
-            group_id: Some(my_gid),
-            ..present_cmd.clone()
+        // Mode 0640 is applied deterministically under both umask 0002 and umask 0022;
+        // verify self UID/GID fchown when the execution environment permits fchown.
+        let owned_cmd = if self_fchown_supported(&sub)? {
+            ManageFileCommand {
+                owner_id: Some(euid_raw.to_string()),
+                group_id: Some(egid_raw.to_string()),
+                ..present_cmd.clone()
+            }
+        } else {
+            eprintln!(
+                "munio-host-linux test notice: self fchown denied by sandbox; exercising file write without explicit owner/group"
+            );
+            present_cmd.clone()
         };
-        let created =
-            ops.apply_file_operation(&target_resolved, &owned_cmd, Some(0o640), dir_trust, &ctx)?;
+        let created = ops.apply_file_operation(
+            &target_resolved,
+            &owned_cmd,
+            Some(0o640),
+            file_mode_policy,
+            &ctx,
+        )?;
         assert_eq!(
             created,
             LinuxFileOpResult {
                 changed: true,
                 observed_sha512: Some(initial_digest),
                 observed_mode: Some(0o640),
+                previous_mode: Some(DEFAULT_MANAGED_FILE_MODE),
+                observed_uid: Some(euid_raw),
+                observed_gid: Some(egid_raw),
             }
         );
         assert_eq!(
-            ops.read_confined_file_bytes(&target_resolved, dir_trust, &ctx),
+            ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
             Ok(initial_bytes)
         );
 
-        // Idempotent second apply reports changed = false.
-        let idempotent =
-            ops.apply_file_operation(&target_resolved, &owned_cmd, Some(0o640), dir_trust, &ctx)?;
+        // Idempotent second apply reports changed = false and preserves metadata.
+        let idempotent = ops.apply_file_operation(
+            &target_resolved,
+            &owned_cmd,
+            Some(0o640),
+            file_mode_policy,
+            &ctx,
+        )?;
         assert_eq!(
             idempotent,
             LinuxFileOpResult {
                 changed: false,
                 observed_sha512: Some(initial_digest),
                 observed_mode: Some(0o640),
+                previous_mode: Some(0o640),
+                observed_uid: Some(euid_raw),
+                observed_gid: Some(egid_raw),
             }
         );
 
+        // Updating a trusted existing leaf (0o640) with mode_octal: None preserves 0o640
+        // rather than silently clobbering permissions to 0o600.
+        let preserve_mode_cmd = ManageFileCommand {
+            path: target_hpath.clone(),
+            operation: FileOperation::EnsurePresent,
+            content_sha512: Some(d2),
+            mode_octal: None,
+            owner_id: None,
+            group_id: None,
+        };
+        let preserved = ops.apply_file_operation(
+            &target_resolved,
+            &preserve_mode_cmd,
+            None,
+            file_mode_policy,
+            &ctx,
+        )?;
+        assert_eq!(
+            preserved,
+            LinuxFileOpResult {
+                changed: true,
+                observed_sha512: Some(d2),
+                observed_mode: Some(0o640),
+                previous_mode: Some(0o640),
+                observed_uid: Some(euid_raw),
+                observed_gid: Some(egid_raw),
+            }
+        );
+        // Restore d1 with 0o640 before subsequent tests.
+        let _ = ops.apply_file_operation(
+            &target_resolved,
+            &present_cmd,
+            Some(0o640),
+            file_mode_policy,
+            &ctx,
+        )?;
+
+        // Writable file-mode exceptions NEVER relax managed directory non-writability.
+        let writable_dir = managed.join("writable-sub");
+        mkdirat(CWD, writable_dir.as_os_str(), Mode::from_raw_mode(0o770))?;
+        let writable_dir_fd = openat(CWD, writable_dir.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
+        if ensure_mode_bits_or_skip(&writable_dir_fd, 0o770)? {
+            let relaxed_leaf_policy = LinuxFileModePolicy {
+                allow_group_writable_file: true,
+                allow_world_writable_file: true,
+            };
+            let inside_writable = writable_dir.join("child.toml");
+            let inside_writable_str = inside_writable
+                .to_str()
+                .ok_or("writable child path must be valid UTF-8")?;
+            let inside_resolved = resolve_managed_linux_path(
+                &HostFilePath::parse(inside_writable_str)?,
+                &policy,
+                false,
+            )?;
+            assert!(matches!(
+                ops.open_confined_regular_file_readonly(
+                    &inside_resolved,
+                    relaxed_leaf_policy,
+                    &ctx
+                ),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+            let inside_cmd = ManageFileCommand {
+                path: HostFilePath::parse(inside_writable_str)?,
+                ..present_cmd.clone()
+            };
+            assert!(matches!(
+                ops.apply_file_operation(
+                    &inside_resolved,
+                    &inside_cmd,
+                    Some(0o660),
+                    relaxed_leaf_policy,
+                    &ctx
+                ),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+        }
+        drop(writable_dir_fd);
+        let _ = fs::remove_dir(&writable_dir);
+
+        // Unauthorized group-writable leaf file fails closed on readonly/FileDigest and is
+        // replaced cleanly (changed = true, mode reset to 0o600) instead of changed = false.
+        let untrusted_leaf = sub.join("untrusted-mode.toml");
+        let untrusted_fd = openat(
+            CWD,
+            untrusted_leaf.as_os_str(),
+            STAGE_CREATE_FLAGS,
+            Mode::from_raw_mode(0o660),
+        )?;
+        let mut untrusted_file = File::from(untrusted_fd);
+        untrusted_file.write_all(&updated_bytes)?;
+        if ensure_mode_bits_or_skip(&untrusted_file, 0o660)? {
+            drop(untrusted_file);
+            let untrusted_str = untrusted_leaf
+                .to_str()
+                .ok_or("untrusted leaf path must be valid UTF-8")?;
+            let untrusted_hpath = HostFilePath::parse(untrusted_str)?;
+            let untrusted_resolved = resolve_managed_linux_path(&untrusted_hpath, &policy, false)?;
+            assert!(matches!(
+                ops.open_confined_regular_file_readonly(
+                    &untrusted_resolved,
+                    file_mode_policy,
+                    &ctx
+                ),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+            let untrusted_post = VerifyPostconditionCommand {
+                check_kind: PostconditionCheckKind::FileDigest,
+                subject_id: untrusted_str.to_owned(),
+                expected_digest: Some(d2),
+                expected_value: None,
+            };
+            assert!(matches!(
+                ops.verify_postcondition(
+                    &untrusted_post,
+                    Some(&untrusted_resolved),
+                    file_mode_policy,
+                    &ctx
+                ),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+            let remediate_cmd = ManageFileCommand {
+                path: untrusted_hpath,
+                operation: FileOperation::EnsurePresent,
+                content_sha512: Some(d2),
+                mode_octal: None,
+                owner_id: None,
+                group_id: None,
+            };
+            let remediated = ops.apply_file_operation(
+                &untrusted_resolved,
+                &remediate_cmd,
+                None,
+                file_mode_policy,
+                &ctx,
+            )?;
+            assert_eq!(
+                remediated,
+                LinuxFileOpResult {
+                    changed: true,
+                    observed_sha512: Some(d2),
+                    observed_mode: Some(DEFAULT_MANAGED_FILE_MODE),
+                    previous_mode: Some(0o660),
+                    observed_uid: Some(euid_raw),
+                    observed_gid: Some(egid_raw),
+                }
+            );
+        } else {
+            drop(untrusted_file);
+        }
+        let _ = fs::remove_file(&untrusted_leaf);
+
         // Non-root fchown to UID 0 and GID 0 exercise commit-error cleanup (no leaked stage files).
-        if geteuid().as_raw() != 0 {
+        if euid_raw != 0 {
             let root_chown_cmd = ManageFileCommand {
                 owner_id: Some("0".to_owned()),
                 group_id: None,
@@ -1440,12 +1849,12 @@ mod tests {
                     &target_resolved,
                     &root_chown_cmd,
                     Some(0o640),
-                    dir_trust,
+                    file_mode_policy,
                     &ctx
                 ),
                 Err(LinuxHostError::SystemOperationFailed(_))
             ));
-            if getegid().as_raw() != 0 {
+            if egid_raw != 0 {
                 let root_chgrp_cmd = ManageFileCommand {
                     owner_id: None,
                     group_id: Some("0".to_owned()),
@@ -1456,7 +1865,7 @@ mod tests {
                         &target_resolved,
                         &root_chgrp_cmd,
                         Some(0o640),
-                        dir_trust,
+                        file_mode_policy,
                         &ctx
                     ),
                     Err(LinuxHostError::SystemOperationFailed(_))
@@ -1482,11 +1891,11 @@ mod tests {
             group_id: None,
         };
         assert!(matches!(
-            ops.apply_file_operation(&target_resolved, &bad_cmd, None, dir_trust, &ctx),
+            ops.apply_file_operation(&target_resolved, &bad_cmd, None, file_mode_policy, &ctx),
             Err(LinuxHostError::DigestMismatch(_))
         ));
         assert_eq!(
-            ops.read_confined_file_bytes(&target_resolved, dir_trust, &ctx),
+            ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
             Ok(b"key = 1\n".to_vec())
         );
 
@@ -1499,13 +1908,19 @@ mod tests {
             owner_id: None,
             group_id: None,
         };
-        let updated =
-            ops.apply_file_operation(&target_resolved, &update_cmd, Some(0o600), dir_trust, &ctx)?;
+        let updated = ops.apply_file_operation(
+            &target_resolved,
+            &update_cmd,
+            Some(0o600),
+            file_mode_policy,
+            &ctx,
+        )?;
         assert!(updated.changed);
         assert_eq!(updated.observed_sha512, Some(d2));
         assert_eq!(updated.observed_mode, Some(0o600));
+        assert_eq!(updated.previous_mode, Some(0o640));
         assert_eq!(
-            ops.read_confined_file_bytes(&target_resolved, dir_trust, &ctx),
+            ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
             Ok(updated_bytes)
         );
 
@@ -1516,7 +1931,7 @@ mod tests {
                 ..update_cmd.clone()
             };
             assert!(matches!(
-                ops.apply_file_operation(&target_resolved, &cmd, None, dir_trust, &ctx),
+                ops.apply_file_operation(&target_resolved, &cmd, None, file_mode_policy, &ctx),
                 Err(LinuxHostError::PathConfinement(_))
             ));
         }
@@ -1526,7 +1941,7 @@ mod tests {
                 ..update_cmd.clone()
             };
             assert!(matches!(
-                ops.apply_file_operation(&target_resolved, &cmd, None, dir_trust, &ctx),
+                ops.apply_file_operation(&target_resolved, &cmd, None, file_mode_policy, &ctx),
                 Err(LinuxHostError::PathConfinement(_))
             ));
         }
@@ -1538,16 +1953,17 @@ mod tests {
             expected_digest: Some(d2),
             expected_value: None,
         };
-        let obs = ops.verify_postcondition(&post_cmd, Some(&target_resolved), dir_trust, &ctx)?;
+        let obs =
+            ops.verify_postcondition(&post_cmd, Some(&target_resolved), file_mode_policy, &ctx)?;
         assert_eq!(obs.observed_digest, Some(d2));
         assert!(matches!(
-            ops.verify_postcondition(&post_cmd, None, dir_trust, &ctx),
+            ops.verify_postcondition(&post_cmd, None, file_mode_policy, &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
 
-        let tiny_ops = LinuxOsSystemOps::new().with_max_file_read_bytes(2);
+        let tiny_ops = LinuxOsSystemOps::new().with_max_managed_file_bytes(2);
         assert!(matches!(
-            tiny_ops.read_confined_file_bytes(&target_resolved, dir_trust, &ctx),
+            tiny_ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
             Err(LinuxHostError::InvalidFactPayload(_))
         ));
 
@@ -1555,14 +1971,14 @@ mod tests {
         let cancelled_ctx =
             HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancelled_flag);
         assert_eq!(
-            ops.read_confined_file_bytes(&target_resolved, dir_trust, &cancelled_ctx),
+            ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &cancelled_ctx),
             Err(LinuxHostError::Cancelled)
         );
 
         let hardlink_path = sub.join("hardlinked.toml");
         fs::hard_link(&target_file, &hardlink_path)?;
         assert!(matches!(
-            ops.open_confined_regular_file_readonly(&target_resolved, dir_trust, &ctx),
+            ops.open_confined_regular_file_readonly(&target_resolved, file_mode_policy, &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
         fs::remove_file(&hardlink_path)?;
@@ -1575,19 +1991,25 @@ mod tests {
         let link_hpath = HostFilePath::parse(link_str)?;
         let link_resolved = resolve_managed_linux_path(&link_hpath, &policy, false)?;
         assert!(matches!(
-            ops.open_confined_regular_file_readonly(&link_resolved, dir_trust, &ctx),
+            ops.open_confined_regular_file_readonly(&link_resolved, file_mode_policy, &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
         assert!(matches!(
-            ops.remove_confined_regular_file(&link_resolved, dir_trust, &ctx),
+            ops.remove_confined_regular_file(&link_resolved, &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
         assert!(matches!(
-            ops.apply_file_operation(&link_resolved, &update_cmd, Some(0o600), dir_trust, &ctx),
+            ops.apply_file_operation(
+                &link_resolved,
+                &update_cmd,
+                Some(0o600),
+                file_mode_policy,
+                &ctx
+            ),
             Err(LinuxHostError::PathConfinement(_))
         ));
 
-        // 4. EnsureAbsent removes cleanly and is idempotent.
+        // 4. EnsureAbsent removes cleanly (reporting previous_mode) and is idempotent.
         let absent_cmd = ManageFileCommand {
             path: target_hpath,
             operation: FileOperation::EnsureAbsent,
@@ -1597,11 +2019,31 @@ mod tests {
             group_id: None,
         };
         let removed =
-            ops.apply_file_operation(&target_resolved, &absent_cmd, None, dir_trust, &ctx)?;
-        assert!(removed.changed);
+            ops.apply_file_operation(&target_resolved, &absent_cmd, None, file_mode_policy, &ctx)?;
+        assert_eq!(
+            removed,
+            LinuxFileOpResult {
+                changed: true,
+                observed_sha512: None,
+                observed_mode: None,
+                previous_mode: Some(0o600),
+                observed_uid: None,
+                observed_gid: None,
+            }
+        );
         let removed_again =
-            ops.apply_file_operation(&target_resolved, &absent_cmd, None, dir_trust, &ctx)?;
-        assert!(!removed_again.changed);
+            ops.apply_file_operation(&target_resolved, &absent_cmd, None, file_mode_policy, &ctx)?;
+        assert_eq!(
+            removed_again,
+            LinuxFileOpResult {
+                changed: false,
+                observed_sha512: None,
+                observed_mode: None,
+                previous_mode: None,
+                observed_uid: None,
+                observed_gid: None,
+            }
+        );
 
         Ok(())
     }
@@ -1635,7 +2077,7 @@ mod tests {
         // Synthetic sysroot covering freedesktop os-release symlink, ENOENT fallback to
         // usr/lib/os-release, hop overflow, directory target, missing both, non-UTF-8, escape
         // rejection, /sys/class/net, /sys security posture, and BootGeneration postcondition.
-        let root_dir = test_temp_dir("sysroot")?;
+        let root_dir = test_temp_dir_any("sysroot")?;
         let sr = &root_dir.0;
         for rel in [
             "etc",
@@ -1762,7 +2204,7 @@ mod tests {
         assert_eq!(posture.lsm.as_deref(), Some("lockdown,capability,apparmor"));
         assert_eq!(posture.kernel_lockdown.as_deref(), Some("integrity"));
 
-        let bare_dir = test_temp_dir("sysroot-bare")?;
+        let bare_dir = test_temp_dir_any("sysroot-bare")?;
         let bare_str = bare_dir
             .0
             .to_str()
@@ -1818,7 +2260,7 @@ mod tests {
             expected_value: Some("0193a8b2-7c4d-4e01-8a9b-0123456789ab".to_owned()),
         };
         let boot_obs =
-            ops.verify_postcondition(&boot_post, None, LinuxDirectoryTrustPolicy::default(), &ctx)?;
+            ops.verify_postcondition(&boot_post, None, LinuxFileModePolicy::default(), &ctx)?;
         assert_eq!(
             boot_obs.observed_value.as_deref(),
             Some("0193a8b2-7c4d-4e01-8a9b-0123456789ab")
@@ -1831,7 +2273,7 @@ mod tests {
             expected_value: Some("active".to_owned()),
         };
         assert!(matches!(
-            ops.verify_postcondition(&svc_post, None, LinuxDirectoryTrustPolicy::default(), &ctx),
+            ops.verify_postcondition(&svc_post, None, LinuxFileModePolicy::default(), &ctx),
             Err(LinuxHostError::SystemOperationFailed(_))
         ));
 
@@ -1902,7 +2344,7 @@ mod tests {
         let ctx = HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancel);
 
         // 1. Missing sysroot fails closed for collect_facts and BootGeneration postcondition.
-        let missing_dir = test_temp_dir("missing-sysroot")?;
+        let missing_dir = test_temp_dir_any("missing-sysroot")?;
         let missing_path = missing_dir.0.join("does-not-exist");
         let missing_str = missing_path
             .to_str()
@@ -1922,7 +2364,7 @@ mod tests {
             missing_ops.verify_postcondition(
                 &boot_post,
                 None,
-                LinuxDirectoryTrustPolicy::default(),
+                LinuxFileModePolicy::default(),
                 &ctx
             ),
             Err(LinuxHostError::SystemOperationFailed(_))
@@ -1939,54 +2381,52 @@ mod tests {
                 expected_value: None,
             };
             assert!(matches!(
-                missing_ops.verify_postcondition(
-                    &cmd,
-                    None,
-                    LinuxDirectoryTrustPolicy::default(),
-                    &ctx
-                ),
+                missing_ops.verify_postcondition(&cmd, None, LinuxFileModePolicy::default(), &ctx),
                 Err(LinuxHostError::SystemOperationFailed(_))
             ));
         }
 
         // 2. open_confined_parent_dir empty components, intermediate symlink, and missing leaf O_PATH.
-        let root_dir = test_temp_dir("err-branches")?;
-        let managed = root_dir.0.join("managed");
-        mkdir_owner_only(&managed)?;
-        let real_sub = managed.join("real");
-        mkdir_owner_only(&real_sub)?;
-        let link_sub = managed.join("link");
-        symlink(&real_sub, &link_sub)?;
-        let dir_trust = LinuxDirectoryTrustPolicy::default();
-        let managed_str = managed.to_str().ok_or("managed path must be valid UTF-8")?;
-        let root_fd = open_confined_directory_root(managed_str, dir_trust, &ctx)?;
-        assert!(matches!(
-            open_confined_parent_dir(&root_fd, &[], dir_trust, &ctx),
-            Err(LinuxHostError::PathConfinement(_))
-        ));
-        assert!(matches!(
-            open_confined_parent_dir(
-                &root_fd,
-                &["link".to_owned(), "file.conf".to_owned()],
-                dir_trust,
-                &ctx
-            ),
-            Err(LinuxHostError::PathConfinement(_))
-        ));
-        let policy = FileTargetPolicy::new(vec![HostManagedRoot::parse(managed_str)?]);
-        let missing_leaf = managed.join("real/absent.conf");
-        let missing_leaf_str = missing_leaf
-            .to_str()
-            .ok_or("missing leaf path must be valid UTF-8")?;
-        let missing_resolved =
-            resolve_managed_linux_path(&HostFilePath::parse(missing_leaf_str)?, &policy, false)?;
-        assert!(matches!(
-            open_confined_leaf_opath(&root_fd, &missing_resolved, dir_trust, &ctx),
-            Err(LinuxHostError::PathConfinement(_))
-        ));
+        if let Some(root_dir) = test_temp_dir_trusted_ancestors("err-branches", &ctx)? {
+            let managed = root_dir.0.join("managed");
+            mkdir_owner_only(&managed)?;
+            let real_sub = managed.join("real");
+            mkdir_owner_only(&real_sub)?;
+            let link_sub = managed.join("link");
+            symlink(&real_sub, &link_sub)?;
+            let managed_str = managed.to_str().ok_or("managed path must be valid UTF-8")?;
+            let root_fd = open_confined_directory_root(managed_str, &ctx)?;
+            assert!(matches!(
+                open_confined_parent_dir(&root_fd, &[], &ctx),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+            assert!(matches!(
+                open_confined_parent_dir(
+                    &root_fd,
+                    &["link".to_owned(), "file.conf".to_owned()],
+                    &ctx
+                ),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+            let policy = FileTargetPolicy::new(vec![HostManagedRoot::parse(managed_str)?]);
+            let missing_leaf = managed.join("real/absent.conf");
+            let missing_leaf_str = missing_leaf
+                .to_str()
+                .ok_or("missing leaf path must be valid UTF-8")?;
+            let missing_resolved = resolve_managed_linux_path(
+                &HostFilePath::parse(missing_leaf_str)?,
+                &policy,
+                false,
+            )?;
+            assert!(matches!(
+                open_confined_leaf_opath(&root_fd, &missing_resolved, &ctx),
+                Err(LinuxHostError::PathConfinement(_))
+            ));
+        }
 
         // 3. create_exclusive_stage_file collision retry, exhaustion, and non-directory parent error.
-        let stage_dir = root_dir.0.join("stage");
+        let stage_root = test_temp_dir_any("stage-errors")?;
+        let stage_dir = stage_root.0.join("stage");
         mkdir_owner_only(&stage_dir)?;
         let stage_fd = openat(CWD, stage_dir.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
         let pid = getpid().as_raw_pid();
@@ -2013,7 +2453,7 @@ mod tests {
         ));
 
         // Non-directory fd passed as parent triggers non-EXIST openat failure.
-        let regular_file = root_dir.0.join("not-a-dir");
+        let regular_file = stage_root.0.join("not-a-dir");
         fs::write(&regular_file, b"x")?;
         let reg_fd = openat(
             CWD,
@@ -2027,7 +2467,7 @@ mod tests {
         ));
 
         // 4. read_sysroot_regular_utf8_optional non-UTF-8 and ENOTDIR errors.
-        let bad_sr = test_temp_dir("sysroot-errors")?;
+        let bad_sr = test_temp_dir_any("sysroot-errors")?;
         let bsr = &bad_sr.0;
         let bsr_fd = openat(CWD, bsr.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
         assert!(matches!(
@@ -2106,6 +2546,79 @@ mod tests {
             collect_network_interfaces(&bsr_fd, &ctx),
             Err(LinuxHostError::InvalidFactPayload(_))
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn linux_os_openat2_fallback_and_streaming_512_cpu_sysroot() -> TestResult {
+        let clock = StaticClock(1_000);
+        let cancel = AtomicBool::new(false);
+        let ctx = HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancel);
+
+        // 1. open_leaf_opath_from_parent_with: ENOSYS and EPERM fall back cleanly; EXDEV/ELOOP
+        //    fail closed without invoking fallback.
+        let dir = test_temp_dir_any("openat2-fallback")?;
+        let probe_file = dir.0.join("leaf.txt");
+        fs::write(&probe_file, b"ok")?;
+        let open_real = || openat(CWD, probe_file.as_os_str(), LEAF_OPATH_FLAGS, Mode::empty());
+
+        assert!(open_leaf_opath_from_parent_with(open_real, || Err(Errno::ACCESS))?.is_some());
+        assert!(open_leaf_opath_from_parent_with(|| Err(Errno::NOENT), open_real)?.is_none());
+        assert!(open_leaf_opath_from_parent_with(|| Err(Errno::NOSYS), open_real)?.is_some());
+        assert!(open_leaf_opath_from_parent_with(|| Err(Errno::PERM), open_real)?.is_some());
+        assert!(
+            open_leaf_opath_from_parent_with(|| Err(Errno::NOSYS), || Err(Errno::NOENT))?.is_none()
+        );
+        assert!(matches!(
+            open_leaf_opath_from_parent_with(|| Err(Errno::PERM), || Err(Errno::ACCESS)),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        let mut fallback_called = false;
+        assert!(matches!(
+            open_leaf_opath_from_parent_with(
+                || Err(Errno::XDEV),
+                || {
+                    fallback_called = true;
+                    open_real()
+                }
+            ),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(!fallback_called);
+        assert!(matches!(
+            open_leaf_opath_from_parent_with(|| Err(Errno::LOOP), open_real),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        // 2. Streaming /proc/cpuinfo in collect_facts handles a 512-CPU x86_64 fixture larger
+        //    than MAX_LINUX_FACT_FILE_BYTES (256 KiB).
+        let big_sr = test_temp_dir_any("sysroot-512cpu")?;
+        mkdir_owner_only(&big_sr.0.join("proc"))?;
+        fs::write(
+            big_sr.0.join("proc/meminfo"),
+            "MemTotal:       262144000 kB\nMemAvailable:   200000000 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n",
+        )?;
+        let mut cpuinfo = String::new();
+        for cpu in 0..512u32 {
+            cpuinfo.push_str(&format!(
+                "processor\t: {cpu}\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD EPYC 9965 192-Core Processor\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba perfmon_v2 ibrs ibpb stibp ibrs_enhanced vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx512_bf16 clzero irperf xsaveerptr rdpru wbnoinvd amd_ppin cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif x2avic v_spec_ctrl vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid overflow_recov succor smca fsrm flush_l1d\n\n"
+            ));
+        }
+        assert!(cpuinfo.len() > MAX_LINUX_FACT_FILE_BYTES);
+        fs::write(big_sr.0.join("proc/cpuinfo"), cpuinfo)?;
+        let sr_str = big_sr
+            .0
+            .to_str()
+            .ok_or("512-CPU sysroot path must be valid UTF-8")?;
+        let mut ops = LinuxOsSystemOps::new().with_system_root(sr_str);
+        let hw = ops.collect_facts(FactScope::Hardware, &ctx)?;
+        let cpu = hw.cpu.ok_or("CPU facts should be populated")?;
+        assert_eq!(cpu.logical_cpus, 512);
+        assert_eq!(
+            cpu.model_name.as_deref(),
+            Some("AMD EPYC 9965 192-Core Processor")
+        );
 
         Ok(())
     }

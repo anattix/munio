@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use munio_contracts::digest::{DomainTag, Sha512Digest};
 use munio_contracts::mcj1::JsonValue;
-use munio_execution::host_ipc::HostStepOutcome;
+use munio_execution::host_ipc::{HOST_IPC_PROTOCOL_VERSION, HostStepOutcome};
 use munio_host::{
     ApplyPolicySettingCommand, FactScope, FileOperation, HostCommandPolicy, HostError,
     HostEvidenceHasher, HostFilePath, HostStepBackend, HostStepExecutionContext,
@@ -24,7 +24,15 @@ use crate::confinement::{
 use crate::error::LinuxHostError;
 use crate::facts::{LinuxHostFactsInput, build_facts_evidence_json};
 
-/// Domain separation tag for canonical MCJ-1 evidence hashes produced by `munio-host-linux`.
+/// Domain separation tag for canonical MCJ-1 execution evidence hashes produced by
+/// `munio-host-linux`.
+///
+/// The canonical MCJ-1 envelope binds `version` ([`HOST_IPC_PROTOCOL_VERSION`]), `platform`
+/// (`"linux"`), `request_id`, `tenant_id`, `operation_id`, `step_id`, `target_id`,
+/// `adapter_host_id`, `executor_id`, `lease_id`, `plan_digest`, `action`, `outcome`, optional
+/// `detail_code`, and `payload`—matching the execution-binding tuple enforced by
+/// `munio_host::HostAdapterServer` while remaining domain-separated from server-synthesized
+/// refusal evidence (`munio_contracts::digest::DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512`).
 pub const DOMAIN_HOST_LINUX_EVIDENCE_SHA512: &[u8] = b"munio:host-linux:evidence:mcj1:sha512:v1\0";
 
 /// Construct the validated [`DomainTag`] for [`DOMAIN_HOST_LINUX_EVIDENCE_SHA512`].
@@ -199,6 +207,13 @@ pub struct LinuxFileOpResult {
     pub observed_sha512: Option<Sha512Digest>,
     /// Observed final POSIX permission bits (if file is present).
     pub observed_mode: Option<u32>,
+    /// Observed POSIX permission bits of the target file prior to mutation or removal, when an
+    /// existing regular file was present.
+    pub previous_mode: Option<u32>,
+    /// Observed numeric owner UID after an `EnsurePresent` write/verify.
+    pub observed_uid: Option<u32>,
+    /// Observed numeric group GID after an `EnsurePresent` write/verify.
+    pub observed_gid: Option<u32>,
 }
 
 /// Outcome metadata returned by [`LinuxSystemOps::apply_policy_setting`].
@@ -249,17 +264,20 @@ pub struct LinuxPostconditionObservation {
     pub observed_value: Option<String>,
 }
 
-/// Policy-derived directory writability exceptions forwarded from [`LinuxHostBackend`] to
+/// Policy-derived leaf file-mode exceptions forwarded from [`LinuxHostBackend`] to
 /// [`LinuxSystemOps`] file and postcondition operations.
+///
+/// This policy governs leaf regular-file permission validation only; it **never** relaxes
+/// directory writability checks on managed roots or intermediate directories.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct LinuxDirectoryTrustPolicy {
-    /// Whether group-writable (`0o020`) managed directories are explicitly permitted for the
+pub struct LinuxFileModePolicy {
+    /// Whether group-writable (`0o020`) leaf regular files are explicitly permitted for the
     /// target path by `FileTargetPolicy::group_writable_exception_roots` (or world-writable
     /// exception roots).
-    pub allow_group_writable: bool,
-    /// Whether world-writable (`0o002`) managed directories are explicitly permitted for the
+    pub allow_group_writable_file: bool,
+    /// Whether world-writable (`0o002`) leaf regular files are explicitly permitted for the
     /// target path by `FileTargetPolicy::world_writable_exception_roots`.
-    pub allow_world_writable: bool,
+    pub allow_world_writable_file: bool,
 }
 
 /// Injectable low-level Linux OS execution port consumed by [`LinuxHostBackend`].
@@ -282,7 +300,8 @@ pub trait LinuxSystemOps {
     ) -> Result<LinuxHostFactsInput, LinuxHostError>;
 
     /// Execute a confined Linux managed file mutation (`EnsurePresent` or `EnsureAbsent`),
-    /// enforcing `dir_trust` on managed directories and honoring `ctx` cancellation/deadlines.
+    /// enforcing strict non-writable directory authority, leaf mode validation via
+    /// `file_mode_policy`, and `ctx` cancellation/deadlines.
     ///
     /// # Errors
     ///
@@ -293,7 +312,7 @@ pub trait LinuxSystemOps {
         resolved: &ResolvedLinuxPath,
         cmd: &ManageFileCommand,
         validated_mode: Option<u32>,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxFileOpResult, LinuxHostError>;
 
@@ -346,8 +365,8 @@ pub trait LinuxSystemOps {
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxRebootOpResult, LinuxHostError>;
 
-    /// Observe a read-only Linux postcondition target (with `resolved_file` and `dir_trust`
-    /// populated whenever `cmd.check_kind == PostconditionCheckKind::FileDigest`).
+    /// Observe a read-only Linux postcondition target (with `resolved_file` and
+    /// `file_mode_policy` populated whenever `cmd.check_kind == PostconditionCheckKind::FileDigest`).
     ///
     /// # Errors
     ///
@@ -356,7 +375,7 @@ pub trait LinuxSystemOps {
         &mut self,
         cmd: &VerifyPostconditionCommand,
         resolved_file: Option<&ResolvedLinuxPath>,
-        dir_trust: LinuxDirectoryTrustPolicy,
+        file_mode_policy: LinuxFileModePolicy,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxPostconditionObservation, LinuxHostError>;
 }
@@ -420,6 +439,10 @@ where
     ) -> Result<Sha512Digest, HostError> {
         let req = step.request();
         let mut envelope = BTreeMap::new();
+        envelope.insert(
+            "version".to_owned(),
+            JsonValue::Int(HOST_IPC_PROTOCOL_VERSION),
+        );
         envelope.insert("platform".to_owned(), JsonValue::String("linux".to_owned()));
         envelope.insert(
             "request_id".to_owned(),
@@ -437,6 +460,22 @@ where
         envelope.insert(
             "target_id".to_owned(),
             JsonValue::String(req.target_id.clone()),
+        );
+        envelope.insert(
+            "adapter_host_id".to_owned(),
+            JsonValue::String(req.adapter_host_id.clone()),
+        );
+        envelope.insert(
+            "executor_id".to_owned(),
+            JsonValue::String(req.executor_id.clone()),
+        );
+        envelope.insert(
+            "lease_id".to_owned(),
+            JsonValue::String(req.lease_id.clone()),
+        );
+        envelope.insert(
+            "plan_digest".to_owned(),
+            JsonValue::String(req.plan_digest.to_hex()),
         );
         envelope.insert(
             "action".to_owned(),
@@ -546,23 +585,23 @@ where
     S: LinuxSystemOps,
     H: HostEvidenceHasher,
 {
-    fn directory_trust_for_path(&self, path: &HostFilePath) -> LinuxDirectoryTrustPolicy {
-        let allow_world_writable = self
+    fn file_mode_policy_for_path(&self, path: &HostFilePath) -> LinuxFileModePolicy {
+        let allow_world_writable_file = self
             .command_policy
             .file
             .world_writable_exception_roots
             .iter()
             .any(|root| path.is_strict_descendant_of(root));
-        let allow_group_writable = allow_world_writable
+        let allow_group_writable_file = allow_world_writable_file
             || self
                 .command_policy
                 .file
                 .group_writable_exception_roots
                 .iter()
                 .any(|root| path.is_strict_descendant_of(root));
-        LinuxDirectoryTrustPolicy {
-            allow_group_writable,
-            allow_world_writable,
+        LinuxFileModePolicy {
+            allow_group_writable_file,
+            allow_world_writable_file,
         }
     }
 
@@ -594,14 +633,14 @@ where
             Err(err) => return self.refuse(step, &err),
         };
 
-        let dir_trust = self.directory_trust_for_path(&cmd.path);
+        let file_mode_policy = self.file_mode_policy_for_path(&cmd.path);
 
         let validated_mode = match cmd.mode_octal {
             Some(mode) => {
                 match validate_linux_file_mode_bits(
                     u32::from(mode.bits()),
-                    dir_trust.allow_group_writable,
-                    dir_trust.allow_world_writable,
+                    file_mode_policy.allow_group_writable_file,
+                    file_mode_policy.allow_world_writable_file,
                 ) {
                     Ok(bits) => Some(bits),
                     Err(err) => return self.refuse(step, &err),
@@ -660,7 +699,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let op_res = self
             .ops
-            .apply_file_operation(&resolved, cmd, validated_mode, dir_trust, ctx)
+            .apply_file_operation(&resolved, cmd, validated_mode, file_mode_policy, ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         if let Some(expected) = expected_sha512
@@ -699,6 +738,18 @@ where
                 "observed_mode_octal".to_owned(),
                 JsonValue::String(format!("{mode:04o}")),
             );
+        }
+        if let Some(prev_mode) = op_res.previous_mode {
+            payload.insert(
+                "previous_mode_octal".to_owned(),
+                JsonValue::String(format!("{prev_mode:04o}")),
+            );
+        }
+        if let Some(uid) = op_res.observed_uid {
+            payload.insert("observed_uid".to_owned(), JsonValue::Int(i64::from(uid)));
+        }
+        if let Some(gid) = op_res.observed_gid {
+            payload.insert("observed_gid".to_owned(), JsonValue::Int(i64::from(gid)));
         }
         self.build_output(
             step,
@@ -952,7 +1003,9 @@ where
         cmd: &VerifyPostconditionCommand,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<HostStepExecutionOutput, HostError> {
-        let (resolved_file, dir_trust) = if cmd.check_kind == PostconditionCheckKind::FileDigest {
+        let (resolved_file, file_mode_policy) = if cmd.check_kind
+            == PostconditionCheckKind::FileDigest
+        {
             let parsed_path = match HostFilePath::parse(&cmd.subject_id) {
                 Ok(p) => p,
                 Err(_) => {
@@ -969,16 +1022,16 @@ where
                     Ok(r) => r,
                     Err(err) => return self.refuse(step, &err),
                 };
-            let trust = self.directory_trust_for_path(&parsed_path);
-            (Some(resolved), trust)
+            let mode_policy = self.file_mode_policy_for_path(&parsed_path);
+            (Some(resolved), mode_policy)
         } else {
-            (None, LinuxDirectoryTrustPolicy::default())
+            (None, LinuxFileModePolicy::default())
         };
 
         Self::check_ctx_budget(ctx)?;
         let observation = self
             .ops
-            .verify_postcondition(cmd, resolved_file.as_ref(), dir_trust, ctx)
+            .verify_postcondition(cmd, resolved_file.as_ref(), file_mode_policy, ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         if let Some(expected_digest) = cmd.expected_digest
@@ -1846,13 +1899,16 @@ mod tests {
         reboot_calls: usize,
         postcondition_calls: usize,
         override_file_digest: Option<Sha512Digest>,
+        override_previous_mode: Option<u32>,
+        override_observed_uid: Option<u32>,
+        override_observed_gid: Option<u32>,
         override_pkg_digest: Option<Sha512Digest>,
         override_reboot_delay: Option<u64>,
         reboot_scheduled: bool,
         postcondition_obs: Option<LinuxPostconditionObservation>,
         last_proc_sys: Option<Vec<String>>,
         last_resolved_root: Option<String>,
-        last_dir_trust: Option<LinuxDirectoryTrustPolicy>,
+        last_file_mode_policy: Option<LinuxFileModePolicy>,
         fail_ops: bool,
     }
 
@@ -1908,12 +1964,12 @@ mod tests {
             resolved: &ResolvedLinuxPath,
             cmd: &ManageFileCommand,
             validated_mode: Option<u32>,
-            dir_trust: LinuxDirectoryTrustPolicy,
+            file_mode_policy: LinuxFileModePolicy,
             _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxFileOpResult, LinuxHostError> {
             self.file_calls += 1;
             self.last_resolved_root = Some(resolved.managed_root().to_owned());
-            self.last_dir_trust = Some(dir_trust);
+            self.last_file_mode_policy = Some(file_mode_policy);
             if self.fail_ops {
                 return Err(LinuxHostError::SystemOperationFailed("mock file fail"));
             }
@@ -1926,6 +1982,9 @@ mod tests {
                 changed: true,
                 observed_sha512,
                 observed_mode: validated_mode.or(Some(0o640)),
+                previous_mode: self.override_previous_mode,
+                observed_uid: self.override_observed_uid,
+                observed_gid: self.override_observed_gid,
             })
         }
 
@@ -2006,11 +2065,11 @@ mod tests {
             &mut self,
             _cmd: &VerifyPostconditionCommand,
             resolved_file: Option<&ResolvedLinuxPath>,
-            dir_trust: LinuxDirectoryTrustPolicy,
+            file_mode_policy: LinuxFileModePolicy,
             _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxPostconditionObservation, LinuxHostError> {
             self.postcondition_calls += 1;
-            self.last_dir_trust = Some(dir_trust);
+            self.last_file_mode_policy = Some(file_mode_policy);
             if let Some(res) = resolved_file {
                 self.last_resolved_root = Some(res.managed_root().to_owned());
             }
@@ -2364,10 +2423,10 @@ mod tests {
             Some("/etc/munio-managed")
         );
         assert_eq!(
-            ops.last_dir_trust,
-            Some(LinuxDirectoryTrustPolicy {
-                allow_group_writable: true,
-                allow_world_writable: false,
+            ops.last_file_mode_policy,
+            Some(LinuxFileModePolicy {
+                allow_group_writable_file: true,
+                allow_world_writable_file: false,
             })
         );
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
@@ -2402,10 +2461,10 @@ mod tests {
         assert!(matches!(res, Ok(HostConnectionOutcome::Executed(_))));
         assert_eq!(ops.file_calls, 1);
         assert_eq!(
-            ops.last_dir_trust,
-            Some(LinuxDirectoryTrustPolicy {
-                allow_group_writable: true,
-                allow_world_writable: true,
+            ops.last_file_mode_policy,
+            Some(LinuxFileModePolicy {
+                allow_group_writable_file: true,
+                allow_world_writable_file: true,
             })
         );
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
@@ -2432,10 +2491,10 @@ mod tests {
         assert!(matches!(res, Ok(HostConnectionOutcome::Executed(_))));
         assert_eq!(ops.file_calls, 1);
         assert_eq!(
-            ops.last_dir_trust,
-            Some(LinuxDirectoryTrustPolicy {
-                allow_group_writable: false,
-                allow_world_writable: false,
+            ops.last_file_mode_policy,
+            Some(LinuxFileModePolicy {
+                allow_group_writable_file: false,
+                allow_world_writable_file: false,
             })
         );
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
@@ -3408,6 +3467,278 @@ mod tests {
         assert_eq!(probe.probe_error, None);
         assert!(matches!(outcome, Ok(HostConnectionOutcome::Executed(_))));
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
+
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_digest_binds_execution_identity_fields_and_file_metadata() -> TestResult {
+        let fx = TestFixture::new()?;
+        let cancel = AtomicBool::new(false);
+
+        // 1. Verify canonical MCJ-1 envelope matches the exact execution-binding fields
+        //    (version, adapter_host_id, executor_id, lease_id, plan_digest) and mutating any
+        //    single binding field alters the evidence digest.
+        let mut fact_params = BTreeMap::new();
+        fact_params.insert("scope".to_owned(), JsonValue::String("hardware".to_owned()));
+
+        let lease_window = LeaseWindow {
+            issued_at_unix: NOW_UNIX - 100,
+            expires_at_unix: NOW_UNIX + 900,
+            max_duration_secs: 1_800,
+        };
+        let (_verified, plan_digest) = build_verified_work_item(
+            &fx.tenant_id,
+            TypedHostAction::InspectFacts,
+            ActionKind::Observe,
+            &fact_params,
+            lease_window,
+        )?;
+
+        let (_, resp_opt, _) = fx.dispatch_via_server(
+            TypedHostAction::InspectFacts,
+            ActionKind::Observe,
+            fact_params,
+            MockLinuxOps::healthy(),
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        let resp = resp_opt.ok_or("expected InspectFacts response")?;
+        assert_eq!(resp.outcome, HostStepOutcome::Applied);
+
+        let expected_payload = build_facts_evidence_json(
+            FactScope::Hardware,
+            &[],
+            &LinuxHostFactsInput {
+                kernel_sysname: "Linux".to_owned(),
+                kernel_release: "6.12.0".to_owned(),
+                machine_arch: "x86_64".to_owned(),
+                hostname: "linux-node-01".to_owned(),
+                os_release: Some(LinuxOsRelease {
+                    id: "debian".to_owned(),
+                    name: "Debian GNU/Linux".to_owned(),
+                    version_id: Some("13".to_owned()),
+                    pretty_name: Some("Debian 13".to_owned()),
+                    build_id: None,
+                }),
+                memory: Some(LinuxMemoryFacts {
+                    mem_total_kib: 16_384_000,
+                    mem_available_kib: 12_000_000,
+                    swap_total_kib: 4_096_000,
+                    swap_free_kib: 4_096_000,
+                }),
+                cpu: Some(LinuxCpuFacts {
+                    logical_cpus: 8,
+                    model_name: Some("Test CPU".to_owned()),
+                }),
+                uptime_secs: Some(3600),
+                boot_id: Some("0193a8b2-7c4d-4e01-8a9b-0123456789ab".to_owned()),
+                ..LinuxHostFactsInput::default()
+            },
+        )?;
+
+        let build_expected_digest = |version: i64,
+                                     adapter_host_id: &str,
+                                     executor_id: &str,
+                                     lease_id: &str,
+                                     plan_dig: Sha512Digest|
+         -> Result<Sha512Digest, Box<dyn std::error::Error>> {
+            let mut env = BTreeMap::new();
+            env.insert("version".to_owned(), JsonValue::Int(version));
+            env.insert("platform".to_owned(), JsonValue::String("linux".to_owned()));
+            env.insert(
+                "request_id".to_owned(),
+                JsonValue::String("req-linux-1".to_owned()),
+            );
+            env.insert(
+                "tenant_id".to_owned(),
+                JsonValue::String(TEST_TENANT_STR.to_owned()),
+            );
+            env.insert(
+                "operation_id".to_owned(),
+                JsonValue::String("op-linux-1".to_owned()),
+            );
+            env.insert(
+                "step_id".to_owned(),
+                JsonValue::String("action-alpha".to_owned()),
+            );
+            env.insert(
+                "target_id".to_owned(),
+                JsonValue::String("target-linux-1".to_owned()),
+            );
+            env.insert(
+                "adapter_host_id".to_owned(),
+                JsonValue::String(adapter_host_id.to_owned()),
+            );
+            env.insert(
+                "executor_id".to_owned(),
+                JsonValue::String(executor_id.to_owned()),
+            );
+            env.insert(
+                "lease_id".to_owned(),
+                JsonValue::String(lease_id.to_owned()),
+            );
+            env.insert(
+                "plan_digest".to_owned(),
+                JsonValue::String(plan_dig.to_hex()),
+            );
+            env.insert(
+                "action".to_owned(),
+                JsonValue::String(TypedHostAction::InspectFacts.as_str().to_owned()),
+            );
+            env.insert(
+                "outcome".to_owned(),
+                JsonValue::String(HostStepOutcome::Applied.as_str().to_owned()),
+            );
+            env.insert("payload".to_owned(), expected_payload.clone());
+            let canonical = JsonValue::Object(env).to_canonical_string()?;
+            let domain = domain_host_linux_evidence_sha512()?;
+            Ok(try_sha512_domain(domain, canonical.as_bytes())?)
+        };
+
+        let expected_digest = build_expected_digest(
+            HOST_IPC_PROTOCOL_VERSION,
+            "adapter-linux-1",
+            "exec-linux-1",
+            "lease-linux-1",
+            plan_digest,
+        )?;
+        assert_eq!(resp.evidence_digest, expected_digest);
+        assert_ne!(
+            resp.evidence_digest,
+            build_expected_digest(
+                HOST_IPC_PROTOCOL_VERSION + 1,
+                "adapter-linux-1",
+                "exec-linux-1",
+                "lease-linux-1",
+                plan_digest,
+            )?
+        );
+        assert_ne!(
+            resp.evidence_digest,
+            build_expected_digest(
+                HOST_IPC_PROTOCOL_VERSION,
+                "adapter-linux-2",
+                "exec-linux-1",
+                "lease-linux-1",
+                plan_digest,
+            )?
+        );
+        assert_ne!(
+            resp.evidence_digest,
+            build_expected_digest(
+                HOST_IPC_PROTOCOL_VERSION,
+                "adapter-linux-1",
+                "exec-linux-2",
+                "lease-linux-1",
+                plan_digest,
+            )?
+        );
+        assert_ne!(
+            resp.evidence_digest,
+            build_expected_digest(
+                HOST_IPC_PROTOCOL_VERSION,
+                "adapter-linux-1",
+                "exec-linux-1",
+                "lease-linux-2",
+                plan_digest,
+            )?
+        );
+        assert_ne!(
+            resp.evidence_digest,
+            build_expected_digest(
+                HOST_IPC_PROTOCOL_VERSION,
+                "adapter-linux-1",
+                "exec-linux-1",
+                "lease-linux-1",
+                Sha512Digest::from_bytes([0x5a; 64]),
+            )?
+        );
+
+        // 2. Verify ManageFile evidence digest binds previous_mode_octal, observed_uid, and
+        //    observed_gid when populated.
+        let content_digest = Sha512Digest::from_bytes([0xaa; 64]);
+        let mut file_params = BTreeMap::new();
+        file_params.insert(
+            "path".to_owned(),
+            JsonValue::String("/etc/munio-managed/app.conf".to_owned()),
+        );
+        file_params.insert(
+            "operation".to_owned(),
+            JsonValue::String("ensure-present".to_owned()),
+        );
+        file_params.insert(
+            "content_sha512".to_owned(),
+            JsonValue::String(content_digest.to_hex()),
+        );
+
+        let (_, base_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            file_params.clone(),
+            MockLinuxOps::healthy(),
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        let base_digest = base_resp
+            .ok_or("expected base ManageFile response")?
+            .evidence_digest;
+
+        let mut with_prev = MockLinuxOps::healthy();
+        with_prev.override_previous_mode = Some(0o644);
+        let (_, prev_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            file_params.clone(),
+            with_prev,
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        assert_ne!(
+            prev_resp
+                .ok_or("expected previous_mode response")?
+                .evidence_digest,
+            base_digest
+        );
+
+        let mut with_uid = MockLinuxOps::healthy();
+        with_uid.override_observed_uid = Some(1000);
+        let (_, uid_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            file_params.clone(),
+            with_uid,
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        assert_ne!(
+            uid_resp
+                .ok_or("expected observed_uid response")?
+                .evidence_digest,
+            base_digest
+        );
+
+        let mut with_gid = MockLinuxOps::healthy();
+        with_gid.override_observed_gid = Some(1000);
+        let (_, gid_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            file_params,
+            with_gid,
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        assert_ne!(
+            gid_resp
+                .ok_or("expected observed_gid response")?
+                .evidence_digest,
+            base_digest
+        );
 
         Ok(())
     }

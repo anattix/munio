@@ -54,10 +54,10 @@ pub mod linux_os;
 pub mod os_policy;
 
 pub use backend::{
-    DOMAIN_HOST_LINUX_EVIDENCE_SHA512, LinuxDirectoryTrustPolicy, LinuxFileOpResult,
-    LinuxHostBackend, LinuxPackageManager, LinuxPackageOpResult, LinuxPolicyBackend,
-    LinuxPolicyOpResult, LinuxPostconditionObservation, LinuxRebootOpResult, LinuxServiceManager,
-    LinuxServiceOpResult, LinuxSystemOps, domain_host_linux_evidence_sha512,
+    DOMAIN_HOST_LINUX_EVIDENCE_SHA512, LinuxFileModePolicy, LinuxFileOpResult, LinuxHostBackend,
+    LinuxPackageManager, LinuxPackageOpResult, LinuxPolicyBackend, LinuxPolicyOpResult,
+    LinuxPostconditionObservation, LinuxRebootOpResult, LinuxServiceManager, LinuxServiceOpResult,
+    LinuxSystemOps, domain_host_linux_evidence_sha512,
 };
 pub use confinement::{
     MAX_LINUX_RELATIVE_COMPONENTS, MAX_SYSCTL_KEY_SEGMENTS, ResolvedLinuxPath,
@@ -73,9 +73,10 @@ pub use error::{
 };
 pub use facts::{
     LinuxCpuFacts, LinuxHostFactsInput, LinuxMemoryFacts, LinuxNetworkInterfaceFact,
-    LinuxOsRelease, LinuxSecurityPostureFacts, MAX_LINUX_FACT_ENTRIES, MAX_LINUX_FACT_FILE_BYTES,
-    MAX_LINUX_FACT_LINES, build_facts_evidence_json, parse_boot_id, parse_cpuinfo, parse_meminfo,
-    parse_os_release, parse_uptime_secs,
+    LinuxOsRelease, LinuxSecurityPostureFacts, MAX_LINUX_CPUINFO_BYTES,
+    MAX_LINUX_CPUINFO_LINE_BYTES, MAX_LINUX_CPUINFO_LINES, MAX_LINUX_FACT_ENTRIES,
+    MAX_LINUX_FACT_FILE_BYTES, MAX_LINUX_FACT_LINES, build_facts_evidence_json, parse_boot_id,
+    parse_cpuinfo, parse_cpuinfo_reader, parse_meminfo, parse_os_release, parse_uptime_secs,
 };
 pub use ipc::{
     MAX_LINUX_SOCKET_TIMEOUT_MICROS, MIN_LINUX_SOCKET_TIMEOUT_MICROS, ReadIoDisposition,
@@ -88,3 +89,4 @@ pub use linux_os::{
     InMemoryLinuxContentSource, LinuxContentSource, LinuxOsSystemOps, LinuxUnixSocketConnection,
     NoContentSource,
 };
+pub use os_policy::DEFAULT_MAX_MANAGED_FILE_BYTES;
