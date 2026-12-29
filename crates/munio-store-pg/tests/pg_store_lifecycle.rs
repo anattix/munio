@@ -2031,7 +2031,9 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     idem_ret.purge_expired(500)?;
     clean_journal.extend(idem_ret.drain_journal()?);
 
-    // 6. Live MU001 in-band guard mismatch verification on a dedicated raw `munio_app` connection.
+    // 6. Live MU001 in-band guard mismatch verification on a dedicated raw `munio_app` connection
+    //    (proves both 0-row/RLS-filtered SELECT and 0-row/RLS-filtered UPDATE unconditionally execute
+    //    `munio_guc_guard` via InitPlan gating rather than skipping CTE `g`).
     let mut mu001_conn = PgStreamConnection::connect_unix_socket(
         std::path::Path::new(&socket_path),
         RuntimeRole::App.as_str(),
@@ -2040,9 +2042,9 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
     )?;
     let mu001_pid = mu001_conn.backend_pid();
-    let _ = mu001_conn.query_simple("BEGIN")?;
     let bogus_digest = "0".repeat(64);
-    let mu001_res = mu001_conn.query_params(
+    let _ = mu001_conn.query_simple("BEGIN")?;
+    let mu001_select_res = mu001_conn.query_params(
         QueryTemplate::SelectTenantById.sql(),
         &[
             Some(bogus_digest.as_str()),
@@ -2054,11 +2056,34 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     );
     assert!(
         matches!(
-            mu001_res,
+            mu001_select_res,
             Err(PgStoreError::ServerError { ref sqlstate, .. })
                 if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH
         ),
-        "expected live MU001 mismatch, got {mu001_res:?}"
+        "expected live MU001 mismatch on 0-row SELECT, got {mu001_select_res:?}"
+    );
+    let _ = mu001_conn.query_simple("ROLLBACK");
+
+    let _ = mu001_conn.query_simple("BEGIN")?;
+    let mu001_update_res = mu001_conn.query_params(
+        QueryTemplate::UpdateTenantLifecycle.sql(),
+        &[
+            Some(bogus_digest.as_str()),
+            Some("live-mu001-salt"),
+            Some("2"),
+            Some(bogus_digest.as_str()),
+            Some(ta.as_str()),
+            Some("suspended"),
+            Some("99"),
+        ],
+    );
+    assert!(
+        matches!(
+            mu001_update_res,
+            Err(PgStoreError::ServerError { ref sqlstate, .. })
+                if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH
+        ),
+        "expected live MU001 mismatch on 0-row UPDATE, got {mu001_update_res:?}"
     );
     let _ = mu001_conn.query_simple("ROLLBACK");
 

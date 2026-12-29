@@ -50,9 +50,10 @@ impl TxIsolation {
 /// Closed registry of protected parameterized SQL query templates executed inside [`TenantTx`].
 ///
 /// Every template opens with the materialized `munio.munio_guc_guard($1, $2, $3, $4) AS ok` CTE,
-/// consumes `g.ok` from `g` inside its main query so the PostgreSQL planner can never prune the
-/// guard CTE, and binds all runtime arguments through PostgreSQL's extended query protocol
-/// (`$5`, `$6`, ...). Arbitrary SQL strings are never accepted by [`TenantTx`].
+/// forces unconditional guard evaluation even on 0-row or RLS-filtered scans (`FROM g WHERE g.ok`
+/// as sole source for `INSERT`, or scalar `InitPlan` `WHERE (SELECT g.ok FROM g)` for
+/// `SELECT`/`UPDATE`/`DELETE`), and binds all runtime arguments through PostgreSQL's extended
+/// query protocol (`$5`, `$6`, ...). Arbitrary SQL strings are never accepted by [`TenantTx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryTemplate {
     /// Read the highest persisted trust-floor epoch and state digest for the bound tenant.
@@ -226,14 +227,15 @@ impl QueryTemplate {
     }
 
     /// Fixed compile-time parameterized SQL statement prefixed with the materialized
-    /// `munio.munio_guc_guard($1, $2, $3, $4) AS ok` CTE and consuming `g.ok` in its main query.
+    /// `munio.munio_guc_guard($1, $2, $3, $4) AS ok` CTE and gating unconditionally on `g` even
+    /// when the target table returns 0 rows or RLS filters out all rows.
     #[must_use]
     pub const fn sql(self) -> &'static str {
         match self {
             Self::SelectLatestTrustFloor => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
-                 SELECT epoch::text, state_digest FROM \"munio\".\"trust_floor_versions\", g \
-                 WHERE g.ok AND tenant_id = $5::uuid ORDER BY epoch DESC LIMIT 1"
+                 SELECT epoch::text, state_digest FROM \"munio\".\"trust_floor_versions\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid ORDER BY epoch DESC LIMIT 1"
             }
             Self::InsertTrustFloor => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
@@ -243,8 +245,8 @@ impl QueryTemplate {
             Self::SelectRestoreFence => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  SELECT fenced::text, required_epoch::text, reason, updated_at_epoch::text \
-                 FROM \"munio\".\"trust_floor_restore_fences\", g \
-                 WHERE g.ok AND tenant_id = $5::uuid"
+                 FROM \"munio\".\"trust_floor_restore_fences\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid"
             }
             Self::UpsertRestoreFence => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
@@ -260,14 +262,14 @@ impl QueryTemplate {
             Self::SelectReceiptById => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  SELECT receipt_id, floor_epoch::text, payload_digest \
-                 FROM \"munio\".\"durable_receipts\", g \
-                 WHERE g.ok AND tenant_id = $5::uuid AND receipt_id = $6"
+                 FROM \"munio\".\"durable_receipts\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND receipt_id = $6"
             }
             Self::ListReceipts => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  SELECT seq::text, receipt_id, floor_epoch::text, payload_digest \
-                 FROM \"munio\".\"durable_receipts\", g \
-                 WHERE g.ok AND tenant_id = $5::uuid AND seq > $6::bigint \
+                 FROM \"munio\".\"durable_receipts\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND seq > $6::bigint \
                  ORDER BY seq ASC LIMIT $7::bigint"
             }
             Self::InsertReceipt => {
@@ -285,16 +287,16 @@ impl QueryTemplate {
             Self::ClaimPendingOutboxEvents => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok), \
                  candidate AS (\
-                   SELECT o.event_id FROM \"munio\".\"outbox_events\" o, g \
-                   WHERE g.ok AND o.tenant_id = $5::uuid \
+                   SELECT o.event_id FROM \"munio\".\"outbox_events\" o \
+                   WHERE (SELECT g.ok FROM g) AND o.tenant_id = $5::uuid \
                      AND (o.status = 'pending' OR (o.status = 'claimed' AND COALESCE(o.lease_expires_at_unix_secs, 0) <= $7::bigint)) \
                    ORDER BY o.event_id ASC LIMIT $9::bigint \
                    FOR UPDATE OF o SKIP LOCKED\
                  ) \
                  UPDATE \"munio\".\"outbox_events\" o \
                  SET status = 'claimed', claimed_by = $6, lease_expires_at_unix_secs = $8::bigint \
-                 FROM candidate c, g \
-                 WHERE g.ok AND o.tenant_id = $5::uuid AND o.event_id = c.event_id \
+                 FROM candidate c \
+                 WHERE (SELECT g.ok FROM g) AND o.tenant_id = $5::uuid AND o.event_id = c.event_id \
                  RETURNING o.event_id, o.event_kind, o.payload_digest, o.status, \
                  o.expires_at_unix_secs::text, o.claimed_by, o.lease_expires_at_unix_secs::text"
             }
@@ -302,21 +304,20 @@ impl QueryTemplate {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  UPDATE \"munio\".\"outbox_events\" \
                  SET status = 'delivered', lease_expires_at_unix_secs = NULL \
-                 FROM g \
-                 WHERE g.ok AND tenant_id = $5::uuid AND event_id = $6 \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND event_id = $6 \
                    AND status = 'claimed' AND claimed_by = $7 \
                  RETURNING event_id"
             }
             Self::PurgeExpiredOutboxEvents => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
-                 DELETE FROM \"munio\".\"outbox_events\" USING g \
-                 WHERE g.ok AND tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
+                 DELETE FROM \"munio\".\"outbox_events\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
             }
             Self::SelectIdempotencyOutcome => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  SELECT idempotency_key, request_digest, response_digest, expires_at_unix_secs::text \
-                 FROM \"munio\".\"idempotency_outcomes\", g \
-                 WHERE g.ok AND tenant_id = $5::uuid AND idempotency_key = $6"
+                 FROM \"munio\".\"idempotency_outcomes\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND idempotency_key = $6"
             }
             Self::InsertIdempotencyOutcome => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
@@ -326,18 +327,18 @@ impl QueryTemplate {
             }
             Self::PurgeExpiredIdempotencyOutcomes => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
-                 DELETE FROM \"munio\".\"idempotency_outcomes\" USING g \
-                 WHERE g.ok AND tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
+                 DELETE FROM \"munio\".\"idempotency_outcomes\" \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
             }
             Self::SelectTenantById => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  SELECT tenant_id::text, slug, lifecycle_state, msp_parent_id::text, revision::text \
-                 FROM \"munio\".\"tenants\", g WHERE g.ok AND tenant_id = $5::uuid"
+                 FROM \"munio\".\"tenants\" WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid"
             }
             Self::UpdateTenantLifecycle => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
                  UPDATE \"munio\".\"tenants\" SET lifecycle_state = $6, revision = $7::bigint \
-                 FROM g WHERE g.ok AND tenant_id = $5::uuid"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid"
             }
         }
     }

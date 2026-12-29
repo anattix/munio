@@ -82,8 +82,10 @@ pub enum SchemaAdmissionViolation {
     AdmittedFunctionMutatesGucOrExecutesDynamicSql(String),
     /// A protected query template does not open with [`GUARD_CTE_PREFIX`].
     UnguardedProtectedQueryTemplate(usize),
-    /// A protected query template opens with [`GUARD_CTE_PREFIX`] but does not consume `g.ok`
-    /// from CTE `g` in its main query (`FROM`/`USING`/`JOIN`), allowing planner pruning.
+    /// A protected query template opens with [`GUARD_CTE_PREFIX`] but does not gate
+    /// unconditionally on CTE `g` (`FROM g WHERE g.ok` as sole source for `INSERT`, or scalar
+    /// `InitPlan` `(SELECT g.ok FROM g)` for `SELECT`/`UPDATE`/`DELETE`), allowing PostgreSQL to
+    /// skip guard evaluation on 0-row or RLS-filtered scans.
     UnreferencedGuardCte(usize),
     /// A table definition used a legacy `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` pseudo-type instead of
     /// `GENERATED ALWAYS AS IDENTITY`.
@@ -491,29 +493,22 @@ fn contains_serial_pseudo_type(stmt: &str) -> bool {
     matches!(tok.as_str(), "serial" | "bigserial" | "smallserial")
 }
 
-/// Verify that the SQL body after [`GUARD_CTE_PREFIX`] both joins/references CTE `g` and
-/// consumes `g.ok` so PostgreSQL's planner cannot prune the materialized guard CTE.
+/// Verify that the SQL body after [`GUARD_CTE_PREFIX`] forces unconditional evaluation of CTE `g`
+/// even when the target table returns 0 rows or RLS filters out all rows:
+/// - `INSERT` templates MUST select exclusively `FROM g WHERE g.ok`.
+/// - `SELECT`/`UPDATE`/`DELETE` (and multi-CTE) templates MUST gate via an uncorrelated scalar
+///   `InitPlan` predicate `(SELECT g.ok FROM g)`, rejecting table-joined `FROM tbl, g` / `USING g`
+///   forms that PostgreSQL can skip as the inner side of a Nested Loop when the outer scan yields
+///   0 rows.
 fn template_consumes_guard_cte(norm_tpl: &str, expected_prefix: &str) -> bool {
     let Some(body) = norm_tpl.strip_prefix(expected_prefix) else {
         return false;
     };
-    if !body.contains("g.ok") {
-        return false;
+    let trimmed = body.trim_start();
+    if trimmed.starts_with("insert ") {
+        return trimmed.contains(" from g where g.ok");
     }
-    let tokens: Vec<&str> = body
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != ',')
-        .filter(|t| !t.is_empty())
-        .collect();
-    for (idx, &tok) in tokens.iter().enumerate() {
-        let next = tokens.get(idx + 1).copied();
-        if matches!(tok, "from" | "join" | "using") && next == Some("g") {
-            return true;
-        }
-        if (tok == "," || tok.ends_with(',')) && next == Some("g") {
-            return true;
-        }
-    }
-    false
+    trimmed.contains("(select g.ok from g)")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1429,9 +1424,14 @@ mod tests {
             &table_names,
             RuntimeRole::TENANT_RUNTIME_ROLES,
             &[],
-            &[&format!(
-                "{GUARD_CTE_PREFIX} SELECT epoch FROM \"munio\".\"trust_floor_versions\", g WHERE g.ok"
-            )],
+            &[
+                &format!(
+                    "{GUARD_CTE_PREFIX} SELECT epoch FROM \"munio\".\"trust_floor_versions\" WHERE (SELECT g.ok FROM g)"
+                ),
+                &format!(
+                    "{GUARD_CTE_PREFIX} INSERT INTO \"munio\".\"trust_floor_versions\" SELECT $5 FROM g WHERE g.ok"
+                ),
+            ],
         )?;
         Ok(())
     }
@@ -1803,29 +1803,51 @@ mod tests {
         ));
         assert!(!has_fallback_predicate(RLS_RESTRICTIVE_TENANT_PREDICATE));
 
-        // Direct guard-CTE consumption helper coverage.
+        // Direct guard-CTE consumption helper coverage: unconditional InitPlan for
+        // SELECT/UPDATE/DELETE and sole-source `FROM g WHERE g.ok` for INSERT; table-joined
+        // `, g` / `USING g` forms MUST be rejected because PostgreSQL skips them on 0-row scans.
         assert!(template_consumes_guard_cte(
-            "with g as (x) select 1 from g where g.ok",
+            "with g as (x) select 1 from other where (select g.ok from g)",
+            "with g as (x)"
+        ));
+        assert!(template_consumes_guard_cte(
+            "with g as (x) update other set a = 1 where (select g.ok from g)",
+            "with g as (x)"
+        ));
+        assert!(template_consumes_guard_cte(
+            "with g as (x) delete from other where (select g.ok from g)",
+            "with g as (x)"
+        ));
+        assert!(template_consumes_guard_cte(
+            "with g as (x) insert into other select 1 from g where g.ok",
+            "with g as (x)"
+        ));
+        assert!(!template_consumes_guard_cte(
+            "with g as (x) insert into other select 1 from other2, g where g.ok",
             "with g as (x)"
         ));
         assert!(!template_consumes_guard_cte(
             "with g as (x) select 1 from other where g.ok",
             "with g as (x)"
         ));
-        assert!(template_consumes_guard_cte(
+        assert!(!template_consumes_guard_cte(
             "with g as (x) select 1 from other, g where g.ok",
             "with g as (x)"
         ));
-        assert!(template_consumes_guard_cte(
-            "with g as (x) select 1 from other , g where g.ok",
+        assert!(!template_consumes_guard_cte(
+            "with g as (x) update other set a = 1 from g where g.ok",
             "with g as (x)"
         ));
         assert!(!template_consumes_guard_cte(
-            "with g as (x) select 1 from other , other2 where g.ok",
+            "with g as (x) delete from other using g where g.ok",
             "with g as (x)"
         ));
         assert!(!template_consumes_guard_cte(
             "with g as (x) select 1 from other g where g.ok",
+            "with g as (x)"
+        ));
+        assert!(!template_consumes_guard_cte(
+            "select 1 from other where (select g.ok from g)",
             "with g as (x)"
         ));
 
