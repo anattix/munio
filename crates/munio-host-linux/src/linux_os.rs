@@ -670,10 +670,18 @@ fn create_exclusive_stage_file(
     parent_fd: &OwnedFd,
     target_mode: u32,
 ) -> Result<(String, OwnedFd), LinuxHostError> {
+    create_exclusive_stage_file_with_counter(parent_fd, target_mode, &STAGE_FILE_COUNTER)
+}
+
+fn create_exclusive_stage_file_with_counter(
+    parent_fd: &OwnedFd,
+    target_mode: u32,
+    counter: &AtomicU64,
+) -> Result<(String, OwnedFd), LinuxHostError> {
     let pid = getpid().as_raw_pid();
     let create_mode = Mode::from_raw_mode(stage_create_mode_bits(target_mode));
     for _ in 0..MAX_STAGE_FILE_ATTEMPTS {
-        let seq = STAGE_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
         let name = format!(".munio-stage-{pid}-{seq}.tmp");
         match openat(parent_fd, name.as_str(), STAGE_CREATE_FLAGS, create_mode) {
             Ok(fd) => return Ok((name, fd)),
@@ -1976,23 +1984,25 @@ mod tests {
         mkdir_owner_only(&stage_dir)?;
         let stage_fd = openat(CWD, stage_dir.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
         let pid = getpid().as_raw_pid();
-        let next_seq = STAGE_FILE_COUNTER.load(Ordering::Relaxed);
-        let colliding = format!(".munio-stage-{pid}-{next_seq}.tmp");
+        let local_counter = AtomicU64::new(0);
+        let colliding = format!(".munio-stage-{pid}-0.tmp");
         fs::write(stage_dir.join(&colliding), b"taken")?;
-        let (allocated_name, allocated_fd) = create_exclusive_stage_file(&stage_fd, 0o600)?;
+        let (allocated_name, allocated_fd) =
+            create_exclusive_stage_file_with_counter(&stage_fd, 0o600, &local_counter)?;
         assert_ne!(allocated_name, colliding);
         drop(allocated_fd);
         let _ = fs::remove_file(stage_dir.join(&allocated_name));
         let _ = fs::remove_file(stage_dir.join(&colliding));
 
-        // Pre-occupy all MAX_STAGE_FILE_ATTEMPTS slots to exercise exhaustion error path.
-        let exhaust_start = STAGE_FILE_COUNTER.load(Ordering::Relaxed);
+        // Pre-occupy all MAX_STAGE_FILE_ATTEMPTS slots on the isolated counter to exercise
+        // exhaustion deterministically under parallel `cargo test` execution.
+        let exhaust_start = local_counter.load(Ordering::Relaxed);
         for offset in 0..u64::from(MAX_STAGE_FILE_ATTEMPTS) {
             let slot = format!(".munio-stage-{pid}-{}.tmp", exhaust_start + offset);
             fs::write(stage_dir.join(slot), b"busy")?;
         }
         assert!(matches!(
-            create_exclusive_stage_file(&stage_fd, 0o600),
+            create_exclusive_stage_file_with_counter(&stage_fd, 0o600, &local_counter),
             Err(LinuxHostError::SystemOperationFailed(_))
         ));
 
