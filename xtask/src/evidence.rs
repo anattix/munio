@@ -4020,22 +4020,48 @@ pub(crate) struct GatekeeperPolicy {
     pub(crate) max_evidence_validity_hours: u64,
 }
 
-/// Parsed reviewer, security-authorizer, alias, and gatekeeper-app registries from
-/// `governance/identities.toml`.
+/// Parsed `[apps.<name>]` slug and App ID identity entry from `governance/identities.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DeclaredAppIdentity {
+    pub(crate) slug: Option<String>,
+    pub(crate) app_id: Option<u64>,
+}
+
+/// Parsed `[apps.metadata_publisher]` identity entry from `governance/identities.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MetadataPublisherIdentity {
+    pub(crate) slug: Option<String>,
+    pub(crate) provisioned: Option<bool>,
+    pub(crate) app_id: Option<u64>,
+    pub(crate) has_required_check_context: bool,
+    pub(crate) permissions: Option<Vec<String>>,
+}
+
+/// Parsed reviewer, security-authorizer, alias, gatekeeper-app, metadata-publisher, and sibling
+/// declared-app registries from `governance/identities.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IdentityRegistry {
     pub(crate) registered_reviewers: BTreeSet<String>,
     pub(crate) registered_security_authorizers: BTreeSet<String>,
     pub(crate) identity_aliases: BTreeMap<String, BTreeSet<String>>,
     pub(crate) non_reviewer_contributors: BTreeSet<String>,
+    pub(crate) gatekeeper_slug: Option<String>,
     pub(crate) gatekeeper_app_id: Option<u64>,
     pub(crate) gatekeeper_check_context: Option<String>,
+    pub(crate) metadata_publisher: Option<MetadataPublisherIdentity>,
+    pub(crate) other_apps: BTreeMap<String, DeclaredAppIdentity>,
 }
 
 /// Parse and strictly validate `governance/identities.toml`, extracting `[reviewers]`,
-/// `[reviewers.aliases]`, `[security_authorizers]`, `[security_authorizers.aliases]`, and
-/// `[apps.gatekeeper]` while rejecting duplicate tables/keys, multiline strings, or malformed
-/// syntax.
+/// `[reviewers.aliases]`, `[security_authorizers]`, `[security_authorizers.aliases]`,
+/// `[apps.gatekeeper]`, `[apps.metadata_publisher]`, and sibling `[apps.<name>]` slugs/App IDs
+/// while rejecting duplicate tables/keys, multiline strings, or malformed syntax.
+///
+/// The entire `[apps]` namespace enforces regular table structure: one regular `[apps]` table
+/// (explicit or implied by child tables) and one regular `[apps.<name>]` table per declared App
+/// identity. Array-table headers (`[[apps]]`, `[[apps.<name>]]`), array-scoped ancestors, and
+/// nested table headers (`[apps.<name>.*]`) are rejected as malformed. `[apps.metadata_publisher]`
+/// additionally rejects unknown keys.
 pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityRegistry, String> {
     let mut registry = IdentityRegistry::default();
     let mut alias_owners: BTreeMap<String, String> = BTreeMap::new();
@@ -4121,6 +4147,24 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
                         .non_reviewer_contributors
                         .insert(trimmed.to_ascii_lowercase());
                 }
+            }
+            ([sec, app], "permissions") if sec == "apps" && app == "metadata_publisher" => {
+                let perms = as_strings(items)?;
+                let publisher = registry
+                    .metadata_publisher
+                    .get_or_insert_with(MetadataPublisherIdentity::default);
+                publisher.permissions = Some(perms);
+            }
+            ([sec, app], "required_check_context")
+                if sec == "apps" && app == "metadata_publisher" =>
+            {
+                let publisher = registry
+                    .metadata_publisher
+                    .get_or_insert_with(MetadataPublisherIdentity::default);
+                publisher.has_required_check_context = true;
+            }
+            ([sec, app], _) if sec == "apps" && app == "metadata_publisher" => {
+                return Err("malformed-identity-registry".to_owned());
             }
             _ => {}
         }
@@ -4208,6 +4252,20 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
                 }
             }
             current_table = scoped;
+            let table_names_hdr: Vec<&str> = current_table
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if table_names_hdr.first() == Some(&"apps") {
+                if current_table.iter().any(|(_, idx)| *idx != 0) || table_names_hdr.len() > 2 {
+                    return Err("malformed-identity-registry".to_owned());
+                }
+                if table_names_hdr.get(1) == Some(&"metadata_publisher") {
+                    registry
+                        .metadata_publisher
+                        .get_or_insert_with(MetadataPublisherIdentity::default);
+                }
+            }
             continue;
         }
         let Some((lhs, rhs)) = split_toml_kv(line) else {
@@ -4228,16 +4286,14 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
         declared_scalar_paths.insert(full_path);
 
         let table_names: Vec<String> = current_table.iter().map(|(name, _)| name.clone()).collect();
+        let table_refs: Vec<&str> = table_names.iter().map(String::as_str).collect();
         let val_raw = trim_toml_ws(rhs);
         let is_managed_array = matches!(
-            (table_names.as_slice(), key.as_str()),
-            ([sec], "registered") if sec == "reviewers" || sec == "security_authorizers"
-        ) || matches!(
-            (table_names.as_slice(), key.as_str()),
-            ([sec], "non_reviewers") if sec == "contributors"
-        ) || matches!(
-            table_names.as_slice(),
-            [sec, sub] if (sec == "reviewers" || sec == "security_authorizers") && sub == "aliases"
+            (table_refs.as_slice(), key.as_str()),
+            (["reviewers" | "security_authorizers"], "registered")
+                | (["contributors"], "non_reviewers")
+                | (["apps", "metadata_publisher"], "permissions")
+                | (["reviewers" | "security_authorizers", "aliases"], _)
         );
 
         if let Some(after_open) = val_raw.strip_prefix('[') {
@@ -4274,6 +4330,10 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
             if table_names.len() == 2 && table_names[0] == "apps" && table_names[1] == "gatekeeper"
             {
                 match (key.as_str(), scalar) {
+                    ("slug", TomlScalar::Str(s)) if !s.trim().is_empty() => {
+                        registry.gatekeeper_slug = Some(s);
+                    }
+                    ("slug", _) => return Err("malformed-identity-registry".to_owned()),
                     ("app_id", TomlScalar::Int(n)) if n > 0 => {
                         registry.gatekeeper_app_id = u64::try_from(n).ok();
                     }
@@ -4284,6 +4344,44 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
                     ("required_check_context", _) => {
                         return Err("malformed-identity-registry".to_owned());
                     }
+                    _ => {}
+                }
+            } else if table_names.len() == 2
+                && table_names[0] == "apps"
+                && table_names[1] == "metadata_publisher"
+            {
+                let publisher = registry
+                    .metadata_publisher
+                    .get_or_insert_with(MetadataPublisherIdentity::default);
+                match (key.as_str(), scalar) {
+                    ("slug", TomlScalar::Str(s)) => {
+                        publisher.slug = Some(s);
+                    }
+                    ("provisioned", TomlScalar::Bool(b)) => {
+                        publisher.provisioned = Some(b);
+                    }
+                    ("app_id", TomlScalar::Int(n)) if n > 0 => {
+                        publisher.app_id = u64::try_from(n).ok();
+                    }
+                    ("required_check_context", _) => {
+                        publisher.has_required_check_context = true;
+                    }
+                    _ => return Err("malformed-identity-registry".to_owned()),
+                }
+            } else if table_names.len() == 2 && table_names[0] == "apps" {
+                let app_entry = registry
+                    .other_apps
+                    .entry(table_names[1].clone())
+                    .or_default();
+                match (key.as_str(), scalar) {
+                    ("slug", TomlScalar::Str(s)) if !s.trim().is_empty() => {
+                        app_entry.slug = Some(s);
+                    }
+                    ("slug", _) => return Err("malformed-identity-registry".to_owned()),
+                    ("app_id", TomlScalar::Int(n)) if n > 0 => {
+                        app_entry.app_id = u64::try_from(n).ok();
+                    }
+                    ("app_id", _) => return Err("malformed-identity-registry".to_owned()),
                     _ => {}
                 }
             }
@@ -8001,11 +8099,13 @@ max_evidence_validity_hours = 24
         // while ignoring unrelated sections and array-of-tables entries cleanly.
         let reg_toml = "\
 [apps.gatekeeper]
+slug = \"anattix-munio-gatekeeper\"
 app_id = 5978459
 required_check_context = \"munio/gatekeeper\"
 
 [apps.other]
-app_id = 0
+slug = \"anattix-munio-other\"
+app_id = 9999999
 
 [reviewers]
 registered = [\"rev_alpha\", \"rev_beta\"]
@@ -8041,10 +8141,21 @@ name = \"third\"
         let parsed = parse_identity_registry(reg_toml);
         assert!(parsed.is_ok(), "valid registry must parse: {parsed:?}");
         if let Ok(reg) = parsed {
+            assert_eq!(
+                reg.gatekeeper_slug.as_deref(),
+                Some("anattix-munio-gatekeeper")
+            );
             assert_eq!(reg.gatekeeper_app_id, Some(5_978_459));
             assert_eq!(
                 reg.gatekeeper_check_context.as_deref(),
                 Some("munio/gatekeeper")
+            );
+            assert_eq!(
+                reg.other_apps.get("other"),
+                Some(&DeclaredAppIdentity {
+                    slug: Some("anattix-munio-other".to_owned()),
+                    app_id: Some(9_999_999),
+                })
             );
             assert!(reg.registered_reviewers.contains("rev_alpha"));
             assert!(reg.registered_security_authorizers.contains("sec_lead"));
@@ -8169,6 +8280,129 @@ name = \"third\"
                 .map(|r| r.non_reviewer_contributors.is_empty())
                 .unwrap_or(false)
         );
+
+        let pub_toml = "\
+[apps.gatekeeper]
+slug = \"anattix-munio-gatekeeper\"
+app_id = 5978459
+
+[apps.metadata_publisher]
+slug = \"anattix-munio-metadata-publisher\"
+provisioned = true
+app_id = 7770001
+permissions = [
+  \"metadata:read\",
+  \"issues:write\",
+]
+
+[apps.observer]
+slug = \"anattix-munio-observer\"
+app_id = 7770002
+provisioned = true
+";
+        let pub_parsed = parse_identity_registry(pub_toml);
+        assert_eq!(
+            pub_parsed
+                .as_ref()
+                .ok()
+                .and_then(|r| r.gatekeeper_slug.as_deref()),
+            Some("anattix-munio-gatekeeper")
+        );
+        assert_eq!(
+            pub_parsed
+                .as_ref()
+                .ok()
+                .and_then(|r| r.other_apps.get("observer")),
+            Some(&DeclaredAppIdentity {
+                slug: Some("anattix-munio-observer".to_owned()),
+                app_id: Some(7_770_002),
+            })
+        );
+        assert_eq!(
+            pub_parsed
+                .as_ref()
+                .ok()
+                .and_then(|r| r.metadata_publisher.as_ref()),
+            Some(&MetadataPublisherIdentity {
+                slug: Some("anattix-munio-metadata-publisher".to_owned()),
+                provisioned: Some(true),
+                app_id: Some(7_770_001),
+                has_required_check_context: false,
+                permissions: Some(vec!["metadata:read".to_owned(), "issues:write".to_owned()]),
+            })
+        );
+        let pub_ctx_scalar = parse_identity_registry(
+            "[apps.metadata_publisher]\nrequired_check_context = \"munio/gatekeeper\"\n",
+        );
+        assert_eq!(
+            pub_ctx_scalar
+                .ok()
+                .and_then(|r| r.metadata_publisher)
+                .map(|p| p.has_required_check_context),
+            Some(true)
+        );
+        let pub_ctx_array = parse_identity_registry(
+            "[apps.metadata_publisher]\nrequired_check_context = [\"munio/gatekeeper\"]\n",
+        );
+        assert_eq!(
+            pub_ctx_array
+                .ok()
+                .and_then(|r| r.metadata_publisher)
+                .map(|p| p.has_required_check_context),
+            Some(true)
+        );
+        let unrelated_ctx_arrays = parse_identity_registry(
+            "[apps.other]\nrequired_check_context = [\"ignored\"]\n[other.metadata_publisher]\nrequired_check_context = [\"ignored\"]\n",
+        );
+        assert_eq!(
+            unrelated_ctx_arrays.ok().and_then(|r| r.metadata_publisher),
+            None
+        );
+        let explicit_apps = parse_identity_registry(
+            "[apps]\n[apps.gatekeeper]\nslug = \"anattix-munio-gatekeeper\"\napp_id = 5978459\n",
+        );
+        assert_eq!(
+            explicit_apps
+                .as_ref()
+                .ok()
+                .and_then(|r| r.gatekeeper_app_id),
+            Some(5_978_459)
+        );
+        assert_eq!(
+            parse_identity_registry("[apps]\n[apps]\n"),
+            Err("duplicate-identity-registry-table".to_owned())
+        );
+        for bad_pub in [
+            "[[apps]]\n",
+            "[[apps]]\n[apps.observer]\nslug = \"a\"\n",
+            "[[apps.gatekeeper]]\nslug = \"a\"\n",
+            "[[apps.observer]]\nslug = \"anattix-munio-metadata-publisher\"\n[[apps.observer]]\nslug = \"anattix-munio-observer\"\n",
+            "[[apps.metadata_publisher]]\nslug = \"a\"\n",
+            "[apps.gatekeeper.nested]\nslug = \"a\"\n",
+            "[apps.observer.nested]\nslug = \"a\"\n",
+            "[apps.metadata_publisher.nested]\nslug = \"a\"\n",
+            "[apps.metadata_publisher]\nslug = 123\n",
+            "[apps.metadata_publisher]\nprovisioned = \"false\"\n",
+            "[apps.metadata_publisher]\napp_id = 0\n",
+            "[apps.metadata_publisher]\napp_id = -1\n",
+            "[apps.metadata_publisher]\napp_id = \"5978459\"\n",
+            "[apps.metadata_publisher]\npermissions = \"issues:write\"\n",
+            "[apps.metadata_publisher]\npermissions = [1]\n",
+            "[apps.metadata_publisher]\nunknown_key = \"x\"\n",
+            "[apps.metadata_publisher]\nunknown_arr = [\"x\"]\n",
+            "[apps.gatekeeper]\nslug = \"   \"\n",
+            "[apps.gatekeeper]\nslug = 123\n",
+            "[apps.observer]\nslug = \"   \"\n",
+            "[apps.observer]\nslug = 123\n",
+            "[apps.observer]\napp_id = 0\n",
+            "[apps.observer]\napp_id = \"123\"\n",
+        ] {
+            assert_eq!(
+                parse_identity_registry(bad_pub),
+                Err("malformed-identity-registry".to_owned()),
+                "expected malformed-identity-registry for:\n{bad_pub}"
+            );
+        }
     }
 
     #[test]

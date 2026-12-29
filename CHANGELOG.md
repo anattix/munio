@@ -50,6 +50,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `crates/munio-policy/tests/fixtures/`, and added `crates/munio-policy/tests/oscal_conformance.rs`
     with a zero-dependency fail-closed Draft-07 schema validator validating multi-status,
     single-check, and calendar-boundary OSCAL exports plus negative schema-rejection tests.
+- **Separate metadata publisher identity and separation policy (`governance/identities.toml`,
+  `xtask`):** Declared the dedicated `[apps.metadata_publisher]` identity with least-privilege
+  scopes (`metadata:read`, `issues:write`, `pull_requests:read`, `contents:read`) and enforced
+  identity separation in `cargo xtask policy-check` so the publisher cannot declare check/status
+  permissions, set `required_check_context`, omit an `app_id` once provisioned, or share an
+  integration ID with the gatekeeper or GitHub Actions.
 - **Frozen wire-format known-answer test vectors (`munio-approver-verify`):**
   - Added independently derived canonical MCJ-1 JSON, big-endian `u32` length-prefixed binary
     preimage, and SHA-256 / SHA-512 known-answer test vectors in

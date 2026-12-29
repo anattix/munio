@@ -11090,3 +11090,211 @@ fn policy_check_and_xtask_notice_enforce_deterministic_notice_generation() -> Re
     run_policy_check_clean_env(seed_str)?;
     Ok(())
 }
+
+#[test]
+fn policy_check_enforces_identity_separation_contract() -> Result<(), String> {
+    let tmp = make_temp_seed("policy-identity-separation")?;
+    let seed_str = tmp
+        .to_str()
+        .ok_or_else(|| "non-utf8-seed-path".to_owned())?;
+
+    // Baseline repository seed passes `policy-check` with `[apps.metadata_publisher]`.
+    assert_eq!(run_policy_check_clean_env(seed_str), Ok(()));
+
+    let id_path = tmp.join("governance/identities.toml");
+    let orig = fs::read_to_string(&id_path).map_err(|e| format!("read identities.toml: {e}"))?;
+    let pub_block = "\
+[apps.metadata_publisher]
+slug = \"anattix-munio-metadata-publisher\"
+provisioned = false
+permissions = [\"metadata:read\", \"issues:write\", \"pull_requests:read\", \"contents:read\"]";
+    assert!(
+        orig.contains(pub_block),
+        "governance/identities.toml must declare [apps.metadata_publisher]"
+    );
+
+    // Removing `[apps.metadata_publisher]` fails closed.
+    let without_pub = orig.replace(pub_block, "");
+    fs::write(&id_path, &without_pub).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("missing-metadata-publisher-identity".to_owned())
+    );
+
+    // Granting `checks:write` or `statuses:write` fails closed with `publisher-check-permission`.
+    for forbidden_perm in ["checks:write", "statuses:write"] {
+        let mutated = orig.replace(
+            "\"contents:read\"]",
+            &format!("\"contents:read\", \"{forbidden_perm}\"]"),
+        );
+        fs::write(&id_path, &mutated).map_err(|e| format!("write identities.toml: {e}"))?;
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err("publisher-check-permission".to_owned()),
+            "expected publisher-check-permission for {forbidden_perm}"
+        );
+    }
+
+    // Adding `required_check_context` to the publisher fails closed.
+    let with_ctx = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "provisioned = false",
+            "provisioned = false\nrequired_check_context = \"munio/gatekeeper\"",
+        ),
+    );
+    fs::write(&id_path, &with_ctx).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-required-context".to_owned())
+    );
+
+    // Sharing the gatekeeper App slug fails closed in both unprovisioned and provisioned states.
+    let shared_gk_slug_unprov = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "slug = \"anattix-munio-metadata-publisher\"",
+            "slug = \"anattix-munio-gatekeeper\"",
+        ),
+    );
+    fs::write(&id_path, &shared_gk_slug_unprov)
+        .map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-gatekeeper-slug".to_owned())
+    );
+
+    let shared_gk_slug_prov = orig.replace(
+        pub_block,
+        &pub_block
+            .replace(
+                "slug = \"anattix-munio-metadata-publisher\"",
+                "slug = \"anattix-munio-gatekeeper\"",
+            )
+            .replace(
+                "provisioned = false",
+                "provisioned = true\napp_id = 9123456",
+            ),
+    );
+    fs::write(&id_path, &shared_gk_slug_prov).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-gatekeeper-slug".to_owned())
+    );
+
+    // Sharing another declared App's slug or App ID fails closed.
+    let shared_observer_slug = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "slug = \"anattix-munio-metadata-publisher\"",
+            "slug = \"anattix-munio-observer\"",
+        ),
+    );
+    fs::write(&id_path, &shared_observer_slug)
+        .map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-app-slug".to_owned())
+    );
+
+    let shared_observer_id = orig
+        .replace(
+            pub_block,
+            &pub_block.replace(
+                "provisioned = false",
+                "provisioned = true\napp_id = 9123456",
+            ),
+        )
+        .replace(
+            "[apps.observer]\nslug = \"anattix-munio-observer\"\nprovisioned = false",
+            "[apps.observer]\nslug = \"anattix-munio-observer\"\nprovisioned = true\napp_id = 9123456",
+        );
+    fs::write(&id_path, &shared_observer_id).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-shares-app-id".to_owned())
+    );
+
+    // Repeated array-table declarations under `[apps.*]` cannot conceal an identity collision.
+    let repeated_observer_array = orig.replace(
+        "[apps.observer]\nslug = \"anattix-munio-observer\"\nprovisioned = false",
+        "[[apps.observer]]\nslug = \"anattix-munio-metadata-publisher\"\nprovisioned = true\napp_id = 9123456\n\n[[apps.observer]]\nslug = \"anattix-munio-observer\"\nprovisioned = false",
+    );
+    fs::write(&id_path, &repeated_observer_array)
+        .map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("malformed-identity-registry".to_owned())
+    );
+
+    // Sharing the gatekeeper App ID or the GitHub Actions integration ID fails closed with
+    // distinct diagnostics.
+    for (shared_id, expected_err) in [
+        (5_978_459_u64, "publisher-shares-gatekeeper-id"),
+        (15_368_u64, "publisher-shares-github-actions-id"),
+    ] {
+        let with_shared = orig.replace(
+            pub_block,
+            &pub_block.replace(
+                "provisioned = false",
+                &format!("provisioned = true\napp_id = {shared_id}"),
+            ),
+        );
+        fs::write(&id_path, &with_shared).map_err(|e| format!("write identities.toml: {e}"))?;
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err(expected_err.to_owned()),
+            "expected {expected_err} for {shared_id}"
+        );
+    }
+
+    // Setting `provisioned = false` while declaring an `app_id` fails closed.
+    let unprov_with_id = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "provisioned = false",
+            "provisioned = false\napp_id = 9123456",
+        ),
+    );
+    fs::write(&id_path, &unprov_with_id).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("unprovisioned-metadata-publisher-app-id".to_owned())
+    );
+
+    // Setting `provisioned = true` without recording `app_id` fails closed.
+    let prov_missing_id = orig.replace(
+        pub_block,
+        &pub_block.replace("provisioned = false", "provisioned = true"),
+    );
+    fs::write(&id_path, &prov_missing_id).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("missing-metadata-publisher-app-id".to_owned())
+    );
+
+    // Granting disallowed write scopes like `contents:write` fails closed.
+    let with_write = orig.replace(
+        pub_block,
+        &pub_block.replace("\"contents:read\"", "\"contents:write\""),
+    );
+    fs::write(&id_path, &with_write).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("publisher-permission-not-allowed".to_owned())
+    );
+
+    // A provisioned publisher with a distinct App ID passes `policy-check`.
+    let distinct_prov = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "provisioned = false",
+            "provisioned = true\napp_id = 9123456",
+        ),
+    );
+    fs::write(&id_path, &distinct_prov).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(run_policy_check_clean_env(seed_str), Ok(()));
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

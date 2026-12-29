@@ -13,6 +13,11 @@ app_id = 5978459
 required_check_context = "munio/gatekeeper"
 permissions = ["contents:write", "pull_requests:write", "issues:write", "checks:write", "statuses:write"]
 
+[apps.metadata_publisher]
+slug = "anattix-munio-metadata-publisher"
+provisioned = false
+permissions = ["metadata:read", "issues:write", "pull_requests:read", "contents:read"]
+
 [apps.observer]
 slug = "anattix-munio-observer"
 provisioned = false
@@ -42,6 +47,7 @@ registered = [
   "release-audit",
   "qualified-advice",
   "gatekeeper-service",
+  "metadata-publisher",
   "observation-service",
   "admin-collector",
   "release-dispatch",

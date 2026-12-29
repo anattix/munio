@@ -6,7 +6,7 @@
 
 ## Decision
 
-Munio separates four distinct responsibilities:
+Munio separates five distinct responsibilities:
 
 1. **Single Human Principal (`lead`, `security`, `supply-chain`, `safety`, `legal`):** Romain
    Wager (`@romainwager`), bound in `governance/identities.toml`.
@@ -19,6 +19,10 @@ Munio separates four distinct responsibilities:
    `5978459`), the sole expected source of the required `munio/gatekeeper` check.
 4. **Observation & Audit (`observation-service`, `admin-collector`):** Separate read-only /
    GET-allowlisted identities verifying repository-level rulesets (`source_type = "Repository"`).
+5. **Metadata Publisher (`metadata-publisher`):** `anattix-munio-metadata-publisher`, a distinct
+   GitHub App separated by both App slug and App ID from `anattix-munio-gatekeeper` and all other
+   declared Apps, strictly bounded to `metadata:read`, `issues:write`, `pull_requests:read`, and
+   `contents:read`, with no `checks:*` or `statuses:*` authority and no required check context.
 
 Actively exploited or embargoed security fixes may use `EMERGENCY-SEC`: at least `1` of `2`
 independent reviews (`emergency_pre_merge_reviews = 1`) plus signed `security` authorization

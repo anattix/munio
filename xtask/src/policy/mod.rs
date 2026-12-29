@@ -52,6 +52,7 @@ const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 6] = [
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
 const APPROVER_VERIFY_CRATE: &str = "munio-approver-verify";
 const REQUIRED_VERIFIER_FORBIDDEN_CRATES: [&str; 2] = ["munio-approver", "munio-custody"];
+const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
 
 fn parse_crate_name_array(
     gates_toml: &str,
@@ -874,6 +875,105 @@ pub(crate) fn validate_registered_roles(
     Ok(())
 }
 
+const METADATA_PUBLISHER_ALLOWED_PERMISSIONS: &[&str] = &[
+    "metadata:read",
+    "issues:write",
+    "pull_requests:read",
+    "contents:read",
+];
+
+fn is_valid_github_app_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Enforce identity separation for the `[apps.metadata_publisher]` GitHub App declared in
+/// `governance/identities.toml`.
+pub(crate) fn validate_identity_separation(
+    identities: &crate::evidence::IdentityRegistry,
+) -> Result<(), String> {
+    let Some(publisher) = &identities.metadata_publisher else {
+        return Err("missing-metadata-publisher-identity".to_owned());
+    };
+    if publisher.has_required_check_context {
+        return Err("publisher-required-context".to_owned());
+    }
+    let Some(slug) = publisher.slug.as_deref() else {
+        return Err("missing-metadata-publisher-slug".to_owned());
+    };
+    if !is_valid_github_app_slug(slug) {
+        return Err("invalid-metadata-publisher-slug".to_owned());
+    }
+    let Some(gatekeeper_slug) = identities.gatekeeper_slug.as_deref() else {
+        return Err("missing-gatekeeper-slug".to_owned());
+    };
+    if slug.eq_ignore_ascii_case(gatekeeper_slug) {
+        return Err("publisher-shares-gatekeeper-slug".to_owned());
+    }
+    for declared in identities.other_apps.values() {
+        if let Some(other_slug) = declared.slug.as_deref()
+            && slug.eq_ignore_ascii_case(other_slug)
+        {
+            return Err("publisher-shares-app-slug".to_owned());
+        }
+    }
+    let Some(provisioned) = publisher.provisioned else {
+        return Err("missing-metadata-publisher-provisioned".to_owned());
+    };
+    if provisioned && publisher.app_id.is_none() {
+        return Err("missing-metadata-publisher-app-id".to_owned());
+    }
+    if !provisioned && publisher.app_id.is_some() {
+        return Err("unprovisioned-metadata-publisher-app-id".to_owned());
+    }
+    if let Some(publisher_app_id) = publisher.app_id {
+        let Some(gatekeeper_app_id) = identities.gatekeeper_app_id else {
+            return Err("missing-gatekeeper-app-id".to_owned());
+        };
+        if publisher_app_id == gatekeeper_app_id {
+            return Err("publisher-shares-gatekeeper-id".to_owned());
+        }
+        if publisher_app_id == GITHUB_ACTIONS_INTEGRATION_ID {
+            return Err("publisher-shares-github-actions-id".to_owned());
+        }
+        for declared in identities.other_apps.values() {
+            if declared.app_id == Some(publisher_app_id) {
+                return Err("publisher-shares-app-id".to_owned());
+            }
+        }
+    }
+    let Some(permissions) = publisher.permissions.as_deref() else {
+        return Err("missing-metadata-publisher-permissions".to_owned());
+    };
+    if permissions.is_empty() {
+        return Err("empty-metadata-publisher-permissions".to_owned());
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for permission in permissions {
+        let normalized = permission.trim().to_ascii_lowercase();
+        if normalized == "checks"
+            || normalized.starts_with("checks:")
+            || normalized == "statuses"
+            || normalized.starts_with("statuses:")
+        {
+            return Err("publisher-check-permission".to_owned());
+        }
+        if !METADATA_PUBLISHER_ALLOWED_PERMISSIONS.contains(&permission.as_str()) {
+            return Err("publisher-permission-not-allowed".to_owned());
+        }
+        if !seen.insert(permission.as_str()) {
+            return Err("duplicate-metadata-publisher-permission".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Validate that all six core governance ADRs exist and are non-empty.
 pub(crate) fn validate_adr_presence(repo_root: &Path) -> Result<(), String> {
     for rel in REQUIRED_ADRS {
@@ -1256,7 +1356,6 @@ fn validate_pr_hygiene_gates_for_policy(
     gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
     identities: &crate::evidence::IdentityRegistry,
 ) -> Result<(), String> {
-    const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
     if identities.gatekeeper_app_id != Some(gatekeeper_policy.expected_app_id)
         || identities.gatekeeper_check_context.as_deref()
             != Some(gatekeeper_policy.required_check_context.as_str())
@@ -2976,6 +3075,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let identity_registry = crate::evidence::parse_identity_registry(&identities_toml)?;
     let today_utc = current_utc_date()?;
     validate_registered_roles(&gates_toml, &identities_toml)?;
+    validate_identity_separation(&identity_registry)?;
     validate_kani_gate_policy(&gates_toml)?;
     validate_pr_hygiene_gates_for_policy(
         &gates_toml,
@@ -6561,6 +6661,280 @@ notes = "Delta review completed."
                 "[ci_admission]\nrequired_contexts = [\"${{ matrix.os }}\"]\n"
             ),
             Err("invalid-gatekeeper-ci-admission-context".to_owned())
+        );
+    }
+
+    #[test]
+    fn identity_separation_enforces_distinct_metadata_publisher_contract() {
+        use crate::evidence::{DeclaredAppIdentity, IdentityRegistry, MetadataPublisherIdentity};
+
+        let valid_publisher = || MetadataPublisherIdentity {
+            slug: Some("anattix-munio-metadata-publisher".to_owned()),
+            provisioned: Some(false),
+            app_id: None,
+            has_required_check_context: false,
+            permissions: Some(vec![
+                "metadata:read".to_owned(),
+                "issues:write".to_owned(),
+                "pull_requests:read".to_owned(),
+                "contents:read".to_owned(),
+            ]),
+        };
+        let valid_registry = || {
+            let mut other_apps = BTreeMap::new();
+            other_apps.insert(
+                "observer".to_owned(),
+                DeclaredAppIdentity {
+                    slug: Some("Anattix-Munio-Observer".to_owned()),
+                    app_id: Some(8_111_222),
+                },
+            );
+            IdentityRegistry {
+                gatekeeper_slug: Some("Anattix-Munio-Gatekeeper".to_owned()),
+                gatekeeper_app_id: Some(5_978_459),
+                gatekeeper_check_context: Some("munio/gatekeeper".to_owned()),
+                metadata_publisher: Some(valid_publisher()),
+                other_apps,
+                ..IdentityRegistry::default()
+            }
+        };
+
+        assert_eq!(validate_identity_separation(&valid_registry()), Ok(()));
+
+        // Provisioned publisher with distinct app_id and permission subset is valid.
+        let mut provisioned = valid_registry();
+        if let Some(p) = provisioned.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(9_123_456);
+            p.permissions = Some(vec!["metadata:read".to_owned(), "issues:write".to_owned()]);
+            p.slug = Some("a1-".repeat(21) + "z"); // exact 64 chars with digits and hyphens
+        }
+        assert_eq!(validate_identity_separation(&provisioned), Ok(()));
+
+        // Missing section fails closed.
+        let mut missing = valid_registry();
+        missing.metadata_publisher = None;
+        assert_eq!(
+            validate_identity_separation(&missing),
+            Err("missing-metadata-publisher-identity".to_owned())
+        );
+
+        // Required check context on publisher is forbidden.
+        let mut with_ctx = valid_registry();
+        if let Some(p) = with_ctx.metadata_publisher.as_mut() {
+            p.has_required_check_context = true;
+        }
+        assert_eq!(
+            validate_identity_separation(&with_ctx),
+            Err("publisher-required-context".to_owned())
+        );
+
+        // Missing or malformed slugs fail closed.
+        let mut no_slug = valid_registry();
+        if let Some(p) = no_slug.metadata_publisher.as_mut() {
+            p.slug = None;
+        }
+        assert_eq!(
+            validate_identity_separation(&no_slug),
+            Err("missing-metadata-publisher-slug".to_owned())
+        );
+        for bad_slug in [
+            "".to_owned(),
+            "-leading".to_owned(),
+            "trailing-".to_owned(),
+            "double--hyphen".to_owned(),
+            "UpperCase".to_owned(),
+            "under_score".to_owned(),
+            "a".repeat(65),
+        ] {
+            let mut reg = valid_registry();
+            if let Some(p) = reg.metadata_publisher.as_mut() {
+                p.slug = Some(bad_slug.clone());
+            }
+            assert_eq!(
+                validate_identity_separation(&reg),
+                Err("invalid-metadata-publisher-slug".to_owned()),
+                "expected invalid slug for {bad_slug:?}"
+            );
+        }
+
+        // Missing gatekeeper slug and shared App slug collisions fail closed in both
+        // provisioning states (case-insensitively).
+        let mut no_gk_slug = valid_registry();
+        no_gk_slug.gatekeeper_slug = None;
+        assert_eq!(
+            validate_identity_separation(&no_gk_slug),
+            Err("missing-gatekeeper-slug".to_owned())
+        );
+
+        let mut shared_gk_slug_unprov = valid_registry();
+        if let Some(p) = shared_gk_slug_unprov.metadata_publisher.as_mut() {
+            p.slug = Some("anattix-munio-gatekeeper".to_owned());
+            p.provisioned = Some(false);
+            p.app_id = None;
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gk_slug_unprov),
+            Err("publisher-shares-gatekeeper-slug".to_owned())
+        );
+
+        let mut shared_gk_slug_prov = valid_registry();
+        if let Some(p) = shared_gk_slug_prov.metadata_publisher.as_mut() {
+            p.slug = Some("anattix-munio-gatekeeper".to_owned());
+            p.provisioned = Some(true);
+            p.app_id = Some(9_123_456);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gk_slug_prov),
+            Err("publisher-shares-gatekeeper-slug".to_owned())
+        );
+
+        let mut shared_other_slug = valid_registry();
+        if let Some(p) = shared_other_slug.metadata_publisher.as_mut() {
+            p.slug = Some("anattix-munio-observer".to_owned());
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_other_slug),
+            Err("publisher-shares-app-slug".to_owned())
+        );
+
+        // Provisioned flag and app_id separation checks.
+        let mut no_prov = valid_registry();
+        if let Some(p) = no_prov.metadata_publisher.as_mut() {
+            p.provisioned = None;
+        }
+        assert_eq!(
+            validate_identity_separation(&no_prov),
+            Err("missing-metadata-publisher-provisioned".to_owned())
+        );
+
+        let mut prov_no_id = valid_registry();
+        if let Some(p) = prov_no_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = None;
+        }
+        assert_eq!(
+            validate_identity_separation(&prov_no_id),
+            Err("missing-metadata-publisher-app-id".to_owned())
+        );
+
+        let mut unprov_with_id = valid_registry();
+        if let Some(p) = unprov_with_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(false);
+            p.app_id = Some(9_123_456);
+        }
+        assert_eq!(
+            validate_identity_separation(&unprov_with_id),
+            Err("unprovisioned-metadata-publisher-app-id".to_owned())
+        );
+
+        let mut no_gk_id = valid_registry();
+        no_gk_id.gatekeeper_app_id = None;
+        if let Some(p) = no_gk_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(9_123_456);
+        }
+        assert_eq!(
+            validate_identity_separation(&no_gk_id),
+            Err("missing-gatekeeper-app-id".to_owned())
+        );
+
+        let mut shared_gk_id = valid_registry();
+        if let Some(p) = shared_gk_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(5_978_459);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gk_id),
+            Err("publisher-shares-gatekeeper-id".to_owned())
+        );
+
+        let mut shared_gha_id = valid_registry();
+        if let Some(p) = shared_gha_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(GITHUB_ACTIONS_INTEGRATION_ID);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gha_id),
+            Err("publisher-shares-github-actions-id".to_owned())
+        );
+
+        let mut shared_other_id = valid_registry();
+        if let Some(p) = shared_other_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(8_111_222);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_other_id),
+            Err("publisher-shares-app-id".to_owned())
+        );
+
+        // Permissions presence, check/status denylist, allowlist, and duplicate checks.
+        let mut no_perms = valid_registry();
+        if let Some(p) = no_perms.metadata_publisher.as_mut() {
+            p.permissions = None;
+        }
+        assert_eq!(
+            validate_identity_separation(&no_perms),
+            Err("missing-metadata-publisher-permissions".to_owned())
+        );
+
+        let mut empty_perms = valid_registry();
+        if let Some(p) = empty_perms.metadata_publisher.as_mut() {
+            p.permissions = Some(Vec::new());
+        }
+        assert_eq!(
+            validate_identity_separation(&empty_perms),
+            Err("empty-metadata-publisher-permissions".to_owned())
+        );
+
+        for bad_check in [
+            "checks:write",
+            "checks:read",
+            " CHECKS:WRITE ",
+            "checks",
+            "statuses:write",
+            "statuses:read",
+            "Statuses:Write",
+            "statuses",
+        ] {
+            let mut reg = valid_registry();
+            if let Some(p) = reg.metadata_publisher.as_mut() {
+                p.permissions = Some(vec!["metadata:read".to_owned(), bad_check.to_owned()]);
+            }
+            assert_eq!(
+                validate_identity_separation(&reg),
+                Err("publisher-check-permission".to_owned()),
+                "expected publisher-check-permission for {bad_check:?}"
+            );
+        }
+
+        for disallowed in [
+            "contents:write",
+            "pull_requests:write",
+            "workflows:write",
+            "administration:read",
+            " metadata:read",
+            "Metadata:Read",
+        ] {
+            let mut reg = valid_registry();
+            if let Some(p) = reg.metadata_publisher.as_mut() {
+                p.permissions = Some(vec!["metadata:read".to_owned(), disallowed.to_owned()]);
+            }
+            assert_eq!(
+                validate_identity_separation(&reg),
+                Err("publisher-permission-not-allowed".to_owned()),
+                "expected publisher-permission-not-allowed for {disallowed:?}"
+            );
+        }
+
+        let mut dup_perms = valid_registry();
+        if let Some(p) = dup_perms.metadata_publisher.as_mut() {
+            p.permissions = Some(vec!["metadata:read".to_owned(), "metadata:read".to_owned()]);
+        }
+        assert_eq!(
+            validate_identity_separation(&dup_perms),
+            Err("duplicate-metadata-publisher-permission".to_owned())
         );
     }
 }
