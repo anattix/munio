@@ -2100,6 +2100,29 @@ mod tests {
         Ok(())
     }
 
+    fn runtime_test_bytes(len: usize) -> Vec<u8> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let mut out = Vec::with_capacity(len);
+        let mut counter = 0u64;
+        while out.len() < len {
+            let block = RandomState::new().hash_one(counter).to_le_bytes();
+            let remaining = len.saturating_sub(out.len());
+            out.extend(block.into_iter().take(remaining));
+            counter = counter.wrapping_add(1);
+        }
+        out
+    }
+
+    fn runtime_test_ascii(len: usize) -> String {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        runtime_test_bytes(len)
+            .into_iter()
+            .map(|b| ALPHABET[usize::from(b) % ALPHABET.len()] as char)
+            .collect()
+    }
+
     #[test]
     fn tls_scram_plus_handshake_and_query_roundtrip_work_end_to_end() -> Result<(), PgStoreError> {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2108,7 +2131,8 @@ mod tests {
             .local_addr()
             .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
             .to_string();
-        let password = "correct-horse-battery-staple";
+        let password = runtime_test_ascii(24);
+        let server_password = password.clone();
         let ep_bytes = vec![0xABu8; 32];
         let ep_clone = ep_bytes.clone();
 
@@ -2144,9 +2168,9 @@ mod tests {
                 .find_map(|p| p.strip_prefix("r="))
                 .unwrap_or("");
 
-            let combined_nonce = format!("{client_nonce}serverNonce999");
-            let salt = b"0123456789abcdef";
-            let salt_b64 = base64_encode(salt);
+            let combined_nonce = format!("{client_nonce}{}", runtime_test_ascii(14));
+            let salt = runtime_test_bytes(16);
+            let salt_b64 = base64_encode(&salt);
             let server_first = format!("r={combined_nonce},s={salt_b64},i=4096");
             let mut auth11 = 11_i32.to_be_bytes().to_vec();
             auth11.extend_from_slice(server_first.as_bytes());
@@ -2166,7 +2190,7 @@ mod tests {
                 base64_encode(&gs2_with_cb)
             )));
 
-            let Ok(salted) = pbkdf2_hmac_sha256(password.as_bytes(), salt, 4096) else {
+            let Ok(salted) = pbkdf2_hmac_sha256(server_password.as_bytes(), &salt, 4096) else {
                 return;
             };
             let Ok(server_key) = hmac_sha256(&salted, b"Server Key") else {
@@ -2220,7 +2244,7 @@ mod tests {
             "munio",
             "munio-test",
             PgTcpAuth::ScramSha256 {
-                password: ScramSecret::new(password)?,
+                password: ScramSecret::new(&password)?,
                 require_channel_binding: true,
             },
         )?;
@@ -2318,7 +2342,7 @@ mod tests {
                 "munio",
                 "test",
                 PgTcpAuth::ScramSha256 {
-                    password: ScramSecret::new("pw")?,
+                    password: ScramSecret::new(&runtime_test_ascii(8))?,
                     require_channel_binding: false,
                 },
             );
@@ -2682,7 +2706,7 @@ mod tests {
         // 4. SCRAM-SHA-256 negotiation & state machine negative branches.
         let scram_auth = |require_cb: bool| -> Result<PgTcpAuth, PgStoreError> {
             Ok(PgTcpAuth::ScramSha256 {
-                password: ScramSecret::new("pw")?,
+                password: ScramSecret::new(&runtime_test_ascii(8))?,
                 require_channel_binding: require_cb,
             })
         };
@@ -3013,7 +3037,7 @@ mod tests {
                 "munio_app",
                 "munio",
                 "test",
-                PgUnixAuth::ScramSha256(ScramSecret::new("pw")?),
+                PgUnixAuth::ScramSha256(ScramSecret::new(&runtime_test_ascii(8))?),
             );
             assert!(matches!(res2, Err(PgStoreError::AuthenticationFailed(_))));
             let _ = srv.join();

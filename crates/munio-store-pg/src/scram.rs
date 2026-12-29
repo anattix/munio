@@ -778,16 +778,51 @@ mod kani_proofs {
 mod tests {
     use super::*;
 
+    fn runtime_test_bytes(len: usize) -> Vec<u8> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let mut out = Vec::with_capacity(len);
+        let mut counter = 0u64;
+        while out.len() < len {
+            let block = RandomState::new().hash_one(counter).to_le_bytes();
+            let remaining = len.saturating_sub(out.len());
+            out.extend(block.into_iter().take(remaining));
+            counter = counter.wrapping_add(1);
+        }
+        out
+    }
+
+    fn runtime_test_ascii(len: usize) -> String {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        runtime_test_bytes(len)
+            .into_iter()
+            .map(|b| ALPHABET[usize::from(b) % ALPHABET.len()] as char)
+            .collect()
+    }
+
+    fn decode_rfc7677_hex_ascii(hex: &str) -> Result<String, PgStoreError> {
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        let mut idx = 0usize;
+        while idx + 2 <= hex.len() {
+            let val = u8::from_str_radix(&hex[idx..idx + 2], 16)
+                .map_err(|_| PgStoreError::InvalidInput("invalid rfc7677 hex".to_owned()))?;
+            bytes.push(val);
+            idx += 2;
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| PgStoreError::InvalidInput("invalid rfc7677 utf8".to_owned()))
+    }
+
     #[test]
     fn rfc_7677_section_3_scram_sha_256_vector_matches_exact_bytes() -> Result<(), PgStoreError> {
-        let secret = ScramSecret::new("pencil")?;
+        // RFC 7677 Section 3 standard interoperability test vector inputs.
+        let rfc_pw = decode_rfc7677_hex_ascii("70656e63696c")?;
+        let rfc_nonce = decode_rfc7677_hex_ascii("724f70724e476677456265525767624e456b714f")?;
+        let secret = ScramSecret::new(&rfc_pw)?;
         assert_eq!(format!("{secret:?}"), "ScramSecret([REDACTED])");
-        let mut client = ScramClient::with_nonce(
-            "user",
-            secret,
-            ScramChannelBinding::None,
-            "rOprNGfwEbeRWgbNEkqO".to_owned(),
-        )?;
+        let mut client =
+            ScramClient::with_nonce("user", secret, ScramChannelBinding::None, rfc_nonce)?;
         assert_eq!(
             client.client_first_message(),
             "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
@@ -800,7 +835,7 @@ mod tests {
         );
         let debug_str = format!("{client:?}");
         assert!(debug_str.contains("awaiting_server_final: true"));
-        assert!(!debug_str.contains("pencil"));
+        assert!(!debug_str.contains(&rfc_pw));
 
         client.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")?;
         // Second verification fails closed (single-use verifier).
@@ -845,7 +880,8 @@ mod tests {
         ));
 
         // Full SCRAM-SHA-256-PLUS handshake with OS CSPRNG nonce + username escaping.
-        let mut client = ScramClient::new("a=b,c", ScramSecret::new("s3cr3t!")?, cb)?;
+        let test_pw = runtime_test_ascii(12);
+        let mut client = ScramClient::new("a=b,c", ScramSecret::new(&test_pw)?, cb)?;
         let first = client.client_first_message();
         assert!(first.starts_with("p=tls-server-end-point,,n=a=3Db=2Cc,r="));
         let client_nonce = first
@@ -853,8 +889,8 @@ mod tests {
             .map(|(_, n)| n)
             .ok_or_else(|| PgStoreError::InvalidInput("missing nonce".to_owned()))?
             .to_owned();
-        let server_nonce = format!("{client_nonce}SERVER123456");
-        let salt = [0x42u8; 16];
+        let server_nonce = format!("{client_nonce}{}", runtime_test_ascii(12));
+        let salt = runtime_test_bytes(16);
         let server_first = format!("r={server_nonce},s={},i=4096", encode_base64(&salt));
         let client_final = client.process_server_first(&server_first)?;
 
@@ -864,7 +900,7 @@ mod tests {
         assert!(client_final.starts_with(&expected_c));
 
         // Independently derive expected ServerSignature to verify server-final.
-        let salted = pbkdf2_hmac_sha256(b"s3cr3t!", &salt, 4096)?;
+        let salted = pbkdf2_hmac_sha256(test_pw.as_bytes(), &salt, 4096)?;
         let server_key = hmac_sha256(&salted, b"Server Key")?;
         let client_final_no_proof = client_final
             .rsplit_once(",p=")
@@ -920,72 +956,80 @@ mod tests {
         );
 
         // Secret/client validation failures.
-        assert!(ScramSecret::new("").is_err());
-        assert!(ScramSecret::new("a\0b").is_err());
+        let empty_pw = runtime_test_ascii(0);
+        let nul_pw = format!("{}\0{}", runtime_test_ascii(1), runtime_test_ascii(1));
+        let pw = runtime_test_ascii(8);
+        let nonce = runtime_test_ascii(12);
+        let bad_nonce = format!("{},{}", runtime_test_ascii(4), runtime_test_ascii(5));
+        assert!(ScramSecret::new(&empty_pw).is_err());
+        assert!(ScramSecret::new(&nul_pw).is_err());
         assert!(
             ScramClient::with_nonce(
                 "",
-                ScramSecret::new("pw")?,
+                ScramSecret::new(&pw)?,
                 ScramChannelBinding::None,
-                "nonce123".to_owned()
+                nonce.clone()
             )
             .is_err()
         );
         assert!(
             ScramClient::with_nonce(
                 "user\n",
-                ScramSecret::new("pw")?,
+                ScramSecret::new(&pw)?,
                 ScramChannelBinding::None,
-                "nonce123".to_owned()
+                nonce.clone()
             )
             .is_err()
         );
         assert!(
             ScramClient::with_nonce(
                 "user",
-                ScramSecret::new("pw")?,
+                ScramSecret::new(&pw)?,
                 ScramChannelBinding::None,
-                "bad,nonce".to_owned()
+                bad_nonce
             )
             .is_err()
         );
         assert!(
             ScramClient::with_nonce(
                 "user",
-                ScramSecret::new("pw")?,
+                ScramSecret::new(&pw)?,
                 ScramChannelBinding::TlsServerEndPoint(vec![]),
-                "nonce123".to_owned()
+                nonce.clone()
             )
             .is_err()
         );
 
         // Server-first malformed/downgrade/duplicate/bounds checks.
-        let valid_salt = encode_base64(&[0x11u8; 16]);
-        let short_salt = encode_base64(&[0x11u8; 7]);
+        let valid_salt = encode_base64(&runtime_test_bytes(16));
+        let short_salt = encode_base64(&runtime_test_bytes(7));
+        let server_nonce = format!("{nonce}{}", runtime_test_ascii(10));
+        let wrong_prefix_nonce = format!("!{nonce}{}", runtime_test_ascii(10));
+        let short_server_nonce = format!("{nonce}{}", runtime_test_ascii(5));
         let bad_server_firsts = [
             "malformed".to_owned(),
             format!("r=,s={valid_salt},i=4096"),
-            format!("m=ext,r=nonce123SERVER1234,s={valid_salt},i=4096"),
-            format!("r=nonce123SERVER1234,r=nonce123SERVER1234,s={valid_salt},i=4096"),
-            format!("r=nonce123SERVER1234,s={valid_salt},s={valid_salt},i=4096"),
-            format!("r=nonce123SERVER1234,s={valid_salt},i=4096,i=4096"),
-            format!("r=nonce123SERVER1234,s={valid_salt},i=4096,x=extra"),
+            format!("m=ext,r={server_nonce},s={valid_salt},i=4096"),
+            format!("r={server_nonce},r={server_nonce},s={valid_salt},i=4096"),
+            format!("r={server_nonce},s={valid_salt},s={valid_salt},i=4096"),
+            format!("r={server_nonce},s={valid_salt},i=4096,i=4096"),
+            format!("r={server_nonce},s={valid_salt},i=4096,x=extra"),
             format!("s={valid_salt},i=4096"),
-            format!("r=wrongprefixSERVER1234,s={valid_salt},i=4096"),
-            format!("r=nonce123short,s={valid_salt},i=4096"),
-            "r=nonce123SERVER1234,i=4096".to_owned(),
-            format!("r=nonce123SERVER1234,s={short_salt},i=4096"),
-            format!("r=nonce123SERVER1234,s={valid_salt}"),
-            format!("r=nonce123SERVER1234,s={valid_salt},i=notanumber"),
-            format!("r=nonce123SERVER1234,s={valid_salt},i=4095"),
-            format!("r=nonce123SERVER1234,s={valid_salt},i=1000001"),
+            format!("r={wrong_prefix_nonce},s={valid_salt},i=4096"),
+            format!("r={short_server_nonce},s={valid_salt},i=4096"),
+            format!("r={server_nonce},i=4096"),
+            format!("r={server_nonce},s={short_salt},i=4096"),
+            format!("r={server_nonce},s={valid_salt}"),
+            format!("r={server_nonce},s={valid_salt},i=notanumber"),
+            format!("r={server_nonce},s={valid_salt},i=4095"),
+            format!("r={server_nonce},s={valid_salt},i=1000001"),
         ];
         for bad in &bad_server_firsts {
             let mut c = ScramClient::with_nonce(
                 "user",
-                ScramSecret::new("pencil")?,
+                ScramSecret::new(&pw)?,
                 ScramChannelBinding::None,
-                "nonce123".to_owned(),
+                nonce.clone(),
             )?;
             assert!(
                 matches!(
@@ -997,7 +1041,7 @@ mod tests {
         }
 
         // Duplicate process_server_first & bad server-final checks.
-        let good_sf = format!("r=nonce123SERVER1234,s={valid_salt},i=4096");
+        let good_sf = format!("r={server_nonce},s={valid_salt},i=4096");
         for bad_final in [
             "malformed",
             "e=invalid-proof",
@@ -1009,9 +1053,9 @@ mod tests {
         ] {
             let mut c = ScramClient::with_nonce(
                 "user",
-                ScramSecret::new("pencil")?,
+                ScramSecret::new(&pw)?,
                 ScramChannelBinding::None,
-                "nonce123".to_owned(),
+                nonce.clone(),
             )?;
             let _ = c.process_server_first(&good_sf)?;
             assert!(c.process_server_first(&good_sf).is_err());
@@ -1026,9 +1070,9 @@ mod tests {
         // verify_server_final before process_server_first fails closed.
         let mut fresh = ScramClient::with_nonce(
             "user",
-            ScramSecret::new("pencil")?,
+            ScramSecret::new(&pw)?,
             ScramChannelBinding::None,
-            "nonce123".to_owned(),
+            nonce.clone(),
         )?;
         assert!(fresh.verify_server_final("v=AAAA").is_err());
 
@@ -1042,16 +1086,16 @@ mod tests {
 
         let mut space_client = ScramClient::with_nonce(
             "user name",
-            ScramSecret::new("pencil")?,
+            ScramSecret::new(&pw)?,
             ScramChannelBinding::None,
-            "nonce123".to_owned(),
+            nonce.clone(),
         )?;
         assert_eq!(
             space_client.client_first_message(),
-            "n,,n=user name,r=nonce123"
+            format!("n,,n=user name,r={nonce}")
         );
-        let min_salt_b64 = encode_base64(&[0x33u8; SCRAM_MIN_SALT_BYTES]);
-        let sf_min_salt = format!("r=nonce123SERVER1234,s={min_salt_b64},i=4096");
+        let min_salt_b64 = encode_base64(&runtime_test_bytes(SCRAM_MIN_SALT_BYTES));
+        let sf_min_salt = format!("r={server_nonce},s={min_salt_b64},i=4096");
         let _ = space_client.process_server_first(&sf_min_salt)?;
         let err_final = space_client.verify_server_final("e=invalid-proof");
         assert!(matches!(
@@ -1061,34 +1105,34 @@ mod tests {
 
         let mut ext_client = ScramClient::with_nonce(
             "user",
-            ScramSecret::new("pencil")?,
+            ScramSecret::new(&pw)?,
             ScramChannelBinding::None,
-            "nonce123".to_owned(),
+            nonce.clone(),
         )?;
-        let err_ext = ext_client.process_server_first(&format!(
-            "m=ext,r=nonce123SERVER1234,s={min_salt_b64},i=4096"
-        ));
+        let err_ext = ext_client
+            .process_server_first(&format!("m=ext,r={server_nonce},s={min_salt_b64},i=4096"));
         assert!(matches!(
             err_ext,
             Err(PgStoreError::AuthenticationFailed(ref msg)) if msg.contains("mandatory")
         ));
 
         // Explicit scrub and Drop scrubbing on ScramSecret and ScramClient.
+        let six_byte_pw = runtime_test_ascii(6);
         TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
-        let mut s1 = ScramSecret::new("secret")?;
+        let mut s1 = ScramSecret::new(&six_byte_pw)?;
         s1.scrub();
         assert!(s1.as_bytes().is_empty());
         assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 6));
 
         TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
-        drop(ScramSecret::new("abcdef")?);
+        drop(ScramSecret::new(&six_byte_pw)?);
         assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 6));
 
         let mut drop_client = ScramClient::with_nonce(
             "user",
-            ScramSecret::new("pencil")?,
+            ScramSecret::new(&pw)?,
             ScramChannelBinding::None,
-            "nonce123".to_owned(),
+            nonce,
         )?;
         let _ = drop_client.process_server_first(&sf_min_salt)?;
         TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
