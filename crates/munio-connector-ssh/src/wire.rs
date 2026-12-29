@@ -932,15 +932,15 @@ mod kani_proofs {
         assert!(empty_writer.write_name_list::<&str>(&[]).is_ok());
         let empty_encoded = empty_writer.into_bytes();
         let mut empty_reader = SshWireReader::new(&empty_encoded);
-        let mut empty_count = 0usize;
+        let mut empty_seen = false;
         assert!(
             empty_reader
-                .visit_name_list_bytes(|_| empty_count += 1)
+                .visit_name_list_bytes(|_| empty_seen = true)
                 .is_ok()
         );
         assert!(empty_reader.finish().is_ok());
-        assert!(empty_count == 0);
-        kani::cover!(empty_count == 0, "empty name-list round-trips");
+        assert!(!empty_seen);
+        kani::cover!(!empty_seen, "empty name-list round-trips");
 
         let mut empty_item_writer = SshWireWriter {
             buf: Vec::with_capacity(4),
