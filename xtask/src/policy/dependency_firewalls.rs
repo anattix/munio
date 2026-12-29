@@ -969,23 +969,23 @@ fn validate_no_legacy_kernel_anchor_source(
 ) -> Result<(), String> {
     let tokens = tokenize_firewall_rust_source(source)?;
 
-    for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(
-            tok,
+    let mut remaining = tokens.as_slice();
+    while let Some((&tok, tail)) = remaining.split_first() {
+        remaining = tail;
+        if let (
             RustToken::Ident {
                 text: "munio_kernel",
                 ..
-            }
-        ) && matches!(tokens.get(idx + 1), Some(RustToken::Punct(':')))
-            && matches!(tokens.get(idx + 2), Some(RustToken::Punct(':')))
+            },
+            [RustToken::Punct(':'), RustToken::Punct(':'), path_tail @ ..],
+        ) = (tok, tail)
         {
-            let mut cursor = idx + 3;
             let mut brace_depth: usize = 0;
             let mut after_as = false;
-            while let Some(&cur) = tokens.get(cursor) {
+            for &cur in path_tail {
                 match cur {
                     RustToken::Punct('{') => {
-                        brace_depth += 1;
+                        brace_depth = brace_depth.saturating_add(1);
                         after_as = false;
                     }
                     RustToken::Punct('}') => {
@@ -1026,7 +1026,6 @@ fn validate_no_legacy_kernel_anchor_source(
                         after_as = false;
                     }
                 }
-                cursor += 1;
             }
         }
 
@@ -1039,51 +1038,55 @@ fn validate_no_legacy_kernel_anchor_source(
                 }
             )
         {
-            let mut cursor = idx + 1;
-            if matches!(tokens.get(cursor), Some(RustToken::Punct('('))) {
+            let mut rest = tail;
+            if let Some((RustToken::Punct('('), after_open)) = rest.split_first() {
                 let mut paren_depth: usize = 1;
-                cursor += 1;
-                while paren_depth > 0 {
-                    let Some(&cur) = tokens.get(cursor) else {
-                        break;
-                    };
+                let mut after_vis: &[RustToken<'_>] = &[];
+                let mut iter = after_open.iter();
+                while let Some(&cur) = iter.next() {
                     match cur {
-                        RustToken::Punct('(') => paren_depth += 1,
-                        RustToken::Punct(')') => paren_depth -= 1,
+                        RustToken::Punct('(') => paren_depth = paren_depth.saturating_add(1),
+                        RustToken::Punct(')') => {
+                            paren_depth -= 1;
+                            if paren_depth == 0 {
+                                after_vis = iter.as_slice();
+                                break;
+                            }
+                        }
                         _ => {}
                     }
-                    cursor += 1;
                 }
+                rest = after_vis;
             }
-            match tokens.get(cursor) {
-                Some(RustToken::Ident {
-                    text: "use",
-                    raw: false,
-                }) => {
-                    cursor += 1;
-                    while let Some(&cur) = tokens.get(cursor) {
-                        if cur == RustToken::Punct(';') {
-                            break;
+            if let Some((&keyword, after_kw)) = rest.split_first() {
+                match keyword {
+                    RustToken::Ident {
+                        text: "use",
+                        raw: false,
+                    } => {
+                        for &cur in after_kw {
+                            if cur == RustToken::Punct(';') {
+                                break;
+                            }
+                            if let RustToken::Ident { text, .. } = cur
+                                && is_legacy_kernel_anchor_type(text)
+                            {
+                                return Err("legacy-kernel-anchor-type-reexport".to_owned());
+                            }
                         }
-                        if let RustToken::Ident { text, .. } = cur
+                    }
+                    RustToken::Ident {
+                        text: "struct" | "enum" | "type",
+                        raw: false,
+                    } => {
+                        if let Some(RustToken::Ident { text, .. }) = after_kw.first()
                             && is_legacy_kernel_anchor_type(text)
                         {
                             return Err("legacy-kernel-anchor-type-reexport".to_owned());
                         }
-                        cursor += 1;
                     }
+                    _ => {}
                 }
-                Some(RustToken::Ident {
-                    text: "struct" | "enum" | "type",
-                    raw: false,
-                }) => {
-                    if let Some(RustToken::Ident { text, .. }) = tokens.get(cursor + 1)
-                        && is_legacy_kernel_anchor_type(text)
-                    {
-                        return Err("legacy-kernel-anchor-type-reexport".to_owned());
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -3571,8 +3574,35 @@ mod tests {
 
         // Unclosed paren in malformed `pub(` does not panic or loop infinitely.
         validate_no_legacy_kernel_anchor_source("pub(crate", true)?;
-        // Unbalanced closing brace at top-level after `munio_kernel::` terminates cleanly.
-        validate_no_legacy_kernel_anchor_source("fn f() { let _ = munio_kernel::trust; }", false)?;
+        // Nested parens inside visibility path still detect a following legacy re-export.
+        assert_eq!(
+            validate_no_legacy_kernel_anchor_source(
+                "pub(in (crate::trust)) use munio_contracts::ports::AnchorAckRecord;",
+                true
+            ),
+            Err("legacy-kernel-anchor-type-reexport".to_owned())
+        );
+        // Unbalanced closing brace at top-level after `munio_kernel::` terminates cleanly
+        // and does not scan past the closing brace into unrelated symbols.
+        validate_no_legacy_kernel_anchor_source(
+            "fn f() { let _ = munio_kernel::trust } struct AnchorAckRecord;",
+            false,
+        )?;
+        // Top-level comma terminates a non-braced `munio_kernel::` expression.
+        validate_no_legacy_kernel_anchor_source(
+            "fn f() { call(munio_kernel::trust::TrustFloor, AnchorAckRecord); }",
+            false,
+        )?;
+        // Top-level `as` terminates a non-braced `munio_kernel::` path; alias targets inside
+        // braces are ignored while subsequent sibling imports are still checked.
+        validate_no_legacy_kernel_anchor_source(
+            "use munio_kernel::trust::TrustFloor as AnchorAckRecord;",
+            false,
+        )?;
+        validate_no_legacy_kernel_anchor_source(
+            "use munio_kernel::trust::{TrustFloor as AnchorAckRecord, Other};",
+            false,
+        )?;
         // Non-path punctuation inside nested braced tree still catches later legacy symbol.
         assert_eq!(
             validate_no_legacy_kernel_anchor_source(

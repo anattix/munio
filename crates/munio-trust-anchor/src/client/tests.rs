@@ -19813,3 +19813,89 @@ fn append_transport_pre_commit_rejection_vs_ambiguous_protocol_error_classificat
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn file_anchor_authority_transport_append_distinguishes_pre_commit_refusal_from_uncertain_protocol()
+-> Result<(), TrustAnchorError> {
+    let dir = TempDir::new("munio-anchor-transport-classify")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let gov = distinct_gov_keys(suite, "tc-gov");
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "tc-auth");
+    let anchor_root = dir.path().join("anchor");
+    let mut auth = FileAnchorAuthority::open(
+        &anchor_root,
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov)
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk)],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+
+    let tenant = sample_tenant()?;
+
+    // 1. Pre-commit ConfirmedRefusal (`sequence == 0`) maps to `PreCommitRejected`
+    //    (proves `confirmed_pre_commit` is true when `commit_possible` stays false).
+    let invalid_seq = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 0,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: Sha512Digest::from_bytes([0x11; 64]),
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let err = AnchorTransport::append_checkpoint(&mut auth, invalid_seq)
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput("expected invalid sequence"))?;
+    assert!(
+        matches!(
+            err,
+            AnchorTransportError::PreCommitRejected(TrustAnchorError::InvalidInput(_))
+        ),
+        "expected PreCommitRejected(InvalidInput), got {err:?}"
+    );
+
+    // 2. Pre-commit Uncertain error (`CorruptLog`) must NOT be promoted to `PreCommitRejected`
+    //    even though `confirmed_pre_commit` is true (`&&` must hold on both sides).
+    let corrupt_log_path = anchor_root
+        .join("tenants")
+        .join(format!("{}.anchor.log", tenant.as_str()));
+    std::fs::write(&corrupt_log_path, b"corrupt-non-json-line\n")
+        .map_err(|e| TrustAnchorError::Io(e.to_string()))?;
+    let valid_r1 = AnchoredFloorRecord {
+        tenant_id: tenant,
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: Sha512Digest::from_bytes([0x22; 64]),
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let err = AnchorTransport::append_checkpoint(&mut auth, valid_r1)
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput("expected corrupt log error"))?;
+    assert!(
+        matches!(
+            err,
+            AnchorTransportError::Protocol(TrustAnchorError::CorruptLog(_))
+        ),
+        "expected Protocol(CorruptLog), got {err:?}"
+    );
+    Ok(())
+}
