@@ -11432,10 +11432,72 @@ fn main() -> ExitCode {
 
     if args.len() >= 3 && args[0] == "toolchain" && args[1] == "install" {
         let tc = &args[2];
+        let mut saw_minimal_profile = false;
+        let mut saw_no_self_update = false;
+        let mut components: Vec<String> = Vec::new();
+        let mut idx = 3usize;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--profile" => {
+                    if idx + 1 >= args.len() || args[idx + 1] != "minimal" {
+                        eprintln!("unexpected --profile in rustup args: {args:?}");
+                        return ExitCode::from(10);
+                    }
+                    saw_minimal_profile = true;
+                    idx += 2;
+                }
+                "--component" => {
+                    if idx + 1 >= args.len() {
+                        eprintln!("missing --component value in rustup args: {args:?}");
+                        return ExitCode::from(11);
+                    }
+                    components.push(args[idx + 1].clone());
+                    idx += 2;
+                }
+                "--no-self-update" => {
+                    saw_no_self_update = true;
+                    idx += 1;
+                }
+                other => {
+                    eprintln!("unexpected rustup install arg {other:?} in {args:?}");
+                    return ExitCode::from(12);
+                }
+            }
+        }
+        if !saw_minimal_profile || !saw_no_self_update || components.is_empty() {
+            eprintln!("rustup toolchain install missing required flags: {args:?}");
+            return ExitCode::from(13);
+        }
         if let Ok(rustup_home) = env::var("RUSTUP_HOME") {
-            let tc_dir = PathBuf::from(rustup_home).join("toolchains").join(tc);
-            if fs::create_dir_all(&tc_dir).is_err() {
+            let rustlib_dir = PathBuf::from(rustup_home)
+                .join("toolchains")
+                .join(tc)
+                .join("lib")
+                .join("rustlib");
+            if fs::create_dir_all(&rustlib_dir).is_err() {
                 return ExitCode::from(3);
+            }
+            let omit = env::var("MUNIO_FAKE_RUSTUP_OMIT_COMPONENT").unwrap_or_default();
+            let mut entries = vec![
+                "rustc-x86_64-unknown-linux-gnu".to_owned(),
+                "cargo-x86_64-unknown-linux-gnu".to_owned(),
+                "rust-std-x86_64-unknown-linux-gnu".to_owned(),
+            ];
+            for comp in &components {
+                let entry = match comp.as_str() {
+                    "rust-src" => "rust-src".to_owned(),
+                    "llvm-tools" => "llvm-tools-preview-x86_64-unknown-linux-gnu".to_owned(),
+                    "rustfmt" => "rustfmt-preview-x86_64-unknown-linux-gnu".to_owned(),
+                    other => format!("{other}-x86_64-unknown-linux-gnu"),
+                };
+                entries.push(entry);
+            }
+            if !omit.is_empty() {
+                entries.retain(|entry| !entry.starts_with(&omit));
+            }
+            let body = format!("{}\n", entries.join("\n"));
+            if fs::write(rustlib_dir.join("components"), body).is_err() {
+                return ExitCode::from(4);
             }
         }
         if let Ok(tamper_path) = env::var("MUNIO_FAKE_RUSTUP_TAMPER_FILE")
@@ -11526,6 +11588,7 @@ def render_lock(tree_sha: str) -> str:
         f'cargo_kani_sha256 = "{cargo_kani_sha}"\n'
         f'kani_sha256 = "{kani_sha}"\n'
         'setup_toolchain = "nightly-2026-04-01"\n'
+        'setup_toolchain_components = ["rustc-dev", "rust-src", "llvm-tools", "rustfmt"]\n'
     )
 
 lock_path.write_text(render_lock(bundle_tree_sha), encoding="utf-8")
@@ -11562,13 +11625,14 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
     path_entries.extend(std::env::split_paths(&base_path));
     let joined_path = std::env::join_paths(path_entries).map_err(|e| format!("join PATH: {e}"))?;
 
-    let run_kani_with_tamper = |lockfile: &Path,
-                                cache_dir: &Path,
-                                kani_home: &Path,
-                                archive: Option<&Path>,
-                                extra_args: &[&str],
-                                event_name: &str,
-                                tamper_file: Option<&Path>|
+    let run_kani_with_opts = |lockfile: &Path,
+                              cache_dir: &Path,
+                              kani_home: &Path,
+                              archive: Option<&Path>,
+                              extra_args: &[&str],
+                              event_name: &str,
+                              tamper_file: Option<&Path>,
+                              omit_component: Option<&str>|
      -> Result<std::process::Output, String> {
         let mut cmd = Command::new(&python_bin);
         cmd.arg("-B")
@@ -11607,6 +11671,11 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
         } else {
             cmd.env_remove("MUNIO_FAKE_RUSTUP_TAMPER_FILE");
         }
+        if let Some(omit) = omit_component {
+            cmd.env("MUNIO_FAKE_RUSTUP_OMIT_COMPONENT", omit);
+        } else {
+            cmd.env_remove("MUNIO_FAKE_RUSTUP_OMIT_COMPONENT");
+        }
         cmd.args(extra_args)
             .env("PATH", &joined_path)
             .env("MUNIO_FAKE_RUSTUP_STATE", &rustup_state)
@@ -11616,6 +11685,26 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
             .env("MUNIO_FORBIDDEN_CARGO_MARKER", &forbidden_cargo_marker)
             .output()
             .map_err(|e| format!("spawn kani provision-cargo-tool.py: {e}"))
+    };
+
+    let run_kani_with_tamper = |lockfile: &Path,
+                                cache_dir: &Path,
+                                kani_home: &Path,
+                                archive: Option<&Path>,
+                                extra_args: &[&str],
+                                event_name: &str,
+                                tamper_file: Option<&Path>|
+     -> Result<std::process::Output, String> {
+        run_kani_with_opts(
+            lockfile,
+            cache_dir,
+            kani_home,
+            archive,
+            extra_args,
+            event_name,
+            tamper_file,
+            None,
+        )
     };
 
     let run_kani = |lockfile: &Path,
@@ -11715,10 +11804,128 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
     assert!(rustup_state.join("installed-toolchain").is_file());
     assert!(
         rustup_home_dir
-            .join("toolchains/nightly-2026-04-01")
-            .is_dir()
+            .join("toolchains/nightly-2026-04-01/lib/rustlib/components")
+            .is_file()
     );
     assert!(cargo_bin_dir.join("cargo-kani").is_file());
+    let reinstall_log =
+        fs::read_to_string(&rustup_log).map_err(|e| format!("read rustup invocations log: {e}"))?;
+    assert!(
+        reinstall_log.contains(
+            "toolchain install nightly-2026-04-01 --profile minimal --component rustc-dev --component rust-src --component llvm-tools --component rustfmt --no-self-update"
+        ),
+        "expected minimal profile + pinned components in rustup invocation log, got: {reinstall_log}"
+    );
+
+    // 3b. An existing but empty or incomplete toolchain directory (missing `lib/rustlib/components`
+    //     or missing a pinned component such as `rustc-dev`) MUST fail `--verify-only` without
+    //     invoking `rustup`, and MUST be repaired on normal cache-hit provisioning.
+    let tc_dir = rustup_home_dir.join("toolchains/nightly-2026-04-01");
+    let components_file = tc_dir.join("lib/rustlib/components");
+    fs::remove_dir_all(&tc_dir).map_err(|e| format!("remove toolchain for empty dir test: {e}"))?;
+    fs::create_dir_all(&tc_dir).map_err(|e| format!("create empty toolchain dir: {e}"))?;
+    let _ = fs::remove_file(&rustup_log);
+    let verify_empty_tc = run_kani(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &["--verify-only"],
+        "pull_request",
+    )?;
+    assert!(
+        !verify_empty_tc.status.success(),
+        "--verify-only must reject an empty toolchain directory"
+    );
+    assert!(
+        !rustup_log.exists(),
+        "--verify-only must not invoke rustup on an empty toolchain directory"
+    );
+    let repair_empty_tc = run_kani(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &[],
+        "pull_request",
+    )?;
+    assert!(
+        repair_empty_tc.status.success(),
+        "normal cache-hit run must repair an empty toolchain directory: {}",
+        String::from_utf8_lossy(&repair_empty_tc.stderr)
+    );
+    assert!(components_file.is_file());
+
+    // Remove `rustc-dev` from `lib/rustlib/components` to simulate a minimal-only toolchain.
+    fs::write(
+        &components_file,
+        "rustc-x86_64-unknown-linux-gnu\ncargo-x86_64-unknown-linux-gnu\nrust-std-x86_64-unknown-linux-gnu\nrust-src\nllvm-tools-preview-x86_64-unknown-linux-gnu\nrustfmt-preview-x86_64-unknown-linux-gnu\n",
+    )
+    .map_err(|e| format!("write incomplete components manifest: {e}"))?;
+    let _ = fs::remove_file(&rustup_log);
+    let verify_missing_comp = run_kani(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &["--verify-only"],
+        "pull_request",
+    )?;
+    assert!(
+        !verify_missing_comp.status.success(),
+        "--verify-only must reject a toolchain missing pinned components"
+    );
+    let missing_comp_stderr = String::from_utf8_lossy(&verify_missing_comp.stderr);
+    assert!(
+        missing_comp_stderr.contains("kani-setup-toolchain-missing-components:rustc-dev"),
+        "expected missing rustc-dev diagnostic, got: {missing_comp_stderr}"
+    );
+    assert!(
+        !rustup_log.exists(),
+        "--verify-only must not invoke rustup when components are missing"
+    );
+
+    // If `rustup` exits 0 without actually installing a required component, provisioning MUST
+    // fail closed BEFORE executing `kani-driver`.
+    let _ = fs::remove_file(&kani_exec_marker);
+    let post_install_incomplete = run_kani_with_opts(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &[],
+        "pull_request",
+        None,
+        Some("rustc-dev"),
+    )?;
+    assert!(
+        !post_install_incomplete.status.success(),
+        "provisioning must fail closed when post-install toolchain still lacks a pinned component"
+    );
+    assert!(
+        !kani_exec_marker.exists(),
+        "incomplete post-install toolchain must not execute kani-driver"
+    );
+    let post_incomplete_stderr = String::from_utf8_lossy(&post_install_incomplete.stderr);
+    assert!(
+        post_incomplete_stderr.contains("kani-setup-toolchain-incomplete-after-install"),
+        "expected post-install incomplete error, got: {post_incomplete_stderr}"
+    );
+
+    // Normal repair succeeds once `rustup` installs all pinned components.
+    let repair_missing_comp = run_kani(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &[],
+        "pull_request",
+    )?;
+    assert!(
+        repair_missing_comp.status.success(),
+        "normal cache-hit run must repair toolchain missing pinned components: {}",
+        String::from_utf8_lossy(&repair_missing_comp.stderr)
+    );
 
     // 4. `GITHUB_EVENT_NAME=schedule` fails closed if cache roots are pre-populated, and on clean
     //    roots forces cold provisioning from the pinned archive.

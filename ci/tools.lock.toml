@@ -91,6 +91,7 @@ bundle_tree_sha256 = "5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c297994752794
 cargo_kani_sha256 = "6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856"
 kani_sha256 = "a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff"
 setup_toolchain = "nightly-2026-08-21-x86_64-unknown-linux-gnu"
+setup_toolchain_components = ["rustc-dev", "rust-src", "llvm-tools", "rustfmt"]
 
 [wasm_test]
 active = false

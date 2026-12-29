@@ -71,6 +71,17 @@ MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 MAX_KANI_ARCHIVE_BYTES = 256 * 1024 * 1024
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 MAX_KANI_TOTAL_FILES = 4096
+MAX_COMPONENTS_FILE_BYTES = 64 * 1024
+REQUIRED_KANI_SETUP_BASE_COMPONENTS = ("rustc", "cargo", "rust-std")
+REQUIRED_KANI_SETUP_COMPONENTS = ("rustc-dev", "rust-src", "llvm-tools", "rustfmt")
+RUSTUP_COMPONENT_ALIASES = {
+    "llvm-tools-preview": "llvm-tools",
+    "rustfmt-preview": "rustfmt",
+    "clippy-preview": "clippy",
+    "miri-preview": "miri",
+    "rls-preview": "rls",
+    "rust-analyzer-preview": "rust-analyzer",
+}
 DOWNLOAD_TIMEOUT_SECONDS = 120
 DOWNLOAD_MAX_ATTEMPTS = 3
 IDENTITY_FILENAME = "identity.json"
@@ -105,6 +116,7 @@ EXPECTED_KANI_IDENTITY_KEYS = frozenset(
         "cargo_kani_sha256",
         "kani_sha256",
         "setup_toolchain",
+        "setup_toolchain_components",
         "cache_files",
         "kani_files",
     }
@@ -776,7 +788,7 @@ def load_pinned_kani_artifact(
     toolchain: str,
     target: str,
     install_format: str,
-) -> dict[str, str]:
+) -> dict[str, object]:
     try:
         raw = read_regular_file_bounded(
             lockfile_path, MAX_LOCKFILE_BYTES, enforce_posix_custody=False
@@ -829,6 +841,7 @@ def load_pinned_kani_artifact(
     cargo_kani_sha256 = art.get("cargo_kani_sha256")
     kani_sha256 = art.get("kani_sha256")
     setup_toolchain = art.get("setup_toolchain")
+    setup_toolchain_components = art.get("setup_toolchain_components")
 
     if not isinstance(url, str):
         raise SystemExit("provision-cargo-tool: lockfile artifact missing url")
@@ -850,6 +863,25 @@ def load_pinned_kani_artifact(
         raise SystemExit("provision-cargo-tool: invalid kani_sha256 in lockfile")
     if not isinstance(setup_toolchain, str) or not VALUE_RE.match(setup_toolchain):
         raise SystemExit("provision-cargo-tool: invalid setup_toolchain in lockfile")
+    if (
+        not isinstance(setup_toolchain_components, list)
+        or not setup_toolchain_components
+        or not all(isinstance(c, str) and IDENT_RE.match(c) for c in setup_toolchain_components)
+    ):
+        raise SystemExit("provision-cargo-tool: invalid setup_toolchain_components in lockfile")
+    normalized_pinned = [
+        RUSTUP_COMPONENT_ALIASES.get(c, c) for c in setup_toolchain_components
+    ]
+    if len(set(normalized_pinned)) != len(normalized_pinned):
+        raise SystemExit("provision-cargo-tool: duplicate setup_toolchain_components in lockfile")
+    missing_required = [
+        req for req in REQUIRED_KANI_SETUP_COMPONENTS if req not in normalized_pinned
+    ]
+    if missing_required:
+        raise SystemExit(
+            "provision-cargo-tool: lockfile setup_toolchain_components missing required "
+            f"components: {', '.join(missing_required)}"
+        )
 
     return {
         "url": url,
@@ -858,6 +890,7 @@ def load_pinned_kani_artifact(
         "cargo_kani_sha256": cargo_kani_sha256,
         "kani_sha256": kani_sha256,
         "setup_toolchain": setup_toolchain,
+        "setup_toolchain_components": list(setup_toolchain_components),
     }
 
 
@@ -1151,45 +1184,127 @@ def scan_and_hash_kani_tree(
     return True, "ok", files
 
 
+def normalize_rustup_component_name(raw: str, target: str) -> str:
+    """Normalize a `lib/rustlib/components` entry by stripping `-<target>` and `-preview` aliases."""
+    name = raw.strip()
+    target_suffix = f"-{target}"
+    if name.endswith(target_suffix):
+        name = name[: -len(target_suffix)]
+    return RUSTUP_COMPONENT_ALIASES.get(name, name)
+
+
 def check_kani_setup_toolchain_present(
     rustup_home: pathlib.Path,
     setup_toolchain: str,
+    setup_toolchain_components: list[str] | tuple[str, ...],
+    *,
+    target: str,
 ) -> tuple[bool, str]:
-    """Read-only check whether the pinned Kani nightly setup toolchain is installed."""
+    """Read-only check that the pinned Kani nightly setup toolchain and components are installed."""
     tc_dir = rustup_home / "toolchains" / setup_toolchain
     try:
         st = os.lstat(tc_dir)
-        if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode):
-            return True, "present"
-        return False, "kani-setup-toolchain-not-directory"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False, "kani-setup-toolchain-not-directory"
     except FileNotFoundError:
         return False, "kani-setup-toolchain-missing"
     except OSError as exc:
         return False, f"kani-setup-toolchain-stat-error:{exc}"
 
+    for sub in (tc_dir / "lib", tc_dir / "lib" / "rustlib"):
+        try:
+            sub_st = os.lstat(sub)
+        except FileNotFoundError:
+            return False, "kani-setup-toolchain-incomplete:missing-components-manifest"
+        except OSError as exc:
+            return False, f"kani-setup-toolchain-stat-error:{exc}"
+        if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(sub_st.st_mode):
+            return False, "kani-setup-toolchain-invalid-layout"
+
+    components_path = tc_dir / "lib" / "rustlib" / "components"
+    try:
+        comp_st = os.lstat(components_path)
+    except FileNotFoundError:
+        return False, "kani-setup-toolchain-incomplete:missing-components-manifest"
+    except OSError as exc:
+        return False, f"kani-setup-toolchain-components-stat-error:{exc}"
+    if stat.S_ISLNK(comp_st.st_mode) or not stat.S_ISREG(comp_st.st_mode):
+        return False, "kani-setup-toolchain-invalid-layout"
+    try:
+        raw_components = read_regular_file_bounded(
+            components_path, MAX_COMPONENTS_FILE_BYTES, enforce_posix_custody=False
+        )
+    except (OSError, ValueError) as exc:
+        return False, f"kani-setup-toolchain-components-read-error:{exc}"
+
+    try:
+        text = raw_components.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return False, f"kani-setup-toolchain-components-read-error:{exc}"
+
+    installed = {
+        normalize_rustup_component_name(line, target)
+        for line in text.splitlines()
+        if line.strip()
+    }
+    required_ordered: list[str] = list(REQUIRED_KANI_SETUP_BASE_COMPONENTS)
+    for comp in setup_toolchain_components:
+        norm = RUSTUP_COMPONENT_ALIASES.get(comp, comp)
+        if norm not in required_ordered:
+            required_ordered.append(norm)
+    missing = [comp for comp in required_ordered if comp not in installed]
+    if missing:
+        return False, f"kani-setup-toolchain-missing-components:{','.join(missing)}"
+    return True, "present"
+
 
 def ensure_kani_setup_toolchain_installed(
     rustup_home: pathlib.Path,
     setup_toolchain: str,
+    setup_toolchain_components: list[str] | tuple[str, ...],
+    *,
+    target: str,
 ) -> tuple[bool, str]:
     """Explicit post-authentication provisioning step for the pinned Kani nightly toolchain.
 
-    When absent from `rustup_home`, installs `setup_toolchain` via `rustup` (network-fetched from
-    the configured rustup distribution server). Never called during read-only cache verification.
+    When absent or missing pinned components in `rustup_home`, installs `setup_toolchain` with
+    `--profile minimal` and the explicit pinned component list via `rustup` (network-fetched from
+    the configured rustup distribution server), then re-verifies all required components. Never
+    called during read-only cache verification.
     """
-    present, detail = check_kani_setup_toolchain_present(rustup_home, setup_toolchain)
+    present, detail = check_kani_setup_toolchain_present(
+        rustup_home,
+        setup_toolchain,
+        setup_toolchain_components,
+        target=target,
+    )
     if present:
         return True, "present"
-    if detail != "kani-setup-toolchain-missing":
+    if not (
+        detail == "kani-setup-toolchain-missing"
+        or detail.startswith("kani-setup-toolchain-incomplete:")
+        or detail.startswith("kani-setup-toolchain-missing-components:")
+    ):
         return False, detail
 
-    tc_dir = rustup_home / "toolchains" / setup_toolchain
+    cmd = [
+        "rustup",
+        "toolchain",
+        "install",
+        setup_toolchain,
+        "--profile",
+        "minimal",
+    ]
+    for comp in setup_toolchain_components:
+        cmd.extend(["--component", comp])
+    cmd.append("--no-self-update")
+
     env = dict(os.environ)
     env["RUSTUP_HOME"] = str(rustup_home)
     old_umask = os.umask(0o022) if os.name != "nt" else None
     try:
         proc = subprocess.run(
-            ["rustup", "toolchain", "install", setup_toolchain, "--no-self-update"],
+            cmd,
             env=env,
             capture_output=True,
             text=True,
@@ -1203,12 +1318,14 @@ def ensure_kani_setup_toolchain_installed(
             os.umask(old_umask)
     if proc.returncode != 0:
         return False, f"rustup-toolchain-install-exit-{proc.returncode}"
-    try:
-        st = os.lstat(tc_dir)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return False, "kani-setup-toolchain-missing-after-install"
-    except OSError:
-        return False, "kani-setup-toolchain-missing-after-install"
+    post_present, post_detail = check_kani_setup_toolchain_present(
+        rustup_home,
+        setup_toolchain,
+        setup_toolchain_components,
+        target=target,
+    )
+    if not post_present:
+        return False, f"kani-setup-toolchain-incomplete-after-install:{post_detail}"
     return True, "installed"
 
 
@@ -1229,6 +1346,7 @@ def verify_cached_kani_entry(
     expected_cargo_kani_sha256: str,
     expected_kani_sha256: str,
     expected_setup_toolchain: str,
+    expected_setup_toolchain_components: list[str],
     require_toolchain_present: bool,
     run_version_check: bool,
 ) -> tuple[bool, str, dict[str, bytes] | None]:
@@ -1332,6 +1450,7 @@ def verify_cached_kani_entry(
         "cargo_kani_sha256": expected_cargo_kani_sha256,
         "kani_sha256": expected_kani_sha256,
         "setup_toolchain": expected_setup_toolchain,
+        "setup_toolchain_components": expected_setup_toolchain_components,
     }
     for key, expected_val in expected_fields.items():
         actual_val = identity.get(key)
@@ -1409,6 +1528,8 @@ def verify_cached_kani_entry(
         tc_ok, tc_detail = check_kani_setup_toolchain_present(
             rustup_home,
             expected_setup_toolchain,
+            expected_setup_toolchain_components,
+            target=target,
         )
         if not tc_ok:
             return False, tc_detail, None
@@ -1517,11 +1638,14 @@ def provision_kani_tool(
         target=target,
         install_format=install_format,
     )
-    expected_archive_sha256 = artifact["archive_sha256"]
-    expected_bundle_tree_sha256 = artifact["bundle_tree_sha256"]
-    expected_cargo_kani_sha256 = artifact["cargo_kani_sha256"]
-    expected_kani_sha256 = artifact["kani_sha256"]
-    expected_setup_toolchain = artifact["setup_toolchain"]
+    expected_archive_sha256 = str(artifact["archive_sha256"])
+    expected_bundle_tree_sha256 = str(artifact["bundle_tree_sha256"])
+    expected_cargo_kani_sha256 = str(artifact["cargo_kani_sha256"])
+    expected_kani_sha256 = str(artifact["kani_sha256"])
+    expected_setup_toolchain = str(artifact["setup_toolchain"])
+    raw_components = artifact["setup_toolchain_components"]
+    assert isinstance(raw_components, list)
+    expected_setup_toolchain_components = [str(c) for c in raw_components]
     cargo_kani_name = binary_filename("cargo-kani", target)
     kani_name = binary_filename("kani", target)
     expected_launcher_digests = {
@@ -1567,6 +1691,7 @@ def provision_kani_tool(
         expected_cargo_kani_sha256=expected_cargo_kani_sha256,
         expected_kani_sha256=expected_kani_sha256,
         expected_setup_toolchain=expected_setup_toolchain,
+        expected_setup_toolchain_components=expected_setup_toolchain_components,
         require_toolchain_present=args.verify_only,
         run_version_check=args.verify_only,
     )
@@ -1585,6 +1710,8 @@ def provision_kani_tool(
         tc_ok, tc_detail = ensure_kani_setup_toolchain_installed(
             rustup_home,
             expected_setup_toolchain,
+            expected_setup_toolchain_components,
+            target=target,
         )
         if not tc_ok:
             print(
@@ -1673,7 +1800,7 @@ def provision_kani_tool(
             )
         else:
             archive_bytes = download_https_archive(
-                artifact["url"], max_bytes=MAX_KANI_ARCHIVE_BYTES
+                str(artifact["url"]), max_bytes=MAX_KANI_ARCHIVE_BYTES
             )
     except (OSError, ValueError, RuntimeError) as exc:
         print(
@@ -1746,6 +1873,8 @@ def provision_kani_tool(
     tc_ok, tc_detail = ensure_kani_setup_toolchain_installed(
         rustup_home,
         expected_setup_toolchain,
+        expected_setup_toolchain_components,
+        target=target,
     )
     if not tc_ok:
         remove_path_no_follow(kani_root)
@@ -1812,6 +1941,7 @@ def provision_kani_tool(
         "cargo_kani_sha256": expected_cargo_kani_sha256,
         "kani_sha256": expected_kani_sha256,
         "setup_toolchain": expected_setup_toolchain,
+        "setup_toolchain_components": expected_setup_toolchain_components,
         "cache_files": cache_files,
         "kani_files": kani_files,
     }
@@ -1833,6 +1963,7 @@ def provision_kani_tool(
         expected_cargo_kani_sha256=expected_cargo_kani_sha256,
         expected_kani_sha256=expected_kani_sha256,
         expected_setup_toolchain=expected_setup_toolchain,
+        expected_setup_toolchain_components=expected_setup_toolchain_components,
         require_toolchain_present=True,
         run_version_check=True,
     )

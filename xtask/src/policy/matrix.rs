@@ -29,7 +29,7 @@ const PYTHON_311_CHECK_CMD: &str =
     "python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'";
 /// Pinned LF-normalized SHA-256 digest of `ci/scripts/provision-cargo-tool.py`.
 pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
-    "60b0f54332416bc7486f7393f12903ba0fbc2e932d2b1be7277202262f6de683";
+    "3966d949f6168d8fc6a035083dd305c56a68ec64f6678b75ee82ff5c6d2afcfa";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
 const KANI_PROOFS_MATRIX_JOB: &str = "kani-proofs-matrix";
 const KANI_PROOFS_AGGREGATE_JOB: &str = "kani-proofs";
@@ -545,12 +545,37 @@ fn is_valid_pinned_kani_archive_url(url: &str) -> bool {
     is_valid_pinned_archive_url(url) && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz"))
 }
 
+const REQUIRED_KANI_SETUP_COMPONENTS: [&str; 4] =
+    ["rustc-dev", "rust-src", "llvm-tools", "rustfmt"];
+
 fn is_valid_setup_toolchain(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_valid_rustup_component_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn canonical_rustup_component_name(value: &str) -> &str {
+    match value {
+        "llvm-tools-preview" => "llvm-tools",
+        "rustfmt-preview" => "rustfmt",
+        "clippy-preview" => "clippy",
+        "miri-preview" => "miri",
+        "rls-preview" => "rls",
+        "rust-analyzer-preview" => "rust-analyzer",
+        other => other,
+    }
 }
 
 fn validate_pinned_kani_artifact(tools_lock_toml: &str, target: &str) -> Result<(), String> {
@@ -573,12 +598,33 @@ fn validate_pinned_kani_artifact(tools_lock_toml: &str, target: &str) -> Result<
     let setup_toolchain = extract_toml_string(tools_lock_toml, &section, "setup_toolchain")
         .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
         .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let setup_toolchain_components_raw =
+        super::extract_toml_array(tools_lock_toml, &section, "setup_toolchain_components")
+            .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?
+            .ok_or_else(|| "missing-ci-tool-artifact-pin".to_owned())?;
+    let setup_toolchain_components = super::parse_string_list(&setup_toolchain_components_raw)
+        .map_err(|_| "invalid-ci-tool-artifact-pin".to_owned())?;
     if !is_valid_pinned_kani_archive_url(&url)
         || !is_lowercase_sha256_hex(&archive_sha256)
         || !is_lowercase_sha256_hex(&bundle_tree_sha256)
         || !is_lowercase_sha256_hex(&cargo_kani_sha256)
         || !is_lowercase_sha256_hex(&kani_sha256)
         || !is_valid_setup_toolchain(&setup_toolchain)
+        || setup_toolchain_components.is_empty()
+    {
+        return Err("invalid-ci-tool-artifact-pin".to_owned());
+    }
+    let mut normalized_components = BTreeSet::new();
+    for component in &setup_toolchain_components {
+        if !is_valid_rustup_component_name(component)
+            || !normalized_components.insert(canonical_rustup_component_name(component))
+        {
+            return Err("invalid-ci-tool-artifact-pin".to_owned());
+        }
+    }
+    if REQUIRED_KANI_SETUP_COMPONENTS
+        .iter()
+        .any(|req| !normalized_components.contains(req))
     {
         return Err("invalid-ci-tool-artifact-pin".to_owned());
     }
@@ -2146,6 +2192,7 @@ bundle_tree_sha256 = \"5d1bdb0e8595c50b17cd54f904cd163d3d73650f8c000c29799475279
 cargo_kani_sha256 = \"6d27339e45ab2c52320872de051e4e63ad2d90fc7f8e8c99cd5dd6f7feb2d856\"
 kani_sha256 = \"a1de3e3315447fb596557fded6f9f1e1f6e3004ec88f2bd8db99383fa3e7b8ff\"
 setup_toolchain = \"nightly-2026-08-21-x86_64-unknown-linux-gnu\"
+setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]
 ";
 
     const SAMPLE_MATRIX: &str = "\
@@ -4748,8 +4795,42 @@ jobs:
             assert!(!is_valid_setup_toolchain(bad_tc));
         }
 
+        for good_comp in ["rustc-dev", "rust-src", "0comp_1-a", "llvm-tools-preview"] {
+            assert!(is_valid_rustup_component_name(good_comp));
+        }
+        for bad_comp in [
+            "",
+            "-rustc",
+            "_rustc",
+            "Rustc-dev",
+            "rustc.dev",
+            "rustc/dev",
+            "rustc dev",
+        ] {
+            assert!(!is_valid_rustup_component_name(bad_comp));
+        }
+        for (raw, canonical) in [
+            ("llvm-tools-preview", "llvm-tools"),
+            ("rustfmt-preview", "rustfmt"),
+            ("clippy-preview", "clippy"),
+            ("miri-preview", "miri"),
+            ("rls-preview", "rls"),
+            ("rust-analyzer-preview", "rust-analyzer"),
+            ("rustc-dev", "rustc-dev"),
+        ] {
+            assert_eq!(canonical_rustup_component_name(raw), canonical);
+        }
+
         assert_eq!(
             validate_pinned_kani_artifact(SAMPLE_TOOLS_LOCK, PRIMARY_LINUX_TARGET),
+            Ok(())
+        );
+        let preview_alias_kani_lock = SAMPLE_TOOLS_LOCK.replace(
+            "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+            "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools-preview\", \"rustfmt-preview\"]",
+        );
+        assert_eq!(
+            validate_pinned_kani_artifact(&preview_alias_kani_lock, PRIMARY_LINUX_TARGET),
             Ok(())
         );
         for (bad_kani_lock, expected_err) in [
@@ -4759,6 +4840,90 @@ jobs:
                     "",
                 ),
                 "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\n",
+                    "",
+                ),
+                "missing-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = \"rustc-dev\"",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [123]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = []",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\", \"BadComponent\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\", \"rustc-dev\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"llvm-tools-preview\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"llvm-tools\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"rustfmt\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\"]",
+                ),
+                "invalid-ci-tool-artifact-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\n",
+                    "setup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\nsetup_toolchain_components = [\"rustc-dev\", \"rust-src\", \"llvm-tools\", \"rustfmt\"]\n",
+                ),
+                "invalid-ci-tool-artifact-pin",
             ),
             (
                 SAMPLE_TOOLS_LOCK.replace(
