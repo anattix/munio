@@ -4057,9 +4057,11 @@ pub(crate) struct IdentityRegistry {
 /// `[apps.gatekeeper]`, `[apps.metadata_publisher]`, and sibling `[apps.<name>]` slugs/App IDs
 /// while rejecting duplicate tables/keys, multiline strings, or malformed syntax.
 ///
-/// `[apps.metadata_publisher]` is validated strictly: unknown keys, array-table headers
-/// (`[[apps.metadata_publisher]]`), and nested table headers (`[apps.metadata_publisher.*]`) are
-/// rejected as malformed.
+/// The entire `[apps]` namespace enforces regular table structure: one regular `[apps]` table
+/// (explicit or implied by child tables) and one regular `[apps.<name>]` table per declared App
+/// identity. Array-table headers (`[[apps]]`, `[[apps.<name>]]`), array-scoped ancestors, and
+/// nested table headers (`[apps.<name>.*]`) are rejected as malformed. `[apps.metadata_publisher]`
+/// additionally rejects unknown keys.
 pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityRegistry, String> {
     let mut registry = IdentityRegistry::default();
     let mut alias_owners: BTreeMap<String, String> = BTreeMap::new();
@@ -4254,16 +4256,15 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect();
-            if table_names_hdr.len() >= 2
-                && table_names_hdr[0] == "apps"
-                && table_names_hdr[1] == "metadata_publisher"
-            {
-                if is_array_table || table_names_hdr.len() > 2 {
+            if table_names_hdr.first() == Some(&"apps") {
+                if current_table.iter().any(|(_, idx)| *idx != 0) || table_names_hdr.len() > 2 {
                     return Err("malformed-identity-registry".to_owned());
                 }
-                registry
-                    .metadata_publisher
-                    .get_or_insert_with(MetadataPublisherIdentity::default);
+                if table_names_hdr.get(1) == Some(&"metadata_publisher") {
+                    registry
+                        .metadata_publisher
+                        .get_or_insert_with(MetadataPublisherIdentity::default);
+                }
             }
             continue;
         }
@@ -8357,8 +8358,28 @@ provisioned = true
             unrelated_ctx_arrays.ok().and_then(|r| r.metadata_publisher),
             None
         );
+        let explicit_apps = parse_identity_registry(
+            "[apps]\n[apps.gatekeeper]\nslug = \"anattix-munio-gatekeeper\"\napp_id = 5978459\n",
+        );
+        assert_eq!(
+            explicit_apps
+                .as_ref()
+                .ok()
+                .and_then(|r| r.gatekeeper_app_id),
+            Some(5_978_459)
+        );
+        assert_eq!(
+            parse_identity_registry("[apps]\n[apps]\n"),
+            Err("duplicate-identity-registry-table".to_owned())
+        );
         for bad_pub in [
+            "[[apps]]\n",
+            "[[apps]]\n[apps.observer]\nslug = \"a\"\n",
+            "[[apps.gatekeeper]]\nslug = \"a\"\n",
+            "[[apps.observer]]\nslug = \"anattix-munio-metadata-publisher\"\n[[apps.observer]]\nslug = \"anattix-munio-observer\"\n",
             "[[apps.metadata_publisher]]\nslug = \"a\"\n",
+            "[apps.gatekeeper.nested]\nslug = \"a\"\n",
+            "[apps.observer.nested]\nslug = \"a\"\n",
             "[apps.metadata_publisher.nested]\nslug = \"a\"\n",
             "[apps.metadata_publisher]\nslug = 123\n",
             "[apps.metadata_publisher]\nprovisioned = \"false\"\n",

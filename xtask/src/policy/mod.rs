@@ -52,6 +52,7 @@ const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 6] = [
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
 const APPROVER_VERIFY_CRATE: &str = "munio-approver-verify";
 const REQUIRED_VERIFIER_FORBIDDEN_CRATES: [&str; 2] = ["munio-approver", "munio-custody"];
+const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
 
 fn parse_crate_name_array(
     gates_toml: &str,
@@ -897,8 +898,6 @@ fn is_valid_github_app_slug(slug: &str) -> bool {
 pub(crate) fn validate_identity_separation(
     identities: &crate::evidence::IdentityRegistry,
 ) -> Result<(), String> {
-    const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
-
     let Some(publisher) = &identities.metadata_publisher else {
         return Err("missing-metadata-publisher-identity".to_owned());
     };
@@ -930,14 +929,18 @@ pub(crate) fn validate_identity_separation(
     if provisioned && publisher.app_id.is_none() {
         return Err("missing-metadata-publisher-app-id".to_owned());
     }
+    if !provisioned && publisher.app_id.is_some() {
+        return Err("unprovisioned-metadata-publisher-app-id".to_owned());
+    }
     if let Some(publisher_app_id) = publisher.app_id {
         let Some(gatekeeper_app_id) = identities.gatekeeper_app_id else {
             return Err("missing-gatekeeper-app-id".to_owned());
         };
-        if publisher_app_id == gatekeeper_app_id
-            || publisher_app_id == GITHUB_ACTIONS_INTEGRATION_ID
-        {
+        if publisher_app_id == gatekeeper_app_id {
             return Err("publisher-shares-gatekeeper-id".to_owned());
+        }
+        if publisher_app_id == GITHUB_ACTIONS_INTEGRATION_ID {
+            return Err("publisher-shares-github-actions-id".to_owned());
         }
         for declared in identities.other_apps.values() {
             if declared.app_id == Some(publisher_app_id) {
@@ -1353,7 +1356,6 @@ fn validate_pr_hygiene_gates_for_policy(
     gatekeeper_policy: &crate::evidence::GatekeeperPolicy,
     identities: &crate::evidence::IdentityRegistry,
 ) -> Result<(), String> {
-    const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
     if identities.gatekeeper_app_id != Some(gatekeeper_policy.expected_app_id)
         || identities.gatekeeper_check_context.as_deref()
             != Some(gatekeeper_policy.required_check_context.as_str())
@@ -6816,9 +6818,20 @@ notes = "Delta review completed."
             Err("missing-metadata-publisher-app-id".to_owned())
         );
 
+        let mut unprov_with_id = valid_registry();
+        if let Some(p) = unprov_with_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(false);
+            p.app_id = Some(9_123_456);
+        }
+        assert_eq!(
+            validate_identity_separation(&unprov_with_id),
+            Err("unprovisioned-metadata-publisher-app-id".to_owned())
+        );
+
         let mut no_gk_id = valid_registry();
         no_gk_id.gatekeeper_app_id = None;
         if let Some(p) = no_gk_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
             p.app_id = Some(9_123_456);
         }
         assert_eq!(
@@ -6826,17 +6839,25 @@ notes = "Delta review completed."
             Err("missing-gatekeeper-app-id".to_owned())
         );
 
-        for shared_id in [5_978_459, 15_368] {
-            let mut reg = valid_registry();
-            if let Some(p) = reg.metadata_publisher.as_mut() {
-                p.app_id = Some(shared_id);
-            }
-            assert_eq!(
-                validate_identity_separation(&reg),
-                Err("publisher-shares-gatekeeper-id".to_owned()),
-                "expected shared id rejection for {shared_id}"
-            );
+        let mut shared_gk_id = valid_registry();
+        if let Some(p) = shared_gk_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(5_978_459);
         }
+        assert_eq!(
+            validate_identity_separation(&shared_gk_id),
+            Err("publisher-shares-gatekeeper-id".to_owned())
+        );
+
+        let mut shared_gha_id = valid_registry();
+        if let Some(p) = shared_gha_id.metadata_publisher.as_mut() {
+            p.provisioned = Some(true);
+            p.app_id = Some(GITHUB_ACTIONS_INTEGRATION_ID);
+        }
+        assert_eq!(
+            validate_identity_separation(&shared_gha_id),
+            Err("publisher-shares-github-actions-id".to_owned())
+        );
 
         let mut shared_other_id = valid_registry();
         if let Some(p) = shared_other_id.metadata_publisher.as_mut() {

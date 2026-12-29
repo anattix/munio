@@ -11215,8 +11215,24 @@ permissions = [\"metadata:read\", \"issues:write\", \"pull_requests:read\", \"co
         Err("publisher-shares-app-id".to_owned())
     );
 
-    // Sharing the gatekeeper App ID or the GitHub Actions integration ID fails closed.
-    for shared_id in [5_978_459_u64, 15_368_u64] {
+    // Repeated array-table declarations under `[apps.*]` cannot conceal an identity collision.
+    let repeated_observer_array = orig.replace(
+        "[apps.observer]\nslug = \"anattix-munio-observer\"\nprovisioned = false",
+        "[[apps.observer]]\nslug = \"anattix-munio-metadata-publisher\"\nprovisioned = true\napp_id = 9123456\n\n[[apps.observer]]\nslug = \"anattix-munio-observer\"\nprovisioned = false",
+    );
+    fs::write(&id_path, &repeated_observer_array)
+        .map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("malformed-identity-registry".to_owned())
+    );
+
+    // Sharing the gatekeeper App ID or the GitHub Actions integration ID fails closed with
+    // distinct diagnostics.
+    for (shared_id, expected_err) in [
+        (5_978_459_u64, "publisher-shares-gatekeeper-id"),
+        (15_368_u64, "publisher-shares-github-actions-id"),
+    ] {
         let with_shared = orig.replace(
             pub_block,
             &pub_block.replace(
@@ -11227,10 +11243,24 @@ permissions = [\"metadata:read\", \"issues:write\", \"pull_requests:read\", \"co
         fs::write(&id_path, &with_shared).map_err(|e| format!("write identities.toml: {e}"))?;
         assert_eq!(
             run_policy_check_clean_env(seed_str),
-            Err("publisher-shares-gatekeeper-id".to_owned()),
-            "expected publisher-shares-gatekeeper-id for {shared_id}"
+            Err(expected_err.to_owned()),
+            "expected {expected_err} for {shared_id}"
         );
     }
+
+    // Setting `provisioned = false` while declaring an `app_id` fails closed.
+    let unprov_with_id = orig.replace(
+        pub_block,
+        &pub_block.replace(
+            "provisioned = false",
+            "provisioned = false\napp_id = 9123456",
+        ),
+    );
+    fs::write(&id_path, &unprov_with_id).map_err(|e| format!("write identities.toml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("unprovisioned-metadata-publisher-app-id".to_owned())
+    );
 
     // Setting `provisioned = true` without recording `app_id` fails closed.
     let prov_missing_id = orig.replace(
