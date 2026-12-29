@@ -1213,6 +1213,37 @@ mod tests {
         assert!(decode_entity("#").is_err());
         assert!(decode_entity("#00000065").is_err());
         assert!(decode_entity("#65a").is_err());
+
+        // Element lookup helpers match only requested local names and namespaces.
+        let tree = parse_document(
+            b"<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"><a:item>1</a:item><b:other>2</b:other><a:item>3</a:item><b:item>4</b:item></root>",
+        )?;
+        let by_local: Vec<&str> = tree
+            .root
+            .children_by_local("item")
+            .into_iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(by_local, vec!["1", "3", "4"]);
+        assert!(tree.root.children_by_local("missing").is_empty());
+        assert_eq!(
+            tree.root.child_by_local("other").map(|e| e.text.as_str()),
+            Some("2")
+        );
+        assert!(tree.root.child_by_local("missing").is_none());
+        let by_ns: Vec<&str> = tree
+            .root
+            .children_by_ns("urn:a", "item")
+            .into_iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(by_ns, vec!["1", "3"]);
+        assert_eq!(
+            tree.root
+                .child_by_ns("urn:b", "item")
+                .map(|e| e.text.as_str()),
+            Some("4")
+        );
         Ok(())
     }
 }

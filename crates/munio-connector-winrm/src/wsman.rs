@@ -1043,7 +1043,27 @@ mod tests {
         let to = "https://win01.example.com:5986/wsman";
         let timeout = DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS;
 
-        let _id_env = build_identify_envelope()?;
+        let id_env = build_identify_envelope()?;
+        let id_env_xml = std::str::from_utf8(&id_env)?;
+        assert_eq!(
+            id_env_xml,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:wsmid=\"{WSMAN_ID_NS}\">\
+<s:Header/>\
+<s:Body><wsmid:Identify/></s:Body>\
+</s:Envelope>"
+            )
+        );
+        let parsed_id_req = parse_document(&id_env)?;
+        assert!(parsed_id_req.root.has_ns(SOAP_ENV_NS, "Envelope"));
+        assert!(
+            parsed_id_req
+                .root
+                .child_by_ns(SOAP_ENV_NS, "Body")
+                .and_then(|b| b.child_by_ns(WSMAN_ID_NS, "Identify"))
+                .is_some()
+        );
 
         assert!(
             build_create_envelope(
@@ -1149,11 +1169,10 @@ mod tests {
             true,
             timeout,
         )?;
-        assert!(
-            std::str::from_utf8(&send_env)?
-                .contains("<w:OperationTimeout>PT60S</w:OperationTimeout>")
-        );
-        let _ = build_send_envelope(
+        let send_env_xml = std::str::from_utf8(&send_env)?;
+        assert!(send_env_xml.contains("<w:OperationTimeout>PT60S</w:OperationTimeout>"));
+        assert!(send_env_xml.contains("CommandId=\"cmd-1\" End=\"true\""));
+        let send_open_env = build_send_envelope(
             to,
             DEFAULT_PSRP_RESOURCE_URI,
             &mid,
@@ -1163,6 +1182,9 @@ mod tests {
             false,
             timeout,
         )?;
+        let send_open_xml = std::str::from_utf8(&send_open_env)?;
+        assert!(send_open_xml.contains("CommandId=\"cmd-1\">"));
+        assert!(!send_open_xml.contains("End=\"true\""));
         let recv_env = build_receive_envelope(
             to,
             DEFAULT_PSRP_RESOURCE_URI,
@@ -1171,11 +1193,13 @@ mod tests {
             Some("cmd-1"),
             timeout,
         )?;
+        let recv_env_xml = std::str::from_utf8(&recv_env)?;
+        assert!(recv_env_xml.contains("<w:OperationTimeout>PT60S</w:OperationTimeout>"));
         assert!(
-            std::str::from_utf8(&recv_env)?
-                .contains("<w:OperationTimeout>PT60S</w:OperationTimeout>")
+            recv_env_xml
+                .contains("<rsp:DesiredStream CommandId=\"cmd-1\">stdout</rsp:DesiredStream>")
         );
-        let _ = build_receive_envelope(
+        let recv_shell_env = build_receive_envelope(
             to,
             DEFAULT_PSRP_RESOURCE_URI,
             &mid,
@@ -1183,6 +1207,8 @@ mod tests {
             None,
             timeout,
         )?;
+        let recv_shell_xml = std::str::from_utf8(&recv_shell_env)?;
+        assert!(recv_shell_xml.contains("<rsp:DesiredStream>stdout</rsp:DesiredStream>"));
         let sig_env = build_signal_terminate_envelope(
             to,
             DEFAULT_PSRP_RESOURCE_URI,
@@ -1191,16 +1217,19 @@ mod tests {
             "cmd-1",
             timeout,
         )?;
-        assert!(
-            std::str::from_utf8(&sig_env)?
-                .contains("<w:OperationTimeout>PT60S</w:OperationTimeout>")
-        );
+        let sig_env_xml = std::str::from_utf8(&sig_env)?;
+        assert!(sig_env_xml.contains("<w:OperationTimeout>PT60S</w:OperationTimeout>"));
+        assert!(sig_env_xml.contains(&format!(
+            "<rsp:Signal CommandId=\"cmd-1\"><rsp:Code>{SIGNAL_TERMINATE}</rsp:Code></rsp:Signal>"
+        )));
         let del_env =
             build_delete_envelope(to, DEFAULT_PSRP_RESOURCE_URI, &mid, "shell-1", timeout)?;
-        assert!(
-            std::str::from_utf8(&del_env)?
-                .contains("<w:OperationTimeout>PT60S</w:OperationTimeout>")
-        );
+        let del_env_xml = std::str::from_utf8(&del_env)?;
+        assert!(del_env_xml.contains("<w:OperationTimeout>PT60S</w:OperationTimeout>"));
+        assert!(del_env_xml.contains(&format!(
+            "<a:Action s:mustUnderstand=\"true\">{ACTION_DELETE}</a:Action>"
+        )));
+        assert!(del_env_xml.contains("<s:Body></s:Body>"));
 
         // Identify response
         let id_resp = format!(
@@ -1394,6 +1423,14 @@ mod tests {
         let mut over_in = exact_in.into_bytes();
         over_in.push(b' ');
         assert!(parse_soap_body_and_check_fault(&over_in, None).is_err());
+
+        let identify = build_identify_envelope()?;
+        let identify_str = std::str::from_utf8(&identify)?;
+        assert!(identify_str.contains(SOAP_ENV_NS));
+        assert!(identify_str.contains(WSMAN_ID_NS));
+        assert!(identify_str.contains("<wsmid:Identify/>"));
+        let parsed = crate::xml::parse_document(&identify)?;
+        assert_eq!(parsed.root.local_name, "Envelope");
         Ok(())
     }
 }
