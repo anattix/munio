@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
 /// Typed failure returned by freshness-anchor encoding, persistence, signing, verification, and
 /// anchor-first coordination operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,36 +192,77 @@ impl fmt::Display for TrustAnchorError {
 
 impl std::error::Error for TrustAnchorError {}
 
+impl FreshnessAnchorError for TrustAnchorError {
+    fn kind(&self) -> FreshnessAnchorErrorKind {
+        match self {
+            Self::Conflict { .. } => FreshnessAnchorErrorKind::Conflict,
+            Self::InvalidInput(_)
+            | Self::TenantMismatch
+            | Self::SequenceRegression { .. }
+            | Self::SequenceJump { .. }
+            | Self::EpochExhausted
+            | Self::ChainBroken { .. }
+            | Self::CapacityExceeded(_)
+            | Self::ReplaySpanExceedsLimit { .. }
+            | Self::NonceQuotaExhausted
+            | Self::HistoryCompacted { .. }
+            | Self::UnsupportedPlatform(_)
+            | Self::UnsafeAncestorPermissions(_)
+            | Self::HardLinkedEntry(_)
+            | Self::MissingHighWaterRecord
+            | Self::HighWaterStoreMissing => FreshnessAnchorErrorKind::ConfirmedRefusal,
+            Self::SigningFailed
+            | Self::VerificationFailed(_)
+            | Self::StaleNonce
+            | Self::CoordinateMismatch
+            | Self::LockContention
+            | Self::CorruptLog(_)
+            | Self::RollbackFailed { .. }
+            | Self::PostCommitSyncFailed(_)
+            | Self::OutcomeUncertain(_)
+            | Self::Io(_) => FreshnessAnchorErrorKind::Uncertain,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
     use super::TrustAnchorError;
 
     #[test]
-    fn error_display_covers_every_variant() {
-        let cases: [(TrustAnchorError, &str); 26] = [
+    fn error_display_and_kind_cover_every_variant() {
+        let cases: [(TrustAnchorError, &str, FreshnessAnchorErrorKind); 26] = [
             (
                 TrustAnchorError::InvalidInput("bad"),
                 "invalid trust-anchor input: bad",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::SigningFailed,
                 "trust-anchor co-signature signing failed",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::VerificationFailed("sig"),
                 "trust-anchor verification failed: sig",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::StaleNonce,
                 "trust-anchor fresh-head nonce mismatch",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::TenantMismatch,
                 "trust-anchor tenant mismatch",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::CoordinateMismatch,
                 "trust-anchor checkpoint coordinate mismatch",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::SequenceRegression {
@@ -227,6 +270,7 @@ mod tests {
                     candidate: 4,
                 },
                 "trust-anchor sequence regression: candidate 4 behind current 5",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::SequenceJump {
@@ -234,46 +278,57 @@ mod tests {
                     candidate: 9,
                 },
                 "trust-anchor sequence jump: expected 2, got 9",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::Conflict { sequence: 3 },
                 "trust-anchor conflicting checkpoint at sequence 3",
+                FreshnessAnchorErrorKind::Conflict,
             ),
             (
                 TrustAnchorError::EpochExhausted,
                 "trust-anchor sequence space exhausted",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::ChainBroken { sequence: 2 },
                 "trust-anchor hash chain broken at sequence 2",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::LockContention,
                 "trust-anchor lock contention",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::CorruptLog("truncated"),
                 "corrupt trust-anchor log: truncated",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::UnsafeAncestorPermissions("group-writable"),
                 "unsafe trust-anchor ancestor permissions: group-writable",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::HardLinkedEntry("nlink > 1"),
                 "hard-linked trust-anchor entry refused: nlink > 1",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::MissingHighWaterRecord,
                 "non-empty trust-anchor log missing paired high-water record",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::HighWaterStoreMissing,
                 "high-water store directory does not exist",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::CapacityExceeded("max entries"),
                 "trust-anchor capacity exceeded: max entries",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::ReplaySpanExceedsLimit {
@@ -281,10 +336,12 @@ mod tests {
                     max_replay_entries: 3,
                 },
                 "trust-anchor replay span 6 exceeds verifier max_replay_entries 3 (compact the anchor log within budget or raise max_replay_entries)",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::NonceQuotaExhausted,
                 "trust-anchor challenge nonce quota exhausted",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::HistoryCompacted {
@@ -292,10 +349,12 @@ mod tests {
                     requested: 3,
                 },
                 "trust-anchor history compacted: requested sequence 3 before earliest retained 10",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::UnsupportedPlatform("unix-only"),
                 "trust-anchor unsupported platform: unix-only",
+                FreshnessAnchorErrorKind::ConfirmedRefusal,
             ),
             (
                 TrustAnchorError::RollbackFailed {
@@ -303,23 +362,28 @@ mod tests {
                     rollback: String::from("truncate failed"),
                 },
                 "trust-anchor append failed (write failed) and rollback also failed (truncate failed)",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::PostCommitSyncFailed(String::from("dir fsync failed")),
                 "trust-anchor post-commit sync failed: dir fsync failed",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::OutcomeUncertain(String::from("ack timed out")),
                 "trust-anchor outcome uncertain: ack timed out",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
             (
                 TrustAnchorError::Io(String::from("disk full")),
                 "trust-anchor io error: disk full",
+                FreshnessAnchorErrorKind::Uncertain,
             ),
         ];
 
-        for (err, expected) in cases {
-            assert_eq!(err.to_string(), expected);
+        for (err, expected_msg, expected_kind) in cases {
+            assert_eq!(err.to_string(), expected_msg);
+            assert_eq!(err.kind(), expected_kind);
             let _: &dyn std::error::Error = &err;
         }
     }

@@ -28,10 +28,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::{FloorCheckpoint, MonotonicFloorStore};
+use munio_contracts::ports::{
+    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, FloorCheckpoint,
+    MonotonicFloorStore, PendingAdvance,
+};
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckState, AnchoredFloorStore, MAX_RECONCILABLE_FLOOR,
-    MAX_RECONCILE_ADVANCE, PendingAdvance, commit_advance, evaluate_trust_floor,
+    AdvanceOutcome, MAX_RECONCILABLE_FLOOR, MAX_RECONCILE_ADVANCE, commit_advance,
+    evaluate_trust_floor,
 };
 
 use crate::LocalStoreError;
@@ -166,7 +169,7 @@ pub const MAX_ANCHORED_EPOCH_ADVANCE: u64 = MAX_RECONCILE_ADVANCE;
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssertedAnchor(FloorCheckpoint);
+pub struct AssertedAnchor(AssertedAnchorCheckpoint);
 
 impl AssertedAnchor {
     /// Wrap a caller-verified external trust-anchor checkpoint after validating its epoch bounds
@@ -182,18 +185,26 @@ impl AssertedAnchor {
     /// Returns [`LocalStoreError::InvalidInput`] if `checkpoint.epoch == 0` or
     /// `checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH`.
     pub fn asserted_verified(checkpoint: FloorCheckpoint) -> Result<Self, LocalStoreError> {
-        if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH {
-            return Err(LocalStoreError::InvalidInput(
+        let verified = AssertedAnchorCheckpoint::asserted_verified(checkpoint).map_err(|_| {
+            LocalStoreError::InvalidInput(
                 "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
-            ));
-        }
-        Ok(Self(checkpoint))
+            )
+        })?;
+        Ok(Self(verified))
+    }
+
+    /// Wrap an [`AssertedAnchorCheckpoint`] already produced by an authenticated
+    /// [`munio_contracts::ports::FreshnessAnchor`] boundary without re-promoting a raw
+    /// [`FloorCheckpoint`].
+    #[must_use]
+    pub const fn from_asserted_checkpoint(checkpoint: AssertedAnchorCheckpoint) -> Self {
+        Self(checkpoint)
     }
 
     /// Borrow the underlying caller-asserted [`FloorCheckpoint`].
     #[must_use]
-    pub fn checkpoint(&self) -> &FloorCheckpoint {
-        &self.0
+    pub const fn checkpoint(&self) -> &FloorCheckpoint {
+        self.0.checkpoint()
     }
 }
 
@@ -1257,17 +1268,21 @@ impl AnchoredFloorStore for LocalFloorStore {
         Self::record_pending_intent(self, pending)
     }
 
+    fn withdraw_pending_intent(&mut self, pending: &PendingAdvance) -> Result<bool, Self::Error> {
+        let withdrawal = Self::withdraw_exact_pending_intent(self, pending)?;
+        Ok(withdrawal.removed_entries > 0)
+    }
+
     fn commit_anchored_advance(
         &mut self,
         pending: &PendingAdvance,
         ack: &AnchorAckState,
         next: FloorCheckpoint,
-        latest_anchor: Option<&FloorCheckpoint>,
+        latest_anchor: Option<&AssertedAnchorCheckpoint>,
     ) -> Result<(), Self::Error> {
         let asserted = latest_anchor
             .cloned()
-            .map(AssertedAnchor::asserted_verified)
-            .transpose()?;
+            .map(AssertedAnchor::from_asserted_checkpoint);
         Self::commit_anchored_advance(self, pending, ack, next, asserted.as_ref())
     }
 }

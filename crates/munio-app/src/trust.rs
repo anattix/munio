@@ -6,13 +6,13 @@ use std::fmt::Display;
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::ports::{
-    DurableReceiptStore, FloorCheckpoint, MonotonicFloorStore, ReceiptRecord, ReceiptStoreError,
-    ReceiptStoreErrorKind,
+    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, DurableReceiptStore,
+    FloorCheckpoint, FreshnessAnchor, FreshnessAnchorError, FreshnessAnchorErrorKind,
+    MonotonicFloorStore, PendingAdvance, ReceiptRecord, ReceiptStoreError, ReceiptStoreErrorKind,
 };
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckState, AnchorRead, AnchoredFloorStore, AuthenticatedFreshnessAnchor,
-    FloorAdmission, FloorReceiptObservation, FloorVector, PendingAdvance, ReconcileOutcome,
-    RestoreAnchorRead, RestoreDecision, RestoredFloorObservation, commit_advance,
+    AdvanceOutcome, AnchorRead, FloorAdmission, FloorReceiptObservation, FloorVector,
+    ReconcileOutcome, RestoreAnchorRead, RestoreDecision, RestoredFloorObservation, commit_advance,
     evaluate_trust_floor, reconcile, restore_admission,
 };
 
@@ -120,124 +120,61 @@ fn extract_accepted_epoch(admission: FloorAdmission) -> Result<u64, AppError> {
     }
 }
 
-/// Prepare and durably persist a pending trust-floor advance intent in `store` prior to contacting
-/// an independent freshness anchor.
-///
-/// Enforces exact agreement between `pending` and `candidate` and verifies pure monotonicity and
-/// successor admission via [`evaluate_trust_floor`] before calling
-/// [`AnchoredFloorStore::record_pending_intent`]. Callers using the caller-supplied
-/// [`commit_verified_floor_advance`] path invoke this function before anchor submission so an
-/// interruption after anchor acknowledgement still has a durable local intent for crash recovery.
-///
-/// # Errors
-///
-/// Returns [`AppError::Validation`] if `pending` and `candidate` disagree,
-/// [`AppError::Conflict`] or [`AppError::PolicyRefused`] if [`evaluate_trust_floor`] rejects the
-/// transition, or [`AppError::Storage`] on store read/write failure.
-pub fn prepare_pending_floor_advance<S>(
+fn withdraw_confirmed_rejected_pending<S>(
     store: &mut S,
-    latest_anchor: Option<&FloorCheckpoint>,
     pending: &PendingAdvance,
-    candidate: &FloorCheckpoint,
 ) -> Result<(), AppError>
 where
     S: AnchoredFloorStore,
     S::Error: Display,
 {
-    validate_pending_matches_candidate(pending, candidate)?;
-    let current = store
-        .current_floor(&candidate.tenant_id)
-        .map_err(|err| AppError::storage("floor_store_read_failed", err.to_string()))?;
-    let _admission = evaluate_trust_floor(current.as_ref(), latest_anchor, candidate)
-        .map_err(|err| AppError::from_kernel_error(&err))?;
-    store
-        .record_pending_intent(pending)
-        .map_err(|err| AppError::storage("floor_store_pending_failed", err.to_string()))
-}
-
-/// Commit a candidate trust floor locally after [`prepare_pending_floor_advance`] has durably
-/// recorded `pending` and an upstream cryptographic verification boundary has produced a verified
-/// [`AnchorAckState`] for `pending`.
-///
-/// Enforces:
-/// 1. Exact agreement between `pending` and `candidate`,
-/// 2. Pure monotonicity and successor verification via [`evaluate_trust_floor`],
-/// 3. Exact two-phase commit confirmation against the caller-supplied `verified_ack`, and
-/// 4. Durable anchored local commit via [`AnchoredFloorStore::commit_anchored_advance`].
-///
-/// # Errors
-///
-/// Returns [`AppError::Validation`] if `pending` and `candidate` disagree,
-/// [`AppError::Conflict`] on anchor digest conflict, [`AppError::PolicyRefused`] on monotonicity
-/// or acknowledgement refusal, or [`AppError::Storage`] on missing pending intent or store
-/// read/write failure.
-pub fn commit_verified_floor_advance<S>(
-    store: &mut S,
-    latest_anchor: Option<&FloorCheckpoint>,
-    pending: &PendingAdvance,
-    candidate: FloorCheckpoint,
-    verified_ack: &AnchorAckState,
-) -> Result<FloorAdvanceReport, AppError>
-where
-    S: AnchoredFloorStore,
-    S::Error: Display,
-{
-    validate_pending_matches_candidate(pending, &candidate)?;
-
-    let current = store
-        .current_floor(&candidate.tenant_id)
-        .map_err(|err| AppError::storage("floor_store_read_failed", err.to_string()))?;
-
-    let admission = evaluate_trust_floor(current.as_ref(), latest_anchor, &candidate)
-        .map_err(|err| AppError::from_kernel_error(&err))?;
-    let outcome = confirm_anchor_commit(pending, verified_ack)?;
-
-    let previous_epoch = current.map_or(0, |cp| cp.epoch);
-    let committed_epoch = extract_accepted_epoch(admission)?;
-    let tenant_id = candidate.tenant_id.clone();
-    let state_digest = candidate.state_digest;
-
-    store
-        .commit_anchored_advance(pending, verified_ack, candidate, latest_anchor)
-        .map_err(|err| AppError::storage("floor_store_commit_failed", err.to_string()))?;
-
-    Ok(FloorAdvanceReport {
-        tenant_id,
-        previous_epoch,
-        committed_epoch,
-        state_digest,
-        outcome,
-    })
+    let _ = store
+        .withdraw_pending_intent(pending)
+        .map_err(|err| AppError::storage("floor_store_pending_withdraw_failed", err.to_string()))?;
+    Ok(())
 }
 
 /// Advance a tenant's monotonic trust floor strictly anchor-first over storage-neutral ports.
 ///
+/// This is the sole application-layer floor-commit entry point (covering both normal successor
+/// advances and idempotent retry after an interrupted commit or uncertain anchor outcome).
+///
 /// Enforces:
 /// 1. Exact agreement between `pending` and `candidate` (`tenant_id`, `sequence == epoch`,
 ///    `checkpoint_digest == state_digest`),
-/// 2. Pure monotonicity and successor verification via [`evaluate_trust_floor`],
+/// 2. Pure monotonicity and successor verification via [`evaluate_trust_floor`] against the
+///    authenticated [`AssertedAnchorCheckpoint`] returned by [`FreshnessAnchor::latest_anchor`],
 /// 3. Durable local pending-intent recording (`AnchoredFloorStore::record_pending_intent`)
 ///    **before** contacting the independent freshness anchor so interruptions after anchor
-///    acknowledgement recover idempotently,
+///    acknowledgement retain a recoverable local intent,
 /// 4. Independent full-coordinate anchor acknowledgement
-///    (`AuthenticatedFreshnessAnchor::acknowledge_pending`) returning an independently
-///    authenticated [`AnchorAckState`] whose `(tenant_id, trust_root_id, role_id, sequence,
-///    checkpoint_digest)` fields are passed verbatim into [`commit_advance`] without echoing
-///    fields from `pending`, and
-/// 5. Durable anchored local commit via [`AnchoredFloorStore::commit_anchored_advance`].
+///    (`FreshnessAnchor::acknowledge_pending`) returning an independently authenticated
+///    [`AnchorAckState`] whose `(tenant_id, trust_root_id, role_id, sequence, checkpoint_digest)`
+///    fields are validated verbatim by [`commit_advance`],
+/// 5. Safe pending-intent cleanup: if the anchor returns a confirmed pre-commit refusal
+///    ([`FreshnessAnchorErrorKind::ConfirmedRefusal`]) or digest conflict
+///    ([`FreshnessAnchorErrorKind::Conflict`] or [`AdvanceOutcome::Conflict`]), the exact matching
+///    `pending` intent is withdrawn via [`AnchoredFloorStore::withdraw_pending_intent`] so the
+///    tenant's sequence slot is not permanently wedged; on any uncertain or ambiguous outcome
+///    ([`FreshnessAnchorErrorKind::Uncertain`], [`AdvanceOutcome::Unknown`],
+///    [`AdvanceOutcome::Pending`], [`AdvanceOutcome::Mismatch`]), the durable pending intent is
+///    strictly preserved for idempotent recovery, and
+/// 6. Durable anchored local commit via [`AnchoredFloorStore::commit_anchored_advance`], passing
+///    through the authenticated [`AssertedAnchorCheckpoint`] returned earlier without promoting raw
+///    checkpoints.
 ///
 /// # Security
 ///
-/// Callers must wire an authenticated [`AuthenticatedFreshnessAnchor`] adapter whose
-/// `acknowledge_pending` and `latest_anchor` methods verify anchor cryptographic authenticity,
-/// freshness, and bound `(trust_root_id, role_id)` coordinates.
+/// Callers must wire an authenticated [`FreshnessAnchor`] adapter whose `acknowledge_pending` and
+/// `latest_anchor` methods cryptographically verify anchor signatures, freshness, and bound
+/// `(trust_root_id, role_id)` coordinates.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Validation`] if `pending` and `candidate` disagree,
-/// [`AppError::Conflict`] on anchor digest conflict, [`AppError::PolicyRefused`] if monotonicity
-/// or acknowledgement coordinate/state checks fail, or [`AppError::Storage`] if the store or
-/// anchor port returns an error.
+/// [`AppError::Conflict`] on anchor digest conflict, [`AppError::PolicyRefused`] if monotonicity,
+/// anchor pre-commit policy refusal, or acknowledgement coordinate/state checks fail, or
+/// [`AppError::Storage`] if the store fails or the anchor returns an uncertain/transport error.
 pub fn advance_trust_floor_anchor_first<S, A>(
     store: &mut S,
     anchor: &mut A,
@@ -247,7 +184,7 @@ pub fn advance_trust_floor_anchor_first<S, A>(
 where
     S: AnchoredFloorStore,
     S::Error: Display,
-    A: AuthenticatedFreshnessAnchor,
+    A: FreshnessAnchor,
     A::Error: Display,
 {
     validate_pending_matches_candidate(pending, &candidate)?;
@@ -259,8 +196,14 @@ where
         .latest_anchor(&candidate.tenant_id)
         .map_err(|err| AppError::storage("anchor_read_failed", err.to_string()))?;
 
-    let admission = evaluate_trust_floor(current.as_ref(), latest_anchor.as_ref(), &candidate)
-        .map_err(|err| AppError::from_kernel_error(&err))?;
+    let admission = evaluate_trust_floor(
+        current.as_ref(),
+        latest_anchor
+            .as_ref()
+            .map(AssertedAnchorCheckpoint::checkpoint),
+        &candidate,
+    )
+    .map_err(|err| AppError::from_kernel_error(&err))?;
 
     // Durable pending intent MUST be persisted before submitting to the external anchor so a
     // crash after anchor acknowledgement retains a recoverable local intent.
@@ -269,11 +212,42 @@ where
         .map_err(|err| AppError::storage("floor_store_pending_failed", err.to_string()))?;
 
     // Anchor acknowledgement MUST precede local floor commit and preserve independently
-    // authenticated coordinates verbatim.
-    let ack = anchor
-        .acknowledge_pending(pending)
-        .map_err(|err| AppError::storage("anchor_acknowledge_failed", err.to_string()))?;
-    let outcome = confirm_anchor_commit(pending, &ack)?;
+    // authenticated coordinates verbatim. Withdraw the exact pending intent ONLY on confirmed
+    // refusal or conflict; preserve it on every uncertain/ambiguous outcome.
+    let ack = match anchor.acknowledge_pending(pending) {
+        Ok(ack) => ack,
+        Err(err) => match err.kind() {
+            FreshnessAnchorErrorKind::Conflict => {
+                withdraw_confirmed_rejected_pending(store, pending)?;
+                return Err(AppError::conflict(
+                    "anchor_digest_conflict",
+                    err.to_string(),
+                ));
+            }
+            FreshnessAnchorErrorKind::ConfirmedRefusal => {
+                withdraw_confirmed_rejected_pending(store, pending)?;
+                return Err(AppError::policy_refused(
+                    "anchor_acknowledge_refused",
+                    err.to_string(),
+                ));
+            }
+            FreshnessAnchorErrorKind::Uncertain => {
+                return Err(AppError::storage(
+                    "anchor_acknowledge_failed",
+                    err.to_string(),
+                ));
+            }
+        },
+    };
+    let outcome = match confirm_anchor_commit(pending, &ack) {
+        Ok(committed) => committed,
+        Err(err) => {
+            if matches!(err, AppError::Conflict { .. }) {
+                withdraw_confirmed_rejected_pending(store, pending)?;
+            }
+            return Err(err);
+        }
+    };
 
     let previous_epoch = current.map_or(0, |cp| cp.epoch);
     let committed_epoch = extract_accepted_epoch(admission)?;
@@ -416,6 +390,7 @@ mod tests {
         pending: Vec<PendingAdvance>,
         fail_read: bool,
         fail_pending: bool,
+        fail_withdraw: bool,
         fail_write: bool,
     }
 
@@ -442,10 +417,36 @@ mod tests {
             if self.fail_pending {
                 return Err("pending write error");
             }
+            if self.pending.iter().any(|existing| {
+                existing.tenant_id == pending.tenant_id
+                    && existing.sequence == pending.sequence
+                    && existing != pending
+            }) {
+                return Err("conflicting pending advance intent");
+            }
             if !self.pending.iter().any(|existing| existing == pending) {
                 self.pending.push(pending.clone());
             }
             Ok(())
+        }
+
+        fn withdraw_pending_intent(
+            &mut self,
+            pending: &PendingAdvance,
+        ) -> Result<bool, Self::Error> {
+            if self.fail_withdraw {
+                return Err("withdraw error");
+            }
+            if self.pending.iter().any(|existing| {
+                existing.tenant_id == pending.tenant_id
+                    && existing.sequence == pending.sequence
+                    && existing != pending
+            }) {
+                return Err("conflicting pending intent on withdraw");
+            }
+            let before = self.pending.len();
+            self.pending.retain(|existing| existing != pending);
+            Ok(self.pending.len() != before)
         }
 
         fn commit_anchored_advance(
@@ -453,7 +454,7 @@ mod tests {
             pending: &PendingAdvance,
             ack: &AnchorAckState,
             next: FloorCheckpoint,
-            latest_anchor: Option<&FloorCheckpoint>,
+            latest_anchor: Option<&AssertedAnchorCheckpoint>,
         ) -> Result<(), Self::Error> {
             if self.fail_write {
                 return Err("write error");
@@ -465,7 +466,13 @@ mod tests {
                 return Err("anchor not committed");
             }
             let current = self.floors.get(&next.tenant_id);
-            if evaluate_trust_floor(current, latest_anchor, &next).is_err() {
+            if evaluate_trust_floor(
+                current,
+                latest_anchor.map(AssertedAnchorCheckpoint::checkpoint),
+                &next,
+            )
+            .is_err()
+            {
                 return Err("kernel floor check refused");
             }
             self.floors.insert(next.tenant_id.clone(), next.clone());
@@ -475,11 +482,38 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MemAnchorError {
+        Conflict,
+        ConfirmedRefusal,
+        Uncertain,
+    }
+
+    impl fmt::Display for MemAnchorError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Conflict => f.write_str("anchor digest conflict"),
+                Self::ConfirmedRefusal => f.write_str("anchor confirmed refusal"),
+                Self::Uncertain => f.write_str("anchor outcome uncertain"),
+            }
+        }
+    }
+
+    impl FreshnessAnchorError for MemAnchorError {
+        fn kind(&self) -> FreshnessAnchorErrorKind {
+            match self {
+                Self::Conflict => FreshnessAnchorErrorKind::Conflict,
+                Self::ConfirmedRefusal => FreshnessAnchorErrorKind::ConfirmedRefusal,
+                Self::Uncertain => FreshnessAnchorErrorKind::Uncertain,
+            }
+        }
+    }
+
     #[derive(Default)]
     struct MemAnchor {
         floors: BTreeMap<TenantId, FloorCheckpoint>,
         fail_read: bool,
-        fail_ack: bool,
+        fail_ack_err: Option<MemAnchorError>,
         override_ack: Option<AnchorAckState>,
         override_root_id: Option<u64>,
         override_role_id: Option<u64>,
@@ -488,25 +522,32 @@ mod tests {
         override_digest: Option<Sha512Digest>,
     }
 
-    impl AuthenticatedFreshnessAnchor for MemAnchor {
-        type Error = &'static str;
+    impl FreshnessAnchor for MemAnchor {
+        type Error = MemAnchorError;
 
         fn latest_anchor(
             &self,
             tenant_id: &TenantId,
-        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+        ) -> Result<Option<AssertedAnchorCheckpoint>, Self::Error> {
             if self.fail_read {
-                return Err("anchor read error");
+                return Err(MemAnchorError::Uncertain);
             }
-            Ok(self.floors.get(tenant_id).cloned())
+            self.floors
+                .get(tenant_id)
+                .cloned()
+                .map(|cp| {
+                    AssertedAnchorCheckpoint::asserted_verified(cp)
+                        .map_err(|_| MemAnchorError::ConfirmedRefusal)
+                })
+                .transpose()
         }
 
         fn acknowledge_pending(
             &mut self,
             pending: &PendingAdvance,
         ) -> Result<AnchorAckState, Self::Error> {
-            if self.fail_ack {
-                return Err("anchor ack error");
+            if let Some(err) = self.fail_ack_err {
+                return Err(err);
             }
             if let Some(state) = self.override_ack.clone() {
                 return Ok(state);
@@ -669,19 +710,59 @@ mod tests {
         assert!(anchor.floors.is_empty());
         store.fail_pending = false;
 
-        // Anchor failure records pending intent but MUST leave committed local floor untouched.
-        anchor.fail_ack = true;
+        // Uncertain anchor error records pending intent, preserves it for recovery, and leaves
+        // committed local floor untouched.
+        anchor.fail_ack_err = Some(MemAnchorError::Uncertain);
         let Err(ack_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
         else {
             return Err("expected anchor acknowledge failure".into());
         };
         assert_eq!(ack_err.code(), "anchor_acknowledge_failed");
+        assert_eq!(ack_err.exit_code(), MunioExitCode::GeneralError);
         assert!(store.floors.is_empty());
         assert_eq!(store.pending, vec![pending1.clone()]);
-        anchor.fail_ack = false;
+        anchor.fail_ack_err = None;
 
-        // Absent acknowledgement fails closed as pending.
+        // Confirmed refusal from anchor withdraws the exact pending intent so a corrected intent
+        // at the same sequence is not permanently wedged.
+        anchor.fail_ack_err = Some(MemAnchorError::ConfirmedRefusal);
+        let Err(refused_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected confirmed refusal error".into());
+        };
+        assert_eq!(refused_err.code(), "anchor_acknowledge_refused");
+        assert_eq!(refused_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert!(store.floors.is_empty());
+        assert!(store.pending.is_empty());
+
+        // Withdrawal failure during confirmed refusal fails closed with Storage.
+        store.fail_withdraw = true;
+        let Err(withdraw_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected withdraw failure to fail closed".into());
+        };
+        assert_eq!(withdraw_err.code(), "floor_store_pending_withdraw_failed");
+        assert_eq!(withdraw_err.exit_code(), MunioExitCode::GeneralError);
+        store.fail_withdraw = false;
+        anchor.fail_ack_err = None;
+
+        // Adapter-level Conflict error withdraws the exact pending intent and returns Conflict.
+        anchor.fail_ack_err = Some(MemAnchorError::Conflict);
+        let Err(adapter_conflict_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected adapter-level conflict error".into());
+        };
+        assert_eq!(adapter_conflict_err.code(), "anchor_digest_conflict");
+        assert_eq!(adapter_conflict_err.exit_code(), MunioExitCode::Conflict);
+        assert!(store.floors.is_empty());
+        assert!(store.pending.is_empty());
+        anchor.fail_ack_err = None;
+
+        // Absent acknowledgement fails closed as pending AND preserves the pending intent.
         anchor.override_ack = Some(AnchorAckState::Absent);
         let Err(pending_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
@@ -691,8 +772,9 @@ mod tests {
         assert_eq!(pending_err.code(), "anchor_commit_pending");
         assert_eq!(pending_err.exit_code(), MunioExitCode::PolicyRefused);
         assert!(store.floors.is_empty());
+        assert_eq!(store.pending, vec![pending1.clone()]);
 
-        // Uncertain acknowledgement fails closed as unknown.
+        // Uncertain acknowledgement fails closed as unknown AND preserves the pending intent.
         anchor.override_ack = Some(AnchorAckState::Uncertain);
         let Err(unknown_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
@@ -702,9 +784,11 @@ mod tests {
         assert_eq!(unknown_err.code(), "anchor_commit_unknown");
         assert_eq!(unknown_err.exit_code(), MunioExitCode::PolicyRefused);
         assert!(store.floors.is_empty());
+        assert_eq!(store.pending, vec![pending1.clone()]);
         anchor = MemAnchor::default();
 
-        // Conflicting digest in anchor acknowledgement fails closed with Conflict before local commit.
+        // Conflicting digest in anchor acknowledgement withdraws pending intent and fails closed
+        // with Conflict before local commit.
         anchor.override_digest = Some(digest2);
         let Err(conflict_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
@@ -714,9 +798,10 @@ mod tests {
         assert_eq!(conflict_err.code(), "anchor_digest_conflict");
         assert_eq!(conflict_err.exit_code(), MunioExitCode::Conflict);
         assert!(store.floors.is_empty());
+        assert!(store.pending.is_empty());
         anchor = MemAnchor::default();
 
-        // Independent trust_root_id mismatch fails closed before local commit.
+        // Independent trust_root_id mismatch fails closed before local commit and preserves pending.
         anchor.override_root_id = Some(99);
         let Err(root_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
@@ -726,6 +811,7 @@ mod tests {
         assert_eq!(root_err.code(), "anchor_commit_mismatch");
         assert_eq!(root_err.exit_code(), MunioExitCode::PolicyRefused);
         assert!(store.floors.is_empty());
+        assert_eq!(store.pending, vec![pending1.clone()]);
         anchor = MemAnchor::default();
 
         // Independent role_id mismatch fails closed before local commit.
@@ -830,155 +916,57 @@ mod tests {
     }
 
     #[test]
-    fn prepare_and_commit_verified_floor_advance_enforce_pending_and_ack_checks()
+    fn confirmed_refusal_withdraws_pending_and_allows_corrected_retry_at_same_sequence()
     -> Result<(), Box<dyn std::error::Error>> {
         let tid = tenant("0123456789ab")?;
-        let digest1 = Sha512Digest::from_bytes([0x31; 64]);
-        let digest2 = Sha512Digest::from_bytes([0x32; 64]);
+        let d_wrong = Sha512Digest::from_bytes([0x31; 64]);
+        let d_fixed = Sha512Digest::from_bytes([0x32; 64]);
         let mut store = MemFloorStore::default();
-        let cp1 = FloorCheckpoint {
+        let mut anchor = MemAnchor {
+            fail_ack_err: Some(MemAnchorError::ConfirmedRefusal),
+            ..MemAnchor::default()
+        };
+
+        let pending_bad = PendingAdvance {
+            tenant_id: tid.clone(),
+            trust_root_id: 99,
+            role_id: 3,
+            sequence: 1,
+            checkpoint_digest: d_wrong,
+        };
+        let cp_bad = FloorCheckpoint {
             tenant_id: tid.clone(),
             epoch: 1,
-            state_digest: digest1,
+            state_digest: d_wrong,
         };
-        let pending1 = PendingAdvance {
+
+        let Err(err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending_bad, cp_bad)
+        else {
+            return Err("expected confirmed refusal from anchor".into());
+        };
+        assert_eq!(err.code(), "anchor_acknowledge_refused");
+        assert!(store.pending.is_empty());
+
+        // Corrected intent at the same sequence 1 now records and commits cleanly.
+        anchor.fail_ack_err = None;
+        let pending_ok = PendingAdvance {
             tenant_id: tid.clone(),
             trust_root_id: 7,
             role_id: 3,
             sequence: 1,
-            checkpoint_digest: digest1,
+            checkpoint_digest: d_fixed,
         };
-
-        // Attempting commit without preparing pending intent fails closed.
-        let verified_ack1 = AnchorAckState::AssertedVerified(AnchorAckRecord {
+        let cp_ok = FloorCheckpoint {
             tenant_id: tid.clone(),
-            trust_root_id: 7,
-            role_id: 3,
-            sequence: 1,
-            checkpoint_digest: digest1,
-        });
-        let Err(missing_pending) =
-            commit_verified_floor_advance(&mut store, None, &pending1, cp1.clone(), &verified_ack1)
-        else {
-            return Err("expected missing pending intent failure".into());
+            epoch: 1,
+            state_digest: d_fixed,
         };
-        assert_eq!(missing_pending.code(), "floor_store_commit_failed");
-
-        // Prepare error paths.
-        store.fail_read = true;
-        let Err(prep_read_err) = prepare_pending_floor_advance(&mut store, None, &pending1, &cp1)
-        else {
-            return Err("expected prepare store read error".into());
-        };
-        assert_eq!(prep_read_err.code(), "floor_store_read_failed");
-        store.fail_read = false;
-
-        store.fail_pending = true;
-        let Err(prep_write_err) = prepare_pending_floor_advance(&mut store, None, &pending1, &cp1)
-        else {
-            return Err("expected prepare pending write error".into());
-        };
-        assert_eq!(prep_write_err.code(), "floor_store_pending_failed");
-        store.fail_pending = false;
-
-        // Prepare valid pending intent, then reject uncertain ack before succeeding with verified ack.
-        prepare_pending_floor_advance(&mut store, None, &pending1, &cp1)?;
-        let Err(unknown_err) = commit_verified_floor_advance(
-            &mut store,
-            None,
-            &pending1,
-            cp1.clone(),
-            &AnchorAckState::Uncertain,
-        ) else {
-            return Err("expected uncertain ack refusal".into());
-        };
-        assert_eq!(unknown_err.code(), "anchor_commit_unknown");
-        assert_eq!(unknown_err.exit_code(), MunioExitCode::PolicyRefused);
-        assert!(store.floors.is_empty());
-
-        let committed = commit_verified_floor_advance(
-            &mut store,
-            None,
-            &pending1,
-            cp1.clone(),
-            &verified_ack1,
-        )?;
-        assert_eq!(committed.previous_epoch, 0);
-        assert_eq!(committed.committed_epoch, 1);
-        assert_eq!(committed.outcome, AdvanceOutcome::Committed);
-        assert_eq!(store.floors.get(&tid), Some(&cp1));
-
-        // Mismatched trust_root_id and role_id in verified ack fail closed even when epoch/digest match.
-        let cp2 = FloorCheckpoint {
-            tenant_id: tid.clone(),
-            epoch: 2,
-            state_digest: digest2,
-        };
-        let pending2 = PendingAdvance {
-            tenant_id: tid.clone(),
-            trust_root_id: 7,
-            role_id: 3,
-            sequence: 2,
-            checkpoint_digest: digest2,
-        };
-        prepare_pending_floor_advance(&mut store, Some(&cp1), &pending2, &cp2)?;
-
-        for bad_ack in [
-            AnchorAckState::AssertedVerified(AnchorAckRecord {
-                tenant_id: tid.clone(),
-                trust_root_id: 99,
-                role_id: 3,
-                sequence: 2,
-                checkpoint_digest: digest2,
-            }),
-            AnchorAckState::AssertedVerified(AnchorAckRecord {
-                tenant_id: tid.clone(),
-                trust_root_id: 7,
-                role_id: 88,
-                sequence: 2,
-                checkpoint_digest: digest2,
-            }),
-        ] {
-            let Err(coord_err) = commit_verified_floor_advance(
-                &mut store,
-                Some(&cp1),
-                &pending2,
-                cp2.clone(),
-                &bad_ack,
-            ) else {
-                return Err("expected wrong coordinate ack mismatch".into());
-            };
-            assert_eq!(coord_err.code(), "anchor_commit_mismatch");
-        }
-
-        // Store read/write errors propagate cleanly.
-        let valid_ack2 = AnchorAckState::AssertedVerified(AnchorAckRecord {
-            tenant_id: tid,
-            trust_root_id: 7,
-            role_id: 3,
-            sequence: 2,
-            checkpoint_digest: digest2,
-        });
-        store.fail_read = true;
-        let Err(read_err) = commit_verified_floor_advance(
-            &mut store,
-            Some(&cp1),
-            &pending2,
-            cp2.clone(),
-            &valid_ack2,
-        ) else {
-            return Err("expected store read failure".into());
-        };
-        assert_eq!(read_err.code(), "floor_store_read_failed");
-        store.fail_read = false;
-
-        store.fail_write = true;
-        let Err(write_err) =
-            commit_verified_floor_advance(&mut store, Some(&cp1), &pending2, cp2, &valid_ack2)
-        else {
-            return Err("expected store write failure".into());
-        };
-        assert_eq!(write_err.code(), "floor_store_commit_failed");
+        let report =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending_ok, cp_ok.clone())?;
+        assert_eq!(report.committed_epoch, 1);
+        assert_eq!(store.floors.get(&tid), Some(&cp_ok));
+        assert!(store.pending.is_empty());
         Ok(())
     }
 

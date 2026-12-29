@@ -67,6 +67,13 @@ pub enum AppError {
         /// Human-readable diagnostic message.
         detail: String,
     },
+    /// Unrecognized future variant from a `#[non_exhaustive]` upstream domain error enum.
+    Unclassified {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Human-readable diagnostic message.
+        detail: String,
+    },
 }
 
 impl AppError {
@@ -132,6 +139,16 @@ impl AppError {
     #[must_use]
     pub fn storage(code: &'static str, detail: impl Into<String>) -> Self {
         Self::Storage {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    /// Construct an unclassified fallback error for unrecognized upstream `#[non_exhaustive]`
+    /// variants.
+    #[must_use]
+    pub fn unclassified(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::Unclassified {
             code,
             detail: detail.into(),
         }
@@ -300,7 +317,7 @@ impl AppError {
     /// Map a [`TargetError`] from `munio-support-profiles` into an [`AppError`], preserving
     /// canonical CLI exit codes across unknown identifiers (`NotFound`), unsupported target
     /// characteristics or missing prerequisites (`PolicyRefused`), and future unrecognized
-    /// variants (`Storage` / `GeneralError`).
+    /// variants (`Unclassified` / `GeneralError`).
     #[must_use]
     pub fn from_target_error(err: &TargetError) -> Self {
         match err {
@@ -318,7 +335,7 @@ impl AppError {
                 code: err.code(),
                 detail: err.to_string(),
             },
-            _ => Self::Storage {
+            _ => Self::Unclassified {
                 code: err.code(),
                 detail: err.to_string(),
             },
@@ -335,7 +352,8 @@ impl AppError {
             | Self::Conflict { code, .. }
             | Self::PolicyRefused { code, .. }
             | Self::CryptoProfileUnavailable { code, .. }
-            | Self::Storage { code, .. } => code,
+            | Self::Storage { code, .. }
+            | Self::Unclassified { code, .. } => code,
         }
     }
 
@@ -358,7 +376,7 @@ impl AppError {
             Self::Conflict { .. } => MunioExitCode::Conflict,
             Self::PolicyRefused { .. } => MunioExitCode::PolicyRefused,
             Self::CryptoProfileUnavailable { .. } => MunioExitCode::CryptoProfileUnavailable,
-            Self::Storage { .. } => MunioExitCode::GeneralError,
+            Self::Storage { .. } | Self::Unclassified { .. } => MunioExitCode::GeneralError,
         }
     }
 }
@@ -371,7 +389,8 @@ impl fmt::Display for AppError {
             | Self::NotFound { detail, .. }
             | Self::Conflict { detail, .. }
             | Self::PolicyRefused { detail, .. }
-            | Self::Storage { detail, .. } => f.write_str(detail),
+            | Self::Storage { detail, .. }
+            | Self::Unclassified { detail, .. } => f.write_str(detail),
             Self::CryptoProfileUnavailable {
                 limitation: Some(lim),
                 detail,
@@ -446,6 +465,12 @@ mod tests {
         assert_eq!(storage.code(), "store_io");
         assert_eq!(storage.exit_code(), MunioExitCode::GeneralError);
         assert_eq!(storage.to_string(), "disk busy");
+
+        let unclassified = AppError::unclassified("future_domain_error", "unrecognized upstream");
+        assert_eq!(unclassified.code(), "future_domain_error");
+        assert_eq!(unclassified.exit_code(), MunioExitCode::GeneralError);
+        assert_eq!(unclassified.limitation(), None);
+        assert_eq!(unclassified.to_string(), "unrecognized upstream");
     }
 
     #[test]

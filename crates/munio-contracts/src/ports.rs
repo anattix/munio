@@ -218,24 +218,256 @@ pub trait DurableReceiptStore {
     fn list_receipts(&self, tenant_id: &TenantId) -> Result<Vec<ReceiptRecord>, Self::Error>;
 }
 
-/// Independent freshness-anchor authority port outside backup rollback domains.
+/// Maximum admissible monotonic floor epoch (`u64::MAX - 2`) accepted by
+/// [`AssertedAnchorCheckpoint`].
+///
+/// Matches `munio_kernel::trust::MAX_RECONCILABLE_FLOOR` so ordinary checked-successor advances
+/// (`max_trusted + 1 < u64::MAX`) always retain headroom below the reserved `u64::MAX` sentinel.
+pub const MAX_ADMITTED_ANCHOR_EPOCH: u64 = u64::MAX - 2;
+
+/// Error returned when wrapping an anchor observation with an out-of-range epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnchorCheckpointError {
+    /// Anchor checkpoint epoch was `0` or exceeded [`MAX_ADMITTED_ANCHOR_EPOCH`].
+    InvalidEpoch,
+}
+
+impl fmt::Display for AnchorCheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEpoch => {
+                f.write_str("asserted anchor epoch must be in 1..=MAX_ADMITTED_ANCHOR_EPOCH")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AnchorCheckpointError {}
+
+/// Explicitly typed external freshness-anchor checkpoint observation.
+///
+/// # Validation Boundary
+///
+/// `AssertedAnchorCheckpoint` distinguishes an external anchor observation produced by an
+/// authenticated [`FreshnessAnchor`] verification boundary from an arbitrary raw
+/// [`FloorCheckpoint`]. Constructing this wrapper enforces **only** epoch bounds
+/// (`1..=MAX_ADMITTED_ANCHOR_EPOCH`); it is not cryptographic proof by itself. Cryptographic
+/// authenticity (signature and trust-root verification) and freshness (bound challenge-nonce head
+/// verification) remain strictly the responsibility of the [`FreshnessAnchor`] adapter that
+/// constructs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertedAnchorCheckpoint(FloorCheckpoint);
+
+impl AssertedAnchorCheckpoint {
+    /// Wrap a checkpoint verified at the [`FreshnessAnchor`] boundary after checking its epoch
+    /// bounds (`1..=MAX_ADMITTED_ANCHOR_EPOCH`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnchorCheckpointError::InvalidEpoch`] if `checkpoint.epoch == 0` or
+    /// `checkpoint.epoch > MAX_ADMITTED_ANCHOR_EPOCH`.
+    pub fn asserted_verified(checkpoint: FloorCheckpoint) -> Result<Self, AnchorCheckpointError> {
+        if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_ANCHOR_EPOCH {
+            return Err(AnchorCheckpointError::InvalidEpoch);
+        }
+        Ok(Self(checkpoint))
+    }
+
+    /// Borrow the underlying [`FloorCheckpoint`].
+    #[must_use]
+    pub const fn checkpoint(&self) -> &FloorCheckpoint {
+        &self.0
+    }
+
+    /// Consume this wrapper and return the underlying [`FloorCheckpoint`].
+    #[must_use]
+    pub fn into_checkpoint(self) -> FloorCheckpoint {
+        self.0
+    }
+}
+
+/// Pending anchor-first floor advance awaiting independent anchor acknowledgement.
+///
+/// At the cross-context [`FreshnessAnchor`] and [`AnchoredFloorStore`] port boundary,
+/// `checkpoint_digest` carries the tenant floor checkpoint's canonical `state_digest` (matching
+/// [`FloorCheckpoint::state_digest`]). Concrete anchor authorities additionally bind `state_digest`
+/// inside a signed canonical log record whose record digest commits to the full floor vector and
+/// hash chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAdvance {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Stable trust-root identifier index.
+    pub trust_root_id: u64,
+    /// Stable role identifier index.
+    pub role_id: u64,
+    /// Strictly increasing checkpoint sequence number.
+    pub sequence: u64,
+    /// Canonical SHA-512 digest of the floor checkpoint state bound into the advance.
+    pub checkpoint_digest: Sha512Digest,
+}
+
+/// Acknowledgement record asserted to have been returned by the independent freshness anchor.
+///
+/// Pure domain crates (`munio-contracts` and `munio-kernel`) are cryptography-free: this record is
+/// constructed only after an upstream cryptographic verification boundary validates the anchor's
+/// co-signature, freshness binding, and canonical payload framing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorAckRecord {
+    /// Tenant identifier acknowledged by the anchor.
+    pub tenant_id: TenantId,
+    /// Trust-root identifier acknowledged by the anchor.
+    pub trust_root_id: u64,
+    /// Role identifier acknowledged by the anchor.
+    pub role_id: u64,
+    /// Checkpoint sequence number acknowledged by the anchor.
+    pub sequence: u64,
+    /// Canonical SHA-512 digest bound by the verified anchor acknowledgement.
+    pub checkpoint_digest: Sha512Digest,
+}
+
+/// State of the anchor acknowledgement for a pending floor advance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorAckState {
+    /// Upstream verification boundary asserted that the independent anchor returned a
+    /// cryptographically verified acknowledgement record.
+    AssertedVerified(AnchorAckRecord),
+    /// Anchor RPC outcome is uncertain (timeout or transport break after send).
+    Uncertain,
+    /// No anchor acknowledgement has been received yet.
+    Absent,
+}
+
+/// Storage-neutral port for anchor-first two-phase monotonic trust-floor persistence.
+///
+/// Extends [`MonotonicFloorStore`] with durable pending-intent recording prior to anchor
+/// submission, exact-intent withdrawal after confirmed pre-commit refusal or conflict, and
+/// anchored two-phase commit after independent anchor verification.
+pub trait AnchoredFloorStore: MonotonicFloorStore {
+    /// Durably persist `pending` before submitting the advance to the independent freshness
+    /// anchor.
+    ///
+    /// Implementations treat recording an identical already-pending intent idempotently so
+    /// interrupted-commit recovery can retry safely.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if `pending` is invalid, conflicts with an incompatible pending
+    /// intent, or cannot be durably persisted.
+    fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error>;
+
+    /// Atomically withdraw an exact previously recorded `pending` intent (matching `tenant_id`,
+    /// `trust_root_id`, `role_id`, `sequence`, and `checkpoint_digest`) under the store lock.
+    ///
+    /// Callers must invoke this **only** after a confirmed pre-commit refusal or anchor conflict
+    /// ([`FreshnessAnchorErrorKind::ConfirmedRefusal`] or [`FreshnessAnchorErrorKind::Conflict`]),
+    /// and must **never** withdraw an intent after an uncertain post-submission outcome.
+    ///
+    /// Returns `Ok(true)` if an exact matching pending intent was withdrawn, or `Ok(false)` if no
+    /// pending intent existed for `(pending.tenant_id, pending.sequence)`. Implementations must
+    /// fail closed with an error if a different pending intent is recorded for the same
+    /// `(tenant_id, sequence)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if a different pending intent occupies `(tenant_id, sequence)` or if
+    /// durable withdrawal fails.
+    fn withdraw_pending_intent(&mut self, pending: &PendingAdvance) -> Result<bool, Self::Error>;
+
+    /// Atomically commit `next` locally using a previously recorded `pending` intent, an
+    /// independently verified `ack`, and an optional explicitly typed external anchor observation.
+    ///
+    /// Implementations must enforce that `next` matches `pending`, `ack` commits `pending`, a
+    /// matching durable pending intent exists, and monotonic freshness checks admit `next`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if the pending intent is missing, acknowledgement validation fails,
+    /// monotonicity or freshness checks fail, or durable commit fails.
+    fn commit_anchored_advance(
+        &mut self,
+        pending: &PendingAdvance,
+        ack: &AnchorAckState,
+        next: FloorCheckpoint,
+        latest_anchor: Option<&AssertedAnchorCheckpoint>,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Structured error classification for [`FreshnessAnchor`] adapters.
+///
+/// Distinguishes confirmed pre-commit refusals and conflicting anchor commits from uncertain
+/// post-submission or transport/storage errors so application orchestrators know when a durable
+/// local pending intent may be safely withdrawn versus when it MUST be preserved for idempotent
+/// reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshnessAnchorErrorKind {
+    /// The independent anchor already committed a conflicting checkpoint digest at the requested
+    /// sequence. The submitted candidate did not commit; withdrawing the exact rejected pending
+    /// intent is safe and surfaces as a typed conflict.
+    Conflict,
+    /// The anchor or client boundary confirmed prior to commit that the candidate was refused
+    /// (for example invalid input, sequence regression or jump, broken hash chain, or capacity
+    /// exhaustion). The submitted candidate did not commit; withdrawing the exact rejected pending
+    /// intent is safe so a corrected proposal at the same sequence is not blocked.
+    ConfirmedRefusal,
+    /// Commit status is uncertain or a post-submission verification, coordinate, transport, lock,
+    /// signing, or storage failure occurred (the anchor may have durably committed the candidate).
+    /// Callers MUST preserve the durable pending intent for reconciliation and MUST NOT withdraw
+    /// it automatically.
+    Uncertain,
+}
+
+/// Error classification trait implemented by [`FreshnessAnchor::Error`] adapters so storage-neutral
+/// orchestrators can distinguish confirmed pre-commit refusals and conflicts from uncertain
+/// post-submission outcomes without coupling to a concrete anchor error type.
+pub trait FreshnessAnchorError {
+    /// Classify this anchor error for pending-intent withdrawal and conflict handling.
+    fn kind(&self) -> FreshnessAnchorErrorKind;
+}
+
+/// Independent freshness-anchor authority port outside backup rollback domains, carrying complete
+/// `(tenant_id, trust_root_id, role_id, sequence, checkpoint_digest)` coordinates.
 pub trait FreshnessAnchor {
-    /// Adapter-specific anchor error type.
-    type Error;
+    /// Adapter-specific anchor error type carrying structured refusal/conflict classification.
+    type Error: FreshnessAnchorError;
 
-    /// Read the latest acknowledged anchor epoch for `tenant_id`.
+    /// Read the latest authenticated anchor floor checkpoint for `tenant_id`.
+    ///
+    /// Implementations must verify anchor cryptographic authenticity, freshness nonce binding,
+    /// and configured trust coordinates before wrapping the result in
+    /// [`AssertedAnchorCheckpoint`].
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` if the anchor cannot be queried.
-    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error>;
+    /// Returns `Self::Error` if the anchor cannot be queried or verified.
+    fn latest_anchor(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<AssertedAnchorCheckpoint>, Self::Error>;
 
-    /// Acknowledge and append a monotonic floor checkpoint before local commit.
+    /// Submit `pending` to the independent freshness anchor and return the authenticated
+    /// acknowledgement state.
+    ///
+    /// Implementations must verify anchor co-signatures, anchor identity pinning, and full
+    /// `(tenant_id, trust_root_id, role_id, sequence)` coordinate binding over the canonical
+    /// record committing to `pending.checkpoint_digest` (`state_digest`) before returning
+    /// [`AnchorAckState::AssertedVerified`], and must return [`AnchorAckState::Uncertain`] when a
+    /// transport outcome is uncertain after send.
+    ///
+    /// When the anchor already committed a conflicting digest or returns a conflicting signed
+    /// record acknowledgement at `pending.sequence`, adapters either fail immediately with an
+    /// error whose [`FreshnessAnchorError::kind`] is [`FreshnessAnchorErrorKind::Conflict`] or
+    /// return [`AnchorAckState::AssertedVerified`] with the conflicting digest.
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` if the checkpoint regresses or cannot be appended.
-    fn acknowledge(&mut self, checkpoint: FloorCheckpoint) -> Result<(), Self::Error>;
+    /// Returns `Self::Error` on conflict, confirmed refusal, coordinate mismatch, verification or
+    /// protocol failure, or unavailable transport.
+    fn acknowledge_pending(
+        &mut self,
+        pending: &PendingAdvance,
+    ) -> Result<AnchorAckState, Self::Error>;
 }
 
 #[cfg(test)]
@@ -306,6 +538,63 @@ mod tests {
         }
         assert_eq!(SampleErr::Conflict.kind(), ReceiptStoreErrorKind::Conflict);
         assert_eq!(SampleErr::Io.kind(), ReceiptStoreErrorKind::Storage);
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum SampleAnchorErr {
+            Conflict,
+            Refused,
+            Uncertain,
+        }
+        impl FreshnessAnchorError for SampleAnchorErr {
+            fn kind(&self) -> FreshnessAnchorErrorKind {
+                match self {
+                    Self::Conflict => FreshnessAnchorErrorKind::Conflict,
+                    Self::Refused => FreshnessAnchorErrorKind::ConfirmedRefusal,
+                    Self::Uncertain => FreshnessAnchorErrorKind::Uncertain,
+                }
+            }
+        }
+        assert_eq!(
+            SampleAnchorErr::Conflict.kind(),
+            FreshnessAnchorErrorKind::Conflict
+        );
+        assert_eq!(
+            SampleAnchorErr::Refused.kind(),
+            FreshnessAnchorErrorKind::ConfirmedRefusal
+        );
+        assert_eq!(
+            SampleAnchorErr::Uncertain.kind(),
+            FreshnessAnchorErrorKind::Uncertain
+        );
+
+        assert_eq!(MAX_ADMITTED_ANCHOR_EPOCH, 0xffff_ffff_ffff_fffd);
+        for bad_epoch in [0, MAX_ADMITTED_ANCHOR_EPOCH + 1, u64::MAX] {
+            let bad = FloorCheckpoint {
+                tenant_id: tenant_id.clone(),
+                epoch: bad_epoch,
+                state_digest: digest,
+            };
+            assert_eq!(
+                AssertedAnchorCheckpoint::asserted_verified(bad),
+                Err(AnchorCheckpointError::InvalidEpoch)
+            );
+        }
+        assert_eq!(
+            format!("{}", AnchorCheckpointError::InvalidEpoch),
+            "asserted anchor epoch must be in 1..=MAX_ADMITTED_ANCHOR_EPOCH"
+        );
+        for ok_epoch in [1, MAX_ADMITTED_ANCHOR_EPOCH] {
+            let cp = FloorCheckpoint {
+                tenant_id: tenant_id.clone(),
+                epoch: ok_epoch,
+                state_digest: digest,
+            };
+            let Ok(wrapped) = AssertedAnchorCheckpoint::asserted_verified(cp.clone()) else {
+                return Err(ReceiptIdError::InvalidFormat);
+            };
+            assert_eq!(wrapped.checkpoint(), &cp);
+            assert_eq!(wrapped.into_checkpoint(), cp);
+        }
         Ok(())
     }
 }

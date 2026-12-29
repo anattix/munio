@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::{FloorCheckpoint, FreshnessAnchor};
+use munio_contracts::ports::{
+    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+    FreshnessAnchorError, FreshnessAnchorErrorKind, PendingAdvance,
+};
 use munio_crypto::digest::try_sha512_parts;
 use munio_crypto::registry::{SignatureDomain, SignatureSuite};
 use munio_crypto::roles::SignatureVerifier;
@@ -19,9 +22,8 @@ use munio_custody::sign::{
     CustodySignError, SignatureSigner, SigningComponentKey, sign_cosignature_envelope,
 };
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorAckState, AnchorRead, AssertedReplayChain,
-    FloorReceiptObservation, FloorVector, PendingAdvance, ReconcileOutcome, RestoreDecision,
-    RestoredFloorObservation,
+    AdvanceOutcome, AnchorRead, AssertedReplayChain, FloorReceiptObservation, FloorVector,
+    ReconcileOutcome, RestoreDecision, RestoredFloorObservation,
 };
 use munio_test_support::DeterministicRng;
 use munio_trust_anchor::InMemorySigningEpochFloorStore;
@@ -1252,10 +1254,17 @@ fn verified_client_recovers_after_append_committed_ack_lost() -> TestResult {
         1,
         1,
     )?;
-    assert!(matches!(
-        faulty_client.acknowledge(cp1.clone()),
-        Err(TrustAnchorError::OutcomeUncertain(_))
-    ));
+    let pending1 = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: cp1.state_digest,
+    };
+    assert_eq!(
+        faulty_client.acknowledge_pending(&pending1)?,
+        AnchorAckState::Uncertain
+    );
     drop(faulty_client);
 
     // Retry with healthy transport: client sees anchored head at seq 1, replays and authenticates
@@ -1279,18 +1288,34 @@ fn verified_client_recovers_after_append_committed_ack_lost() -> TestResult {
         1,
         1,
     )?;
-    healthy_client.acknowledge(cp1.clone())?;
-    assert_eq!(healthy_client.latest_anchor(&t)?, Some(cp1));
+    assert_eq!(
+        healthy_client.acknowledge_pending(&pending1)?,
+        AnchorAckState::AssertedVerified(AnchorAckRecord {
+            tenant_id: t.clone(),
+            trust_root_id: 1,
+            role_id: 1,
+            sequence: 1,
+            checkpoint_digest: cp1.state_digest,
+        })
+    );
+    assert_eq!(
+        healthy_client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp1)
+    );
     assert_eq!(inspect_tenant_log(&anchor_dir, &t)?.entry_count, 1);
 
     // Conflicting state digest at epoch 1 is refused with Conflict.
-    let conflicting = FloorCheckpoint {
+    let conflicting = PendingAdvance {
         tenant_id: t,
-        epoch: 1,
-        state_digest: Sha512Digest::from_bytes([0xbb; 64]),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: Sha512Digest::from_bytes([0xbb; 64]),
     };
     assert_eq!(
-        healthy_client.acknowledge(conflicting),
+        healthy_client.acknowledge_pending(&conflicting),
         Err(TrustAnchorError::Conflict { sequence: 1 })
     );
     Ok(())
@@ -2044,8 +2069,6 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         1,
     )?;
 
-    use munio_kernel::trust::AuthenticatedFreshnessAnchor;
-
     // 1. Mismatched trust_root_id or role_id fails closed before any anchor mutation.
     let bad_root = PendingAdvance {
         tenant_id: t.clone(),
@@ -2055,7 +2078,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         checkpoint_digest: digest,
     };
     assert!(matches!(
-        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &bad_root),
+        FreshnessAnchor::acknowledge_pending(&mut client, &bad_root),
         Err(TrustAnchorError::CoordinateMismatch)
     ));
     let bad_role = PendingAdvance {
@@ -2066,13 +2089,10 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         checkpoint_digest: digest,
     };
     assert!(matches!(
-        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &bad_role),
+        FreshnessAnchor::acknowledge_pending(&mut client, &bad_role),
         Err(TrustAnchorError::CoordinateMismatch)
     ));
-    assert_eq!(
-        AuthenticatedFreshnessAnchor::latest_anchor(&client, &t)?,
-        None
-    );
+    assert_eq!(FreshnessAnchor::latest_anchor(&client, &t)?, None);
 
     // 2. Matching coordinates return verified full-coordinate AnchorAckState::AssertedVerified.
     let valid_pending = PendingAdvance {
@@ -2082,7 +2102,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         sequence: 1,
         checkpoint_digest: digest,
     };
-    let ack = AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?;
+    let ack = FreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?;
     assert_eq!(
         ack,
         AnchorAckState::AssertedVerified(AnchorAckRecord {
@@ -2100,7 +2120,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
     // Idempotent retry at sequence 1 with the same state digest succeeds; conflicting state
     // digest at sequence 1 fails closed with Conflict.
     assert_eq!(
-        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?,
+        FreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?,
         ack
     );
     let conflicting_pending = PendingAdvance {
@@ -2111,11 +2131,11 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         checkpoint_digest: Sha512Digest::from_bytes([0x78; 64]),
     };
     assert!(matches!(
-        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &conflicting_pending),
+        FreshnessAnchor::acknowledge_pending(&mut client, &conflicting_pending),
         Err(TrustAnchorError::Conflict { sequence: 1 })
     ));
     assert_eq!(
-        AuthenticatedFreshnessAnchor::latest_anchor(&client, &t)?,
+        FreshnessAnchor::latest_anchor(&client, &t)?.map(AssertedAnchorCheckpoint::into_checkpoint),
         Some(FloorCheckpoint {
             tenant_id: t.clone(),
             epoch: 1,
@@ -2156,8 +2176,117 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
         checkpoint_digest: Sha512Digest::from_bytes([0x88; 64]),
     };
     assert_eq!(
-        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut faulty_client, &pending_epoch2)?,
+        FreshnessAnchor::acknowledge_pending(&mut faulty_client, &pending_epoch2)?,
         AnchorAckState::Uncertain
     );
+    Ok(())
+}
+
+#[test]
+fn verified_freshness_anchor_client_rejects_validly_signed_conflicting_ack_at_adapter_boundary()
+-> TestResult {
+    struct ConflictingSignedAckTransport<T> {
+        inner: T,
+        substitute_state_digest: Sha512Digest,
+    }
+
+    impl<T: AnchorTransport> AnchorTransport for ConflictingSignedAckTransport<T> {
+        fn append_checkpoint(
+            &mut self,
+            mut record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            // Hostile transport swaps the state digest before submitting to the authority,
+            // returning a cryptographically valid SignedAnchorAck for a conflicting checkpoint.
+            record.state_digest = self.substitute_state_digest;
+            self.inner.append_checkpoint(record)
+        }
+
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            self.inner.read_fresh_head(tenant_id, nonce)
+        }
+
+        fn read_rollover_marker(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            self.inner.read_rollover_marker(tenant_id)
+        }
+
+        fn lookup_by_digest(
+            &self,
+            tenant_id: &TenantId,
+            checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.lookup_by_digest(tenant_id, checkpoint_digest)
+        }
+
+        fn replay_from(
+            &self,
+            tenant_id: &TenantId,
+            from_sequence: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.replay_from(tenant_id, from_sequence)
+        }
+
+        fn replay_range(
+            &self,
+            tenant_id: &TenantId,
+            from_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.replay_range(tenant_id, from_sequence, limit)
+        }
+    }
+
+    let dir = HermeticTempDir::new("munio-ta-conflicting-signed-ack")?;
+    let anchor_dir = dir.path().join("anchor");
+    let hw_dir = dir.path().join("highwater");
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (sk, pk) = DeterministicCrypto::epoch1_keypair(suite, "conflict-ack");
+    let (_, gov) = DeterministicCrypto::keypair(suite, "conflict-ack-gov");
+    let auth = FileAnchorAuthority::open(
+        &anchor_dir,
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_high_water_store(open_test_high_water(&hw_dir)?)
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                pk.clone(),
+                Arc::new(DeterministicCrypto),
+            )),
+        DeterministicCrypto,
+    )?;
+    let verifier = AnchorVerifier::new(test_policy(&gov), &pk, &DeterministicCrypto);
+    let t = tenant("94949494-9494-4949-8949-949494949494")?;
+    let transport = ConflictingSignedAckTransport {
+        inner: auth,
+        substitute_state_digest: Sha512Digest::from_bytes([0xde; 64]),
+    };
+    let mut client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        transport,
+        verifier,
+        CountingNonce(AtomicU64::new(0)),
+        7,
+        3,
+        1,
+    )?;
+    let pending = PendingAdvance {
+        tenant_id: t,
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: Sha512Digest::from_bytes([0xad; 64]),
+    };
+    let err = match FreshnessAnchor::acknowledge_pending(&mut client, &pending) {
+        Err(err) => err,
+        Ok(other) => {
+            return Err(format!("expected Conflict error, got {other:?}").into());
+        }
+    };
+    assert_eq!(err, TrustAnchorError::Conflict { sequence: 1 });
+    assert_eq!(err.kind(), FreshnessAnchorErrorKind::Conflict);
     Ok(())
 }

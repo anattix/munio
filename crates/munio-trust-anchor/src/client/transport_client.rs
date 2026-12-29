@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::{FloorCheckpoint, FreshnessAnchor};
-use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorAckState, AuthenticatedFreshnessAnchor, FloorVector,
-    PendingAdvance, RestoreDecision, commit_advance,
+use munio_contracts::ports::{
+    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+    PendingAdvance,
 };
+use munio_kernel::trust::{AdvanceOutcome, FloorVector, RestoreDecision, commit_advance};
 
 #[cfg(doc)]
 use super::coordinator::AnchorFirstCoordinator;
@@ -236,23 +236,32 @@ impl SigningEpochFloorStore for InMemorySigningEpochFloorStore {
 /// validation, and appends monotonic checkpoints with hash-chain linkage derived from the latest
 /// verified head.
 ///
-/// ## `FloorCheckpoint` to `FloorVector` Mapping Contract
+/// ## `PendingAdvance` to `FloorVector` and Record-Digest Mapping Contract
 ///
-/// The [`FreshnessAnchor`] port carries only a single-epoch [`FloorCheckpoint`]. When
-/// [`FreshnessAnchor::acknowledge`] constructs an [`AnchoredFloorRecord`]:
+/// The [`FreshnessAnchor`] port carries a [`PendingAdvance`] whose `checkpoint_digest` is the
+/// application state digest (`AnchoredFloorRecord::state_digest`). When
+/// [`FreshnessAnchor::acknowledge_pending`] constructs an [`AnchoredFloorRecord`]:
 /// - **Genesis append (empty anchor head):** uses [`Self::with_genesis_floors`] (defaulting to
-///   zeroed floors) with `trust_floor = genesis_floors.trust_floor.max(checkpoint.epoch)` and
+///   zeroed floors) with `trust_floor = genesis_floors.trust_floor.max(pending.sequence)` and
 ///   `revocation_epoch`, `profile_epoch`, `recovery_generation` taken verbatim from
 ///   `genesis_floors`.
-/// - **Successor append (`checkpoint.epoch > latest_sequence`):** carries the anchor head's
+/// - **Successor append (`pending.sequence > latest_sequence`):** carries the anchor head's
 ///   `revocation_epoch`, `profile_epoch`, and `recovery_generation` forward unchanged and sets
-///   `trust_floor = latest_floors.trust_floor.max(checkpoint.epoch)`.
-/// - **Idempotent retry at head (`checkpoint.epoch == latest_sequence`):** replays and verifies
+///   `trust_floor = latest_floors.trust_floor.max(pending.sequence)`.
+/// - **Idempotent retry at head (`pending.sequence == latest_sequence`):** replays and verifies
 ///   the existing head record against `latest_checkpoint_digest` so retries preserve the exact
 ///   original floor vector, while differing coordinates, `state_digest`, or head digest fail
 ///   closed with [`TrustAnchorError::Conflict`].
-/// - **Regressing epoch (`checkpoint.epoch < latest_sequence`):** always fails closed with
+/// - **Regressing sequence (`pending.sequence < latest_sequence`):** always fails closed with
 ///   [`TrustAnchorError::SequenceRegression`].
+///
+/// Inside [`Self::acknowledge_record`], the signed anchor acknowledgement binds the canonical
+/// digest of the submitted [`AnchoredFloorRecord`] (which cryptographically commits to
+/// `record.state_digest` == `pending.checkpoint_digest`). Any signed acknowledgement carrying a
+/// different record digest fails closed immediately at this adapter boundary with
+/// [`TrustAnchorError::Conflict`] before returning to callers; only after that exact digest match
+/// and co-signature verification succeed does [`FreshnessAnchor::acknowledge_pending`] return
+/// [`AnchorAckState::AssertedVerified`] carrying the authenticated `record.state_digest`.
 ///
 /// Callers that need to advance `revocation_epoch`, `profile_epoch`, or `recovery_generation`
 /// independently MUST call [`Self::acknowledge_record`] (or use [`AnchorFirstCoordinator`]) with
@@ -271,8 +280,8 @@ pub struct VerifiedFreshnessAnchorClient<'a, T: AnchorTransport, N: NonceProvide
     #[cfg(not(test))]
     signing_epoch_floor_store: Arc<dyn SigningEpochFloorStore>,
     min_observed_signing_epochs: Mutex<BTreeMap<SigningEpochFloorScope, u64>>,
-    trust_root_id: u64,
-    role_id: u64,
+    pub(super) trust_root_id: u64,
+    pub(super) role_id: u64,
     key_set_epoch: u64,
     genesis_floors: FloorVector,
 }
@@ -322,7 +331,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
     }
 
     /// Configure the explicit genesis [`FloorVector`] applied when
-    /// [`FreshnessAnchor::acknowledge`] initializes an empty tenant log.
+    /// [`FreshnessAnchor::acknowledge_pending`] initializes an empty tenant log.
     #[must_use]
     pub const fn with_genesis_floors(mut self, genesis_floors: FloorVector) -> Self {
         self.genesis_floors = genesis_floors;
@@ -498,8 +507,9 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
     /// Append and cryptographically verify an explicit [`AnchoredFloorRecord`] carrying a full
     /// caller-chosen [`FloorVector`], returning the verified [`AnchorAckRecord`].
     ///
-    /// Use this method instead of [`FreshnessAnchor::acknowledge`] whenever `revocation_epoch`,
-    /// `profile_epoch`, or `recovery_generation` advance independently of `checkpoint.epoch`.
+    /// Use this method instead of [`FreshnessAnchor::acknowledge_pending`] whenever
+    /// `revocation_epoch`, `profile_epoch`, or `recovery_generation` advance independently of
+    /// `checkpoint.epoch`.
     ///
     /// Enforces the client's bound checkpoint trust coordinates (`record.trust_root_id` and
     /// `record.role_id` MUST equal the client's configured `(trust_root_id, role_id)`) before
@@ -509,8 +519,14 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
     ///
     /// Requires a pinned [`AnchorId`] — either configured up front via
     /// [`AnchorCryptoPolicy::with_expected_anchor_id`] or established by an earlier verified fresh
-    /// head read (`latest_anchor` / `acknowledge`) — so acknowledgements from a different anchor
-    /// sharing the same signing keys fail closed with [`TrustAnchorError::CoordinateMismatch`].
+    /// head read (`latest_anchor` / `acknowledge_pending`) — so acknowledgements from a different
+    /// anchor sharing the same signing keys fail closed with
+    /// [`TrustAnchorError::CoordinateMismatch`].
+    ///
+    /// Verifies the signed anchor acknowledgement against the canonical record digest of `record`
+    /// (which commits to `record.state_digest` and the full [`FloorVector`]), rejecting any
+    /// conflicting signed acknowledgement at this adapter boundary with
+    /// [`TrustAnchorError::Conflict`].
     ///
     /// # Errors
     ///
@@ -629,7 +645,8 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
 impl<'a, T: AnchorTransport> VerifiedFreshnessAnchorClient<'a, T, OsRngNonceProvider> {
     /// Construct a long-lived verified [`FreshnessAnchor`] client bound to checkpoint trust
     /// coordinates `(trust_root_id, role_id)`, with default checkpoint `key_set_epoch` for newly
-    /// constructed [`FreshnessAnchor::acknowledge`] records, backed by [`OsRngNonceProvider`] with
+    /// constructed [`FreshnessAnchor::acknowledge_pending`] records, backed by
+    /// [`OsRngNonceProvider`] with
     /// bounded sliding-window nonce deduplication ([`DEFAULT_MAX_TRACKED_NONCES`]) enabled by
     /// default.
     ///
@@ -735,7 +752,7 @@ impl<'a, T: AnchorTransport> VerifiedFreshnessAnchorClient<'a, T, OsRngNonceProv
 impl<'a, T: AnchorTransport, N: CsprngNonceProvider> VerifiedFreshnessAnchorClient<'a, T, N> {
     /// Construct a long-lived verified [`FreshnessAnchor`] client bound to checkpoint trust
     /// coordinates `(trust_root_id, role_id)`, with default checkpoint `key_set_epoch` for newly
-    /// constructed [`FreshnessAnchor::acknowledge`] records, a vetted 256-bit
+    /// constructed [`FreshnessAnchor::acknowledge_pending`] records, a vetted 256-bit
     /// [`CsprngNonceProvider`], a durable [`SigningEpochFloorStore`], zeroed default genesis
     /// floors, and bounded sliding-window nonce deduplication ([`DEFAULT_MAX_TRACKED_NONCES`])
     /// enabled by default.
@@ -1051,7 +1068,10 @@ impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
 {
     type Error = TrustAnchorError;
 
-    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
+    fn latest_anchor(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<AssertedAnchorCheckpoint>, Self::Error> {
         crate::authority::ensure_non_nil_tenant(tenant_id)?;
         let challenge =
             IssuedAnchorChallenge::new_issued(tenant_id.clone(), self.next_unique_nonce()?);
@@ -1070,22 +1090,16 @@ impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
             tenant_id,
             verified.signing_key_set_epoch(),
         )?;
-        Ok(verified.to_floor_checkpoint())
-    }
-
-    fn acknowledge(&mut self, checkpoint: FloorCheckpoint) -> Result<(), Self::Error> {
-        let (_state_digest, _ack) = self.acknowledge_checkpoint_inner(checkpoint)?;
-        Ok(())
-    }
-}
-
-impl<T: AnchorTransport, N: NonceProvider> AuthenticatedFreshnessAnchor
-    for VerifiedFreshnessAnchorClient<'_, T, N>
-{
-    type Error = TrustAnchorError;
-
-    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
-        <Self as FreshnessAnchor>::latest_anchor(self, tenant_id)
+        verified
+            .to_floor_checkpoint()
+            .map(|cp| {
+                AssertedAnchorCheckpoint::asserted_verified(cp).map_err(|_| {
+                    TrustAnchorError::VerificationFailed(
+                        "verified anchor head epoch outside admissible floor bounds",
+                    )
+                })
+            })
+            .transpose()
     }
 
     fn acknowledge_pending(

@@ -5166,3 +5166,83 @@ fn floor_store_supports_configured_max_tenants_past_directory_entry_cap()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn withdraw_exact_pending_intent_enforces_exact_match_and_archives_prior_journal()
+-> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-withdraw-exact-pending");
+    let mut store = LocalFloorStore::open(&dir)?;
+    let t = sample_tenant("01")?;
+    let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x41);
+
+    // Absent pending journal -> no removal and no archived generation.
+    assert_eq!(
+        store.withdraw_exact_pending_intent(&p1)?,
+        PendingIntentWithdrawal {
+            archived_generation: None,
+            removed_entries: 0,
+            remaining_entries: 0,
+        }
+    );
+
+    store.record_pending_intent(&p1)?;
+
+    // Different sequence -> no removal and original intent remains untouched.
+    let (p_other_seq, _, _) = make_pending_and_ack(&t, 2, 0x41);
+    assert_eq!(
+        store.withdraw_exact_pending_intent(&p_other_seq)?,
+        PendingIntentWithdrawal {
+            archived_generation: None,
+            removed_entries: 0,
+            remaining_entries: 1,
+        }
+    );
+    assert_eq!(store.recover_pending()?.len(), 1);
+
+    // Same (tenant_id, sequence) with different digest -> fails closed with InvalidInput
+    // and preserves the existing pending intent intact.
+    let (p_conflict_digest, _, _) = make_pending_and_ack(&t, 1, 0x99);
+    assert!(matches!(
+        store.withdraw_exact_pending_intent(&p_conflict_digest),
+        Err(LocalStoreError::InvalidInput(
+            "conflicting pending advance intent occupies tenant sequence"
+        ))
+    ));
+    assert_eq!(store.recover_pending()?, vec![p1.clone()]);
+
+    // Exact match removes the intent, archives the prior pending journal, and allows
+    // recording and committing a corrected intent at the same sequence via
+    // AssertedAnchor::from_asserted_checkpoint.
+    let withdrawal = store.withdraw_exact_pending_intent(&p1)?;
+    assert_eq!(
+        withdrawal.archived_generation.as_deref(),
+        Some("pending.journal.gen.00000001")
+    );
+    assert_eq!(withdrawal.removed_entries, 1);
+    assert_eq!(withdrawal.remaining_entries, 0);
+    assert!(store.recover_pending()?.is_empty());
+
+    store.record_pending_intent(&p1)?;
+    let asserted = munio_contracts::ports::AssertedAnchorCheckpoint::asserted_verified(cp1.clone())
+        .map_err(|_| LocalStoreError::InvalidInput("valid checkpoint"))?;
+    let anchor = AssertedAnchor::from_asserted_checkpoint(asserted.clone());
+    assert_eq!(anchor.checkpoint(), &cp1);
+    assert!(AnchoredFloorStore::withdraw_pending_intent(
+        &mut store, &p1
+    )?);
+    assert!(!AnchoredFloorStore::withdraw_pending_intent(
+        &mut store, &p1
+    )?);
+    AnchoredFloorStore::record_pending_intent(&mut store, &p1)?;
+    AnchoredFloorStore::commit_anchored_advance(
+        &mut store,
+        &p1,
+        &ack1,
+        cp1.clone(),
+        Some(&asserted),
+    )?;
+    assert_eq!(store.current_floor(&t)?, Some(cp1));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

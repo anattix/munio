@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use munio_contracts::ports::{FloorCheckpoint, FreshnessAnchor};
+use munio_contracts::ports::{
+    AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+};
 use munio_crypto::registry::{AssuranceLabel, CryptoProfile, SignatureDomain, SignatureSuite};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{CoSignatureEnvelope, TrustedComponentKey};
@@ -35,6 +37,20 @@ use crate::model::{
 
 fn test_anchor_id() -> Result<AnchorId, TrustAnchorError> {
     AnchorId::from_bytes([0xa1; 32])
+}
+
+fn acknowledge_checkpoint<T: AnchorTransport, N: NonceProvider>(
+    client: &mut VerifiedFreshnessAnchorClient<'_, T, N>,
+    cp: FloorCheckpoint,
+) -> Result<AnchorAckState, TrustAnchorError> {
+    let pending = PendingAdvance {
+        tenant_id: cp.tenant_id,
+        trust_root_id: client.trust_root_id,
+        role_id: client.role_id,
+        sequence: cp.epoch,
+        checkpoint_digest: cp.state_digest,
+    };
+    client.acknowledge_pending(&pending)
 }
 
 struct SeqNonce(AtomicU64);
@@ -262,16 +278,26 @@ fn verified_freshness_anchor_client_and_coordinator_end_to_end() -> Result<(), T
         epoch: 1,
         state_digest: Sha512Digest::from_bytes([0x11; 64]),
     };
-    client.acknowledge(cp1.clone())?;
-    assert_eq!(client.latest_anchor(&t)?, Some(cp1));
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp1)
+    );
 
     let cp2 = FloorCheckpoint {
         tenant_id: t.clone(),
         epoch: 2,
         state_digest: Sha512Digest::from_bytes([0x22; 64]),
     };
-    client.acknowledge(cp2.clone())?;
-    assert_eq!(client.latest_anchor(&t)?, Some(cp2));
+    acknowledge_checkpoint(&mut client, cp2.clone())?;
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp2)
+    );
 
     // Direct coordinator advance on a fresh authority.
     let (sk2, pk2) = DeterministicAnchorCrypto::keypair_for_suite(suite, "coord");
@@ -1028,7 +1054,7 @@ fn verifier_transport_coordinator_and_client_cover_all_error_branches()
         Err(TrustAnchorError::Io(_))
     ));
     assert!(matches!(
-        client_err.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_err, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::Io(_))
     ));
 
@@ -1082,7 +1108,7 @@ fn verifier_transport_coordinator_and_client_cover_all_error_branches()
     let mut cp_t2 = cp_wrong_state;
     cp_t2.tenant_id = t2.clone();
     assert_eq!(
-        client_conflict.acknowledge(cp_t2),
+        acknowledge_checkpoint(&mut client_conflict, cp_t2),
         Err(TrustAnchorError::Conflict { sequence: 1 })
     );
     // Also cover Protocol error path on latest_anchor & append_checkpoint.
@@ -1111,7 +1137,7 @@ fn verifier_transport_coordinator_and_client_cover_all_error_branches()
         Err(TrustAnchorError::LockContention)
     );
     assert_eq!(
-        client_proto.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_proto, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::LockContention)
     );
     // Cover nonce mismatch on latest_anchor via client_mismatch.
@@ -1768,22 +1794,27 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         epoch: 2,
         state_digest: Sha512Digest::from_bytes([0x22; 64]),
     };
-    client.acknowledge(cp1.clone())?;
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
     // Duplicate acknowledge of head checkpoint succeeds idempotently.
-    client.acknowledge(cp1.clone())?;
-    client.acknowledge(cp2.clone())?;
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
+    acknowledge_checkpoint(&mut client, cp2.clone())?;
     // Duplicate acknowledge of head checkpoint at epoch 2 succeeds idempotently.
-    client.acknowledge(cp2.clone())?;
+    acknowledge_checkpoint(&mut client, cp2.clone())?;
     // Re-acknowledging an earlier checkpoint below the current anchor head MUST fail closed
     // with SequenceRegression so a rolled-back local store cannot commit stale state.
     assert_eq!(
-        client.acknowledge(cp1),
+        acknowledge_checkpoint(&mut client, cp1),
         Err(TrustAnchorError::SequenceRegression {
             current: 2,
             candidate: 1,
         })
     );
-    assert_eq!(client.latest_anchor(&t)?, Some(cp2.clone()));
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp2.clone())
+    );
 
     // Conflicting state digest below head fails closed with SequenceRegression.
     let cp1_conflict = FloorCheckpoint {
@@ -1792,7 +1823,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         state_digest: Sha512Digest::from_bytes([0x99; 64]),
     };
     assert_eq!(
-        client.acknowledge(cp1_conflict),
+        acknowledge_checkpoint(&mut client, cp1_conflict),
         Err(TrustAnchorError::SequenceRegression {
             current: 2,
             candidate: 1,
@@ -1806,7 +1837,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         state_digest: Sha512Digest::from_bytes([0x99; 64]),
     };
     assert_eq!(
-        client.acknowledge(cp2_conflict),
+        acknowledge_checkpoint(&mut client, cp2_conflict),
         Err(TrustAnchorError::Conflict { sequence: 2 })
     );
 
@@ -1838,7 +1869,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_diff_tr.acknowledge(cp2_same.clone()),
+        acknowledge_checkpoint(&mut client_diff_tr, cp2_same.clone()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -1863,7 +1894,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_diff_role.acknowledge(cp2_same.clone()),
+        acknowledge_checkpoint(&mut client_diff_role, cp2_same.clone()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -1977,7 +2008,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_lie_tr.acknowledge(cp2_same.clone()),
+        acknowledge_checkpoint(&mut client_lie_tr, cp2_same.clone()),
         Err(TrustAnchorError::Conflict { sequence: 2 })
     );
     let (sk_lie_role, _) = DeterministicAnchorCrypto::keypair_for_suite(suite, "idem");
@@ -1997,7 +2028,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_lie_role.acknowledge(cp2_same),
+        acknowledge_checkpoint(&mut client_lie_role, cp2_same),
         Err(TrustAnchorError::Conflict { sequence: 2 })
     );
     Ok(())
@@ -2273,7 +2304,7 @@ fn restore_anchor_read_distinguishes_tampered_replay_from_missing_and_handles_lo
         Err(TrustAnchorError::LockContention)
     );
     assert_eq!(
-        client_contended.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_contended, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::LockContention)
     );
 
@@ -2617,7 +2648,7 @@ fn replay_prepass_nonce_replay_ahead_of_anchor_and_conflict_cleanup() -> Result<
         Err(TrustAnchorError::StaleNonce)
     );
     assert_eq!(
-        client_replay.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_replay, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::StaleNonce)
     );
     assert_eq!(
@@ -3083,17 +3114,23 @@ fn hardening_covers_os_rng_nonce_caps_conflict_proof_intent_guards_floors_and_co
         profile_epoch: 2,
         recovery_generation: 1,
     });
-    fl_client.acknowledge(FloorCheckpoint {
-        tenant_id: t1.clone(),
-        epoch: 1,
-        state_digest: Sha512Digest::from_bytes([0x31; 64]),
-    })?;
+    acknowledge_checkpoint(
+        &mut fl_client,
+        FloorCheckpoint {
+            tenant_id: t1.clone(),
+            epoch: 1,
+            state_digest: Sha512Digest::from_bytes([0x31; 64]),
+        },
+    )?;
     // Successor acknowledge carries genesis revocation/profile/recovery floors forward.
-    fl_client.acknowledge(FloorCheckpoint {
-        tenant_id: t1.clone(),
-        epoch: 2,
-        state_digest: Sha512Digest::from_bytes([0x32; 64]),
-    })?;
+    acknowledge_checkpoint(
+        &mut fl_client,
+        FloorCheckpoint {
+            tenant_id: t1.clone(),
+            epoch: 2,
+            state_digest: Sha512Digest::from_bytes([0x32; 64]),
+        },
+    )?;
     let summary_fl = crate::authority::inspect_tenant_log(&dir.path().join("anchor-fl"), &t1)?;
     let latest_fl = summary_fl
         .latest
@@ -3697,11 +3734,14 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
         1,
     )?;
     assert_eq!(
-        stale_client.acknowledge(FloorCheckpoint {
-            tenant_id: t1.clone(),
-            epoch: 1,
-            state_digest: r1.state_digest,
-        }),
+        acknowledge_checkpoint(
+            &mut stale_client,
+            FloorCheckpoint {
+                tenant_id: t1.clone(),
+                epoch: 1,
+                state_digest: r1.state_digest,
+            }
+        ),
         Err(TrustAnchorError::SequenceRegression {
             current: 2,
             candidate: 1,
@@ -3721,11 +3761,14 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
             1,
         )?;
         assert_eq!(
-            dup_client.acknowledge(FloorCheckpoint {
-                tenant_id: t1.clone(),
-                epoch: 2,
-                state_digest: r2.state_digest,
-            }),
+            acknowledge_checkpoint(
+                &mut dup_client,
+                FloorCheckpoint {
+                    tenant_id: t1.clone(),
+                    epoch: 2,
+                    state_digest: r2.state_digest,
+                }
+            ),
             Err(TrustAnchorError::Conflict { sequence: 2 })
         );
     }
@@ -5126,7 +5169,7 @@ fn csprng_sliding_window_and_rotation_operate_beyond_quota_and_reject_window_dup
     for _ in 0..12 {
         match sliding_client.latest_anchor(&t1) {
             Ok(Some(cp)) => {
-                assert_eq!(cp.epoch, 1);
+                assert_eq!(cp.checkpoint().epoch, 1);
                 successes += 1;
             }
             Ok(None) => return Err(TrustAnchorError::InvalidInput("expected checkpoint")),
@@ -6739,7 +6782,7 @@ fn binding_policy_replay_coordinator_and_client_coordinate_and_epoch_boundaries(
             2,
         )?;
         assert_eq!(
-            client.acknowledge(next_cp.clone()),
+            acknowledge_checkpoint(&mut client, next_cp.clone()),
             Err(TrustAnchorError::CoordinateMismatch)
         );
     }
@@ -6783,7 +6826,7 @@ fn binding_policy_replay_coordinator_and_client_coordinate_and_epoch_boundaries(
         2,
     )?;
     assert_eq!(
-        regress_client.acknowledge(next_cp.clone()),
+        acknowledge_checkpoint(&mut regress_client, next_cp.clone()),
         Err(TrustAnchorError::SequenceRegression {
             current: 1,
             candidate: 2,
@@ -6847,7 +6890,7 @@ fn binding_policy_replay_coordinator_and_client_coordinate_and_epoch_boundaries(
         3,
         4,
     )?;
-    advance_client.acknowledge(next_cp)?;
+    acknowledge_checkpoint(&mut advance_client, next_cp)?;
 
     Ok(())
 }
@@ -8261,11 +8304,14 @@ fn strict_plus_one_sequence_contiguity_enforced_in_advance_floor_and_acknowledge
     )?;
     let t_empty = TenantId::parse("01960a1b-2000-7000-8000-000000000803")?;
     assert_eq!(
-        client.acknowledge(FloorCheckpoint {
-            tenant_id: t_empty.clone(),
-            epoch: 2,
-            state_digest: Sha512Digest::from_bytes([0x11; 64]),
-        }),
+        acknowledge_checkpoint(
+            &mut client,
+            FloorCheckpoint {
+                tenant_id: t_empty.clone(),
+                epoch: 2,
+                state_digest: Sha512Digest::from_bytes([0x11; 64]),
+            }
+        ),
         Err(TrustAnchorError::SequenceJump {
             expected: 1,
             candidate: 2,
@@ -8276,22 +8322,30 @@ fn strict_plus_one_sequence_contiguity_enforced_in_advance_floor_and_acknowledge
         epoch: 1,
         state_digest: Sha512Digest::from_bytes([0x11; 64]),
     };
-    client.acknowledge(cp1.clone())?;
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
     // Anchored head at seq 1 rejects seq == 3.
     assert_eq!(
-        client.acknowledge(FloorCheckpoint {
-            tenant_id: t_empty.clone(),
-            epoch: 3,
-            state_digest: Sha512Digest::from_bytes([0x22; 64]),
-        }),
+        acknowledge_checkpoint(
+            &mut client,
+            FloorCheckpoint {
+                tenant_id: t_empty.clone(),
+                epoch: 3,
+                state_digest: Sha512Digest::from_bytes([0x22; 64]),
+            }
+        ),
         Err(TrustAnchorError::SequenceJump {
             expected: 2,
             candidate: 3,
         })
     );
     // Idempotent retry at seq == 1 still succeeds.
-    client.acknowledge(cp1.clone())?;
-    assert_eq!(client.latest_anchor(&t_empty)?, Some(cp1));
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
+    assert_eq!(
+        client
+            .latest_anchor(&t_empty)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp1)
+    );
     Ok(())
 }
 
@@ -9262,7 +9316,7 @@ fn head_digest_mismatch_on_idempotent_ack_and_pending_retry_fails_closed_with_co
         1,
     )?;
     assert_eq!(
-        client.acknowledge(rec_a.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client, rec_a.to_floor_checkpoint()),
         Err(TrustAnchorError::Conflict { sequence: 1 })
     );
 
@@ -9619,7 +9673,7 @@ fn checkpoint_anchor_id_binding_blocks_cross_anchor_replay_and_splicing()
         1,
     )?;
     assert_eq!(
-        cross_ack_client.acknowledge(r3.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut cross_ack_client, r3.to_floor_checkpoint()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -9954,7 +10008,7 @@ fn shared_key_cross_anchor_acks_and_unpinned_acknowledge_record_fail_closed()
         1,
     )?;
     assert_eq!(
-        client_split.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_split, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -11354,7 +11408,10 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
             1,
         )?;
-        assert_eq!(client.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
     {
         let client = VerifiedFreshnessAnchorClient::new(
@@ -11370,7 +11427,10 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
             1,
         )?;
-        assert_eq!(client.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
 
     // 3. Explicit bootstrap discovery constructors require the opt-in
@@ -11390,7 +11450,12 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
             1,
         )?;
-        assert_eq!(client_disc.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client_disc
+                .latest_anchor(&t1)?
+                .map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
         assert_eq!(
             client_disc.latest_anchor(&t1),
             Err(TrustAnchorError::CoordinateMismatch)
@@ -11429,7 +11494,9 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
         )?;
         assert_eq!(
-            client_disc_new.latest_anchor(&t1)?.map(|c| c.epoch),
+            client_disc_new
+                .latest_anchor(&t1)?
+                .map(|c| c.checkpoint().epoch),
             Some(1)
         );
         assert_eq!(
@@ -15303,7 +15370,10 @@ fn live_restore_admission_and_client_enforce_and_ratchet_signing_epoch_floor()
         1,
         1,
     )?;
-    assert_eq!(client.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(
         client.evaluate_restore_admission_live(&t1, &t1, 1, &d1, 1)?,
         RestoreDecision::Admit
@@ -15589,7 +15659,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
             1,
             1,
         )?;
-        assert_eq!(client1.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client1.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
 
     // Reconstructed client with the same policy (min_signing_key_set_epoch = 1) and shared floor
@@ -15716,7 +15789,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         1,
         1,
     )?;
-    assert_eq!(client_t2.latest_anchor(&t2)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_t2.latest_anchor(&t2)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     let policy_b = policy_a.with_expected_anchor_id(anchor_id_b);
     let verifier_b = AnchorVerifier::new_pinned(policy_b, &epoch_keys, &DeterministicAnchorCrypto)?;
@@ -15735,7 +15811,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         1,
         1,
     )?;
-    assert_eq!(client_b.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_b.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     let policy_tr2 = policy_a.with_checkpoint_trust_binding(2, 1);
     let verifier_tr2 =
@@ -15758,7 +15837,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         1,
         1,
     )?;
-    assert_eq!(client_tr2.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_tr2.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     let policy_role2 = policy_a.with_checkpoint_trust_binding(1, 2);
     let verifier_role2 =
@@ -15778,7 +15860,12 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         2,
         1,
     )?;
-    assert_eq!(client_role2.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_role2
+            .latest_anchor(&t1)?
+            .map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     // Also test read failure propagation on client_role2.
     *store.fail_read.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -16054,11 +16141,14 @@ fn client_verification_and_transport_methods_reject_nil_tenant() -> Result<(), T
         Err(TrustAnchorError::InvalidInput(_))
     ));
     assert!(matches!(
-        client.acknowledge(FloorCheckpoint {
-            tenant_id: nil.clone(),
-            epoch: 1,
-            state_digest: d1,
-        }),
+        acknowledge_checkpoint(
+            &mut client,
+            FloorCheckpoint {
+                tenant_id: nil.clone(),
+                epoch: 1,
+                state_digest: d1,
+            }
+        ),
         Err(TrustAnchorError::InvalidInput(_))
     ));
     assert!(matches!(
@@ -16366,7 +16456,12 @@ fn first_use_anchor_pin_is_never_committed_before_signing_epoch_floor_passes()
     );
 
     client.transport.use_b.store(true, Ordering::Relaxed);
-    assert_eq!(client.latest_anchor(&t)?, Some(r1.to_floor_checkpoint()));
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(r1.to_floor_checkpoint())
+    );
     assert_eq!(
         read_pin(&client.pinned_anchor_id)?,
         Some(auth_b.anchor_id())
@@ -16480,7 +16575,7 @@ fn first_use_anchor_pin_is_never_committed_before_signing_epoch_floor_passes()
     ack_client.signing_epoch_floor_store = ack_floor_store as Arc<dyn SigningEpochFloorStore>;
     assert_eq!(read_pin(&ack_client.pinned_anchor_id)?, None);
     assert!(matches!(
-        ack_client.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut ack_client, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::VerificationFailed(_))
     ));
     assert_eq!(
@@ -16886,11 +16981,14 @@ fn client_rejects_foreign_trust_coordinates_under_consistent_chain_only_policy()
             Err(TrustAnchorError::CoordinateMismatch)
         );
         assert_eq!(
-            client.acknowledge(FloorCheckpoint {
-                tenant_id: tenant.clone(),
-                epoch: 2,
-                state_digest: Sha512Digest::from_bytes([0x44; 64]),
-            }),
+            acknowledge_checkpoint(
+                &mut client,
+                FloorCheckpoint {
+                    tenant_id: tenant.clone(),
+                    epoch: 2,
+                    state_digest: Sha512Digest::from_bytes([0x44; 64]),
+                }
+            ),
             Err(TrustAnchorError::CoordinateMismatch)
         );
         assert_eq!(
@@ -16969,25 +17067,36 @@ fn client_rejects_foreign_trust_coordinates_under_consistent_chain_only_policy()
     assert_eq!(ack.role_id, 1);
     assert_eq!(ok_append_calls.load(Ordering::Relaxed), 1);
     assert_eq!(store.load_min_signing_epoch(&scope)?, Some(2));
-    assert_eq!(client_ok.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_ok
+            .latest_anchor(&tenant)?
+            .map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     // Boundary checks on FloorCheckpoint::epoch and InMemorySigningEpochFloorStore invariants.
     assert_eq!(
-        client_ok.acknowledge(FloorCheckpoint {
-            tenant_id: tenant.clone(),
-            epoch: 0,
-            state_digest: d1,
-        }),
+        acknowledge_checkpoint(
+            &mut client_ok,
+            FloorCheckpoint {
+                tenant_id: tenant.clone(),
+                epoch: 0,
+                state_digest: d1,
+            }
+        ),
         Err(TrustAnchorError::InvalidInput(
             "checkpoint epoch must be >= 1"
         ))
     );
     assert_eq!(
-        client_ok.acknowledge(FloorCheckpoint {
-            tenant_id: tenant.clone(),
-            epoch: u64::MAX,
-            state_digest: d1,
-        }),
+        acknowledge_checkpoint(
+            &mut client_ok,
+            FloorCheckpoint {
+                tenant_id: tenant.clone(),
+                epoch: u64::MAX,
+                state_digest: d1,
+            }
+        ),
         Err(TrustAnchorError::EpochExhausted)
     );
     assert!(matches!(
@@ -17215,7 +17324,12 @@ fn first_use_discovery_anchor_pin_persists_across_restart_and_blocks_substitutio
             1,
             1,
         )?;
-        assert_eq!(client1.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client1
+                .latest_anchor(&tenant)?
+                .map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
     assert_eq!(store.load_pinned_anchor_id(&pin_scope)?, Some(anchor_a));
     // Re-pinning same anchor succeeds; conflicting pin fails closed with CoordinateMismatch.
@@ -17286,7 +17400,9 @@ fn first_use_discovery_anchor_pin_persists_across_restart_and_blocks_substitutio
         1,
     )?;
     assert_eq!(
-        client_a_ok.latest_anchor(&tenant)?.map(|c| c.epoch),
+        client_a_ok
+            .latest_anchor(&tenant)?
+            .map(|c| c.checkpoint().epoch),
         Some(1)
     );
 
@@ -18171,9 +18287,15 @@ fn transport_client_skips_redundant_ratchet_writes_and_maps_post_ack_store_error
 
     // 1. Every admission (first read, same-epoch read, same-epoch ack) performs an atomic
     //    compare-and-ratchet against the durable store.
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 2);
     let _ack = client.acknowledge_record(rec.clone())?;
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 3);
@@ -19225,9 +19347,15 @@ fn signing_epoch_atomic_ratchet_rejects_interleaved_floor_advance_on_all_client_
         Err(TrustAnchorError::VerificationFailed(_))
     ));
     client.transport.head_epoch = 5;
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     client.transport.head_epoch = 6;
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(c_store.load_min_signing_epoch(&scope)?, Some(6));
 
     let c_ack_store = Arc::new(InterleavingFloorStore::seeded(&scope, 4)?);

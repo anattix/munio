@@ -8,17 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use munio_app::error::AppError;
-use munio_app::trust::{
-    advance_trust_floor_anchor_first, commit_verified_floor_advance, prepare_pending_floor_advance,
-    record_idempotent_receipt,
-};
+use munio_app::trust::{advance_trust_floor_anchor_first, record_idempotent_receipt};
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{MunioExitCode, TenantId};
-use munio_contracts::ports::{FloorCheckpoint, MonotonicFloorStore, ReceiptId, ReceiptRecord};
-use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorAckState, AuthenticatedFreshnessAnchor, PendingAdvance,
+use munio_contracts::ports::{
+    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+    FreshnessAnchorError, FreshnessAnchorErrorKind, MonotonicFloorStore, PendingAdvance, ReceiptId,
+    ReceiptRecord,
 };
-use munio_store_local::{DurableReceiptJournal, LocalFloorStore};
+use munio_kernel::trust::AdvanceOutcome;
+use munio_store_local::{DurableReceiptJournal, LocalFloorStore, LocalStoreError};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -64,12 +63,21 @@ fn create_owner_only_dir(path: &Path) -> Result<(), std::io::Error> {
     fs::create_dir_all(path)
 }
 
-#[derive(Debug, Clone)]
-struct StubAnchorError(&'static str);
+#[derive(Debug, Clone, Copy)]
+struct StubAnchorError {
+    kind: FreshnessAnchorErrorKind,
+    detail: &'static str,
+}
 
 impl fmt::Display for StubAnchorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.detail)
+    }
+}
+
+impl FreshnessAnchorError for StubAnchorError {
+    fn kind(&self) -> FreshnessAnchorErrorKind {
+        self.kind
     }
 }
 
@@ -77,6 +85,7 @@ enum AnchorReply {
     MatchExact,
     OverrideAck(AnchorAckState),
     CommitThenUncertain,
+    Error(StubAnchorError),
 }
 
 struct StubAuthenticatedAnchor {
@@ -93,11 +102,23 @@ impl StubAuthenticatedAnchor {
     }
 }
 
-impl AuthenticatedFreshnessAnchor for StubAuthenticatedAnchor {
+impl FreshnessAnchor for StubAuthenticatedAnchor {
     type Error = StubAnchorError;
 
-    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
-        Ok(self.latest.get(tenant_id).cloned())
+    fn latest_anchor(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<AssertedAnchorCheckpoint>, Self::Error> {
+        self.latest
+            .get(tenant_id)
+            .cloned()
+            .map(|cp| {
+                AssertedAnchorCheckpoint::asserted_verified(cp).map_err(|_| StubAnchorError {
+                    kind: FreshnessAnchorErrorKind::ConfirmedRefusal,
+                    detail: "invalid stub checkpoint epoch",
+                })
+            })
+            .transpose()
     }
 
     fn acknowledge_pending(
@@ -130,6 +151,7 @@ impl AuthenticatedFreshnessAnchor for StubAuthenticatedAnchor {
                 self.latest.insert(pending.tenant_id.clone(), cp);
                 Ok(AnchorAckState::Uncertain)
             }
+            AnchorReply::Error(err) => Err(*err),
         }
     }
 }
@@ -139,57 +161,84 @@ fn tenant(id: &str) -> Result<TenantId, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn local_floor_store_requires_pending_intent_and_persists_verified_commit() -> TestResult {
-    let dir = HermeticTempDir::new("munio-store-app-prepare-commit")?;
+fn local_floor_store_confirmed_refusal_withdraws_pending_and_allows_corrected_retry() -> TestResult
+{
+    let dir = HermeticTempDir::new("munio-store-app-refusal-withdraw")?;
     let store_dir = dir.path().join("floors");
     let mut store = LocalFloorStore::open(&store_dir)?;
     let t = tenant("91919191-9191-4919-8919-919191919101")?;
-    let d1 = Sha512Digest::from_bytes([0x11; 64]);
+    let d_wrong = Sha512Digest::from_bytes([0x11; 64]);
+    let d_fixed = Sha512Digest::from_bytes([0x12; 64]);
 
-    let pending = PendingAdvance {
+    let wrong_pending = PendingAdvance {
         tenant_id: t.clone(),
-        trust_root_id: 7,
+        trust_root_id: 99,
         role_id: 3,
         sequence: 1,
-        checkpoint_digest: d1,
+        checkpoint_digest: d_wrong,
     };
-    let candidate = FloorCheckpoint {
+    let wrong_candidate = FloorCheckpoint {
         tenant_id: t.clone(),
         epoch: 1,
-        state_digest: d1,
+        state_digest: d_wrong,
     };
-    let ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
+
+    // 1. Confirmed pre-commit refusal from the anchor must withdraw the exact pending intent so
+    //    the tenant's sequence 1 slot is released cleanly.
+    let mut refusing_anchor = StubAuthenticatedAnchor::new(AnchorReply::Error(StubAnchorError {
+        kind: FreshnessAnchorErrorKind::ConfirmedRefusal,
+        detail: "trust_root_id coordinate mismatch",
+    }));
+    let Err(refused) = advance_trust_floor_anchor_first(
+        &mut store,
+        &mut refusing_anchor,
+        &wrong_pending,
+        wrong_candidate,
+    ) else {
+        return Err("expected confirmed refusal from anchor".into());
+    };
+    assert_eq!(refused.code(), "anchor_acknowledge_refused");
+    assert_eq!(refused.exit_code(), MunioExitCode::PolicyRefused);
+    assert_eq!(store.current_floor(&t)?, None);
+    assert!(store.recover_pending()?.is_empty());
+
+    // 2. Exact-intent withdrawal fails closed if a different pending intent occupies the sequence.
+    let fixed_pending = PendingAdvance {
         tenant_id: t.clone(),
         trust_root_id: 7,
         role_id: 3,
         sequence: 1,
-        checkpoint_digest: d1,
-    });
-
-    // 1. Committing without recording pending intent first fails closed inside LocalFloorStore.
-    let Err(missing_pending) =
-        commit_verified_floor_advance(&mut store, None, &pending, candidate.clone(), &ack)
-    else {
-        return Err(
-            "expected LocalFloorStore to reject commit without durable pending intent".into(),
-        );
+        checkpoint_digest: d_fixed,
     };
-    assert_eq!(missing_pending.code(), "floor_store_commit_failed");
-    assert_eq!(store.current_floor(&t)?, None);
+    let fixed_candidate = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d_fixed,
+    };
+    store.record_pending_intent(&fixed_pending)?;
+    assert!(matches!(
+        store.withdraw_exact_pending_intent(&wrong_pending),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+    assert_eq!(store.recover_pending()?, vec![fixed_pending.clone()]);
 
-    // 2. Prepare pending intent durably, then commit with the verified ack.
-    prepare_pending_floor_advance(&mut store, None, &pending, &candidate)?;
-    let report =
-        commit_verified_floor_advance(&mut store, None, &pending, candidate.clone(), &ack)?;
+    // 3. Corrected intent commits cleanly via the sole anchor-first path and survives restart.
+    let mut healthy_anchor = StubAuthenticatedAnchor::new(AnchorReply::MatchExact);
+    let report = advance_trust_floor_anchor_first(
+        &mut store,
+        &mut healthy_anchor,
+        &fixed_pending,
+        fixed_candidate.clone(),
+    )?;
     assert_eq!(report.previous_epoch, 0);
     assert_eq!(report.committed_epoch, 1);
     assert_eq!(report.outcome, AdvanceOutcome::Committed);
-    assert_eq!(store.current_floor(&t)?, Some(candidate.clone()));
+    assert_eq!(store.current_floor(&t)?, Some(fixed_candidate.clone()));
+    assert!(store.recover_pending()?.is_empty());
     drop(store);
 
-    // 3. Reopen from disk and confirm the committed floor survived restart.
     let reopened = LocalFloorStore::open(&store_dir)?;
-    assert_eq!(reopened.current_floor(&t)?, Some(candidate));
+    assert_eq!(reopened.current_floor(&t)?, Some(fixed_candidate));
     Ok(())
 }
 
@@ -293,24 +342,20 @@ fn local_floor_store_anchor_first_rejects_mismatches_and_recovers_after_uncertai
     assert_eq!(store.current_floor(&t)?, None);
     drop(store);
 
-    // 4. Crash/reopen recovery: pending intent survived restart on disk; once caller obtains the
-    //    verified ack on retry, commit_verified_floor_advance commits cleanly without re-preparing.
+    // 4. Crash/reopen recovery: pending intent survived restart on disk; retrying the exact same
+    //    `advance_trust_floor_anchor_first` call against the anchor (whose head already holds c1)
+    //    reconciles and commits locally without a bypass helper.
     let mut recovered = LocalFloorStore::open(&store_dir)?;
-    let recovered_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: t.clone(),
-        trust_root_id: 9,
-        role_id: 4,
-        sequence: 1,
-        checkpoint_digest: d1,
-    });
+    assert_eq!(recovered.recover_pending()?, vec![p1.clone()]);
+    let mut recovery_anchor = StubAuthenticatedAnchor::new(AnchorReply::MatchExact);
+    recovery_anchor.latest.insert(t.clone(), c1.clone());
     let r1 =
-        commit_verified_floor_advance(&mut recovered, Some(&c1), &p1, c1.clone(), &recovered_ack)?;
+        advance_trust_floor_anchor_first(&mut recovered, &mut recovery_anchor, &p1, c1.clone())?;
     assert_eq!(r1.committed_epoch, 1);
     assert_eq!(recovered.current_floor(&t)?, Some(c1.clone()));
+    assert!(recovered.recover_pending()?.is_empty());
 
     // 5. Normal successor advance to epoch 2 succeeds end-to-end through anchor-first path.
-    let mut healthy_anchor = StubAuthenticatedAnchor::new(AnchorReply::MatchExact);
-    healthy_anchor.latest.insert(t.clone(), c1);
     let p2 = PendingAdvance {
         tenant_id: t.clone(),
         trust_root_id: 9,
@@ -324,7 +369,7 @@ fn local_floor_store_anchor_first_rejects_mismatches_and_recovers_after_uncertai
         state_digest: d2,
     };
     let r2 =
-        advance_trust_floor_anchor_first(&mut recovered, &mut healthy_anchor, &p2, c2.clone())?;
+        advance_trust_floor_anchor_first(&mut recovered, &mut recovery_anchor, &p2, c2.clone())?;
     assert_eq!(r2.previous_epoch, 1);
     assert_eq!(r2.committed_epoch, 2);
     assert_eq!(recovered.current_floor(&t)?, Some(c2));

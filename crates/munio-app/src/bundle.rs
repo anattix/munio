@@ -13,8 +13,58 @@ use munio_custody::mne::{
     RecipientSecretComponent, open_envelope, seal_envelope,
 };
 use munio_custody::secret::SecretVec;
+use munio_kernel::protection::PayloadFeatures;
 
 use crate::error::AppError;
+use crate::protection::OriginClassification;
+
+/// Authenticated public-header domain prefix bound into every non-protected `mne2` envelope sealed
+/// by [`seal_unprotected_recipient_envelope`] and required by
+/// [`open_unprotected_recipient_envelope`].
+///
+/// `munio_custody::mne::seal_envelope` commits `public_header` into both the envelope transcript
+/// digest and every chunk's AEAD AAD, preventing protected or untagged `mne2` envelopes from being
+/// accepted as non-protected application envelopes at decryption time.
+pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] = b"munio-app-envelope-class-v1:unprotected\0";
+
+/// Result of read-only offline `MNB-1` bundle verification via [`verify_mnb1_bundle`].
+///
+/// Distinguishes read-only verification (`STORAGE_MUTATED == false`) at the type level from
+/// sink-backed durable import ([`ImportedBundleReport`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBundleReport {
+    /// Verified non-executing import plan input produced by `munio-bundle`.
+    pub verified_input: VerifiedImportPlanInput,
+}
+
+impl VerifiedBundleReport {
+    /// Type-level proof that [`verify_mnb1_bundle`] performed zero durable storage mutations.
+    pub const STORAGE_MUTATED: bool = false;
+}
+
+/// Result of sink-backed `MNB-1` bundle verification and commit via [`import_mnb1_bundle`].
+///
+/// Durability of the committed bundle depends strictly on the caller-supplied
+/// [`BundleImportSink`] implementation's `stage_bundle`, `fsync_staged`, and `commit_staged`
+/// guarantees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedBundleReport {
+    /// Verified non-executing import plan input committed through the supplied [`BundleImportSink`].
+    pub verified_input: VerifiedImportPlanInput,
+}
+
+/// Decrypted non-protected `mne2` recipient envelope authenticated and opened by
+/// [`open_unprotected_recipient_envelope`].
+#[derive(Debug)]
+pub struct OpenedUnprotectedEnvelope {
+    /// Authenticated payload class bound into the envelope header (`PayloadClass::Unprotected`).
+    pub payload_class: PayloadClass,
+    /// Caller public header bytes with [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] stripped after
+    /// authenticated decryption.
+    pub public_header: Vec<u8>,
+    /// Decrypted plaintext bytes.
+    pub plaintext: SecretVec,
+}
 
 struct VerifiedToken;
 
@@ -68,6 +118,9 @@ pub fn export_mnb1_bundle(request: &ExportRequest<'_>) -> Result<ExportedBundle,
 
 /// Verify an `MNB-1` bundle offline against `policy` with zero storage mutation.
 ///
+/// Returns [`VerifiedBundleReport`] (`VerifiedBundleReport::STORAGE_MUTATED == false`) so callers
+/// cannot confuse read-only verification with a durable import commit.
+///
 /// # Errors
 ///
 /// Returns [`AppError`] on archive, TUF trust chain, signature, digest, tenant, or evidence
@@ -75,9 +128,12 @@ pub fn export_mnb1_bundle(request: &ExportRequest<'_>) -> Result<ExportedBundle,
 pub fn verify_mnb1_bundle(
     archive_bytes: &[u8],
     policy: &ImportPolicy<'_>,
-) -> Result<VerifiedImportPlanInput, AppError> {
+) -> Result<VerifiedBundleReport, AppError> {
     let mut sink = NoopVerifySink;
-    import_mnb1_bundle(archive_bytes, policy, &mut sink)
+    let imported = import_mnb1_bundle(archive_bytes, policy, &mut sink)?;
+    Ok(VerifiedBundleReport {
+        verified_input: imported.verified_input,
+    })
 }
 
 /// Verify an `MNB-1` bundle against `policy` and atomically stage, fsync, and commit into `sink`
@@ -86,7 +142,8 @@ pub fn verify_mnb1_bundle(
 /// Non-execution ([`VerifiedImportPlanInput::AUTO_APPLY_PERMITTED`] `== false`) and zero imported
 /// approvals ([`VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT`] `== 0`) are enforced by
 /// construction by [`VerifiedImportPlanInput`] and guaranteed before any sink mutation occurs
-/// inside [`verify_and_import_bundle`].
+/// inside [`verify_and_import_bundle`]. Actual on-disk durability depends strictly on the
+/// caller-supplied [`BundleImportSink`] implementation.
 ///
 /// # Errors
 ///
@@ -95,8 +152,10 @@ pub fn import_mnb1_bundle<S: BundleImportSink>(
     archive_bytes: &[u8],
     policy: &ImportPolicy<'_>,
     sink: &mut S,
-) -> Result<VerifiedImportPlanInput, AppError> {
-    verify_and_import_bundle(archive_bytes, policy, sink).map_err(AppError::from_bundle_error)
+) -> Result<ImportedBundleReport, AppError> {
+    let verified_input = verify_and_import_bundle(archive_bytes, policy, sink)
+        .map_err(AppError::from_bundle_error)?;
+    Ok(ImportedBundleReport { verified_input })
 }
 
 /// Deterministically re-export a previously committed `MNB-1` bundle without signing keys.
@@ -124,21 +183,31 @@ pub fn verify_mnb1_round_trip(
     compare_round_trip(original, reexported, &limits).map_err(AppError::from_bundle_error)
 }
 
-/// Seal a non-protected payload under `mne2-x25519-mlkem768-01` to named recipient keys.
+/// Seal a non-protected payload under `mne2-x25519-mlkem768-01` to named recipient keys after
+/// deriving its [`PayloadClass`] from origin [`PayloadFeatures`].
 ///
-/// Refuses every protected [`PayloadClass`] with `LIM-PROTECTED-CLASS-HQC` (exit code `8`) so
-/// `mne2` can never be used as a downgrade or bypass path for protected classes.
+/// Derives classification through [`OriginClassification::from_features`] and refuses every
+/// protected class with `LIM-PROTECTED-CLASS-HQC` (exit code `8`) so `mne2` can never be used as
+/// a downgrade or bypass path for protected classes. Prepends
+/// [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] to `public_header` before calling `seal_envelope`,
+/// cryptographically binding the `Unprotected` payload class into the envelope transcript digest
+/// and every chunk's AEAD AAD.
+///
+/// # Origin Trust Boundary
+///
+/// `features` must be populated by the trusted application origin boundary that produced
+/// `plaintext` (never deserialized from untrusted peer input).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::CryptoProfileUnavailable`] when `payload_class` is protected, or
-/// [`AppError::PolicyRefused`] if envelope sealing fails.
+/// Returns [`AppError::CryptoProfileUnavailable`] when `features` classify as any protected
+/// class, or [`AppError::PolicyRefused`] if envelope sealing fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit non-protected envelope boundary prevents ambient key or class defaults"
 )]
 pub fn seal_unprotected_recipient_envelope(
-    payload_class: PayloadClass,
+    features: &PayloadFeatures,
     sender_id: &str,
     receiver_id: &str,
     public_header: &[u8],
@@ -148,17 +217,22 @@ pub fn seal_unprotected_recipient_envelope(
     plaintext: &[u8],
     chunk_size: usize,
 ) -> Result<EncryptedEnvelope, AppError> {
-    if payload_class.is_protected() {
+    let classification = OriginClassification::from_features(features);
+    if classification.is_protected() {
         return Err(AppError::protected_class_stop_gate(format!(
             "protected payload class `{}` cannot use mne2 and requires mne3 custody",
-            payload_class.as_str()
+            classification.payload_class.as_str()
         )));
     }
+    let mut bound_header =
+        Vec::with_capacity(UNPROTECTED_ENVELOPE_HEADER_PREFIX.len() + public_header.len());
+    bound_header.extend_from_slice(UNPROTECTED_ENVELOPE_HEADER_PREFIX);
+    bound_header.extend_from_slice(public_header);
     seal_envelope(
         EnvelopeSuite::Mne2X25519MlKem768,
         sender_id,
         receiver_id,
-        public_header,
+        &bound_header,
         recipient_keys,
         kem_providers,
         aead,
@@ -168,20 +242,19 @@ pub fn seal_unprotected_recipient_envelope(
     .map_err(|err| AppError::policy_refused("envelope_seal_failed", err.to_string()))
 }
 
-/// Open a non-protected `mne2-x25519-mlkem768-01` recipient envelope.
+/// Authenticate and open a non-protected `mne2-x25519-mlkem768-01` recipient envelope.
 ///
-/// Refuses every protected [`PayloadClass`] with `LIM-PROTECTED-CLASS-HQC` (exit code `8`).
+/// Does not accept a caller-asserted [`PayloadClass`]: first verifies the envelope's
+/// cryptographic transcript, direction binding, and AEAD tags via [`open_envelope`], then requires
+/// and strips the authenticated [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] from
+/// `envelope.public_header`. Envelopes lacking that exact authenticated class binding fail closed
+/// with [`AppError::PolicyRefused`] (`envelope_class_header_invalid`).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::CryptoProfileUnavailable`] when `payload_class` is protected, or
-/// [`AppError::PolicyRefused`] if envelope authentication or decryption fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit non-protected envelope boundary prevents ambient key or class defaults"
-)]
+/// Returns [`AppError::PolicyRefused`] if envelope authentication, decryption, or authenticated
+/// non-protected class header validation fails.
 pub fn open_unprotected_recipient_envelope(
-    payload_class: PayloadClass,
     envelope: &EncryptedEnvelope,
     expected_sender_id: &str,
     expected_receiver_id: &str,
@@ -189,14 +262,8 @@ pub fn open_unprotected_recipient_envelope(
     recipient_secret_keys: &[RecipientSecretComponent],
     kem_providers: &[&dyn KemComponent],
     aead: &dyn AeadCipher,
-) -> Result<SecretVec, AppError> {
-    if payload_class.is_protected() {
-        return Err(AppError::protected_class_stop_gate(format!(
-            "protected payload class `{}` cannot open via mne2 helper",
-            payload_class.as_str()
-        )));
-    }
-    open_envelope(
+) -> Result<OpenedUnprotectedEnvelope, AppError> {
+    let plaintext = open_envelope(
         envelope,
         EnvelopeSuite::Mne2X25519MlKem768,
         expected_sender_id,
@@ -206,7 +273,23 @@ pub fn open_unprotected_recipient_envelope(
         kem_providers,
         aead,
     )
-    .map_err(|err| AppError::policy_refused("envelope_open_failed", err.to_string()))
+    .map_err(|err| AppError::policy_refused("envelope_open_failed", err.to_string()))?;
+
+    let Some(public_header) = envelope
+        .public_header
+        .strip_prefix(UNPROTECTED_ENVELOPE_HEADER_PREFIX)
+    else {
+        return Err(AppError::policy_refused(
+            "envelope_class_header_invalid",
+            "authenticated envelope public_header is missing the unprotected class binding prefix",
+        ));
+    };
+
+    Ok(OpenedUnprotectedEnvelope {
+        payload_class: PayloadClass::Unprotected,
+        public_header: public_header.to_vec(),
+        plaintext,
+    })
 }
 
 #[cfg(test)]
@@ -558,17 +641,24 @@ mod tests {
         };
 
         let verified_only = verify_mnb1_bundle(&exported.archive_bytes, &policy)?;
+        const { assert!(!VerifiedBundleReport::STORAGE_MUTATED) };
         const { assert!(!VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
         const { assert!(VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
-        assert_eq!(verified_only.manifest.bundle_id, "bundle-app-01");
+        assert_eq!(
+            verified_only.verified_input.manifest.bundle_id,
+            "bundle-app-01"
+        );
 
         let mut noop = NoopVerifySink;
         noop.abort_staged(VerifiedToken);
 
         let mut sink = MemBundleSink { committed: None };
         let imported = import_mnb1_bundle(&exported.archive_bytes, &policy, &mut sink)?;
-        assert_eq!(imported.manifest.bundle_id, "bundle-app-01");
-        assert_eq!(imported.manifest_sha512, verified_only.manifest_sha512);
+        assert_eq!(imported.verified_input.manifest.bundle_id, "bundle-app-01");
+        assert_eq!(
+            imported.verified_input.manifest_sha512,
+            verified_only.verified_input.manifest_sha512
+        );
         let committed = sink
             .committed
             .ok_or("expected sink to hold committed bundle record")?;
@@ -632,7 +722,7 @@ mod tests {
         ];
 
         let env = seal_unprotected_recipient_envelope(
-            PayloadClass::Unprotected,
+            &PayloadFeatures::default(),
             "sender-1",
             "receiver-1",
             b"hdr",
@@ -642,8 +732,11 @@ mod tests {
             b"non-protected-envelope-body",
             1024,
         )?;
+        assert!(
+            env.public_header
+                .starts_with(UNPROTECTED_ENVELOPE_HEADER_PREFIX)
+        );
         let opened = open_unprotected_recipient_envelope(
-            PayloadClass::Unprotected,
             &env,
             "sender-1",
             "receiver-1",
@@ -652,31 +745,69 @@ mod tests {
             &kems,
             &aead,
         )?;
-        assert_eq!(opened.as_slice(), b"non-protected-envelope-body");
+        assert_eq!(opened.payload_class, PayloadClass::Unprotected);
+        assert_eq!(opened.public_header, b"hdr");
+        assert_eq!(opened.plaintext.as_slice(), b"non-protected-envelope-body");
 
-        // Protected classes must fail closed with exit code 8 on both seal and open.
-        let Err(seal_err) = seal_unprotected_recipient_envelope(
-            PayloadClass::Backup,
+        // Any protected origin feature must fail closed with exit code 8 on seal.
+        let protected_cases = [
+            PayloadFeatures {
+                is_backup: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                has_sealed_resource_value: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                has_evidence_pii: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                has_plan_sealed_refs: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                is_bundle_at_rest: true,
+                ..PayloadFeatures::default()
+            },
+        ];
+        for features in &protected_cases {
+            let Err(seal_err) = seal_unprotected_recipient_envelope(
+                features,
+                "sender-1",
+                "receiver-1",
+                b"hdr",
+                &pub_keys,
+                &kems,
+                &aead,
+                b"protected",
+                1024,
+            ) else {
+                return Err("expected protected seal refusal".into());
+            };
+            assert_eq!(
+                seal_err.exit_code(),
+                MunioExitCode::CryptoProfileUnavailable
+            );
+            assert_eq!(seal_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        }
+
+        // An untagged mne2 envelope (sealed without UNPROTECTED_ENVELOPE_HEADER_PREFIX) must fail
+        // closed at open_unprotected_recipient_envelope even though raw open_envelope succeeds.
+        let untagged_env = seal_envelope(
+            EnvelopeSuite::Mne2X25519MlKem768,
             "sender-1",
             "receiver-1",
-            b"hdr",
+            b"hdr-without-class-prefix",
             &pub_keys,
             &kems,
             &aead,
-            b"backup",
+            b"untagged-body",
             1024,
-        ) else {
-            return Err("expected protected seal refusal".into());
-        };
-        assert_eq!(
-            seal_err.exit_code(),
-            MunioExitCode::CryptoProfileUnavailable
-        );
-        assert_eq!(seal_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
-
-        let Err(open_err) = open_unprotected_recipient_envelope(
-            PayloadClass::SealedResourceValue,
-            &env,
+        )?;
+        let Err(untagged_err) = open_unprotected_recipient_envelope(
+            &untagged_env,
             "sender-1",
             "receiver-1",
             &pub_keys,
@@ -684,17 +815,30 @@ mod tests {
             &kems,
             &aead,
         ) else {
-            return Err("expected protected open refusal".into());
+            return Err("expected untagged mne2 envelope to fail closed".into());
         };
-        assert_eq!(
-            open_err.exit_code(),
-            MunioExitCode::CryptoProfileUnavailable
-        );
-        assert_eq!(open_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        assert_eq!(untagged_err.code(), "envelope_class_header_invalid");
+        assert_eq!(untagged_err.exit_code(), MunioExitCode::PolicyRefused);
+
+        // Tampering with the public_header prefix after sealing fails authenticated decryption.
+        let mut tampered_env = env.clone();
+        tampered_env.public_header[0] ^= 0x01;
+        let Err(tampered_err) = open_unprotected_recipient_envelope(
+            &tampered_env,
+            "sender-1",
+            "receiver-1",
+            &pub_keys,
+            &sec_keys,
+            &kems,
+            &aead,
+        ) else {
+            return Err("expected tampered public_header to fail authentication".into());
+        };
+        assert_eq!(tampered_err.code(), "envelope_open_failed");
+        assert_eq!(tampered_err.exit_code(), MunioExitCode::PolicyRefused);
 
         // Mismatched receiver fails closed on open.
         let Err(mismatch) = open_unprotected_recipient_envelope(
-            PayloadClass::Unprotected,
             &env,
             "sender-1",
             "wrong-receiver",
@@ -709,7 +853,7 @@ mod tests {
 
         // Underlying seal_envelope validation failure (zero chunk size) maps to PolicyRefused.
         let Err(bad_chunk) = seal_unprotected_recipient_envelope(
-            PayloadClass::Unprotected,
+            &PayloadFeatures::default(),
             "sender-1",
             "receiver-1",
             b"hdr",
