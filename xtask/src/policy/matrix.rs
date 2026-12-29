@@ -30,7 +30,7 @@ const PYTHON_311_CHECK_CMD: &str =
     "python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'";
 /// Pinned LF-normalized SHA-256 digest of `ci/scripts/provision-cargo-tool.py`.
 pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
-    "eabe8f1d04443f3ed84274127ce5eff2ae18b319a2351ba21a75115992c14964";
+    "581c5a8ba6cefca82b5d388dec9c3f2527d68bad617b02aeb6eaeafdbf1e4ff0";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
 const KANI_PROOFS_MATRIX_JOB: &str = "kani-proofs-matrix";
 const KANI_PROOFS_AGGREGATE_JOB: &str = "kani-proofs";

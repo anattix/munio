@@ -12,8 +12,11 @@ Git-tracked `ci/tools.lock.toml`:
    files/directories), oversized files, or mismatched `identity.json` fields.
 4. Compares cached binary and Kani bundle tree SHA-256 digests directly against
    `ci/tools.lock.toml` (never trusting cached `identity.json` as an authenticity anchor) BEFORE
-   executing any byte from the cache or running any toolchain install, then executes `--version`
-   from a private `0o700` staging directory (never executing directly from the cache path).
+   executing any byte from the cache or running any toolchain install. Standard tool binaries
+   execute `--version` from a private `0o700` staging directory (never executing directly from the
+   cache path); for `kani-verifier`, only the generated launcher is staged in the private `0o700`
+   directory while the verified driver executes from `KANI_HOME`, and the Kani bundle tree digest
+   is re-verified after toolchain provisioning immediately before the first version probe.
 5. On cache integrity mismatch (any non-`cache-miss` verification failure), records
    `cache-integrity-mismatch` on stderr and in `$GITHUB_STEP_SUMMARY` before discarding the
    corrupted cache state and re-provisioning cold from the pinned archive.
@@ -1425,6 +1428,31 @@ def verify_cached_kani_entry(
     return True, "authenticated", staged_bins
 
 
+def verify_kani_bundle_tree_integrity(
+    kani_root: pathlib.Path,
+    *,
+    rustup_home: pathlib.Path,
+    setup_toolchain: str,
+    expected_bundle_tree_sha256: str,
+) -> tuple[bool, str, dict[str, str]]:
+    """Scan a Kani bundle tree and verify its canonical digest against the pinned lockfile value."""
+    tree_ok, tree_detail, kani_files = scan_and_hash_kani_tree(
+        kani_root,
+        rustup_home=rustup_home,
+        setup_toolchain=setup_toolchain,
+    )
+    if not tree_ok:
+        return False, tree_detail, {}
+    actual_bundle_tree_sha256 = compute_bundle_tree_sha256(kani_files)
+    if actual_bundle_tree_sha256 != expected_bundle_tree_sha256:
+        return (
+            False,
+            f"bundle-tree-sha256-mismatch:expected={expected_bundle_tree_sha256}:actual={actual_bundle_tree_sha256}",
+            {},
+        )
+    return True, "ok", kani_files
+
+
 def provision_kani_tool(
     args: argparse.Namespace,
     *,
@@ -1535,33 +1563,45 @@ def provision_kani_tool(
             )
             return 1
 
-        version_ok, version_detail = verify_staged_kani_version(
-            cached_bins[cargo_kani_name],
-            bin_name=cargo_kani_name,
-            version=version,
-            kani_home=kani_home,
+        # Refresh Kani bundle tree digest after toolchain provisioning, immediately before the
+        # first staged launcher version probe, so bundle modifications during rustup execution
+        # cannot reach the in-place driver beneath KANI_HOME.
+        post_tc_ok, post_tc_detail, _ = verify_kani_bundle_tree_integrity(
+            kani_home / f"kani-{version}",
             rustup_home=rustup_home,
+            setup_toolchain=expected_setup_toolchain,
+            expected_bundle_tree_sha256=expected_bundle_tree_sha256,
         )
-        if version_ok:
-            for bin_name, bin_bytes in cached_bins.items():
-                dst = bin_dir / bin_name
-                expected_sha = expected_launcher_digests[bin_name]
-                write_bytes_atomic(dst, bin_bytes, executable=True, private=False)
-                actual_sha = hashlib.sha256(
-                    read_regular_file_bounded(dst, MAX_BINARY_BYTES, enforce_posix_custody=True)
-                ).hexdigest()
-                if actual_sha != expected_sha:
-                    remove_path_no_follow(dst)
-                    raise SystemExit(
-                        f"provision-cargo-tool: installed binary digest drifted after write for {bin_name}"
-                    )
-            print(
-                f"provision-cargo-tool: restored verified {tool}@{version} from cache "
-                f"(archive_sha256={expected_archive_sha256}, "
-                f"bundle_tree_sha256={expected_bundle_tree_sha256}, version={version_detail})"
+        if not post_tc_ok:
+            cache_detail = f"post-toolchain-kani-bundle-integrity:{post_tc_detail}"
+        else:
+            version_ok, version_detail = verify_staged_kani_version(
+                cached_bins[cargo_kani_name],
+                bin_name=cargo_kani_name,
+                version=version,
+                kani_home=kani_home,
+                rustup_home=rustup_home,
             )
-            return 0
-        cache_detail = f"cached-{version_detail}"
+            if version_ok:
+                for bin_name, bin_bytes in cached_bins.items():
+                    dst = bin_dir / bin_name
+                    expected_sha = expected_launcher_digests[bin_name]
+                    write_bytes_atomic(dst, bin_bytes, executable=True, private=False)
+                    actual_sha = hashlib.sha256(
+                        read_regular_file_bounded(dst, MAX_BINARY_BYTES, enforce_posix_custody=True)
+                    ).hexdigest()
+                    if actual_sha != expected_sha:
+                        remove_path_no_follow(dst)
+                        raise SystemExit(
+                            f"provision-cargo-tool: installed binary digest drifted after write for {bin_name}"
+                        )
+                print(
+                    f"provision-cargo-tool: restored verified {tool}@{version} from cache "
+                    f"(archive_sha256={expected_archive_sha256}, "
+                    f"bundle_tree_sha256={expected_bundle_tree_sha256}, version={version_detail})"
+                )
+                return 0
+            cache_detail = f"cached-{version_detail}"
 
     if cache_detail != "cache-miss":
         report_cache_integrity_mismatch(tool, version, cache_detail)
@@ -1649,25 +1689,16 @@ def provision_kani_tool(
         )
         return 1
 
-    tree_ok, tree_detail, kani_files = scan_and_hash_kani_tree(
+    tree_ok, tree_detail, kani_files = verify_kani_bundle_tree_integrity(
         kani_root,
         rustup_home=rustup_home,
         setup_toolchain=expected_setup_toolchain,
+        expected_bundle_tree_sha256=expected_bundle_tree_sha256,
     )
     if not tree_ok:
         remove_path_no_follow(kani_home)
         print(
-            f"provision-cargo-tool: provisioned kani bundle tree failed verification ({tree_detail})",
-            file=sys.stderr,
-        )
-        return 1
-
-    actual_bundle_tree_sha256 = compute_bundle_tree_sha256(kani_files)
-    if actual_bundle_tree_sha256 != expected_bundle_tree_sha256:
-        remove_path_no_follow(kani_home)
-        print(
-            f"provision-cargo-tool: provisioned kani bundle_tree_sha256 mismatch for {tool}@{version}: "
-            f"expected {expected_bundle_tree_sha256}, got {actual_bundle_tree_sha256}",
+            f"provision-cargo-tool: provisioned kani bundle tree failed verification for {tool}@{version} ({tree_detail})",
             file=sys.stderr,
         )
         return 1
@@ -1683,6 +1714,22 @@ def provision_kani_tool(
             f"{expected_setup_toolchain} ({tc_detail})",
             file=sys.stderr,
         )
+        return 1
+
+    # Refresh Kani bundle tree digest after toolchain provisioning, immediately before the first
+    # staged launcher version probe, so changes during rustup execution are rejected as an
+    # integrity mismatch before executing the driver in KANI_HOME.
+    post_tc_ok, post_tc_detail, kani_files = verify_kani_bundle_tree_integrity(
+        kani_root,
+        rustup_home=rustup_home,
+        setup_toolchain=expected_setup_toolchain,
+        expected_bundle_tree_sha256=expected_bundle_tree_sha256,
+    )
+    if not post_tc_ok:
+        report_cache_integrity_mismatch(
+            tool, version, f"post-toolchain-kani-bundle-integrity:{post_tc_detail}"
+        )
+        remove_path_no_follow(kani_home)
         return 1
 
     version_ok, version_detail = verify_staged_kani_version(

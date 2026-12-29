@@ -11438,6 +11438,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
         }
+        if let Ok(tamper_path) = env::var("MUNIO_FAKE_RUSTUP_TAMPER_FILE")
+            && !tamper_path.is_empty()
+        {
+            let _ = fs::write(&tamper_path, "tampered-during-toolchain-provisioning\n");
+        }
         let _ = fs::write(&installed_marker, format!("{tc}\n"));
         return ExitCode::SUCCESS;
     }
@@ -11557,12 +11562,13 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
     path_entries.extend(std::env::split_paths(&base_path));
     let joined_path = std::env::join_paths(path_entries).map_err(|e| format!("join PATH: {e}"))?;
 
-    let run_kani = |lockfile: &Path,
-                    cache_dir: &Path,
-                    kani_home: &Path,
-                    archive: Option<&Path>,
-                    extra_args: &[&str],
-                    event_name: &str|
+    let run_kani_with_tamper = |lockfile: &Path,
+                                cache_dir: &Path,
+                                kani_home: &Path,
+                                archive: Option<&Path>,
+                                extra_args: &[&str],
+                                event_name: &str,
+                                tamper_file: Option<&Path>|
      -> Result<std::process::Output, String> {
         let mut cmd = Command::new(&python_bin);
         cmd.arg("-B")
@@ -11596,6 +11602,11 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
         if let Some(path) = archive {
             cmd.arg("--archive-path").arg(path);
         }
+        if let Some(tamper) = tamper_file {
+            cmd.env("MUNIO_FAKE_RUSTUP_TAMPER_FILE", tamper);
+        } else {
+            cmd.env_remove("MUNIO_FAKE_RUSTUP_TAMPER_FILE");
+        }
         cmd.args(extra_args)
             .env("PATH", &joined_path)
             .env("MUNIO_FAKE_RUSTUP_STATE", &rustup_state)
@@ -11605,6 +11616,18 @@ bad_tree_lock_path.write_text(render_lock("0" * 64), encoding="utf-8")
             .env("MUNIO_FORBIDDEN_CARGO_MARKER", &forbidden_cargo_marker)
             .output()
             .map_err(|e| format!("spawn kani provision-cargo-tool.py: {e}"))
+    };
+
+    let run_kani = |lockfile: &Path,
+                    cache_dir: &Path,
+                    kani_home: &Path,
+                    archive: Option<&Path>,
+                    extra_args: &[&str],
+                    event_name: &str|
+     -> Result<std::process::Output, String> {
+        run_kani_with_tamper(
+            lockfile, cache_dir, kani_home, archive, extra_args, event_name, None,
+        )
     };
 
     // 1. Cold provision extracts the pinned archive directly (never invokes `cargo`), verifies
@@ -11925,6 +11948,90 @@ id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
     assert!(
         !bad_cache_dir.join("identity.json").exists(),
         "mismatched bundle_tree_sha256 must not write identity.json"
+    );
+
+    // 8. Bundle modification occurring during `rustup` toolchain provisioning on the cache-hit
+    //    path MUST be rejected BEFORE executing `kani-driver` and reported as
+    //    `cache-integrity-mismatch`.
+    let _ = fs::remove_file(&kani_exec_marker);
+    let _ = fs::remove_file(&summary_path);
+    let _ = fs::remove_file(&rustup_log);
+    let _ = fs::remove_dir_all(rustup_home_dir.join("toolchains/nightly-2026-04-01"));
+    let hit_tamper_target = kani_home_dir.join("kani-0.68.0/lib/libkani.rlib");
+    let hit_post_tc_tamper = run_kani_with_tamper(
+        &kani_lock,
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &[],
+        "pull_request",
+        Some(&hit_tamper_target),
+    )?;
+    assert!(
+        !hit_post_tc_tamper.status.success(),
+        "cache-hit bundle tamper during toolchain provisioning must fail closed"
+    );
+    assert!(
+        !kani_exec_marker.exists(),
+        "cache-hit bundle tamper during toolchain provisioning must not execute kani-driver"
+    );
+    let hit_tamper_stderr = String::from_utf8_lossy(&hit_post_tc_tamper.stderr);
+    assert!(
+        hit_tamper_stderr.contains("cache-integrity-mismatch")
+            && hit_tamper_stderr.contains("post-toolchain-kani-bundle-integrity"),
+        "expected post-toolchain integrity mismatch on stderr, got: {hit_tamper_stderr}"
+    );
+    let hit_summary =
+        fs::read_to_string(&summary_path).map_err(|e| format!("read hit tamper summary: {e}"))?;
+    assert!(
+        hit_summary.contains("cache-integrity-mismatch")
+            && hit_summary.contains("post-toolchain-kani-bundle-integrity"),
+        "expected post-toolchain integrity mismatch in step summary, got: {hit_summary}"
+    );
+
+    // 9. Bundle modification occurring during `rustup` toolchain provisioning on the cold path
+    //    MUST likewise be rejected BEFORE executing `kani-driver` and reported as
+    //    `cache-integrity-mismatch` without persisting `identity.json`.
+    let cold_tamper_cache = work.0.join("cold-tamper-cache");
+    let cold_tamper_kani = work.0.join("cold-tamper-kani-home");
+    let cold_tamper_target = cold_tamper_kani.join("kani-0.68.0/lib/libkani.rlib");
+    let _ = fs::remove_file(&kani_exec_marker);
+    let _ = fs::remove_file(&summary_path);
+    let _ = fs::remove_file(&rustup_log);
+    let _ = fs::remove_dir_all(rustup_home_dir.join("toolchains/nightly-2026-04-01"));
+    let cold_post_tc_tamper = run_kani_with_tamper(
+        &kani_lock,
+        &cold_tamper_cache,
+        &cold_tamper_kani,
+        Some(&kani_archive),
+        &[],
+        "push",
+        Some(&cold_tamper_target),
+    )?;
+    assert!(
+        !cold_post_tc_tamper.status.success(),
+        "cold-path bundle tamper during toolchain provisioning must fail closed"
+    );
+    assert!(
+        !kani_exec_marker.exists(),
+        "cold-path bundle tamper during toolchain provisioning must not execute kani-driver"
+    );
+    assert!(
+        !cold_tamper_cache.join("identity.json").exists(),
+        "cold-path bundle tamper during toolchain provisioning must not write identity.json"
+    );
+    let cold_tamper_stderr = String::from_utf8_lossy(&cold_post_tc_tamper.stderr);
+    assert!(
+        cold_tamper_stderr.contains("cache-integrity-mismatch")
+            && cold_tamper_stderr.contains("post-toolchain-kani-bundle-integrity"),
+        "expected cold-path post-toolchain integrity mismatch on stderr, got: {cold_tamper_stderr}"
+    );
+    let cold_summary =
+        fs::read_to_string(&summary_path).map_err(|e| format!("read cold tamper summary: {e}"))?;
+    assert!(
+        cold_summary.contains("cache-integrity-mismatch")
+            && cold_summary.contains("post-toolchain-kani-bundle-integrity"),
+        "expected cold-path post-toolchain integrity mismatch in step summary, got: {cold_summary}"
     );
 
     Ok(())
