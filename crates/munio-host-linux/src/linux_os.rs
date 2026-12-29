@@ -561,20 +561,25 @@ fn open_confined_directory_root(
         .map_err(map_conf("failed to open Linux filesystem root `/`"))?;
     verify_ancestor_directory_authority(&cur)?;
 
-    let last_idx = segments.len() - 1;
-    for (idx, seg) in segments.iter().enumerate() {
+    let Some((leaf, ancestors)) = segments.split_last() else {
+        return Err(LinuxHostError::PathConfinement(
+            "confined Linux root path must have at least one component",
+        ));
+    };
+    for seg in ancestors {
         check_step_ctx(ctx)?;
         let next = openat(&cur, *seg, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()).map_err(map_conf(
             "failed to traverse Linux managed root component without symlinks",
         ))?;
-        if idx == last_idx {
-            verify_managed_directory_authority(&next, dir_trust)?;
-        } else {
-            verify_ancestor_directory_authority(&next)?;
-        }
+        verify_ancestor_directory_authority(&next)?;
         cur = next;
     }
-    Ok(cur)
+    check_step_ctx(ctx)?;
+    let leaf_fd = openat(&cur, *leaf, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()).map_err(map_conf(
+        "failed to traverse Linux managed root component without symlinks",
+    ))?;
+    verify_managed_directory_authority(&leaf_fd, dir_trust)?;
+    Ok(leaf_fd)
 }
 
 fn open_confined_parent_dir<'a>(
@@ -1210,6 +1215,7 @@ mod tests {
             conn.write_response_frame(reply, Duration::from_millis(500)),
             Ok(())
         );
+        client_stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         let mut reply_buf = [0u8; 16];
         let n = client_stream.read(&mut reply_buf)?;
         assert_eq!(n, reply.len());
