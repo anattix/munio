@@ -18,10 +18,9 @@
 //!   `server_hostname_verified_for` honestly; when pinned, the SHA-512 leaf pin is additionally
 //!   verified before any authentication token is requested or transmitted.
 //! - **Standards-defined RFC 5929 channel binding:** The transport adapter MUST supply the live
-//!   server leaf certificate DER (or its signature-algorithm-matched RFC 5929 §4.1 digest) via
-//!   [`ServerCertBindingMaterial`], and the authentication adapter MUST bind the variable-length
-//!   [`TlsChannelBinding`] `tls-server-end-point:` application data into GSSAPI/SSPI Kerberos
-//!   authentication.
+//!   server leaf certificate DER via [`ServerCertBindingMaterial::Der`], and the authentication
+//!   adapter MUST bind the variable-length [`TlsChannelBinding`] `tls-server-end-point:`
+//!   application data into GSSAPI/SSPI Kerberos authentication.
 //! - **Authentication token and credential-memory custody:** The authentication adapter MUST
 //!   negotiate Kerberos only (never NTLM/CredSSP/Basic/Digest), verify mutual authentication on
 //!   handshake completion, never replay single-use `AP-REQ` tokens across requests, and zeroize
@@ -67,30 +66,31 @@ pub use auth::{
 };
 pub use connector::{
     DEFAULT_MAX_RECEIVE_ROUNDS, DEFAULT_RECEIVE_WALL_BUDGET_SECS, MAX_RECEIVE_ROUNDS_CEILING,
-    MAX_RECEIVE_WALL_BUDGET_SECS, TypedWinRmCommand, WinRmConnector, WinRmConnectorConfig,
-    WinRmSession,
+    MAX_RECEIVE_WALL_BUDGET_SECS, SystemWinRmClock, TypedWinRmCommand, WinRmClock, WinRmConnector,
+    WinRmConnectorConfig, WinRmSession,
 };
 pub use error::WinRmError;
 pub use psrp::{
     MAX_APPLICATION_PRIVATE_DATA_BYTES, MAX_FRAGMENTS_PER_OBJECT, MAX_INFLIGHT_OBJECTS,
-    MAX_PIPELINE_INFO_BYTES, MAX_PIPELINE_INFO_RECORDS, MAX_PSRP_FRAGMENT_BYTES,
-    MAX_PSRP_MESSAGE_BYTES, MAX_REASSEMBLER_BUFFER_BYTES, PSRP_DESTINATION_CLIENT,
-    PSRP_DESTINATION_SERVER, PSRP_FLAG_END, PSRP_FLAG_START, PSRP_FRAGMENT_HEADER_BYTES,
-    PSRP_MESSAGE_HEADER_BYTES, PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_CREATE_PIPELINE,
-    PSRP_MSG_DEBUG_RECORD, PSRP_MSG_END_OF_PIPELINE_INPUT, PSRP_MSG_ERROR_RECORD,
-    PSRP_MSG_INFORMATION_RECORD, PSRP_MSG_INIT_RUNSPACEPOOL, PSRP_MSG_PIPELINE_HOST_CALL,
-    PSRP_MSG_PIPELINE_INPUT, PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE,
-    PSRP_MSG_PROGRESS_RECORD, PSRP_MSG_RUNSPACEPOOL_HOST_CALL, PSRP_MSG_RUNSPACEPOOL_INIT_DATA,
-    PSRP_MSG_RUNSPACEPOOL_STATE, PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_VERBOSE_RECORD,
-    PSRP_MSG_WARNING_RECORD, PipelineFsm, PipelineInfoRecord, PipelineInfoStream, PipelineState,
-    PsrpFragment, PsrpFragmenter, PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState,
-    decode_psrp_string, encode_psrp_string,
+    MAX_PIPELINE_ERROR_BYTES, MAX_PIPELINE_ERROR_RECORDS, MAX_PIPELINE_INFO_BYTES,
+    MAX_PIPELINE_INFO_RECORDS, MAX_PSRP_FRAGMENT_BYTES, MAX_PSRP_MESSAGE_BYTES,
+    MAX_REASSEMBLER_BUFFER_BYTES, PSRP_DESTINATION_CLIENT, PSRP_DESTINATION_SERVER, PSRP_FLAG_END,
+    PSRP_FLAG_START, PSRP_FRAGMENT_HEADER_BYTES, PSRP_MESSAGE_HEADER_BYTES,
+    PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_CREATE_PIPELINE, PSRP_MSG_DEBUG_RECORD,
+    PSRP_MSG_END_OF_PIPELINE_INPUT, PSRP_MSG_ERROR_RECORD, PSRP_MSG_INFORMATION_RECORD,
+    PSRP_MSG_INIT_RUNSPACEPOOL, PSRP_MSG_PIPELINE_HOST_CALL, PSRP_MSG_PIPELINE_INPUT,
+    PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_PROGRESS_RECORD,
+    PSRP_MSG_RUNSPACEPOOL_HOST_CALL, PSRP_MSG_RUNSPACEPOOL_INIT_DATA, PSRP_MSG_RUNSPACEPOOL_STATE,
+    PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_VERBOSE_RECORD, PSRP_MSG_WARNING_RECORD, PipelineFsm,
+    PipelineInfoRecord, PipelineInfoStream, PipelineState, PsrpFragment, PsrpFragmenter,
+    PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState, decode_psrp_string,
+    encode_psrp_string,
 };
 pub use transport::{
-    DEFAULT_WINRM_HTTPS_PORT, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_COUNT,
-    MAX_SERVER_CERT_DER_BYTES, ServerCertBindingMaterial, ServerCertSignatureHash,
-    TlsChannelBinding, WinRmEndpoint, WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport,
-    WinRmTransportObservation, decode_http_soap_response, encode_http_soap_request,
+    DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
+    MAX_HTTP_HEADER_COUNT, MAX_SERVER_CERT_DER_BYTES, ServerCertBindingMaterial,
+    ServerCertSignatureHash, TlsChannelBinding, WinRmEndpoint, WinRmHttpResponse, WinRmTlsPolicy,
+    WinRmTransport, WinRmTransportObservation, decode_http_soap_response, encode_http_soap_request,
 };
 pub use wsman::{
     Base64Error, CommandState, DEFAULT_PSRP_RESOURCE_URI, DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,

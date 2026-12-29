@@ -735,7 +735,7 @@ fn parse_soap_body_and_check_fault(
         let wsman_fault_code = fault
             .child_by_ns(SOAP_ENV_NS, "Detail")
             .and_then(|d| find_descendant_by_ns(d, WSMAN_FAULT_NS, "WSManFault"))
-            .and_then(|wf| wf.attr_by_local("Code"))
+            .and_then(|wf| wf.attr("Code"))
             .and_then(|raw| raw.trim().parse::<u32>().ok());
         return Err(WinRmError::SoapFault {
             code,
@@ -764,7 +764,7 @@ fn find_descendant_by_ns<'a>(
 
 fn find_shell_id_selector(elem: &XmlElement) -> Option<&XmlElement> {
     for child in &elem.children {
-        if child.has_ns(WSMAN_NS, "Selector") && child.attr_by_local("Name") == Some("ShellId") {
+        if child.has_ns(WSMAN_NS, "Selector") && child.attr("Name") == Some("ShellId") {
             return Some(child);
         }
         if let Some(found) = find_shell_id_selector(child) {
@@ -901,12 +901,12 @@ pub fn parse_receive_response(
     let mut streams = Vec::new();
     for stream_elem in resp.children_by_ns(RSP_NS, "Stream") {
         let name = stream_elem
-            .attr_by_local("Name")
+            .attr("Name")
             .ok_or(WinRmError::WsMan(
                 "ReceiveResponse Stream missing Name attribute",
             ))?
             .to_owned();
-        let command_id = stream_elem.attr_by_local("CommandId").map(str::to_owned);
+        let command_id = stream_elem.attr("CommandId").map(str::to_owned);
         let trimmed = stream_elem.text.trim();
         if trimmed.is_empty() {
             continue;
@@ -922,7 +922,7 @@ pub fn parse_receive_response(
 
     let command_state = if let Some(cs) = resp.child_by_ns(RSP_NS, "CommandState") {
         let state_uri = cs
-            .attr_by_local("State")
+            .attr("State")
             .ok_or(WinRmError::WsMan("CommandState missing State attribute"))?;
         match state_uri {
             COMMAND_STATE_DONE => Some(CommandState::Done),
@@ -1431,6 +1431,49 @@ mod tests {
         assert!(identify_str.contains("<wsmid:Identify/>"));
         let parsed = crate::xml::parse_document(&identify)?;
         assert_eq!(parsed.root.local_name, "Envelope");
+
+        // Reject namespace-prefixed spoofed attributes on WSManFault, Selector, Stream, CommandState.
+        let prefixed_fault = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:f=\"{WSMAN_FAULT_NS}\" xmlns:x=\"urn:spoof\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>t</s:Text></s:Reason>\
+             <s:Detail><f:WSManFault x:Code=\"2150858793\"/></s:Detail></s:Fault></s:Body></s:Envelope>"
+        );
+        match parse_receive_response(prefixed_fault.as_bytes(), "uuid:1") {
+            Err(WinRmError::SoapFault {
+                wsman_fault_code, ..
+            }) => assert_eq!(wsman_fault_code, None),
+            other => return Err(format!("expected SoapFault without code, got {other:?}").into()),
+        }
+        let prefixed_selector = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:x=\"urn:spoof\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><w:SelectorSet><w:Selector x:Name=\"ShellId\">SH-1</w:Selector></w:SelectorSet></s:Body></s:Envelope>"
+        );
+        assert!(parse_create_response(prefixed_selector.as_bytes(), "uuid:1").is_err());
+
+        let prefixed_stream_name = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:x=\"urn:spoof\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:ReceiveResponse><rsp:Stream x:Name=\"stdout\">AQID</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert!(parse_receive_response(prefixed_stream_name.as_bytes(), "uuid:1").is_err());
+
+        let prefixed_stream_cmd = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:x=\"urn:spoof\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\" x:CommandId=\"CMD-1\">AQID</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        let parsed_stream_cmd = parse_receive_response(prefixed_stream_cmd.as_bytes(), "uuid:1")?;
+        assert_eq!(parsed_stream_cmd.streams.len(), 1);
+        assert_eq!(parsed_stream_cmd.streams[0].command_id, None);
+
+        let prefixed_cmd_state = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:x=\"urn:spoof\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:ReceiveResponse><rsp:CommandState x:State=\"{COMMAND_STATE_DONE}\"/></rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert!(parse_receive_response(prefixed_cmd_state.as_bytes(), "uuid:1").is_err());
         Ok(())
     }
 }

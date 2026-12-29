@@ -104,11 +104,20 @@ pub const PSRP_MSG_INFORMATION_RECORD: u32 = 0x0004_1011;
 pub const MAX_APPLICATION_PRIVATE_DATA_BYTES: usize = 64 * 1024;
 
 /// Maximum admitted informational records (`Progress`/`Verbose`/`Warning`/`Debug`/`Information`)
-/// accumulated per pipeline execution.
+/// retained per pipeline execution (records above this cap are counted and dropped).
 pub const MAX_PIPELINE_INFO_RECORDS: usize = 128;
 
-/// Maximum cumulative decoded bytes across all informational records per pipeline (`64 KiB`).
+/// Maximum cumulative decoded bytes retained across all informational records per pipeline
+/// (`64 KiB`; records exceeding this budget are counted and dropped).
 pub const MAX_PIPELINE_INFO_BYTES: usize = 64 * 1024;
+
+/// Maximum admitted non-terminating `ERROR_RECORD` entries retained per pipeline execution
+/// (records above this cap are counted and dropped).
+pub const MAX_PIPELINE_ERROR_RECORDS: usize = 64;
+
+/// Maximum cumulative decoded bytes retained across all `ERROR_RECORD` entries per pipeline
+/// (`32 KiB`; records exceeding this budget are counted and dropped).
+pub const MAX_PIPELINE_ERROR_BYTES: usize = 32 * 1024;
 
 fn hex_nibble(b: u8) -> Option<u16> {
     match b {
@@ -541,7 +550,8 @@ pub struct PsrpReassembler {
     max_total_buffer_bytes: usize,
     total_buffered_bytes: usize,
     inflight: Vec<(u64, InflightObject)>,
-    completed_objects: Vec<u64>,
+    retired_through: u64,
+    completed_above_frontier: Vec<u64>,
 }
 
 impl Default for PsrpReassembler {
@@ -577,7 +587,8 @@ impl PsrpReassembler {
             max_total_buffer_bytes,
             total_buffered_bytes: 0,
             inflight: Vec::with_capacity(max_inflight_objects.min(4)),
-            completed_objects: Vec::with_capacity(4),
+            retired_through: 0,
+            completed_above_frontier: Vec::with_capacity(4),
         }
     }
 
@@ -608,7 +619,12 @@ impl PsrpReassembler {
             frag.data.len(),
             MAX_PSRP_FRAGMENT_BYTES,
         )?;
-        if self.completed_objects.contains(&frag.object_id) {
+        if frag.object_id <= self.retired_through
+            || self
+                .completed_above_frontier
+                .binary_search(&frag.object_id)
+                .is_ok()
+        {
             return Err(WinRmError::Psrp(
                 "psrp fragment received for already completed object_id",
             ));
@@ -715,13 +731,35 @@ impl PsrpReassembler {
         Ok(None)
     }
 
+    fn advance_retired_frontier(&mut self) {
+        let mut retired_count = 0usize;
+        for &id in &self.completed_above_frontier {
+            if id == self.retired_through.saturating_add(1) {
+                self.retired_through = id;
+                retired_count += 1;
+            } else {
+                break;
+            }
+        }
+        self.completed_above_frontier.drain(..retired_count);
+    }
+
     fn record_completed(&mut self, object_id: u64) -> Result<(), WinRmError> {
-        if self.completed_objects.len() >= MAX_COMPLETED_OBJECT_HISTORY {
+        if object_id == self.retired_through.saturating_add(1) {
+            self.retired_through = object_id;
+            self.advance_retired_frontier();
+            return Ok(());
+        }
+        if self.completed_above_frontier.len() >= MAX_COMPLETED_OBJECT_HISTORY {
             return Err(WinRmError::Psrp(
                 "psrp reassembler completed object history ceiling reached",
             ));
         }
-        self.completed_objects.push(object_id);
+        let insert_idx = match self.completed_above_frontier.binary_search(&object_id) {
+            Ok(idx) | Err(idx) => idx,
+        };
+        self.completed_above_frontier.insert(insert_idx, object_id);
+        self.advance_retired_frontier();
         Ok(())
     }
 }
@@ -1108,8 +1146,11 @@ pub struct PipelineFsm {
     state: PipelineState,
     outputs: Vec<String>,
     error_records: Vec<String>,
+    error_bytes: usize,
+    dropped_error_records: u64,
     info_records: Vec<PipelineInfoRecord>,
     info_bytes: usize,
+    dropped_info_records: u64,
 }
 
 impl PipelineFsm {
@@ -1130,8 +1171,11 @@ impl PipelineFsm {
             state: PipelineState::NotStarted,
             outputs: Vec::new(),
             error_records: Vec::new(),
+            error_bytes: 0,
+            dropped_error_records: 0,
             info_records: Vec::new(),
             info_bytes: 0,
+            dropped_info_records: 0,
         })
     }
 
@@ -1173,29 +1217,50 @@ impl PipelineFsm {
         &self.info_records
     }
 
+    /// Count of informational records dropped after hitting [`MAX_PIPELINE_INFO_RECORDS`] or
+    /// [`MAX_PIPELINE_INFO_BYTES`].
+    #[must_use]
+    pub const fn dropped_info_records(&self) -> u64 {
+        self.dropped_info_records
+    }
+
+    /// Count of non-terminating `ERROR_RECORD` entries dropped after hitting
+    /// [`MAX_PIPELINE_ERROR_RECORDS`] or [`MAX_PIPELINE_ERROR_BYTES`].
+    #[must_use]
+    pub const fn dropped_error_records(&self) -> u64 {
+        self.dropped_error_records
+    }
+
     fn push_info_record(
         &mut self,
         stream: PipelineInfoStream,
         raw_text: &str,
     ) -> Result<(), WinRmError> {
-        if self.info_records.len() >= MAX_PIPELINE_INFO_RECORDS {
-            return Err(WinRmError::Psrp(
-                "psrp pipeline exceeded MAX_PIPELINE_INFO_RECORDS",
-            ));
-        }
         let message = decode_psrp_string(raw_text)?;
-        let next_bytes = self
-            .info_bytes
-            .checked_add(message.len())
-            .ok_or(WinRmError::Psrp("psrp pipeline info byte counter overflow"))?;
-        if next_bytes > MAX_PIPELINE_INFO_BYTES {
-            return Err(WinRmError::Psrp(
-                "psrp pipeline exceeded MAX_PIPELINE_INFO_BYTES",
-            ));
+        let next_bytes = self.info_bytes.saturating_add(message.len());
+        if self.info_records.len() >= MAX_PIPELINE_INFO_RECORDS
+            || next_bytes > MAX_PIPELINE_INFO_BYTES
+        {
+            self.dropped_info_records = self.dropped_info_records.saturating_add(1);
+            return Ok(());
         }
         self.info_bytes = next_bytes;
         self.info_records
             .push(PipelineInfoRecord { stream, message });
+        Ok(())
+    }
+
+    fn push_error_record(&mut self, raw_text: &str) -> Result<(), WinRmError> {
+        let message = decode_psrp_string(raw_text)?;
+        let next_bytes = self.error_bytes.saturating_add(message.len());
+        if self.error_records.len() >= MAX_PIPELINE_ERROR_RECORDS
+            || next_bytes > MAX_PIPELINE_ERROR_BYTES
+        {
+            self.dropped_error_records = self.dropped_error_records.saturating_add(1);
+            return Ok(());
+        }
+        self.error_bytes = next_bytes;
+        self.error_records.push(message);
         Ok(())
     }
 
@@ -1204,8 +1269,8 @@ impl PipelineFsm {
     /// # Errors
     ///
     /// Returns [`WinRmError::Psrp`] on destination, `(rpid, pid)` mismatch, unexpected message
-    /// after terminal state, informational stream cap overflow, unsupported interactive host call,
-    /// or malformed CLIXML state/string payload.
+    /// after terminal state, duplicate `PIPELINE_OUTPUT`, unsupported interactive host call, or
+    /// malformed CLIXML state/string payload.
     pub fn apply_server_message(&mut self, msg: &PsrpMessage) -> Result<(), WinRmError> {
         if msg.destination != PSRP_DESTINATION_CLIENT {
             return Err(WinRmError::Psrp(
@@ -1223,6 +1288,11 @@ impl PipelineFsm {
         let doc = msg.parse_xml()?;
         match msg.message_type {
             PSRP_MSG_PIPELINE_OUTPUT => {
+                if !self.outputs.is_empty() {
+                    return Err(WinRmError::Psrp(
+                        "duplicate PIPELINE_OUTPUT message for single-output typed pipeline",
+                    ));
+                }
                 if let Some(val) = extract_clixml_string(&doc) {
                     self.outputs.push(decode_psrp_string(val)?);
                 } else {
@@ -1234,8 +1304,7 @@ impl PipelineFsm {
                 let err_raw = extract_clixml_property(&doc, "Message")
                     .or_else(|| extract_clixml_string(&doc))
                     .unwrap_or("remote psrp error record");
-                self.error_records.push(decode_psrp_string(err_raw)?);
-                Ok(())
+                self.push_error_record(err_raw)
             }
             PSRP_MSG_PROGRESS_RECORD => {
                 let raw = extract_clixml_property(&doc, "Activity")
@@ -1325,7 +1394,7 @@ fn find_clixml_property_in_element<'a>(
     elem: &'a crate::xml::XmlElement,
     prop_name: &str,
 ) -> Option<&'a str> {
-    if elem.attr_by_local("N") == Some(prop_name) && !elem.text.is_empty() {
+    if elem.attr("N") == Some(prop_name) && !elem.text.is_empty() {
         return Some(elem.text.as_str());
     }
     for child in &elem.children {
@@ -1915,22 +1984,34 @@ mod tests {
         };
         assert!(pipe4.apply_server_message(&bad_code).is_err());
 
-        // Info record count cap enforcement.
+        // Duplicate PIPELINE_OUTPUT fails closed immediately.
+        let mut pipe_dup = PipelineFsm::new(RPID, PID)?;
+        pipe_dup.mark_running()?;
+        pipe_dup.apply_server_message(&out_msg)?;
+        assert!(pipe_dup.apply_server_message(&out_msg).is_err());
+
+        // Info record count cap drops-and-counts excess records without aborting the pipeline.
         let mut pipe5 = PipelineFsm::new(RPID, PID)?;
         pipe5.mark_running()?;
         let short_info = PsrpMessage {
             destination: PSRP_DESTINATION_CLIENT,
-            message_type: PSRP_MSG_VERBOSE_RECORD,
+            message_type: PSRP_MSG_PROGRESS_RECORD,
             rpid: RPID,
             pid: PID,
-            data_xml: String::from("<S>v</S>"),
+            data_xml: String::from("<S>progress-tick</S>"),
         };
-        for _ in 0..MAX_PIPELINE_INFO_RECORDS {
+        for _ in 0..1_000 {
             pipe5.apply_server_message(&short_info)?;
         }
-        assert!(pipe5.apply_server_message(&short_info).is_err());
+        assert_eq!(pipe5.info_records().len(), MAX_PIPELINE_INFO_RECORDS);
+        assert_eq!(
+            pipe5.dropped_info_records(),
+            u64::try_from(1_000 - MAX_PIPELINE_INFO_RECORDS).unwrap_or(0)
+        );
+        pipe5.apply_server_message(&out_msg)?;
+        assert_eq!(pipe5.outputs().len(), 1);
 
-        // Info record byte cap enforcement.
+        // Info record byte cap drops-and-counts excess records without aborting the pipeline.
         let mut pipe6 = PipelineFsm::new(RPID, PID)?;
         pipe6.mark_running()?;
         let big_chunk = PsrpMessage {
@@ -1942,7 +2023,42 @@ mod tests {
         };
         pipe6.apply_server_message(&big_chunk)?;
         pipe6.apply_server_message(&big_chunk)?;
-        assert!(pipe6.apply_server_message(&short_info).is_err());
+        pipe6.apply_server_message(&short_info)?;
+        assert_eq!(pipe6.info_records().len(), 2);
+        assert_eq!(pipe6.dropped_info_records(), 1);
+
+        // Error record count & byte caps drop-and-count without aborting the pipeline.
+        assert_eq!(MAX_PIPELINE_ERROR_RECORDS, 64);
+        assert_eq!(MAX_PIPELINE_ERROR_BYTES, 32 * 1024);
+        let mut pipe7 = PipelineFsm::new(RPID, PID)?;
+        pipe7.mark_running()?;
+        let short_err = PsrpMessage {
+            destination: PSRP_DESTINATION_CLIENT,
+            message_type: PSRP_MSG_ERROR_RECORD,
+            rpid: RPID,
+            pid: PID,
+            data_xml: String::from("<S>e</S>"),
+        };
+        for _ in 0..(MAX_PIPELINE_ERROR_RECORDS + 10) {
+            pipe7.apply_server_message(&short_err)?;
+        }
+        assert_eq!(pipe7.error_records().len(), MAX_PIPELINE_ERROR_RECORDS);
+        assert_eq!(pipe7.dropped_error_records(), 10);
+
+        let mut pipe8 = PipelineFsm::new(RPID, PID)?;
+        pipe8.mark_running()?;
+        let big_err = PsrpMessage {
+            destination: PSRP_DESTINATION_CLIENT,
+            message_type: PSRP_MSG_ERROR_RECORD,
+            rpid: RPID,
+            pid: PID,
+            data_xml: format!("<S>{}</S>", "e".repeat(16 * 1024)),
+        };
+        pipe8.apply_server_message(&big_err)?;
+        pipe8.apply_server_message(&big_err)?;
+        pipe8.apply_server_message(&short_err)?;
+        assert_eq!(pipe8.error_records().len(), 2);
+        assert_eq!(pipe8.dropped_error_records(), 1);
 
         pool.mark_closed();
         assert_eq!(pool.state(), RunspacePoolState::Closed);
@@ -2139,9 +2255,10 @@ mod tests {
         over_raw.push(b' ');
         assert!(PsrpMessage::decode(&over_raw).is_err());
 
-        // find_clixml_property_in_element ignores non-matching non-empty elements AND empty matching elements.
+        // find_clixml_property_in_element ignores prefixed attributes, non-matching elements, and
+        // empty matching elements.
         let clixml = parse_document(
-            b"<Obj><MS><S N=\"Other\">noise</S><S N=\"Target\"/><I32 N=\"Target\">42</I32></MS></Obj>",
+            b"<Obj xmlns:p=\"urn:p\"><MS><S p:N=\"Target\">spoof</S><S N=\"Other\">noise</S><S N=\"Target\"/><I32 N=\"Target\">42</I32></MS></Obj>",
         )?;
         assert_eq!(extract_clixml_property(&clixml, "Target"), Some("42"));
         Ok(())
@@ -2159,7 +2276,8 @@ mod tests {
         assert!(decode_psrp_string(&format!("{near_cap_surrogate}_xD83D__xDE00_")).is_err());
         assert!(decode_psrp_string(&format!("{near_cap_plain}x")).is_err());
 
-        // Reassembler out-of-order fragment_id and completed-object history cap.
+        // Reassembler out-of-order fragment_id, frontier compaction over > MAX_COMPLETED_OBJECT_HISTORY
+        // sequential objects, replay rejection, and out-of-order gap ceiling enforcement.
         let mut r = PsrpReassembler::with_limits(4, 4, 1024, 1024);
         r.push(PsrpFragment {
             object_id: 1,
@@ -2182,7 +2300,8 @@ mod tests {
             flags: PSRP_FLAG_END,
             data: vec![b'b'],
         })?;
-        for idx in 2..=u64::try_from(MAX_COMPLETED_OBJECT_HISTORY).unwrap_or(0) {
+        // 5,000 sequential objects succeed with O(1) frontier state and full replay rejection.
+        for idx in 2..=5_000u64 {
             r.push(PsrpFragment {
                 object_id: idx,
                 fragment_id: 0,
@@ -2192,13 +2311,73 @@ mod tests {
         }
         assert!(
             r.push(PsrpFragment {
-                object_id: u64::try_from(MAX_COMPLETED_OBJECT_HISTORY).unwrap_or(0) + 1,
+                object_id: 1,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'r'],
+            })
+            .is_err()
+        );
+        assert!(
+            r.push(PsrpFragment {
+                object_id: 5_000,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'r'],
+            })
+            .is_err()
+        );
+
+        // Stalling object 5_001 in-flight while completing out-of-order higher objects enforces the
+        // bounded above-frontier ceiling, and completing 5_001 retires the contiguous frontier.
+        r.push(PsrpFragment {
+            object_id: 5_001,
+            fragment_id: 0,
+            flags: PSRP_FLAG_START,
+            data: vec![b's'],
+        })?;
+        let max_gap = u64::try_from(MAX_COMPLETED_OBJECT_HISTORY).unwrap_or(0);
+        for offset in 1..=max_gap {
+            r.push(PsrpFragment {
+                object_id: 5_001 + offset,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'g'],
+            })?;
+        }
+        // Replaying an above-frontier completed object fails closed.
+        assert!(
+            r.push(PsrpFragment {
+                object_id: 5_002,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'x'],
+            })
+            .is_err()
+        );
+        // Exceeding the above-frontier gap ceiling fails closed.
+        assert!(
+            r.push(PsrpFragment {
+                object_id: 5_001 + max_gap + 1,
                 fragment_id: 0,
                 flags: PSRP_FLAG_START | PSRP_FLAG_END,
                 data: vec![b'd'],
             })
             .is_err()
         );
+        // Completing stalled object 5_001 drains the entire contiguous frontier so 5_001 + max_gap + 1 succeeds.
+        r.push(PsrpFragment {
+            object_id: 5_001,
+            fragment_id: 1,
+            flags: PSRP_FLAG_END,
+            data: vec![b'e'],
+        })?;
+        r.push(PsrpFragment {
+            object_id: 5_001 + max_gap + 1,
+            fragment_id: 0,
+            flags: PSRP_FLAG_START | PSRP_FLAG_END,
+            data: vec![b'd'],
+        })?;
 
         // Message destination and UTF-8 validation.
         let bad_dest = PsrpMessage {
@@ -2415,19 +2594,68 @@ mod tests {
             data_xml: exact_apd_xml,
         })?;
 
-        // PipelineFsm cumulative info byte limit accepts > 2 KiB (kills 64 * 1024 -> 64 + 1024).
+        // PipelineFsm cumulative info byte limit accepts exact ceiling and drops > ceiling.
         let mut pipe = PipelineFsm::new(RPID, PID)?;
         pipe.mark_running()?;
         let info_chunk = "i".repeat(2048);
+        for _ in 0..(MAX_PIPELINE_INFO_BYTES / 2048) {
+            pipe.apply_server_message(&PsrpMessage {
+                destination: PSRP_DESTINATION_CLIENT,
+                message_type: PSRP_MSG_INFORMATION_RECORD,
+                rpid: RPID,
+                pid: PID,
+                data_xml: format!("<Obj><MS><S N=\"MessageData\">{info_chunk}</S></MS></Obj>"),
+            })?;
+        }
+        assert_eq!(pipe.info_records().len(), MAX_PIPELINE_INFO_BYTES / 2048);
+        assert_eq!(pipe.dropped_info_records(), 0);
+        // One more 2-byte info record exceeds MAX_PIPELINE_INFO_BYTES strictly (kills > -> >= and > -> ==).
         pipe.apply_server_message(&PsrpMessage {
             destination: PSRP_DESTINATION_CLIENT,
             message_type: PSRP_MSG_INFORMATION_RECORD,
             rpid: RPID,
             pid: PID,
-            data_xml: format!("<Obj><MS><S N=\"MessageData\">{info_chunk}</S></MS></Obj>"),
+            data_xml: String::from("<Obj><MS><S N=\"MessageData\">xx</S></MS></Obj>"),
         })?;
-        assert_eq!(pipe.info_records().len(), 1);
-        assert_eq!(pipe.info_records()[0].message.len(), 2048);
+        assert_eq!(pipe.info_records().len(), MAX_PIPELINE_INFO_BYTES / 2048);
+        assert_eq!(pipe.dropped_info_records(), 1);
+
+        // PipelineFsm cumulative error byte limit accepts exact ceiling and drops > ceiling.
+        let err_chunk = "e".repeat(2048);
+        for _ in 0..(MAX_PIPELINE_ERROR_BYTES / 2048) {
+            pipe.apply_server_message(&PsrpMessage {
+                destination: PSRP_DESTINATION_CLIENT,
+                message_type: PSRP_MSG_ERROR_RECORD,
+                rpid: RPID,
+                pid: PID,
+                data_xml: format!("<Obj><MS><S N=\"Message\">{err_chunk}</S></MS></Obj>"),
+            })?;
+        }
+        assert_eq!(pipe.error_records().len(), MAX_PIPELINE_ERROR_BYTES / 2048);
+        assert_eq!(pipe.dropped_error_records(), 0);
+        pipe.apply_server_message(&PsrpMessage {
+            destination: PSRP_DESTINATION_CLIENT,
+            message_type: PSRP_MSG_ERROR_RECORD,
+            rpid: RPID,
+            pid: PID,
+            data_xml: String::from("<Obj><MS><S N=\"Message\">yy</S></MS></Obj>"),
+        })?;
+        assert_eq!(pipe.error_records().len(), MAX_PIPELINE_ERROR_BYTES / 2048);
+        assert_eq!(pipe.dropped_error_records(), 1);
+
+        // Out-of-order completion drains retired frontier entries once the gap closes.
+        let mut r = PsrpReassembler::default();
+        for obj_id in [2u64, 3u64, 1u64] {
+            let assembled = r.push(PsrpFragment {
+                object_id: obj_id,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![0x42],
+            })?;
+            assert_eq!(assembled, Some(vec![0x42]));
+        }
+        assert_eq!(r.retired_through, 3);
+        assert!(r.completed_above_frontier.is_empty());
         Ok(())
     }
 }

@@ -106,16 +106,13 @@ impl XmlElement {
             .collect()
     }
 
-    /// Look up an attribute value by exact name or local name (ignoring namespace prefix).
+    /// Look up an unqualified attribute value by exact attribute name.
+    ///
+    /// Namespace-prefixed attributes (such as `foo:Name`) are intentionally not matched by an
+    /// unqualified lookup.
     #[must_use]
-    pub fn attr_by_local(&self, local: &str) -> Option<&str> {
-        if let Some(val) = self.attributes.get(local) {
-            return Some(val.as_str());
-        }
-        self.attributes
-            .iter()
-            .find(|(k, _)| split_local_name(k) == local)
-            .map(|(_, v)| v.as_str())
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attributes.get(name).map(String::as_str)
     }
 }
 
@@ -650,12 +647,8 @@ impl<'a> XmlParser<'a> {
                 let ch = self.parse_entity_ref()?;
                 self.push_bounded_char(&mut out, ch)?;
             } else {
-                let ch = self.next_char()?;
-                let normalized = if matches!(ch, '\t' | '\n' | '\r') {
-                    ' '
-                } else {
-                    ch
-                };
+                let ch = self.next_normalized_char()?;
+                let normalized = if matches!(ch, '\t' | '\n') { ' ' } else { ch };
                 self.push_bounded_char(&mut out, normalized)?;
             }
         }
@@ -672,6 +665,20 @@ impl<'a> XmlParser<'a> {
             .next()
             .ok_or(WinRmError::Xml("unexpected EOF in XML stream"))?;
         self.pos += ch.len_utf8();
+        Ok(ch)
+    }
+
+    /// Read the next character applying XML 1.0 §2.11 end-of-line normalization:
+    /// both literal `\r\n` and lone literal `\r` normalize to a single `\n`.
+    /// Numeric character references (`&#13;` / `&#xD;`) bypass this method and remain `\r`.
+    fn next_normalized_char(&mut self) -> Result<char, WinRmError> {
+        let ch = self.next_char()?;
+        if ch == '\r' {
+            if self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+            return Ok('\n');
+        }
         Ok(ch)
     }
 
@@ -820,7 +827,7 @@ impl<'a> XmlParser<'a> {
                 if self.starts_with(b"]]>") {
                     return Err(WinRmError::Xml("disallowed `]]>` sequence in XML text"));
                 }
-                let ch = self.next_char()?;
+                let ch = self.next_normalized_char()?;
                 self.push_bounded_char(&mut text, ch)?;
             }
         }
@@ -897,12 +904,9 @@ mod tests {
                 .has_ns("http://www.w3.org/2003/05/soap-envelope", "Envelope")
         );
         assert!(!doc.root.has_ns("http://spoofed.example/soap", "Envelope"));
+        assert_eq!(doc.root.attr("s"), None);
         assert_eq!(
-            doc.root.attr_by_local("s"),
-            Some("http://www.w3.org/2003/05/soap-envelope")
-        );
-        assert_eq!(
-            doc.root.attr_by_local("xmlns:s"),
+            doc.root.attr("xmlns:s"),
             Some("http://www.w3.org/2003/05/soap-envelope")
         );
         let body = doc
@@ -923,8 +927,8 @@ mod tests {
         assert_eq!(body.children_by_local("Item").len(), 1);
         let item = body.child_by_local("Item").ok_or("missing Item")?;
         assert_eq!(item.namespace_uri, None);
-        assert_eq!(item.attr_by_local("a"), Some("1&2\"'<>"));
-        assert_eq!(item.attr_by_local("b"), Some("ok"));
+        assert_eq!(item.attr("a"), Some("1&2\"'<>"));
+        assert_eq!(item.attr("b"), Some("ok"));
         assert_eq!(item.text, "hello <world> A B");
         assert!(body.child_by_local("Empty").is_some());
         assert!(body.child_by_local("Missing").is_none());
@@ -1112,10 +1116,19 @@ mod tests {
         let xml = format!("<r v=\"{escaped_attr}\">{escaped_text}</r>");
         let doc = parse_document(xml.as_bytes())?;
         assert_eq!(doc.root.text, "a & b < c > d \r\n\t");
-        assert_eq!(
-            doc.root.attr_by_local("v"),
-            Some("a & \"b\" 'c' < > \r\n\t")
-        );
+        assert_eq!(doc.root.attr("v"), Some("a & \"b\" 'c' < > \r\n\t"));
+
+        // XML 1.0 §2.11 EOL normalization: literal CRLF and lone CR normalize to single LF in
+        // text and single space in attributes, while numeric character references (`&#13;` /
+        // `&#xD;`) preserve literal CR.
+        let eol_doc = parse_document(
+            b"<r xmlns:p=\"urn:p\" p:v=\"prefixed\" a=\"x\r\ny\rz\tw&#xD;&#10;\" b=\"&#13;\">l1\r\nl2\rl3&#xD;l4&#13;\n</r>",
+        )?;
+        assert_eq!(eol_doc.root.attr("v"), None);
+        assert_eq!(eol_doc.root.attr("p:v"), Some("prefixed"));
+        assert_eq!(eol_doc.root.attr("a"), Some("x y z w\r\n"));
+        assert_eq!(eol_doc.root.attr("b"), Some("\r"));
+        assert_eq!(eol_doc.root.text, "l1\nl2\nl3\rl4\r\n");
         Ok(())
     }
 
@@ -1124,7 +1137,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let xml = b"<r a=\"x\ty\nz\rw\">caf\xC3\xA9</r>";
         let doc = parse_document(xml)?;
-        assert_eq!(doc.root.attr_by_local("a"), Some("x y z w"));
+        assert_eq!(doc.root.attr("a"), Some("x y z w"));
         assert_eq!(doc.root.text, "caf\u{00E9}");
         Ok(())
     }

@@ -6,11 +6,12 @@
 //! probing, authoritative typed-result vs `ConnectionLost` semantics, and hostile peer attacks.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use munio_approver_verify::subject::ImpactClass;
 use munio_approver_verify::verifier::TrustedEpochFloors;
 use munio_connector_winrm::{
-    AuthHeader, ClientCertBinding, DEFAULT_MAX_RECEIVE_ROUNDS, JeaEndpointPolicy,
+    AuthHeader, ClientCertBinding, DEFAULT_MAX_RECEIVE_ROUNDS, HttpSoapRequest, JeaEndpointPolicy,
     KerberosSpnegoConfig, MAX_PSRP_FRAGMENT_BYTES, PSRP_DESTINATION_CLIENT,
     PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_ERROR_RECORD, PSRP_MSG_INFORMATION_RECORD,
     PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_RUNSPACEPOOL_STATE,
@@ -67,6 +68,8 @@ fn default_obs(cert_pin: Sha512Digest) -> WinRmTransportObservation {
         }),
         server_chain_verified: true,
         server_hostname_verified_for: Some(String::from("win01.corp.example")),
+        client_cert_sha512: None,
+        client_issuer_sha512: None,
     }
 }
 
@@ -261,16 +264,32 @@ impl WinRmTransport for MockWinRmServer {
     fn post_soap(
         &mut self,
         conn: &mut Self::Connection,
-        _path: &str,
-        auth_header: Option<&str>,
-        soap_xml: &[u8],
+        request: &HttpSoapRequest,
+        _deadline: Option<Instant>,
     ) -> Result<WinRmHttpResponse, WinRmError> {
         if conn.closed || conn.id == 0 {
             return Err(WinRmError::ConnectionLost("connection already closed"));
         }
+        let raw = request.as_bytes();
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or(WinRmError::WsMan(
+                "mock server missing HTTP header terminator",
+            ))?;
+        let head_str = std::str::from_utf8(&raw[..sep])
+            .map_err(|_| WinRmError::WsMan("mock server non-UTF-8 HTTP head"))?;
+        let soap_xml = &raw[sep + 4..];
+        let mut auth_header: Option<String> = None;
+        for line in head_str.split("\r\n").skip(1) {
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("authorization")
+            {
+                auth_header = Some(value.trim().to_owned());
+            }
+        }
         self.post_calls += 1;
-        self.seen_auth_headers
-            .push(auth_header.map(ToOwned::to_owned));
+        self.seen_auth_headers.push(auth_header);
 
         let doc = parse_document(soap_xml)?;
         let header = doc
@@ -1095,20 +1114,41 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
     assert_eq!(bad_conn.transport_adapter().connect_calls, 0);
     assert_eq!(bad_conn.auth_provider().initial_calls, 0);
 
-    // 2. Matching client-certificate digest + inline CreateResponse RunspacePool open succeeds.
+    // 2. Live TLS observation with mismatched or missing client cert/issuer MUST fail closed
+    //    before any SOAP request is sent.
     let ok_binding = ClientCertBinding {
         cert_sha512: credential.material_digest(),
         issuer_sha512: Sha512Digest::from_bytes([0x88; 64]),
     };
     let ok_cfg = WinRmConnectorConfig::new(
         ep,
-        WinRmAuthMechanism::ClientCertificate(ok_binding),
+        WinRmAuthMechanism::ClientCertificate(ok_binding.clone()),
         JeaEndpointPolicy::default_powershell(),
         MAX_PSRP_FRAGMENT_BYTES,
         DEFAULT_MAX_RECEIVE_ROUNDS,
         [0x33; 32],
     )?;
-    let mut server2 = MockWinRmServer::new(default_obs(cert_pin));
+    let mut bad_mtls_obs = default_obs(cert_pin);
+    bad_mtls_obs.client_cert_sha512 = Some(Sha512Digest::from_bytes([0x77; 64]));
+    bad_mtls_obs.client_issuer_sha512 = Some(ok_binding.issuer_sha512);
+    let mut mismatch_conn = WinRmConnector::new(
+        ok_cfg.clone(),
+        MockWinRmServer::new(bad_mtls_obs),
+        MockAuthProvider::new(),
+    )?;
+    assert!(matches!(
+        mismatch_conn.acquire(&appraisal, &credential),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert_eq!(mismatch_conn.transport_adapter().close_calls, 1);
+    assert_eq!(mismatch_conn.transport_adapter().post_calls, 0);
+
+    // 3. Matching client-certificate digest + live mTLS observation + inline CreateResponse
+    //    RunspacePool open succeeds.
+    let mut ok_mtls_obs = default_obs(cert_pin);
+    ok_mtls_obs.client_cert_sha512 = Some(ok_binding.cert_sha512);
+    ok_mtls_obs.client_issuer_sha512 = Some(ok_binding.issuer_sha512);
+    let mut server2 = MockWinRmServer::new(ok_mtls_obs);
     server2.reply_override = ScriptedReply::InlineRunspaceOpen;
     let mut ok_conn = WinRmConnector::new(ok_cfg, server2, MockAuthProvider::new())?;
     let session = ok_conn.acquire(&appraisal, &credential)?;
@@ -1559,8 +1599,9 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
 fn http11_soap_framing_roundtrip_with_ipv6_endpoint() -> Result<(), Box<dyn std::error::Error>> {
     let ep = WinRmEndpoint::parse("[fd00::5986]:5986")?;
     let body = b"<?xml version=\"1.0\"?><s:Envelope/>".as_slice();
-    let req = encode_http_soap_request(&ep, "/wsman", Some(CLIENT_SPNEGO_TOKEN_HDR), body)?;
-    let req_str = std::str::from_utf8(&req)?;
+    let auth = AuthHeader::new(String::from(CLIENT_SPNEGO_TOKEN_HDR))?;
+    let req = encode_http_soap_request(&ep, "/wsman", Some(&auth), body)?;
+    let req_str = std::str::from_utf8(req.as_bytes())?;
     assert!(req_str.starts_with("POST /wsman HTTP/1.1\r\nHost: [fd00::5986]:5986\r\n"));
     assert!(req_str.contains(&format!("Authorization: {CLIENT_SPNEGO_TOKEN_HDR}\r\n")));
 

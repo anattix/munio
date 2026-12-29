@@ -10,17 +10,22 @@
 //! [`WinRmTransport`] implementations are responsible for enforcing the advertised TLS named groups
 //! (`policy.admitted_tls_groups()`) at handshake time, performing X.509 chain and hostname
 //! validation against `endpoint.host()` when unpinned, extracting the verified live server leaf
-//! certificate DER (or its signature-algorithm-matched RFC 5929 §4.1 digest), and preserving
-//! connection ownership across HTTP/1.1 Negotiate exchanges.
+//! certificate DER (and live mTLS client/issuer digests when client-certificate auth is active),
+//! and preserving connection ownership across HTTP/1.1 Negotiate exchanges.
+
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_crypto::digest::{try_sha256, try_sha384, try_sha512};
+use munio_custody::secret::SecretVec;
 use munio_execution::{
     ConnectorTransport, NegotiatedTransportProperties, TlsVersion, TransportAppraisalInput,
     VerifiedTransportAppraisal,
 };
 
-use crate::auth::ClientCertBinding;
+use crate::auth::{AuthHeader, ClientCertBinding};
 use crate::error::WinRmError;
 use crate::wsman::WSMAN_SOAP_CONTENT_TYPE;
 
@@ -76,7 +81,7 @@ impl WinRmEndpoint {
             let (ipv6, tail) = rest.split_once(']').ok_or(WinRmError::Validation(
                 "unclosed IPv6 bracket in winrm endpoint",
             ))?;
-            if ipv6.is_empty() || !ipv6.contains(':') {
+            if ipv6.parse::<Ipv6Addr>().is_err() {
                 return Err(WinRmError::Validation(
                     "invalid IPv6 literal in winrm endpoint",
                 ));
@@ -141,16 +146,32 @@ impl WinRmEndpoint {
 }
 
 fn validate_hostname(host: &str) -> Result<(), WinRmError> {
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.starts_with('-')
-        || host.ends_with('-')
-        || host.contains("..")
-        || host.contains('[')
-        || host.contains(']')
-    {
+    if host.is_empty() {
         return Err(WinRmError::Validation("invalid winrm hostname"));
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        if host.parse::<Ipv4Addr>().is_err() {
+            return Err(WinRmError::Validation("invalid winrm IPv4 address"));
+        }
+        return Ok(());
+    }
+    if host.len() > 253 {
+        return Err(WinRmError::Validation(
+            "winrm DNS hostname exceeds 253 bytes",
+        ));
+    }
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(WinRmError::Validation("invalid winrm hostname"));
+        }
     }
     Ok(())
 }
@@ -211,14 +232,6 @@ pub enum ServerCertBindingMaterial {
         /// Signature hash algorithm of the leaf server certificate.
         signature_hash: ServerCertSignatureHash,
     },
-    /// Pre-computed RFC 5929 §4.1 certificate hash supplied by a TLS adapter that already hashed
-    /// the verified live leaf certificate DER using the signature-algorithm-matched hash function.
-    Prehashed {
-        /// Signature hash algorithm of the leaf server certificate.
-        signature_hash: ServerCertSignatureHash,
-        /// Exact certificate digest bytes (`32`, `48`, or `64` bytes matching `signature_hash`).
-        binding_hash: Vec<u8>,
-    },
 }
 
 /// RFC 5929 §4.1 `tls-server-end-point` channel binding derived from the live server certificate.
@@ -277,33 +290,6 @@ impl TlsChannelBinding {
         })
     }
 
-    /// Construct a `tls-server-end-point` binding from a pre-computed RFC 5929 §4.1 certificate
-    /// hash, validating exact byte length and rejecting all-zero hashes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WinRmError::Validation`] if `binding_hash` length does not match
-    /// `signature_hash.binding_hash_len()` or is all-zero.
-    pub fn from_prehashed(
-        signature_hash: ServerCertSignatureHash,
-        binding_hash: Vec<u8>,
-    ) -> Result<Self, WinRmError> {
-        if binding_hash.len() != signature_hash.binding_hash_len() {
-            return Err(WinRmError::Validation(
-                "prehashed RFC 5929 certificate binding length does not match signature hash",
-            ));
-        }
-        if binding_hash.iter().all(|&b| b == 0) {
-            return Err(WinRmError::Validation(
-                "prehashed RFC 5929 certificate binding must not be all-zero",
-            ));
-        }
-        Ok(Self {
-            signature_hash,
-            cert_hash: binding_hash,
-        })
-    }
-
     /// Certificate signature hash algorithm used to select the RFC 5929 §4.1 digest function.
     #[must_use]
     pub const fn signature_hash(&self) -> ServerCertSignatureHash {
@@ -337,8 +323,8 @@ pub struct WinRmTransportObservation {
     pub tls_named_group: String,
     /// SHA-512 digest of the live server leaf certificate presented during the TLS handshake.
     pub server_cert_sha512: Option<Sha512Digest>,
-    /// Live server leaf certificate DER or RFC 5929 §4.1 signature-algorithm-matched hash used
-    /// for `tls-server-end-point` channel binding.
+    /// Live server leaf certificate DER used for RFC 5929 §4.1 `tls-server-end-point` channel
+    /// binding.
     pub server_cert_binding: Option<ServerCertBindingMaterial>,
     /// Whether the TLS adapter validated the server certificate chain against its trusted roots.
     /// MUST be `true` when no server certificate pin is configured.
@@ -346,6 +332,12 @@ pub struct WinRmTransportObservation {
     /// Target hostname or IP literal verified against the server certificate's SAN/CN by the TLS
     /// adapter. MUST match `endpoint.host()` (ASCII case-insensitive) when unpinned.
     pub server_hostname_verified_for: Option<String>,
+    /// SHA-512 digest of the live client certificate presented during mTLS (if client-certificate
+    /// authentication was negotiated).
+    pub client_cert_sha512: Option<Sha512Digest>,
+    /// SHA-512 digest of the verified issuer certificate of the live mTLS client certificate (if
+    /// client-certificate authentication was negotiated).
+    pub client_issuer_sha512: Option<Sha512Digest>,
 }
 
 impl WinRmTransportObservation {
@@ -447,8 +439,9 @@ impl WinRmTlsPolicy {
     }
 
     /// Verify that a live [`WinRmTransportObservation`] satisfies server authentication (pin or
-    /// verified chain+hostname), TLS version, admitted named-group list, and RFC 5929 §4.1 channel
-    /// binding consistency **before** transmitting any authentication material.
+    /// verified chain+hostname), TLS version, admitted named-group list, RFC 5929 §4.1 channel
+    /// binding consistency, and (when client-certificate mTLS is active) live client/issuer
+    /// certificate binding **before** transmitting any authentication material or SOAP request.
     ///
     /// # Errors
     ///
@@ -459,10 +452,13 @@ impl WinRmTlsPolicy {
     /// - [`WinRmError::HostKeyMismatch`] if the presented server cert digest differs from the pin
     ///   or if `server_cert_binding` is inconsistent with `server_cert_sha512`;
     /// - [`WinRmError::TransportFloorRefused`] (`LIM-WINRM-PQ`) if the negotiated TLS version or
-    ///   named group falls below the appraised floor.
+    ///   named group falls below the appraised floor;
+    /// - [`WinRmError::AuthFailed`] if `expected_client_cert` is `Some(...)` and the live observed
+    ///   client certificate or issuer digest is missing or does not match.
     pub fn verify_observation(
         &self,
         obs: &WinRmTransportObservation,
+        expected_client_cert: Option<&ClientCertBinding>,
     ) -> Result<TlsChannelBinding, WinRmError> {
         let cert_digest = obs
             .server_cert_sha512
@@ -499,38 +495,52 @@ impl WinRmTlsPolicy {
             ));
         }
 
+        if let Some(expected) = expected_client_cert
+            && (obs.client_cert_sha512 != Some(expected.cert_sha512)
+                || obs.client_issuer_sha512 != Some(expected.issuer_sha512))
+        {
+            return Err(WinRmError::AuthFailed(
+                "live TLS client certificate or issuer does not match bound ClientCertBinding",
+            ));
+        }
+
         let material = obs
             .server_cert_binding
             .as_ref()
             .ok_or(WinRmError::UnknownHostIdentity)?;
-        match material {
-            ServerCertBindingMaterial::Der {
-                cert_der,
-                signature_hash,
-            } => {
-                let binding = TlsChannelBinding::from_server_cert_der(cert_der, *signature_hash)?;
-                let der_sha512 = try_sha512(cert_der).map_err(|_| {
-                    WinRmError::Transport("failed to compute SHA-512 over live server cert DER")
-                })?;
-                if der_sha512 != cert_digest {
-                    return Err(WinRmError::HostKeyMismatch);
-                }
-                Ok(binding)
-            }
-            ServerCertBindingMaterial::Prehashed {
-                signature_hash,
-                binding_hash,
-            } => {
-                let binding =
-                    TlsChannelBinding::from_prehashed(*signature_hash, binding_hash.clone())?;
-                if *signature_hash == ServerCertSignatureHash::Sha512
-                    && binding.cert_hash() != cert_digest.as_bytes()
-                {
-                    return Err(WinRmError::HostKeyMismatch);
-                }
-                Ok(binding)
-            }
+        let ServerCertBindingMaterial::Der {
+            cert_der,
+            signature_hash,
+        } = material;
+        let binding = TlsChannelBinding::from_server_cert_der(cert_der, *signature_hash)?;
+        let der_sha512 = try_sha512(cert_der).map_err(|_| {
+            WinRmError::Transport("failed to compute SHA-512 over live server cert DER")
+        })?;
+        if der_sha512 != cert_digest {
+            return Err(WinRmError::HostKeyMismatch);
         }
+        Ok(binding)
+    }
+}
+
+/// Encoded HTTP/1.1 `POST` SOAP request backed by [`SecretVec`] so any embedded HTTP
+/// `Authorization` header bytes are redacted in [`fmt::Debug`], non-cloneable, and zeroized on
+/// [`Drop`].
+pub struct HttpSoapRequest {
+    bytes: SecretVec,
+}
+
+impl HttpSoapRequest {
+    /// Borrow the raw HTTP/1.1 request bytes for transmission over TLS.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl fmt::Debug for HttpSoapRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HttpSoapRequest([REDACTED])")
     }
 }
 
@@ -548,21 +558,23 @@ pub struct WinRmHttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Encode a strict HTTP/1.1 `POST /wsman` request carrying `soap_xml`.
+/// Encode a strict HTTP/1.1 `POST /wsman` request carrying `soap_xml` directly into a single
+/// pre-sized [`SecretVec`]-backed [`HttpSoapRequest`] with zero intermediate heap copies of
+/// `auth_header`.
 ///
-/// Rejects CRLF/control-byte header injection in `host_header`, `path`, or `auth_header` and
-/// enforces [`MAX_HTTP_BODY_BYTES`].
+/// Rejects CRLF/control-byte header injection in `path` and enforces [`MAX_HTTP_HEADER_BYTES`] and
+/// [`MAX_HTTP_BODY_BYTES`].
 ///
 /// # Errors
 ///
-/// Returns [`WinRmError::WsMan`] if any header value contains control bytes or the body is
-/// oversized.
+/// Returns [`WinRmError::WsMan`] if `path` contains control bytes, headers exceed
+/// [`MAX_HTTP_HEADER_BYTES`], or the body is empty or oversized.
 pub fn encode_http_soap_request(
     endpoint: &WinRmEndpoint,
     path: &str,
-    auth_header: Option<&str>,
+    auth_header: Option<&AuthHeader>,
     soap_xml: &[u8],
-) -> Result<Vec<u8>, WinRmError> {
+) -> Result<HttpSoapRequest, WinRmError> {
     if !path.starts_with('/') || path.len() > 256 || !is_safe_http_header_value(path) {
         return Err(WinRmError::WsMan("invalid HTTP request path"));
     }
@@ -571,40 +583,46 @@ pub fn encode_http_soap_request(
             "HTTP SOAP request body length out of bounds",
         ));
     }
-    if let Some(auth) = auth_header
-        && (auth.is_empty() || !is_safe_http_header_value(auth))
-    {
-        return Err(WinRmError::WsMan(
-            "HTTP Authorization header contains unsafe bytes",
-        ));
-    }
     let host_hdr = if endpoint.host().contains(':') {
         format!("[{}]:{}", endpoint.host(), endpoint.port())
     } else {
         format!("{}:{}", endpoint.host(), endpoint.port())
     };
-    let mut head = format!(
+    let prefix = format!(
         "POST {path} HTTP/1.1\r\n\
 Host: {host_hdr}\r\n\
 Content-Type: {WSMAN_SOAP_CONTENT_TYPE}\r\n\
 Content-Length: {}\r\n",
         soap_xml.len()
     );
-    if let Some(auth) = auth_header {
-        head.push_str("Authorization: ");
-        head.push_str(auth);
-        head.push_str("\r\n");
-    }
-    head.push_str("\r\n");
-    if head.len() > MAX_HTTP_HEADER_BYTES {
+    let auth_bytes = auth_header.map(|h| h.as_str().as_bytes());
+    let auth_line_len = auth_bytes.map_or(0, |ab| {
+        "Authorization: "
+            .len()
+            .saturating_add(ab.len())
+            .saturating_add("\r\n".len())
+    });
+    let header_len = prefix
+        .len()
+        .saturating_add(auth_line_len)
+        .saturating_add("\r\n".len());
+    if header_len > MAX_HTTP_HEADER_BYTES {
         return Err(WinRmError::WsMan(
             "HTTP SOAP request headers exceed MAX_HTTP_HEADER_BYTES",
         ));
     }
-    let mut out = Vec::with_capacity(head.len() + soap_xml.len());
-    out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(soap_xml);
-    Ok(out)
+    let mut buf = Vec::with_capacity(header_len + soap_xml.len());
+    buf.extend_from_slice(prefix.as_bytes());
+    if let Some(ab) = auth_bytes {
+        buf.extend_from_slice(b"Authorization: ");
+        buf.extend_from_slice(ab);
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(soap_xml);
+    Ok(HttpSoapRequest {
+        bytes: SecretVec::new(buf),
+    })
 }
 
 /// Decode a strict bounded HTTP/1.1 SOAP response, rejecting:
@@ -683,12 +701,17 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
             }
             content_length = Some(len);
         } else if name.eq_ignore_ascii_case("www-authenticate") {
-            if www_authenticate.is_some() {
-                return Err(WinRmError::WsMan(
-                    "duplicate WWW-Authenticate header in HTTP response",
-                ));
+            if !val_trimmed.is_empty() {
+                match &mut www_authenticate {
+                    Some(existing) => {
+                        existing.push_str(", ");
+                        existing.push_str(val_trimmed);
+                    }
+                    None => {
+                        www_authenticate = Some(val_trimmed.to_owned());
+                    }
+                }
             }
-            www_authenticate = Some(val_trimmed.to_owned());
         } else if name.eq_ignore_ascii_case("content-type") {
             if content_type.is_some() {
                 return Err(WinRmError::WsMan(
@@ -788,11 +811,13 @@ fn is_safe_http_header_value(val: &str) -> bool {
 /// 2. Validate the server certificate against `policy.pinned_server_cert_sha512()` when pinned, or
 ///    perform full X.509 trust-chain and hostname verification against `endpoint.host()` when
 ///    unpinned, setting `server_chain_verified` and `server_hostname_verified_for` accurately.
-/// 3. Return the verified live leaf server certificate DER (or its signature-algorithm-matched
-///    RFC 5929 §4.1 digest) in `server_cert_binding` alongside `server_cert_sha512`.
+/// 3. Return the verified live leaf server certificate DER in `server_cert_binding` alongside
+///    `server_cert_sha512`, and populate `client_cert_sha512` / `client_issuer_sha512` when mTLS
+///    client-certificate authentication is active.
 /// 4. Keep a single dedicated persistent HTTPS connection per `Self::Connection` across all
 ///    `post_soap` calls so connection-oriented HTTP Negotiate authentication remains bound to one
-///    TLS session and is never pooled across sessions.
+///    TLS session and is never pooled across sessions, honoring any `deadline` passed to
+///    `post_soap`.
 pub trait WinRmTransport {
     /// Active authenticated persistent HTTPS connection handle.
     type Connection;
@@ -811,7 +836,8 @@ pub trait WinRmTransport {
         client_cert: Option<&ClientCertBinding>,
     ) -> Result<(Self::Connection, WinRmTransportObservation), WinRmError>;
 
-    /// Send a WS-Man SOAP 1.2 `POST` request over `conn` and return the bounded HTTP response.
+    /// Send a pre-encoded, zeroizing HTTP/1.1 SOAP 1.2 `POST` `request` over `conn`, honoring
+    /// optional wall-clock `deadline`, and return the bounded HTTP response.
     ///
     /// # Errors
     ///
@@ -820,9 +846,8 @@ pub trait WinRmTransport {
     fn post_soap(
         &mut self,
         conn: &mut Self::Connection,
-        path: &str,
-        auth_header: Option<&str>,
-        soap_xml: &[u8],
+        request: &HttpSoapRequest,
+        deadline: Option<Instant>,
     ) -> Result<WinRmHttpResponse, WinRmError>;
 
     /// Close the active HTTPS connection cleanly.
@@ -899,20 +924,11 @@ mod tests {
         assert_eq!(cb512.gss_application_data().len(), 21 + 64);
         assert_eq!(&cb512.gss_application_data()[21..], &sha512_abc);
 
-        // Prehashed validation and bounds.
-        let pre = TlsChannelBinding::from_prehashed(
-            ServerCertSignatureHash::Sha256,
-            sha256_abc.to_vec(),
-        )?;
-        assert_eq!(pre.cert_hash(), &sha256_abc);
-        assert!(
-            TlsChannelBinding::from_prehashed(ServerCertSignatureHash::Sha384, sha256_abc.to_vec())
-                .is_err()
-        );
-        assert!(
-            TlsChannelBinding::from_prehashed(ServerCertSignatureHash::Sha256, vec![0u8; 32])
-                .is_err()
-        );
+        assert_eq!(ServerCertSignatureHash::Md5.binding_hash_len(), 32);
+        assert_eq!(ServerCertSignatureHash::Sha1.binding_hash_len(), 32);
+        assert_eq!(ServerCertSignatureHash::Sha256.binding_hash_len(), 32);
+        assert_eq!(ServerCertSignatureHash::Sha384.binding_hash_len(), 48);
+        assert_eq!(ServerCertSignatureHash::Sha512.binding_hash_len(), 64);
         assert!(
             TlsChannelBinding::from_server_cert_der(b"", ServerCertSignatureHash::Sha256).is_err()
         );
@@ -934,6 +950,10 @@ mod tests {
         assert_eq!(ep.port(), 5986);
         assert_eq!(ep.wsman_url(), "https://win01.example.com:5986/wsman");
 
+        let ep4 = WinRmEndpoint::parse("192.0.2.42:5986")?;
+        assert_eq!(ep4.host(), "192.0.2.42");
+        assert_eq!(ep4.port(), 5986);
+
         let ep6 = WinRmEndpoint::parse("[fd00::1]:5986")?;
         assert_eq!(ep6.host(), "fd00::1");
         assert_eq!(ep6.port(), 5986);
@@ -954,10 +974,17 @@ mod tests {
             "win01.:5986",
             "-win01:5986",
             "win01-:5986",
+            "a.-b:5986",
+            "a.b-:5986",
             "a..b:5986",
+            "999.999.999.999:5986",
+            "1.2.3:5986",
+            "123:5986",
             "fd00::1",
             "[fd00::1",
             "[notv6]:5986",
+            "[:::1]:5986",
+            "[2001:db8::gggg]:5986",
             "[fd00::1]extra",
             "win01/wsman",
         ] {
@@ -998,6 +1025,8 @@ mod tests {
             }),
             server_chain_verified: false,
             server_hostname_verified_for: None,
+            client_cert_sha512: None,
+            client_issuer_sha512: None,
         };
         let ctx = TransportAppraisalContext {
             tenant_id: &tenant_id,
@@ -1047,8 +1076,40 @@ mod tests {
         assert!(policy.admitted_tls_groups().contains(&"X25519MLKEM768"));
 
         // Pinned matching observation succeeds and derives RFC 5929 SHA-256 cert hash (32 bytes).
-        let cb = policy.verify_observation(&obs)?;
+        let cb = policy.verify_observation(&obs, None)?;
         assert_eq!(cb.cert_hash(), try_sha256(SAMPLE_CERT_DER)?.as_bytes());
+
+        // Live mTLS client certificate + issuer verification succeeds on exact match and fails
+        // closed on missing/mismatched client cert or issuer.
+        let mtls_binding = ClientCertBinding {
+            cert_sha512: Sha512Digest::from_bytes([0x31; 64]),
+            issuer_sha512: Sha512Digest::from_bytes([0x32; 64]),
+        };
+        assert!(matches!(
+            policy.verify_observation(&obs, Some(&mtls_binding)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let mut obs_mtls = obs.clone();
+        obs_mtls.client_cert_sha512 = Some(mtls_binding.cert_sha512);
+        obs_mtls.client_issuer_sha512 = Some(mtls_binding.issuer_sha512);
+        assert_eq!(
+            policy
+                .verify_observation(&obs_mtls, Some(&mtls_binding))?
+                .cert_hash(),
+            try_sha256(SAMPLE_CERT_DER)?.as_bytes()
+        );
+        let mut obs_bad_issuer = obs_mtls.clone();
+        obs_bad_issuer.client_issuer_sha512 = Some(Sha512Digest::from_bytes([0x99; 64]));
+        assert!(matches!(
+            policy.verify_observation(&obs_bad_issuer, Some(&mtls_binding)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let mut obs_bad_client = obs_mtls;
+        obs_bad_client.client_cert_sha512 = Some(Sha512Digest::from_bytes([0x98; 64]));
+        assert!(matches!(
+            policy.verify_observation(&obs_bad_client, Some(&mtls_binding)),
+            Err(WinRmError::AuthFailed(_))
+        ));
 
         // Mismatched DER bytes vs server_cert_sha512 fail closed with HostKeyMismatch.
         let mut mismatch_der = obs.clone();
@@ -1057,37 +1118,15 @@ mod tests {
             signature_hash: ServerCertSignatureHash::Sha256,
         });
         assert_eq!(
-            policy.verify_observation(&mismatch_der),
+            policy.verify_observation(&mismatch_der, None),
             Err(WinRmError::HostKeyMismatch)
-        );
-
-        // Prehashed SHA-512 inconsistent with server_cert_sha512 fails with HostKeyMismatch.
-        let mut mismatch_pre512 = obs.clone();
-        mismatch_pre512.server_cert_binding = Some(ServerCertBindingMaterial::Prehashed {
-            signature_hash: ServerCertSignatureHash::Sha512,
-            binding_hash: wrong_pin.as_bytes().to_vec(),
-        });
-        assert_eq!(
-            policy.verify_observation(&mismatch_pre512),
-            Err(WinRmError::HostKeyMismatch)
-        );
-
-        // Prehashed SHA-512 matching server_cert_sha512 succeeds.
-        let mut valid_pre512 = obs.clone();
-        valid_pre512.server_cert_binding = Some(ServerCertBindingMaterial::Prehashed {
-            signature_hash: ServerCertSignatureHash::Sha512,
-            binding_hash: pin.as_bytes().to_vec(),
-        });
-        assert_eq!(
-            policy.verify_observation(&valid_pre512)?.cert_hash(),
-            pin.as_bytes()
         );
 
         // Missing channel binding material fails with UnknownHostIdentity.
         let mut no_binding = obs.clone();
         no_binding.server_cert_binding = None;
         assert_eq!(
-            policy.verify_observation(&no_binding),
+            policy.verify_observation(&no_binding, None),
             Err(WinRmError::UnknownHostIdentity)
         );
 
@@ -1095,7 +1134,7 @@ mod tests {
         let mut no_cert = obs.clone();
         no_cert.server_cert_sha512 = None;
         assert_eq!(
-            policy.verify_observation(&no_cert),
+            policy.verify_observation(&no_cert, None),
             Err(WinRmError::UnknownHostIdentity)
         );
 
@@ -1103,7 +1142,7 @@ mod tests {
         let mut bad_cert = obs.clone();
         bad_cert.server_cert_sha512 = Some(wrong_pin);
         assert_eq!(
-            policy.verify_observation(&bad_cert),
+            policy.verify_observation(&bad_cert, None),
             Err(WinRmError::HostKeyMismatch)
         );
 
@@ -1111,7 +1150,7 @@ mod tests {
         let mut tls12 = obs.clone();
         tls12.tls_version = TlsVersion::Tls12;
         assert!(matches!(
-            policy.verify_observation(&tls12),
+            policy.verify_observation(&tls12, None),
             Err(WinRmError::TransportFloorRefused(_))
         ));
 
@@ -1119,7 +1158,7 @@ mod tests {
         let mut classical = obs;
         classical.tls_named_group = String::from("x25519");
         assert!(matches!(
-            policy.verify_observation(&classical),
+            policy.verify_observation(&classical, None),
             Err(WinRmError::TransportFloorRefused(_))
         ));
 
@@ -1147,6 +1186,8 @@ mod tests {
             }),
             server_chain_verified: true,
             server_hostname_verified_for: Some(String::from("WIN01.EXAMPLE.COM")),
+            client_cert_sha512: None,
+            client_issuer_sha512: None,
         };
         let unpinned_appraisal = appraise_transport_floor(
             &unpinned_profile,
@@ -1156,7 +1197,7 @@ mod tests {
         let unpinned_policy = WinRmTlsPolicy::from_appraisal(&unpinned_appraisal, &ep)?;
         assert_eq!(
             unpinned_policy
-                .verify_observation(&unpinned_valid)?
+                .verify_observation(&unpinned_valid, None)?
                 .cert_hash(),
             try_sha384(SAMPLE_CERT_DER)?.as_bytes()
         );
@@ -1165,39 +1206,61 @@ mod tests {
         let mut unpinned_no_chain = unpinned_valid.clone();
         unpinned_no_chain.server_chain_verified = false;
         assert_eq!(
-            unpinned_policy.verify_observation(&unpinned_no_chain),
+            unpinned_policy.verify_observation(&unpinned_no_chain, None),
             Err(WinRmError::UnknownHostIdentity)
         );
         let mut unpinned_wrong_host = unpinned_valid.clone();
         unpinned_wrong_host.server_hostname_verified_for = Some(String::from("other.example.com"));
         assert_eq!(
-            unpinned_policy.verify_observation(&unpinned_wrong_host),
+            unpinned_policy.verify_observation(&unpinned_wrong_host, None),
             Err(WinRmError::UnknownHostIdentity)
         );
         let mut unpinned_no_host = unpinned_valid;
         unpinned_no_host.server_hostname_verified_for = None;
         assert_eq!(
-            unpinned_policy.verify_observation(&unpinned_no_host),
+            unpinned_policy.verify_observation(&unpinned_no_host, None),
             Err(WinRmError::UnknownHostIdentity)
         );
         Ok(())
+    }
+
+    fn make_spnego_auth_header_of_exact_len(
+        total_header_len: usize,
+    ) -> Result<AuthHeader, WinRmError> {
+        // "Negotiate " (10 bytes) + base64(0xA1 0x82 hi lo [body...])
+        let b64_len = total_header_len - "Negotiate ".len();
+        // Choose exact raw byte length whose standard base64 length equals b64_len.
+        // Base64 always emits a multiple of 4 chars: 4 * ceil(raw_len / 3) == b64_len.
+        assert_eq!(b64_len % 4, 0);
+        let raw_len = (b64_len / 4) * 3;
+        let body_len = raw_len - 4;
+        const SPNEGO_NEG_TOKEN_TARG_TAG: u8 = 0xA1;
+        const DER_LONG_FORM_TWO_OCTETS: u8 = 0x82;
+        let [hi, lo] = u16::try_from(body_len).unwrap_or(0).to_be_bytes();
+        let mut der = Vec::with_capacity(raw_len);
+        der.extend_from_slice(&[SPNEGO_NEG_TOKEN_TARG_TAG, DER_LONG_FORM_TWO_OCTETS, hi, lo]);
+        der.resize(raw_len, 0x00);
+        let raw = format!("Negotiate {}", crate::wsman::encode_base64_strict(&der));
+        assert_eq!(raw.len(), total_header_len);
+        AuthHeader::new(raw)
     }
 
     #[test]
     fn http_soap_framing_roundtrip_and_smuggling_rejections()
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.example.com:5986")?;
-        let req = encode_http_soap_request(&ep, "/wsman", Some("Negotiate YII="), b"<s/>")?;
-        assert!(!req.is_empty());
-        assert!(encode_http_soap_request(&ep, "wsman", None, b"<s/>").is_err());
+        let auth = AuthHeader::new(String::from("Negotiate YAoGBisGAQUFAqAA"))?;
+        let req = encode_http_soap_request(&ep, "/wsman", Some(&auth), b"<s/>")?;
+        assert!(!req.as_bytes().is_empty());
+        assert_eq!(format!("{req:?}"), "HttpSoapRequest([REDACTED])");
         assert!(
-            encode_http_soap_request(&ep, "/wsman", Some("Negotiate bad\r\n"), b"<s/>").is_err()
+            std::str::from_utf8(req.as_bytes())?
+                .contains("Authorization: Negotiate YAoGBisGAQUFAqAA\r\n")
         );
+        assert!(encode_http_soap_request(&ep, "wsman", None, b"<s/>").is_err());
         assert!(encode_http_soap_request(&ep, "/wsman", None, b"").is_err());
         let huge_body = vec![b'a'; MAX_HTTP_BODY_BYTES + 1];
         assert!(encode_http_soap_request(&ep, "/wsman", None, &huge_body).is_err());
-        let huge_auth = "A".repeat(MAX_HTTP_HEADER_BYTES + 1);
-        assert!(encode_http_soap_request(&ep, "/wsman", Some(&huge_auth), b"<s/>").is_err());
 
         let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nWWW-Authenticate: Negotiate oRQ=\r\nContent-Length: 4\r\n\r\n<s/>";
         let decoded = decode_http_soap_response(resp_raw)?;
@@ -1209,6 +1272,21 @@ mod tests {
                 content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
                 body: b"<s/>".to_vec(),
             }
+        );
+
+        // RFC 9110 §5.3: repeated WWW-Authenticate header lines are combined with ", " and empty
+        // lines are ignored cleanly.
+        let multi_www = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nWWW-Authenticate:   \r\nWWW-Authenticate: Kerberos\r\nContent-Length: 0\r\n\r\n";
+        let decoded_multi = decode_http_soap_response(multi_www)?;
+        assert_eq!(
+            decoded_multi.www_authenticate.as_deref(),
+            Some("Negotiate, Kerberos")
+        );
+        assert_eq!(
+            crate::auth::validate_www_authenticate_challenge(
+                decoded_multi.www_authenticate.as_deref().unwrap_or("")
+            )?,
+            None
         );
 
         // Reject smuggling, RFC 9112 §5.1 whitespace-before-colon / non-token field names,
@@ -1227,7 +1305,6 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\nContent-Type: application/soap+xml\r\n\r\n<s/>".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\nContent-Type: application/soap+xml\r\n\r\n<s/>".to_vec(),
             format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/soap+xml\r\n\r\n", MAX_HTTP_BODY_BYTES + 1).into_bytes(),
-            b"HTTP/1.1 200 OK\r\nWWW-Authenticate: Negotiate A\r\nWWW-Authenticate: Negotiate B\r\nContent-Length: 0\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Type: application/soap+xml\r\nContent-Length: 4\r\n\r\n<s/>".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n<s/>".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\n<s/>".to_vec(),
@@ -1270,10 +1347,22 @@ mod tests {
         assert!(!is_http_token(""));
         assert!(!is_http_token("Content-Length "));
 
-        let exact_host_256 = "a".repeat(256);
-        let over_host_257 = "a".repeat(257);
-        let _ = WinRmEndpoint::parse(&exact_host_256)?;
-        assert!(WinRmEndpoint::parse(&over_host_257).is_err());
+        // RFC 1123 DNS hostname exact 63-byte label and 253-byte hostname limits + 256-byte authority limit.
+        let l63 = "a".repeat(63);
+        let exact_dns_253 = format!("{l63}.{l63}.{l63}.{}", "b".repeat(61));
+        assert_eq!(exact_dns_253.len(), 253);
+        let _ = WinRmEndpoint::parse(&exact_dns_253)?;
+        let exact_auth_256 = format!("{exact_dns_253}:99");
+        assert_eq!(exact_auth_256.len(), 256);
+        let _ = WinRmEndpoint::parse(&exact_auth_256)?;
+        let over_auth_257 = format!("{exact_dns_253}:999");
+        assert_eq!(over_auth_257.len(), 257);
+        assert!(WinRmEndpoint::parse(&over_auth_257).is_err());
+        let over_dns_254 = format!("{l63}.{l63}.{l63}.{}", "b".repeat(62));
+        assert_eq!(over_dns_254.len(), 254);
+        assert!(WinRmEndpoint::parse(&over_dns_254).is_err());
+        let over_label_64 = "a".repeat(64);
+        assert!(WinRmEndpoint::parse(&over_label_64).is_err());
         for bad_ep in [
             "win01?q=1",
             "win01#frag",
@@ -1307,8 +1396,10 @@ mod tests {
             }),
             server_chain_verified: false,
             server_hostname_verified_for: None,
+            client_cert_sha512: None,
+            client_issuer_sha512: None,
         };
-        let _ = exc_policy.verify_observation(&tls12_obs)?;
+        let _ = exc_policy.verify_observation(&tls12_obs, None)?;
         let tls11_obs = WinRmTransportObservation {
             tls_version: TlsVersion::Tls11OrOlder,
             tls_named_group: String::from("x25519"),
@@ -1319,9 +1410,11 @@ mod tests {
             }),
             server_chain_verified: false,
             server_hostname_verified_for: None,
+            client_cert_sha512: None,
+            client_issuer_sha512: None,
         };
         assert!(matches!(
-            exc_policy.verify_observation(&tls11_obs),
+            exc_policy.verify_observation(&tls11_obs, None),
             Err(WinRmError::TransportFloorRefused(_))
         ));
 
@@ -1335,13 +1428,22 @@ mod tests {
         let exact_body = vec![b'x'; MAX_HTTP_BODY_BYTES];
         let _ = encode_http_soap_request(&ep, "/wsman", None, &exact_body)?;
 
-        assert!(encode_http_soap_request(&ep, "/wsman", Some(""), b"<s/>").is_err());
-        let probe_req = encode_http_soap_request(&ep, "/wsman", Some("A"), b"<s/>")?;
-        let base_head_len = probe_req.len() - b"<s/>".len() - 1;
-        let exact_auth = "A".repeat(MAX_HTTP_HEADER_BYTES - base_head_len);
-        let over_auth = "A".repeat(MAX_HTTP_HEADER_BYTES - base_head_len + 1);
-        let _ = encode_http_soap_request(&ep, "/wsman", Some(&exact_auth), b"<s/>")?;
-        assert!(encode_http_soap_request(&ep, "/wsman", Some(&over_auth), b"<s/>").is_err());
+        // Probe base header length with a valid AuthHeader and pad path so exact auth length hits
+        // MAX_HTTP_HEADER_BYTES with a 4-byte-aligned base64 Negotiate payload.
+        let probe_req = encode_http_soap_request(&ep, "/wsman", Some(&auth), b"<s/>")?;
+        let base_head_len = probe_req.as_bytes().len() - b"<s/>".len() - auth.as_str().len();
+        let rem = MAX_HTTP_HEADER_BYTES - base_head_len;
+        let path_extra = (rem - "Negotiate ".len()) % 4;
+        let aligned_path = format!("/wsman{}", "a".repeat(path_extra));
+        let exact_auth_len = rem - path_extra;
+        let exact_auth = make_spnego_auth_header_of_exact_len(exact_auth_len)?;
+        let exact_req = encode_http_soap_request(&ep, &aligned_path, Some(&exact_auth), b"<s/>")?;
+        assert_eq!(
+            exact_req.as_bytes().len(),
+            MAX_HTTP_HEADER_BYTES + b"<s/>".len()
+        );
+        let over_path = format!("{aligned_path}x");
+        assert!(encode_http_soap_request(&ep, &over_path, Some(&exact_auth), b"<s/>").is_err());
 
         // decode_http_soap_response exact header_end, header_count, unsafe header, Content-Length boundaries.
         let hdr_prefix =
