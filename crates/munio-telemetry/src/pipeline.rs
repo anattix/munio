@@ -1234,8 +1234,10 @@ fn dispatch_selected_destinations(
             let spawn_res = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn(move || {
-                    let _guard = InFlightGuard { flag: in_flight };
-                    let res = transport_clone.send(&config, &payload, &send_ctx);
+                    let res = {
+                        let _guard = InFlightGuard { flag: in_flight };
+                        transport_clone.send(&config, &payload, &send_ctx)
+                    };
                     hub_clone.complete(slot, res);
                 });
 
