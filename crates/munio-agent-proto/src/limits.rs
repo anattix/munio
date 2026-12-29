@@ -41,6 +41,10 @@ pub const MAX_UNKNOWN_FIELDS: usize = 64;
 /// Maximum cumulative preserved unknown Protobuf field bytes per message (`64 KiB`).
 pub const MAX_UNKNOWN_FIELD_BYTES: usize = 64 * 1024;
 
+/// Maximum [`crate::wire::ProtobufAny`] detail entries permitted in a single
+/// [`crate::wire::GoogleRpcStatus`].
+pub const MAX_STATUS_DETAILS: usize = 64;
+
 /// Maximum critical extension identifiers per carrier or hello message.
 pub const MAX_CRITICAL_EXTENSIONS: usize = 64;
 
@@ -386,6 +390,7 @@ mod tests {
         assert_eq!(HARD_MAX_CONTROL_BYTES, 4_194_304);
         assert_eq!(CAS_CHUNK_BYTES, 1_048_576);
         assert_eq!(MAX_UNKNOWN_FIELD_BYTES, 65_536);
+        assert_eq!(MAX_STATUS_DETAILS, 64);
 
         let exact_equal = AgentWireLimits {
             max_message_bytes: 1024,

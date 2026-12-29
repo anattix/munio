@@ -282,10 +282,19 @@ pub struct NegotiationPolicy {
     pub selected_envelope_suite: EnvelopeSuite,
     /// Selected co-signature suite.
     pub selected_signature_suite: SignatureSuite,
-    /// Signed exception reference (mandatory iff `hybrid-defense-in-depth` selects a reduced
-    /// 2-family suite; forbidden otherwise).
+    /// Caller-verified SHA-512 digest referencing a signed exception document (mandatory iff
+    /// `hybrid-defense-in-depth` selects a reduced 2-family suite; forbidden otherwise).
+    ///
+    /// `munio-agent-proto` verifies structural presence/absence and policy consistency only; the
+    /// caller MUST cryptographically verify the exception document's signature and governance
+    /// authorization at its trust-anchor boundary before populating this field.
     pub profile_exception_ref: Option<Sha512Digest>,
-    /// Signed profile-selection reference (mandatory under `cnsa-2.0`).
+    /// Caller-verified SHA-512 digest referencing a signed profile-selection document (mandatory
+    /// under `cnsa-2.0`).
+    ///
+    /// `munio-agent-proto` verifies structural presence/absence and policy consistency only; the
+    /// caller MUST cryptographically verify the profile-selection document's signature and
+    /// governance authorization at its trust-anchor boundary before populating this field.
     pub profile_selection_ref: Option<Sha512Digest>,
     /// Tenant admission quota ceiling.
     pub tenant_quota: AgentWireLimits,
@@ -376,9 +385,19 @@ pub struct AgentNegotiation {
     pub signature_suite: SignatureSuite,
     /// Normative assurance label bound to the negotiated cryptographic posture.
     pub assurance_label: AssuranceLabel,
-    /// Signed exception reference (present iff `ReducedDiversity`).
+    /// Caller-verified SHA-512 digest referencing a signed exception document (present iff
+    /// `ReducedDiversity`).
+    ///
+    /// Consumers receiving an [`AgentNegotiation`] over the wire MUST verify the referenced
+    /// exception artifact's signature and governance authorization at their trust-anchor boundary
+    /// rather than relying solely on digest presence.
     pub profile_exception_ref: Option<Sha512Digest>,
-    /// Signed profile-selection reference (mandatory under `cnsa-2.0`).
+    /// Caller-verified SHA-512 digest referencing a signed profile-selection document (mandatory
+    /// under `cnsa-2.0`).
+    ///
+    /// Consumers receiving an [`AgentNegotiation`] over the wire MUST verify the referenced
+    /// profile-selection artifact's signature and governance authorization at their trust-anchor
+    /// boundary rather than relying solely on digest presence.
     pub profile_selection_ref: Option<Sha512Digest>,
     /// Verified signing-key-set epoch.
     pub key_set_epoch: u64,
@@ -435,6 +454,14 @@ impl AgentNegotiation {
 /// `(profile, envelope_suite, signature_suite, profile_exception_ref, profile_selection_ref)`
 /// tuple.
 ///
+/// # Trust Boundary
+///
+/// This function is keystore-neutral and checks only structural presence/absence and profile-suite
+/// consistency of `profile_exception_ref` and `profile_selection_ref`. Cryptographic signature
+/// verification and governance authorization of the referenced exception or profile-selection
+/// documents MUST be performed by the caller's trust-anchor/governance layer before constructing
+/// [`NegotiationPolicy`] or accepting an [`AgentNegotiation`].
+///
 /// Enforces:
 /// - `hybrid-defense-in-depth`: both suites belong to `hybrid-defense-in-depth`; `mns3 + mne3`
 ///   yields `full-diversity` with `profile_exception_ref == None`; `mns2` or `mne2` yields
@@ -445,8 +472,8 @@ impl AgentNegotiation {
 ///
 /// # Errors
 ///
-/// Returns [`ProtoError::CryptoPolicyViolation`] for any cross-profile mixing, missing signed
-/// exception/selection reference, or unexpected exception reference.
+/// Returns [`ProtoError::CryptoPolicyViolation`] for any cross-profile mixing, missing exception
+/// or profile-selection reference, or unexpected exception reference.
 pub fn derive_and_validate_crypto_assurance(
     profile: CryptoProfile,
     envelope_suite: EnvelopeSuite,
@@ -505,7 +532,11 @@ pub fn derive_and_validate_crypto_assurance(
 }
 
 /// Evaluate an [`AgentHello`] against a transport-authenticated [`AuthenticatedPeerIdentity`] and
-/// a signed [`NegotiationPolicy`] fail-closed.
+/// a caller-verified [`NegotiationPolicy`] fail-closed.
+///
+/// The caller MUST construct `policy` only after verifying any referenced signed exception or
+/// profile-selection governance documents at its trust-anchor boundary; this function enforces
+/// structural presence, suite/profile consistency, identity binding, and quota clamping.
 ///
 /// # Errors
 ///

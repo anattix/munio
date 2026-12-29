@@ -44,12 +44,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     linear partition-invariant bounded streaming decode, and transport binding selection
     (`H3MunioGrpcV1` / `H2GrpcV1`), canonical Proto3 varint and wire encoding with lossless
     unknown-field preservation, domain-separated metadata-bound `CanonicalCarrier` / `ErrorCarrier`
-    / `ResponseCarrier` / `GoogleRpcStatus` carriers, strict `WireCounter` and authenticated
-    `AgentHello` / `AgentNegotiation` crypto assurance derivation, bounded work-stream and
-    monotonic receipt-window trackers, relay hop-envelope verification, centralized domain-separated
-    CAS chunk/file/Merkle digests (`VerifiedCasManifest`, trust-boundary capability scopes, and
-    fail-closed peer-quarantine saturation), structural protobuf schema drift tests, and five
-    bounded Kani harnesses.
+    / `ResponseCarrier` / `GoogleRpcStatus` carriers (with shared aggregate unknown-field budgets
+    across outer status and nested `ProtobufAny` details), strict `WireCounter` and authenticated
+    `AgentHello` / `AgentNegotiation` structural crypto assurance derivation with caller-verified
+    exception/profile-selection digest references, bounded work-stream and monotonic
+    receipt-window trackers, relay hop-envelope verification, centralized domain-separated CAS
+    chunk/file/Merkle digests (`VerifiedCasManifest`, `VerifiedCasMerkleNode` level-checked tree
+    composition, trust-boundary tenant-scoped bearer capability scopes, and fail-closed
+    peer-quarantine saturation), structural protobuf schema drift tests, and six bounded Kani
+    harnesses.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,

@@ -14,18 +14,24 @@ use munio_crypto::digest::{Sha256DomainHasher, try_sha256_domain};
 
 use crate::error::ProtoError;
 use crate::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
+use crate::session::AuthenticatedPeerIdentity;
 use crate::wire::ct_eq_bytes;
 
 /// Maximum chunk entries permitted in a single inline [`CasManifest`] (`8 GiB` at 1 MiB chunks).
 ///
 /// Sized so the canonical MCJ-1 JSON representation (`8_192 * 108 + 66 = 884_802` bytes) stays
 /// strictly within `MCJ1_MAX_STRING_BYTES` (`1 MiB`) and fits inside a single
-/// [`crate::wire::CanonicalCarrier`]. Multi-TiB/PiB objects compose inline manifests with
-/// [`CasMerkleNode`] trees.
+/// [`crate::wire::CanonicalCarrier`]. Multi-TiB/PiB objects compose ordered [`CasManifest`]
+/// slices under a [`CasMerkleNode`] tree where level-`1` nodes hash ordered [`CasManifest`] file
+/// digests (`munio:cas:file:sha256:v1\0`) and level-`>= 2` nodes hash ordered child
+/// [`CasMerkleNode`] digests (`munio:cas:node:sha256:v1\0`) strictly at `level - 1`.
 pub const MAX_CAS_MANIFEST_CHUNKS: usize = 8_192;
 
 /// Maximum child digests permitted in a single [`CasMerkleNode`].
 pub const MAX_MERKLE_NODE_CHILDREN: usize = 1024;
+
+/// Maximum permitted [`CasMerkleNode::level`] depth (`1..=16`).
+pub const MAX_MERKLE_TREE_DEPTH: u16 = 16;
 
 /// Maximum peer entries tracked simultaneously by [`CasPeerQuarantine`].
 pub const MAX_TRACKED_CAS_PEERS: usize = 4096;
@@ -215,7 +221,8 @@ pub fn digest_cas_merkle_node(canonical_node_bytes: &[u8]) -> Result<Sha256Diges
 pub struct CasChunkEntry {
     /// Zero-based contiguous chunk index.
     pub index: u32,
-    /// Domain-separated SHA-256 digest of the chunk (`munio/cas/chunk/1`).
+    /// Domain-separated SHA-256 digest of the chunk (prefix `"munio:cas:chunk:sha256:v1\0"`,
+    /// including the trailing NUL byte).
     pub digest: Sha256Digest,
     /// Exact byte length of the chunk (`CAS_CHUNK_BYTES` for non-final chunks; `1..=CAS_CHUNK_BYTES`
     /// for the final chunk).
@@ -409,7 +416,8 @@ impl CasManifest {
         Ok(manifest)
     }
 
-    /// Compute the domain-separated file manifest digest (`munio:cas:file:sha256:v1`).
+    /// Compute the domain-separated file manifest digest (prefix `"munio:cas:file:sha256:v1\0"`,
+    /// including the trailing NUL byte).
     ///
     /// # Errors
     ///
@@ -477,26 +485,47 @@ impl VerifiedCasManifest {
     }
 }
 
-/// Interior Merkle tree node hashing an ordered list of child digests under `munio/cas/node/1`.
+/// Interior Merkle tree node hashing an ordered list of child digests under domain prefix
+/// `"munio:cas:node:sha256:v1\0"` (including the trailing NUL byte).
+///
+/// # Normative Composition Rule
+///
+/// - `level == 1`: `children` are ordered [`CasManifest`] digests computed under
+///   `"munio:cas:file:sha256:v1\0"`, representing ordered manifest slices of a composed CAS
+///   object. Verify each child with [`VerifiedCasMerkleNode::verify_leaf_manifest`].
+/// - `level >= 2` (up to [`MAX_MERKLE_TREE_DEPTH`]): `children` are ordered [`CasMerkleNode`]
+///   digests computed under `"munio:cas:node:sha256:v1\0"`, each strictly at
+///   `child.level == parent.level - 1`. Verify each child with
+///   [`VerifiedCasMerkleNode::verify_child_node`].
+/// - The total byte length of a composed object is derived with checked `u64` addition across all
+///   verified descendant [`VerifiedCasManifest`] leaves via
+///   [`VerifiedCasMerkleNode::verify_composed_tree_total_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasMerkleNode {
-    /// Non-zero tree level above chunk leaves (`>= 1`).
+    /// Tree level (`1` above [`CasManifest`] leaves; `2..=MAX_MERKLE_TREE_DEPTH` above child
+    /// [`CasMerkleNode`]s at `level - 1`).
     pub level: u16,
     /// Non-empty ordered child digests (`1..=MAX_MERKLE_NODE_CHILDREN`).
     pub children: Vec<Sha256Digest>,
 }
 
 impl CasMerkleNode {
-    /// Validate Merkle node level and bounded fanout.
+    /// Validate Merkle node level (`1..=MAX_MERKLE_TREE_DEPTH`) and bounded fanout.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasLayoutViolation`] if `level == 0`, `children` is empty, or
+    /// Returns [`ProtoError::CasLayoutViolation`] if `level == 0`,
+    /// `level > MAX_MERKLE_TREE_DEPTH`, `children` is empty, or
     /// `children.len() > MAX_MERKLE_NODE_CHILDREN`.
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.level == 0 {
             return Err(ProtoError::CasLayoutViolation {
                 reason: "merkle_node_level_zero",
+            });
+        }
+        if self.level > MAX_MERKLE_TREE_DEPTH {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_level_exceeds_max_depth",
             });
         }
         if self.children.is_empty() || self.children.len() > MAX_MERKLE_NODE_CHILDREN {
@@ -563,7 +592,8 @@ impl CasMerkleNode {
         Ok(node)
     }
 
-    /// Compute the domain-separated Merkle node digest (`munio:cas:node:sha256:v1`).
+    /// Compute the domain-separated Merkle node digest (prefix `"munio:cas:node:sha256:v1\0"`,
+    /// including the trailing NUL byte).
     ///
     /// # Errors
     ///
@@ -586,6 +616,205 @@ impl CasMerkleNode {
             });
         }
         Ok(())
+    }
+
+    /// Consume and verify `self` against `expected_digest`, returning a
+    /// [`VerifiedCasMerkleNode`] for strict level-checked child traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasLayoutViolation`] or [`ProtoError::CasIntegrityFailure`].
+    pub fn verify_into(
+        self,
+        expected_digest: &Sha256Digest,
+    ) -> Result<VerifiedCasMerkleNode, ProtoError> {
+        self.verify_against_digest(expected_digest)?;
+        Ok(VerifiedCasMerkleNode {
+            node: self,
+            node_digest: *expected_digest,
+        })
+    }
+}
+
+/// Authenticated [`CasMerkleNode`] paired with its verified domain-separated node digest,
+/// enforcing the normative CAS Merkle composition rules during tree traversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCasMerkleNode {
+    node: CasMerkleNode,
+    node_digest: Sha256Digest,
+}
+
+impl VerifiedCasMerkleNode {
+    /// Borrow the verified [`CasMerkleNode`].
+    #[must_use]
+    pub const fn node(&self) -> &CasMerkleNode {
+        &self.node
+    }
+
+    /// Borrow the verified domain-separated node digest (`"munio:cas:node:sha256:v1\0"`).
+    #[must_use]
+    pub const fn node_digest(&self) -> &Sha256Digest {
+        &self.node_digest
+    }
+
+    /// Tree level of this verified node (`1..=MAX_MERKLE_TREE_DEPTH`).
+    #[must_use]
+    pub const fn level(&self) -> u16 {
+        self.node.level
+    }
+
+    /// Ordered child digests committed by this verified node.
+    #[must_use]
+    pub fn children(&self) -> &[Sha256Digest] {
+        &self.node.children
+    }
+
+    /// Verify an interior child [`CasMerkleNode`] at `child_index`.
+    ///
+    /// Enforces `self.level() >= 2`, `child_index < self.children().len()`,
+    /// `child.level == self.level() - 1`, and constant-time match against
+    /// `self.children()[child_index]` under `"munio:cas:node:sha256:v1\0"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasLayoutViolation`] if `self.level() < 2`, `child_index` is out of
+    /// bounds, or `child` fails layout/level validation, or [`ProtoError::CasIntegrityFailure`]
+    /// if the child digest mismatches.
+    pub fn verify_child_node(
+        &self,
+        child_index: usize,
+        child: CasMerkleNode,
+    ) -> Result<Self, ProtoError> {
+        if self.node.level < 2 {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_level_one_requires_manifest_children",
+            });
+        }
+        let Some(expected_digest) = self.node.children.get(child_index) else {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_index_out_of_range",
+            });
+        };
+        child.validate()?;
+        if child.level != self.node.level - 1 {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_level_mismatch",
+            });
+        }
+        child.verify_into(expected_digest)
+    }
+
+    /// Verify a leaf [`CasManifest`] at `child_index` under a level-`1` Merkle node.
+    ///
+    /// Enforces `self.level() == 1`, `child_index < self.children().len()`, manifest layout
+    /// validity, and constant-time match against `self.children()[child_index]` under
+    /// `"munio:cas:file:sha256:v1\0"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasLayoutViolation`] if `self.level() != 1`, `child_index` is out
+    /// of bounds, or `manifest` fails layout validation, or [`ProtoError::CasIntegrityFailure`]
+    /// if the file manifest digest mismatches.
+    pub fn verify_leaf_manifest(
+        &self,
+        child_index: usize,
+        manifest: CasManifest,
+    ) -> Result<VerifiedCasManifest, ProtoError> {
+        if self.node.level != 1 {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_interior_node_requires_node_children",
+            });
+        }
+        let Some(expected_digest) = self.node.children.get(child_index) else {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_index_out_of_range",
+            });
+        };
+        manifest.verify_into(expected_digest)
+    }
+
+    /// Traverse and cryptographically verify the entire composed Merkle tree rooted at `self`,
+    /// deriving the exact composed object byte length via checked `u64` addition across all
+    /// verified descendant [`VerifiedCasManifest`] leaves in left-to-right order.
+    ///
+    /// Total visited entries (this root node plus every verified child node and leaf manifest)
+    /// are strictly bounded by `max_visits` to prevent DAG-sharing expansion amplification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] if `max_visits` is exceeded,
+    /// [`ProtoError::CasLayoutViolation`] on level/layout violations or `u64` length overflow,
+    /// [`ProtoError::CasIntegrityFailure`] on any digest mismatch, or any error returned by
+    /// `load_node` / `load_manifest`.
+    pub fn verify_composed_tree_total_bytes<FN, FM>(
+        &self,
+        max_visits: usize,
+        load_node: &mut FN,
+        load_manifest: &mut FM,
+    ) -> Result<u64, ProtoError>
+    where
+        FN: FnMut(&Sha256Digest) -> Result<CasMerkleNode, ProtoError>,
+        FM: FnMut(&Sha256Digest) -> Result<CasManifest, ProtoError>,
+    {
+        // VerifiedCasMerkleNode guarantees at least one child, so the child loop in
+        // verify_subtree_total_bytes immediately checks `*visits > max_visits` before the
+        // first loader call (including when `max_visits <= 1`).
+        let mut visits = 1usize;
+        self.verify_subtree_total_bytes(max_visits, &mut visits, load_node, load_manifest)
+    }
+
+    fn verify_subtree_total_bytes<FN, FM>(
+        &self,
+        max_visits: usize,
+        visits: &mut usize,
+        load_node: &mut FN,
+        load_manifest: &mut FM,
+    ) -> Result<u64, ProtoError>
+    where
+        FN: FnMut(&Sha256Digest) -> Result<CasMerkleNode, ProtoError>,
+        FM: FnMut(&Sha256Digest) -> Result<CasManifest, ProtoError>,
+    {
+        let mut total = 0u64;
+        if self.node.level == 1 {
+            for (idx, digest) in self.node.children.iter().enumerate() {
+                *visits = visits.saturating_add(1);
+                if *visits > max_visits {
+                    return Err(ProtoError::LimitExceeded {
+                        limit: "max_merkle_traversal_visits",
+                    });
+                }
+                let manifest = load_manifest(digest)?;
+                let verified_manifest = self.verify_leaf_manifest(idx, manifest)?;
+                total = total
+                    .checked_add(verified_manifest.manifest().total_bytes)
+                    .ok_or(ProtoError::CasLayoutViolation {
+                        reason: "composed_total_bytes_overflow",
+                    })?;
+            }
+        } else {
+            for (idx, digest) in self.node.children.iter().enumerate() {
+                *visits = visits.saturating_add(1);
+                if *visits > max_visits {
+                    return Err(ProtoError::LimitExceeded {
+                        limit: "max_merkle_traversal_visits",
+                    });
+                }
+                let child = load_node(digest)?;
+                let verified_child = self.verify_child_node(idx, child)?;
+                let sub_total = verified_child.verify_subtree_total_bytes(
+                    max_visits,
+                    visits,
+                    load_node,
+                    load_manifest,
+                )?;
+                total = total
+                    .checked_add(sub_total)
+                    .ok_or(ProtoError::CasLayoutViolation {
+                        reason: "composed_total_bytes_overflow",
+                    })?;
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -643,6 +872,14 @@ impl CasChunkPayload {
 
 /// Claims extracted by a [`CasCapabilityVerifier`] after cryptographic signature verification of a
 /// raw CAS read capability token.
+///
+/// # Bearer Semantics
+///
+/// These claims model a **tenant-scoped bearer capability**: there is no holder or audience
+/// binding inside the token itself. Any caller possessing a valid token for `(tenant_id,
+/// object_digest)` can authorize reads for that tenant until `expires_at_unix_secs`. Preventing
+/// token reuse by another peer within the same tenant requires transport admission controls or an
+/// external holder-bound claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCasCapabilityClaims {
     /// Key identifier of the signing issuer whose signature was cryptographically verified.
@@ -680,8 +917,17 @@ pub trait CasCapabilityVerifier {
 ///
 /// Construction requires passing raw token bytes through a [`CasCapabilityVerifier`] boundary and
 /// an explicit `admitted_issuers` allowlist via [`Self::verify_token`]. Issuer admission is
-/// enforced both at verification time and on every [`Self::authorize`] call so issuer revocation
-/// takes effect immediately.
+/// enforced both at verification time and on every [`Self::authorize`] / [`Self::authorize_peer`]
+/// call so issuer revocation takes effect immediately.
+///
+/// # Security Boundary (Tenant-Scoped Bearer Capability)
+///
+/// [`CasCapabilityScope`] enforces tenant-scoped bearer-capability semantics with no per-agent
+/// holder or audience claim. Callers MUST source `requested_tenant` exclusively from a
+/// transport-authenticated peer identity (preferring [`Self::authorize_peer`] with
+/// [`AuthenticatedPeerIdentity`]) and NEVER from untrusted wire metadata. Preventing reuse of a
+/// leaked capability by another peer within the same tenant requires transport-layer admission
+/// controls or an additional holder-bound claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasCapabilityScope {
     issuer_key_id: String,
@@ -767,6 +1013,12 @@ impl CasCapabilityScope {
     /// Authorize a read of `requested_object` by `requested_tenant` at `now_unix_secs` against the
     /// current `admitted_issuers` allowlist.
     ///
+    /// `requested_tenant` MUST be derived from a transport-authenticated peer identity (see
+    /// [`Self::authorize_peer`]) and NEVER from untrusted wire input. Because
+    /// [`CasCapabilityScope`] is a tenant-scoped bearer capability without holder binding,
+    /// same-tenant peer isolation relies on transport admission controls or external holder
+    /// binding.
+    ///
     /// Both tenant mismatch and object-digest mismatch return the same opaque
     /// `CasCapabilityDenied { reason: "scope_mismatch" }` so peers cannot probe cross-tenant
     /// object existence.
@@ -807,6 +1059,33 @@ impl CasCapabilityScope {
             });
         }
         Ok(())
+    }
+
+    /// Authorize a read of `requested_object` using a validated transport-authenticated
+    /// [`AuthenticatedPeerIdentity`] at `now_unix_secs` against `admitted_issuers`.
+    ///
+    /// Validates `authenticated_peer` before delegating to [`Self::authorize`] with
+    /// `authenticated_peer.tenant_id`, ensuring callers cannot accidentally pass an unvalidated or
+    /// wire-supplied tenant string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] if `authenticated_peer` fails validation or [`Self::authorize`]
+    /// denies the read.
+    pub fn authorize_peer(
+        &self,
+        admitted_issuers: &[&str],
+        authenticated_peer: &AuthenticatedPeerIdentity,
+        requested_object: &Sha256Digest,
+        now_unix_secs: u64,
+    ) -> Result<(), ProtoError> {
+        authenticated_peer.validate()?;
+        self.authorize(
+            admitted_issuers,
+            &authenticated_peer.tenant_id,
+            requested_object,
+            now_unix_secs,
+        )
     }
 }
 
@@ -1994,5 +2273,315 @@ mod tests {
         // Exact MAX_FIELD_STRING_BYTES on CasPeerQuarantine peer_id succeeds.
         let mut q = CasPeerQuarantine::new();
         assert_eq!(q.record_corruption(&max_str), Ok(1));
+    }
+
+    #[test]
+    fn verified_merkle_tree_composition_traversal_and_rejections() -> Result<(), ProtoError> {
+        let c0 = digest_cas_chunk(b"slice-0")?;
+        let c1 = digest_cas_chunk(b"slice-1")?;
+        let c2 = digest_cas_chunk(b"slice-2")?;
+
+        let m0 = CasManifest {
+            total_bytes: 7,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![CasChunkEntry {
+                index: 0,
+                digest: c0,
+                length: 7,
+            }],
+        };
+        let m1 = CasManifest {
+            total_bytes: 7,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![CasChunkEntry {
+                index: 0,
+                digest: c1,
+                length: 7,
+            }],
+        };
+        let m2 = CasManifest {
+            total_bytes: 7,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![CasChunkEntry {
+                index: 0,
+                digest: c2,
+                length: 7,
+            }],
+        };
+
+        let md0 = m0.file_digest()?;
+        let md1 = m1.file_digest()?;
+        let md2 = m2.file_digest()?;
+
+        // Level-1 Merkle nodes compose ordered CasManifest digests.
+        let l1_a = CasMerkleNode {
+            level: 1,
+            children: vec![md0, md1],
+        };
+        let l1_b = CasMerkleNode {
+            level: 1,
+            children: vec![md2],
+        };
+        let l1_a_digest = l1_a.node_digest()?;
+        let l1_b_digest = l1_b.node_digest()?;
+
+        // Level-2 Merkle root composes ordered level-1 CasMerkleNode digests.
+        let l2_root = CasMerkleNode {
+            level: 2,
+            children: vec![l1_a_digest, l1_b_digest],
+        };
+        let l2_root_digest = l2_root.node_digest()?;
+
+        // Level-3 Merkle node composes level-2 nodes (distinguishes level - 1 from level / 1 and + 1).
+        let l3_root = CasMerkleNode {
+            level: 3,
+            children: vec![l2_root_digest],
+        };
+        let l3_root_digest = l3_root.node_digest()?;
+        let v_l3 = l3_root.clone().verify_into(&l3_root_digest)?;
+        let v_l2_from_l3 = v_l3.verify_child_node(0, l2_root.clone())?;
+        assert_eq!(v_l2_from_l3.level(), 2);
+        assert_eq!(
+            v_l3.verify_child_node(0, l1_a.clone()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_level_mismatch"
+            })
+        );
+        assert_eq!(
+            v_l3.verify_child_node(0, l3_root),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_level_mismatch"
+            })
+        );
+        let l4_node = CasMerkleNode {
+            level: 4,
+            children: vec![l3_root_digest],
+        };
+        assert_eq!(
+            v_l3.verify_child_node(0, l4_node),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_level_mismatch"
+            })
+        );
+
+        let wrong_digest = Sha256Digest::from_bytes([0x99; 32]);
+        assert_eq!(
+            l2_root.clone().verify_into(&wrong_digest),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "merkle_node_digest_mismatch"
+            })
+        );
+
+        let v_root = l2_root.clone().verify_into(&l2_root_digest)?;
+        assert_eq!(v_root.node(), &l2_root);
+        assert_eq!(v_root.node_digest(), &l2_root_digest);
+        assert_eq!(v_root.level(), 2);
+        assert_eq!(v_root.children(), &[l1_a_digest, l1_b_digest]);
+
+        // Direct step-by-step verification: L2 -> L1 -> leaf manifests.
+        let v_l1_a = v_root.verify_child_node(0, l1_a.clone())?;
+        assert_eq!(v_l1_a.level(), 1);
+        assert_eq!(v_l1_a.node_digest(), &l1_a_digest);
+        let vm0 = v_l1_a.verify_leaf_manifest(0, m0.clone())?;
+        assert_eq!(vm0.file_digest(), &md0);
+
+        // Reject mixed child kinds: manifest under level >= 2 and node under level == 1.
+        assert_eq!(
+            v_root.verify_leaf_manifest(0, m0.clone()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_interior_node_requires_node_children"
+            })
+        );
+        assert_eq!(
+            v_l1_a.verify_child_node(0, l1_b.clone()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_level_one_requires_manifest_children"
+            })
+        );
+
+        // Reject out-of-range child indices on both methods.
+        assert_eq!(
+            v_root.verify_child_node(2, l1_a.clone()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_index_out_of_range"
+            })
+        );
+        assert_eq!(
+            v_l1_a.verify_leaf_manifest(2, m0.clone()),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_index_out_of_range"
+            })
+        );
+
+        // Reject invalid level transitions (L2 -> L2) and digest mismatch.
+        assert_eq!(
+            v_root.verify_child_node(0, l2_root),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_level_mismatch"
+            })
+        );
+        assert_eq!(
+            v_root.verify_child_node(0, l1_b.clone()),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "merkle_node_digest_mismatch"
+            })
+        );
+        assert_eq!(
+            v_l1_a.verify_leaf_manifest(0, m1.clone()),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "manifest_digest_mismatch"
+            })
+        );
+
+        // Level depth ceiling enforcement: exact MAX_MERKLE_TREE_DEPTH valid; +1 rejected.
+        let at_max_depth = CasMerkleNode {
+            level: MAX_MERKLE_TREE_DEPTH,
+            children: vec![l2_root_digest],
+        };
+        assert_eq!(at_max_depth.validate(), Ok(()));
+        let over_max_depth = CasMerkleNode {
+            level: MAX_MERKLE_TREE_DEPTH + 1,
+            children: vec![l2_root_digest],
+        };
+        assert_eq!(
+            over_max_depth.validate(),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_level_exceeds_max_depth"
+            })
+        );
+
+        // Full composed tree traversal derives exact total byte length (7 + 7 + 7 = 21).
+        // Total visits = 1 (root) + 2 (L1 nodes) + 3 (manifests) = 6.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(l1_a_digest, l1_a);
+        nodes.insert(l1_b_digest, l1_b);
+        let mut manifests = BTreeMap::new();
+        manifests.insert(md0, m0);
+        manifests.insert(md1, m1);
+        manifests.insert(md2, m2);
+
+        let load_node_calls = core::cell::Cell::new(0usize);
+        let mut load_node = |d: &Sha256Digest| {
+            load_node_calls.set(load_node_calls.get() + 1);
+            nodes
+                .get(d)
+                .cloned()
+                .ok_or(ProtoError::CasIntegrityFailure {
+                    reason: "missing_merkle_node",
+                })
+        };
+        let mut load_manifest = |d: &Sha256Digest| {
+            manifests
+                .get(d)
+                .cloned()
+                .ok_or(ProtoError::CasIntegrityFailure {
+                    reason: "missing_manifest",
+                })
+        };
+
+        assert_eq!(
+            v_root.verify_composed_tree_total_bytes(6, &mut load_node, &mut load_manifest),
+            Ok(21)
+        );
+        assert_eq!(load_node_calls.get(), 2);
+
+        // Visit budget exact boundaries: 0 and 1 stop before loading any interior node;
+        // budget 5 loads both L1 nodes (visit 2 and visit 5) and stops before the 3rd leaf (visit 6).
+        load_node_calls.set(0);
+        assert_eq!(
+            v_root.verify_composed_tree_total_bytes(0, &mut load_node, &mut load_manifest),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_merkle_traversal_visits"
+            })
+        );
+        assert_eq!(load_node_calls.get(), 0);
+
+        load_node_calls.set(0);
+        assert_eq!(
+            v_root.verify_composed_tree_total_bytes(1, &mut load_node, &mut load_manifest),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_merkle_traversal_visits"
+            })
+        );
+        assert_eq!(load_node_calls.get(), 0);
+
+        load_node_calls.set(0);
+        assert_eq!(
+            v_root.verify_composed_tree_total_bytes(5, &mut load_node, &mut load_manifest),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_merkle_traversal_visits"
+            })
+        );
+        assert_eq!(load_node_calls.get(), 2);
+
+        // Verify level-1 direct composed traversal with 2 x 8 GiB manifests = 16 GiB cleanly.
+        let big_chunks: Vec<CasChunkEntry> = (0..MAX_CAS_MANIFEST_CHUNKS)
+            .map(|i| CasChunkEntry {
+                index: i as u32,
+                digest: c0,
+                length: CAS_CHUNK_BYTES,
+            })
+            .collect();
+        let big_manifest = CasManifest {
+            total_bytes: (MAX_CAS_MANIFEST_CHUNKS as u64) * u64::from(CAS_CHUNK_BYTES),
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: big_chunks,
+        };
+        let big_md = big_manifest.file_digest()?;
+        let big_l1 = CasMerkleNode {
+            level: 1,
+            children: vec![big_md, big_md],
+        };
+        let big_l1_digest = big_l1.node_digest()?;
+        let v_big_l1 = big_l1.verify_into(&big_l1_digest)?;
+        let mut no_nodes = |_: &Sha256Digest| {
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "unexpected_node_load",
+            })
+        };
+        let mut load_big_manifest = |d: &Sha256Digest| {
+            if *d == big_md {
+                Ok(big_manifest.clone())
+            } else {
+                Err(ProtoError::CasIntegrityFailure {
+                    reason: "missing_manifest",
+                })
+            }
+        };
+        assert_eq!(
+            v_big_l1.verify_composed_tree_total_bytes(3, &mut no_nodes, &mut load_big_manifest),
+            Ok(2 * (MAX_CAS_MANIFEST_CHUNKS as u64) * u64::from(CAS_CHUNK_BYTES))
+        );
+
+        // CasCapabilityScope::authorize_peer enforces validated transport-authenticated identity.
+        let admitted = ["issuer-1"];
+        let cap = verify_test_cap("issuer-1", "tenant-a", l2_root_digest, 500, &admitted)?;
+        let valid_peer = AuthenticatedPeerIdentity {
+            tenant_id: "tenant-a".to_string(),
+            agent_id: "agent-1".to_string(),
+        };
+        assert_eq!(
+            cap.authorize_peer(&admitted, &valid_peer, &l2_root_digest, 499),
+            Ok(())
+        );
+        let wrong_tenant_peer = AuthenticatedPeerIdentity {
+            tenant_id: "tenant-b".to_string(),
+            agent_id: "agent-1".to_string(),
+        };
+        assert_eq!(
+            cap.authorize_peer(&admitted, &wrong_tenant_peer, &l2_root_digest, 499),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "scope_mismatch"
+            })
+        );
+        let invalid_peer = AuthenticatedPeerIdentity {
+            tenant_id: "tenant-a".to_string(),
+            agent_id: String::new(),
+        };
+        assert_eq!(
+            cap.authorize_peer(&admitted, &invalid_peer, &l2_root_digest, 499),
+            Err(ProtoError::MissingRequiredField { field: "agent_id" })
+        );
+        Ok(())
     }
 }
