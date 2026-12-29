@@ -26,8 +26,10 @@ pub enum TelemetryError {
     },
     /// Telemetry endpoint URL uses a non-HTTPS scheme.
     InsecureEndpointScheme,
-    /// Telemetry endpoint URL embeds credentials (`user:pass@host`) or query/fragment tokens.
+    /// Telemetry endpoint URL embeds credentials (`user:pass@host`) in its authority.
     EndpointContainsCredentials,
+    /// Telemetry endpoint URL contains a query string (`?`) or fragment (`#`).
+    EndpointContainsQueryOrFragment,
     /// Telemetry endpoint path does not match the selected protocol contract.
     EndpointPathMismatch {
         /// Expected required path suffix for the configured protocol.
@@ -174,7 +176,13 @@ impl fmt::Display for TelemetryError {
             Self::EndpointContainsCredentials => {
                 write!(
                     f,
-                    "telemetry endpoint URL must not embed credentials, query parameters, or fragments"
+                    "telemetry endpoint URL must not embed credentials in authority"
+                )
+            }
+            Self::EndpointContainsQueryOrFragment => {
+                write!(
+                    f,
+                    "telemetry endpoint URL must not contain query parameters or fragments"
                 )
             }
             Self::EndpointPathMismatch { expected_suffix } => {

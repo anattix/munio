@@ -27,8 +27,23 @@ pub const MAX_EVENT_ID_BYTES: usize = 128;
 /// Maximum UTF-8 byte length of process names, executable paths, and operation tokens.
 pub const MAX_OBSERVATION_FIELD_BYTES: usize = 256;
 
+/// Maximum UTF-8 byte length of a low-cardinality trace span operation name.
+pub const MAX_SPAN_NAME_BYTES: usize = 128;
+
+/// Maximum JSON nesting depth permitted for a [`TelemetryRecord::body`] AFTER OTLP `AnyValue`
+/// wrapping, preserving strict headroom below `MCJ1_MAX_DEPTH` (`64`) for the OTLP envelope.
+pub const MAX_BODY_OTLP_DEPTH: usize = 48;
+
+/// Maximum MCJ-1 value nodes permitted for a [`TelemetryRecord::body`] AFTER OTLP `AnyValue`
+/// wrapping.
+pub const MAX_BODY_OTLP_NODES: usize = 4_096;
+
+/// Maximum cumulative UTF-8 string bytes permitted for a [`TelemetryRecord::body`] AFTER OTLP
+/// `AnyValue` wrapping.
+pub const MAX_BODY_OTLP_STRING_BYTES: usize = 65_536;
+
 /// Untrusted tenant-routing attribute keys rejected on caller-supplied metadata so tenant
-/// routing derives exclusively from authenticated exporter configuration.
+/// routing derives exclusively from exporter configuration.
 pub const UNTRUSTED_TENANT_ATTRIBUTE_KEYS: [&str; 10] = [
     "account_id",
     "customer_id",
@@ -42,15 +57,213 @@ pub const UNTRUSTED_TENANT_ATTRIBUTE_KEYS: [&str; 10] = [
     "x_scope_orgid",
 ];
 
+/// Reserved system-stamped attribute keys that callers may not spoof in record attributes.
+const RESERVED_SYSTEM_ATTRIBUTE_KEYS: [&str; 6] = [
+    "loki.structured_metadata",
+    "munio.event_id",
+    "munio.otlp_version",
+    "munio.record_class",
+    "munio.retention_proof",
+    "munio.source_evidence_record_id",
+];
+
+/// Return `true` when `key` matches a reserved system-stamped attribute key (ASCII
+/// case-insensitive).
+#[must_use]
+pub fn is_reserved_system_attribute_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    RESERVED_SYSTEM_ATTRIBUTE_KEYS.contains(&lower.as_str())
+}
+
 /// Return `true` when `key` attempts to supply or spoof a tenant-routing attribute.
+///
+/// Normalizes `key` by lowercasing ASCII and stripping `.`, `_`, `-`, and `:` separators before
+/// checking for tenant/organization/account identity aliases (`tenant`, `orgid`, `scopeorg`,
+/// `accountid`, `customerid`).
 #[must_use]
 pub fn is_untrusted_tenant_attribute_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    UNTRUSTED_TENANT_ATTRIBUTE_KEYS.contains(&lower.as_str())
-        || lower.starts_with("munio.tenant")
-        || lower.starts_with("munio_tenant")
-        || lower.starts_with("x-scope-org")
-        || lower.starts_with("x_scope_org")
+    let mut normalized = String::with_capacity(key.len());
+    for byte in key.bytes() {
+        if !matches!(byte, b'.' | b'_' | b'-' | b':') {
+            normalized.push(char::from(byte.to_ascii_lowercase()));
+        }
+    }
+    normalized.contains("tenant")
+        || normalized.contains("orgid")
+        || normalized.contains("scopeorg")
+        || normalized.contains("accountid")
+        || normalized.contains("customerid")
+}
+
+/// Measured MCJ-1 budget footprint of a [`TelemetryRecord::body`] after OTLP `AnyValue` wrapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtlpBodyBudget {
+    /// Post-wrapping JSON nesting depth (`<= MAX_BODY_OTLP_DEPTH`).
+    pub depth: usize,
+    /// Post-wrapping MCJ-1 value node count (`<= MAX_BODY_OTLP_NODES`).
+    pub nodes: usize,
+    /// Post-wrapping cumulative UTF-8 string bytes (`<= MAX_BODY_OTLP_STRING_BYTES`).
+    pub string_bytes: usize,
+}
+
+/// Measure and enforce the post-OTLP-`AnyValue`-wrapping depth, node, and string-byte budget of
+/// `value`.
+///
+/// # Errors
+///
+/// Returns [`TelemetryError::InvalidField`] if the wrapped OTLP representation would exceed
+/// [`MAX_BODY_OTLP_DEPTH`], [`MAX_BODY_OTLP_NODES`], or [`MAX_BODY_OTLP_STRING_BYTES`].
+pub fn measure_otlp_any_value_budget(value: &JsonValue) -> Result<OtlpBodyBudget, TelemetryError> {
+    let mut nodes = 0usize;
+    let mut string_bytes = 0usize;
+    let depth = measure_otlp_any_value_recursive(value, 0, &mut nodes, &mut string_bytes)?;
+    Ok(OtlpBodyBudget {
+        depth,
+        nodes,
+        string_bytes,
+    })
+}
+
+fn account_body_nodes(nodes: &mut usize, add: usize) -> Result<(), TelemetryError> {
+    let next = nodes.checked_add(add).ok_or(TelemetryError::InvalidField {
+        field: "body",
+        reason: "record body exceeds post-OTLP-wrapping node budget",
+    })?;
+    if next > MAX_BODY_OTLP_NODES {
+        return Err(TelemetryError::InvalidField {
+            field: "body",
+            reason: "record body exceeds post-OTLP-wrapping node budget",
+        });
+    }
+    *nodes = next;
+    Ok(())
+}
+
+fn account_body_strings(string_bytes: &mut usize, add: usize) -> Result<(), TelemetryError> {
+    let next = string_bytes
+        .checked_add(add)
+        .ok_or(TelemetryError::InvalidField {
+            field: "body",
+            reason: "record body exceeds post-OTLP-wrapping string byte budget",
+        })?;
+    if next > MAX_BODY_OTLP_STRING_BYTES {
+        return Err(TelemetryError::InvalidField {
+            field: "body",
+            reason: "record body exceeds post-OTLP-wrapping string byte budget",
+        });
+    }
+    *string_bytes = next;
+    Ok(())
+}
+
+const fn decimal_i64_len(n: i64) -> usize {
+    let digits = match n.unsigned_abs().checked_ilog10() {
+        Some(d) => (d as usize) + 1,
+        None => 1,
+    };
+    if n < 0 { digits + 1 } else { digits }
+}
+
+fn measure_otlp_any_value_recursive(
+    value: &JsonValue,
+    current_depth: usize,
+    nodes: &mut usize,
+    string_bytes: &mut usize,
+) -> Result<usize, TelemetryError> {
+    match value {
+        JsonValue::Null => {
+            let depth = current_depth.saturating_add(1);
+            if depth > MAX_BODY_OTLP_DEPTH {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body exceeds post-OTLP-wrapping nesting depth limit",
+                });
+            }
+            account_body_nodes(nodes, 1)?;
+            Ok(depth)
+        }
+        JsonValue::Bool(_) => {
+            let depth = current_depth.saturating_add(2);
+            if depth > MAX_BODY_OTLP_DEPTH {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body exceeds post-OTLP-wrapping nesting depth limit",
+                });
+            }
+            // {"boolValue": true}
+            account_body_nodes(nodes, 2)?;
+            account_body_strings(string_bytes, "boolValue".len())?;
+            Ok(depth)
+        }
+        JsonValue::Int(n) => {
+            let depth = current_depth.saturating_add(2);
+            if depth > MAX_BODY_OTLP_DEPTH {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body exceeds post-OTLP-wrapping nesting depth limit",
+                });
+            }
+            // {"intValue": "<decimal>"}
+            account_body_nodes(nodes, 2)?;
+            account_body_strings(string_bytes, "intValue".len() + decimal_i64_len(*n))?;
+            Ok(depth)
+        }
+        JsonValue::String(s) => {
+            let depth = current_depth.saturating_add(2);
+            if depth > MAX_BODY_OTLP_DEPTH {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body exceeds post-OTLP-wrapping nesting depth limit",
+                });
+            }
+            // {"stringValue": "..."}
+            account_body_nodes(nodes, 2)?;
+            account_body_strings(string_bytes, "stringValue".len().saturating_add(s.len()))?;
+            Ok(depth)
+        }
+        JsonValue::Array(items) => {
+            // {"arrayValue": {"values": [ item... ]}} -> +3 nesting levels for container
+            let container_depth = current_depth.saturating_add(3);
+            if container_depth > MAX_BODY_OTLP_DEPTH {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body exceeds post-OTLP-wrapping nesting depth limit",
+                });
+            }
+            account_body_nodes(nodes, 3)?;
+            account_body_strings(string_bytes, "arrayValue".len() + "values".len())?;
+            let mut max_depth = container_depth;
+            for item in items {
+                let d =
+                    measure_otlp_any_value_recursive(item, container_depth, nodes, string_bytes)?;
+                max_depth = max_depth.max(d);
+            }
+            Ok(max_depth)
+        }
+        JsonValue::Object(entries) => {
+            // {"kvlistValue": {"values": [ {"key": k, "value": v}... ]}}
+            // Container adds 3 levels; each kv entry object adds 1 more level (total +4 before value).
+            let container_depth = current_depth.saturating_add(3);
+            if container_depth > MAX_BODY_OTLP_DEPTH {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body exceeds post-OTLP-wrapping nesting depth limit",
+                });
+            }
+            account_body_nodes(nodes, 3)?;
+            account_body_strings(string_bytes, "kvlistValue".len() + "values".len())?;
+            let mut max_depth = container_depth;
+            for (k, v) in entries {
+                let entry_depth = container_depth.saturating_add(1);
+                // kv object node + key string value node
+                account_body_nodes(nodes, 2)?;
+                account_body_strings(string_bytes, "key".len() + "value".len() + k.len())?;
+                let d = measure_otlp_any_value_recursive(v, entry_depth, nodes, string_bytes)?;
+                max_depth = max_depth.max(d);
+            }
+            Ok(max_depth)
+        }
+    }
 }
 
 /// Telemetry record classification enforcing sampling immunity and queue eviction priority.
@@ -210,7 +423,15 @@ pub fn evaluate_sampling(
         }
     })?;
     let bytes = digest.as_bytes();
-    let bucket_permille = u16::from_be_bytes([bytes[0], bytes[1]]) % 1_000;
+    let sample_u64 = u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    // Unbiased 64-bit fixed-point projection into 0..1000: ((sample_u64 * 1000) >> 64).
+    let bucket_permille = u16::try_from((u128::from(sample_u64) * 1_000) >> 64).map_err(|_| {
+        TelemetryError::PayloadEncodingFailed {
+            reason: "trace sampling bucket conversion overflow",
+        }
+    })?;
     sampling_decision_for_bucket(class, bucket_permille, sampling_permille).ok_or(
         TelemetryError::InvalidSamplingRate {
             permille: sampling_permille,
@@ -265,9 +486,12 @@ pub struct TelemetryRecord {
     event_id: String,
     record_class: RecordClass,
     timestamp_unix_nanos: u64,
+    end_timestamp_unix_nanos: Option<u64>,
+    span_name: Option<String>,
     severity_number: u8,
     severity_text: String,
     body: JsonValue,
+    body_otlp_budget: OtlpBodyBudget,
     attributes: BTreeMap<String, AttributeValue>,
     trace_id: Option<String>,
     span_id: Option<String>,
@@ -325,6 +549,7 @@ impl TelemetryRecord {
                 reason: "must be 1..=32 printable ASCII bytes",
             });
         }
+        let body_otlp_budget = measure_otlp_any_value_budget(&body)?;
         if attributes.len() > MAX_RECORD_ATTRIBUTES {
             return Err(TelemetryError::TooManyAttributes {
                 max: MAX_RECORD_ATTRIBUTES,
@@ -348,6 +573,12 @@ impl TelemetryRecord {
             }
             if is_untrusted_tenant_attribute_key(key) {
                 return Err(TelemetryError::UntrustedTenantOverrideAttribute { key: key.clone() });
+            }
+            if is_reserved_system_attribute_key(key) {
+                return Err(TelemetryError::InvalidField {
+                    field: "attributes",
+                    reason: "reserved system attribute key cannot be supplied by caller",
+                });
             }
             if let AttributeValue::String(s) = value {
                 if s.len() > MAX_ATTRIBUTE_VALUE_BYTES {
@@ -387,14 +618,49 @@ impl TelemetryRecord {
             event_id,
             record_class,
             timestamp_unix_nanos,
+            end_timestamp_unix_nanos: None,
+            span_name: None,
             severity_number,
             severity_text,
             body,
+            body_otlp_budget,
             attributes,
             trace_id,
             span_id,
             source_evidence_record_id,
         })
+    }
+
+    /// Attach a stable low-cardinality operation name and measured end timestamp to an
+    /// [`RecordClass::OperationalTrace`] record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if the record is not an `OperationalTrace`,
+    /// `operation_name` fails identifier validation (`1..=128` bytes), or
+    /// `end_timestamp_unix_nanos < timestamp_unix_nanos`.
+    pub fn with_trace_span_metadata(
+        mut self,
+        operation_name: impl Into<String>,
+        end_timestamp_unix_nanos: u64,
+    ) -> Result<Self, TelemetryError> {
+        if self.record_class != RecordClass::OperationalTrace {
+            return Err(TelemetryError::InvalidField {
+                field: "span_name",
+                reason: "trace span metadata applies only to operational_trace records",
+            });
+        }
+        let operation_name = operation_name.into();
+        validate_identifier_token(&operation_name, "span_name", MAX_SPAN_NAME_BYTES)?;
+        if end_timestamp_unix_nanos < self.timestamp_unix_nanos {
+            return Err(TelemetryError::InvalidField {
+                field: "end_timestamp_unix_nanos",
+                reason: "span end timestamp must be greater than or equal to start timestamp",
+            });
+        }
+        self.span_name = Some(operation_name);
+        self.end_timestamp_unix_nanos = Some(end_timestamp_unix_nanos);
+        Ok(self)
     }
 
     /// Access-controlled drill-down event identifier.
@@ -409,10 +675,62 @@ impl TelemetryRecord {
         self.record_class
     }
 
-    /// Event timestamp in Unix nanoseconds.
+    /// Event (or span start) timestamp in Unix nanoseconds.
     #[must_use]
     pub const fn timestamp_unix_nanos(&self) -> u64 {
         self.timestamp_unix_nanos
+    }
+
+    /// Optional measured span end timestamp in Unix nanoseconds (`>= timestamp_unix_nanos`).
+    #[must_use]
+    pub const fn end_timestamp_unix_nanos(&self) -> Option<u64> {
+        self.end_timestamp_unix_nanos
+    }
+
+    /// Optional stable low-cardinality trace span operation name.
+    #[must_use]
+    pub fn span_name(&self) -> Option<&str> {
+        self.span_name.as_deref()
+    }
+
+    /// Post-OTLP-wrapping MCJ-1 budget measured for [`Self::body`].
+    #[must_use]
+    pub const fn body_otlp_budget(&self) -> OtlpBodyBudget {
+        self.body_otlp_budget
+    }
+
+    /// Deterministic upper-bound queue memory footprint estimate in bytes for this record.
+    #[must_use]
+    pub fn estimated_queue_bytes(&self) -> usize {
+        let mut bytes = 128usize
+            .saturating_add(self.event_id.len())
+            .saturating_add(self.severity_text.len())
+            .saturating_add(self.body_otlp_budget.string_bytes)
+            .saturating_add(self.body_otlp_budget.nodes.saturating_mul(16));
+        if let Some(ref name) = self.span_name {
+            bytes = bytes.saturating_add(name.len());
+        }
+        if let Some(ref tid) = self.trace_id {
+            bytes = bytes.saturating_add(tid.len());
+        }
+        if let Some(ref sid) = self.span_id {
+            bytes = bytes.saturating_add(sid.len());
+        }
+        if let Some(ref src) = self.source_evidence_record_id {
+            bytes = bytes.saturating_add(src.len());
+        }
+        for (k, v) in &self.attributes {
+            let val_len = match v {
+                AttributeValue::String(s) => s.len(),
+                AttributeValue::Int(_) => 20,
+                AttributeValue::Bool(_) => 5,
+            };
+            bytes = bytes
+                .saturating_add(32)
+                .saturating_add(k.len())
+                .saturating_add(val_len);
+        }
+        bytes
     }
 
     /// OTel severity number (`1..=24`).
@@ -785,4 +1103,242 @@ fn validate_nonzero_lower_hex(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_BODY_OTLP_DEPTH, MAX_BODY_OTLP_NODES, MAX_BODY_OTLP_STRING_BYTES, RecordClass,
+        TelemetryRecord, account_body_nodes, account_body_strings, decimal_i64_len,
+        measure_otlp_any_value_recursive,
+    };
+    use munio_contracts::mcj1::JsonValue;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn body_budget_accounting_and_decimal_len_boundaries_are_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut nodes = 0;
+        account_body_nodes(&mut nodes, MAX_BODY_OTLP_NODES)?;
+        assert_eq!(nodes, MAX_BODY_OTLP_NODES);
+        assert!(account_body_nodes(&mut nodes, 1).is_err());
+        let mut over_nodes = MAX_BODY_OTLP_NODES;
+        assert!(account_body_nodes(&mut over_nodes, 2).is_err());
+
+        let mut strings = 0;
+        account_body_strings(&mut strings, MAX_BODY_OTLP_STRING_BYTES)?;
+        assert_eq!(strings, MAX_BODY_OTLP_STRING_BYTES);
+        assert!(account_body_strings(&mut strings, 1).is_err());
+
+        assert_eq!(decimal_i64_len(0), 1);
+        assert_eq!(decimal_i64_len(1), 1);
+        assert_eq!(decimal_i64_len(9), 1);
+        assert_eq!(decimal_i64_len(10), 2);
+        assert_eq!(decimal_i64_len(999), 3);
+        assert_eq!(decimal_i64_len(-1), 2);
+        assert_eq!(decimal_i64_len(-10), 3);
+        assert_eq!(decimal_i64_len(i64::MAX), 19);
+        assert_eq!(decimal_i64_len(i64::MIN), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn otlp_any_value_budget_measurement_enforces_exact_depth_nodes_and_strings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Null,
+                MAX_BODY_OTLP_DEPTH - 1,
+                &mut n,
+                &mut s
+            )?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert!(
+            measure_otlp_any_value_recursive(&JsonValue::Null, MAX_BODY_OTLP_DEPTH, &mut n, &mut s)
+                .is_err()
+        );
+
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Bool(true),
+                MAX_BODY_OTLP_DEPTH - 2,
+                &mut n,
+                &mut s,
+            )?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Bool(true),
+                MAX_BODY_OTLP_DEPTH - 1,
+                &mut n,
+                &mut s,
+            )
+            .is_err()
+        );
+
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Int(12345),
+                MAX_BODY_OTLP_DEPTH - 2,
+                &mut n,
+                &mut s,
+            )?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert_eq!(s, "intValue".len() + 5);
+        assert!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Int(12345),
+                MAX_BODY_OTLP_DEPTH - 1,
+                &mut n,
+                &mut s,
+            )
+            .is_err()
+        );
+
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::String("hi".to_owned()),
+                MAX_BODY_OTLP_DEPTH - 2,
+                &mut n,
+                &mut s,
+            )?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::String("hi".to_owned()),
+                MAX_BODY_OTLP_DEPTH - 1,
+                &mut n,
+                &mut s,
+            )
+            .is_err()
+        );
+
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Array(Vec::new()),
+                MAX_BODY_OTLP_DEPTH - 3,
+                &mut n,
+                &mut s,
+            )?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert_eq!(s, "arrayValue".len() + "values".len());
+        assert!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Array(Vec::new()),
+                MAX_BODY_OTLP_DEPTH - 2,
+                &mut n,
+                &mut s,
+            )
+            .is_err()
+        );
+        assert!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Array(Vec::new()),
+                MAX_BODY_OTLP_DEPTH - 1,
+                &mut n,
+                &mut s,
+            )
+            .is_err()
+        );
+
+        // Mixed-depth array verifies max_depth retains the deepest element.
+        let (mut n, mut s) = (0, 0);
+        let nested_array = JsonValue::Array(vec![
+            JsonValue::Null,
+            JsonValue::Array(vec![JsonValue::Bool(true)]),
+            JsonValue::Null,
+        ]);
+        assert_eq!(
+            measure_otlp_any_value_recursive(&nested_array, 0, &mut n, &mut s)?,
+            8
+        );
+
+        // Object container and entry depth boundaries + exact string-byte accounting.
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Object(BTreeMap::new()),
+                MAX_BODY_OTLP_DEPTH - 3,
+                &mut n,
+                &mut s,
+            )?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert_eq!(s, "kvlistValue".len() + "values".len());
+        assert!(
+            measure_otlp_any_value_recursive(
+                &JsonValue::Object(BTreeMap::new()),
+                MAX_BODY_OTLP_DEPTH - 2,
+                &mut n,
+                &mut s,
+            )
+            .is_err()
+        );
+
+        let one_entry = JsonValue::Object(BTreeMap::from([("ab".to_owned(), JsonValue::Null)]));
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(&one_entry, MAX_BODY_OTLP_DEPTH - 5, &mut n, &mut s,)?,
+            MAX_BODY_OTLP_DEPTH
+        );
+        assert_eq!(
+            s,
+            "kvlistValue".len() + "values".len() + "key".len() + "value".len() + "ab".len()
+        );
+        assert!(
+            measure_otlp_any_value_recursive(&one_entry, MAX_BODY_OTLP_DEPTH - 3, &mut n, &mut s,)
+                .is_err()
+        );
+        assert!(
+            measure_otlp_any_value_recursive(&one_entry, MAX_BODY_OTLP_DEPTH - 2, &mut n, &mut s,)
+                .is_err()
+        );
+
+        let mixed_obj = JsonValue::Object(BTreeMap::from([
+            (
+                "deep".to_owned(),
+                JsonValue::Array(vec![JsonValue::Bool(true)]),
+            ),
+            ("shallow".to_owned(), JsonValue::Null),
+        ]));
+        let (mut n, mut s) = (0, 0);
+        assert_eq!(
+            measure_otlp_any_value_recursive(&mixed_obj, 0, &mut n, &mut s)?,
+            9
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trace_span_metadata_allows_equal_start_and_end_timestamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let trace = TelemetryRecord::new(
+            "trace-eq-ts",
+            RecordClass::OperationalTrace,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            BTreeMap::new(),
+            Some("0123456789abcdef0123456789abcdef".to_owned()),
+            Some("0123456789abcdef".to_owned()),
+            None,
+        )?
+        .with_trace_span_metadata("op.zero_duration", 1_700_000_000_000_000_000)?;
+        assert_eq!(
+            trace.end_timestamp_unix_nanos(),
+            Some(1_700_000_000_000_000_000)
+        );
+        Ok(())
+    }
 }

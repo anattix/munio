@@ -2,16 +2,19 @@
 //!
 //! Enforces strict separation between OTLP protocols (`OtlpGrpc`, `OtlpHttp`, Grafana
 //! `Loki`/`Mimir`/`Tempo` native OTLP endpoints) and Splunk HTTP Event Collector (`SplunkHec`).
-//! Tenant routing is derived exclusively from authenticated [`DestinationConfig::tenant_id`],
-//! never from untrusted log or span attributes.
+//! Tenant routing is derived exclusively from configuration-bound
+//! [`DestinationConfig::tenant_id`], never from untrusted log or span attributes. Callers MUST
+//! obtain the [`TenantId`] passed to [`DestinationConfig::new`] from an authenticated principal
+//! or tenant session context.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::Duration;
 
 use munio_contracts::tenancy::TenantId;
 
 use crate::error::TelemetryError;
-use crate::model::is_untrusted_tenant_attribute_key;
+use crate::model::{is_reserved_system_attribute_key, is_untrusted_tenant_attribute_key};
 
 /// Pinned OpenTelemetry Protocol (OTLP) specification version targeted by encoders.
 pub const OTLP_SPEC_VERSION: &str = "1.12.0";
@@ -28,8 +31,33 @@ pub const MAX_BATCH_SIZE: usize = 1_024;
 /// Maximum retry attempts per item after transient failures or partial rejections.
 pub const MAX_RETRY_ATTEMPTS: u8 = 16;
 
-/// Maximum UTF-8 byte length of a destination identifier.
-pub const MAX_DESTINATION_ID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length of a destination identifier (aligned with
+/// [`crate::metrics::MAX_LABEL_VALUE_BYTES`] so every valid destination ID exports cleanly as a
+/// dashboard metric label).
+pub const MAX_DESTINATION_ID_BYTES: usize = 64;
+
+const _: () = assert!(MAX_DESTINATION_ID_BYTES <= crate::metrics::MAX_LABEL_VALUE_BYTES);
+
+/// Minimum per-destination queue byte budget (`4 KiB`).
+pub const MIN_QUEUE_MAX_BYTES: usize = 4 * 1024;
+
+/// Default per-destination queue byte budget (`16 MiB`).
+pub const DEFAULT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard ceiling on per-destination queue byte budget (`64 MiB`).
+pub const MAX_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default per-destination transport send timeout (`5_000 ms`).
+pub const DEFAULT_SEND_TIMEOUT_MILLIS: u64 = 5_000;
+
+/// Hard ceiling on per-destination transport send timeout (`300_000 ms` = 5 minutes).
+pub const MAX_SEND_TIMEOUT_MILLIS: u64 = 300_000;
+
+/// Maximum RFC 1123 hostname length in bytes.
+const MAX_HOSTNAME_BYTES: usize = 253;
+
+/// Maximum RFC 1123 DNS label length in bytes.
+const MAX_HOSTNAME_LABEL_BYTES: usize = 63;
 
 /// Maximum UTF-8 byte length of an endpoint URL.
 pub const MAX_ENDPOINT_URL_BYTES: usize = 512;
@@ -151,7 +179,7 @@ impl ExportProtocol {
     }
 }
 
-/// Validated canonical destination identifier (`[a-z0-9][a-z0-9._-]{0,127}`).
+/// Validated canonical destination identifier (`[a-z0-9][a-z0-9._-]{0,63}`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DestinationId(String);
 
@@ -276,10 +304,11 @@ impl EndpointUrl {
     /// # Errors
     ///
     /// Returns [`TelemetryError::InsecureEndpointScheme`] for non-`https://` URLs,
-    /// [`TelemetryError::EndpointContainsCredentials`] for embedded credentials, query strings,
-    /// or fragments, [`TelemetryError::EndpointPathMismatch`] when the path does not satisfy
+    /// [`TelemetryError::EndpointContainsQueryOrFragment`] for query strings or fragments,
+    /// [`TelemetryError::EndpointContainsCredentials`] for embedded authority credentials,
+    /// [`TelemetryError::EndpointPathMismatch`] when the path does not satisfy
     /// `protocol.required_path_suffix()`, or [`TelemetryError::InvalidEndpointUrl`] for malformed
-    /// host/port/path syntax.
+    /// RFC 1123 host/port/path syntax or percent-encoded path segments.
     pub fn parse_for_protocol(raw: &str, protocol: ExportProtocol) -> Result<Self, TelemetryError> {
         if raw.is_empty() || raw.len() > MAX_ENDPOINT_URL_BYTES {
             return Err(TelemetryError::InvalidEndpointUrl {
@@ -295,7 +324,7 @@ impl EndpointUrl {
             return Err(TelemetryError::InsecureEndpointScheme);
         };
         if after_scheme.contains('?') || after_scheme.contains('#') {
-            return Err(TelemetryError::EndpointContainsCredentials);
+            return Err(TelemetryError::EndpointContainsQueryOrFragment);
         }
         let (authority, path) = match after_scheme.find('/') {
             Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
@@ -366,18 +395,30 @@ fn validate_authority(authority: &str) -> Result<(), TelemetryError> {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+    if host.is_empty() || host.len() > MAX_HOSTNAME_BYTES {
         return Err(TelemetryError::InvalidEndpointUrl {
             reason: "invalid hostname syntax",
         });
     }
-    if !host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return Err(TelemetryError::InvalidEndpointUrl {
-            reason: "hostname contains disallowed bytes",
-        });
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > MAX_HOSTNAME_LABEL_BYTES {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "hostname label length violates RFC 1123 (1..=63 bytes)",
+            });
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "hostname label must not start or end with '-'",
+            });
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "hostname contains disallowed bytes",
+            });
+        }
     }
     if let Some(port_str) = port_opt {
         validate_port(port_str)?;
@@ -408,6 +449,11 @@ fn validate_path(path: &str) -> Result<(), TelemetryError> {
     if !path.starts_with('/') || path.contains('\\') || path.contains("//") {
         return Err(TelemetryError::InvalidEndpointUrl {
             reason: "path must be normalized without backslashes or empty segments",
+        });
+    }
+    if path.contains('%') {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "path must not contain percent-encoded sequences",
         });
     }
     for segment in path.split('/').skip(1) {
@@ -449,7 +495,10 @@ pub struct ProtocolOptions {
     pub splunk_sourcetype: Option<String>,
 }
 
-/// Validated, immutable telemetry export destination bound to one authenticated tenant.
+/// Validated, immutable telemetry export destination bound to one configured tenant scope.
+///
+/// Callers MUST verify tenant authorization and principal identity before supplying `tenant_id`
+/// to [`DestinationConfig::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DestinationConfig {
     id: DestinationId,
@@ -458,8 +507,10 @@ pub struct DestinationConfig {
     endpoint: EndpointUrl,
     token_secret_ref: Option<TokenSecretRef>,
     queue_capacity: usize,
+    queue_max_bytes: usize,
     max_batch_size: usize,
     max_retries: u8,
+    send_timeout_millis: u64,
     trace_sampling_permille: u16,
     loki_structured_metadata_keys: BTreeSet<String>,
     splunk_index: Option<String>,
@@ -468,6 +519,11 @@ pub struct DestinationConfig {
 
 impl DestinationConfig {
     /// Construct and validate a telemetry destination configuration.
+    ///
+    /// # Caller Authentication Precondition
+    ///
+    /// This constructor validates configuration syntax and bounds only; it does not authenticate
+    /// the caller. Callers MUST derive `tenant_id` from an authenticated tenant/principal context.
     ///
     /// # Errors
     ///
@@ -544,6 +600,11 @@ impl DestinationConfig {
             if is_untrusted_tenant_attribute_key(key) {
                 return Err(TelemetryError::UntrustedTenantOverrideAttribute { key: key.clone() });
             }
+            if is_reserved_system_attribute_key(key) {
+                return Err(TelemetryError::InvalidStructuredMetadataKey {
+                    reason: "structured metadata key cannot reference a reserved system attribute",
+                });
+            }
         }
 
         if (options.splunk_index.is_some() || options.splunk_sourcetype.is_some())
@@ -569,13 +630,52 @@ impl DestinationConfig {
             endpoint,
             token_secret_ref,
             queue_capacity,
+            queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
             max_batch_size,
             max_retries,
+            send_timeout_millis: DEFAULT_SEND_TIMEOUT_MILLIS,
             trace_sampling_permille,
             loki_structured_metadata_keys: options.loki_structured_metadata_keys,
             splunk_index,
             splunk_sourcetype,
         })
+    }
+
+    /// Override the per-destination bounded queue byte budget (`MIN_QUEUE_MAX_BYTES..=MAX_QUEUE_MAX_BYTES`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if `queue_max_bytes` falls outside
+    /// `[MIN_QUEUE_MAX_BYTES, MAX_QUEUE_MAX_BYTES]`.
+    pub fn with_queue_max_bytes(mut self, queue_max_bytes: usize) -> Result<Self, TelemetryError> {
+        if !(MIN_QUEUE_MAX_BYTES..=MAX_QUEUE_MAX_BYTES).contains(&queue_max_bytes) {
+            return Err(TelemetryError::InvalidField {
+                field: "queue_max_bytes",
+                reason: "queue byte budget must be within 4096..=67108864 bytes",
+            });
+        }
+        self.queue_max_bytes = queue_max_bytes;
+        Ok(self)
+    }
+
+    /// Override the bounded per-destination transport send timeout (`1..=MAX_SEND_TIMEOUT_MILLIS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if `send_timeout_millis` is zero or exceeds
+    /// [`MAX_SEND_TIMEOUT_MILLIS`].
+    pub fn with_send_timeout_millis(
+        mut self,
+        send_timeout_millis: u64,
+    ) -> Result<Self, TelemetryError> {
+        if send_timeout_millis == 0 || send_timeout_millis > MAX_SEND_TIMEOUT_MILLIS {
+            return Err(TelemetryError::InvalidField {
+                field: "send_timeout_millis",
+                reason: "send timeout must be within 1..=300000 milliseconds",
+            });
+        }
+        self.send_timeout_millis = send_timeout_millis;
+        Ok(self)
     }
 
     /// Destination identifier.
@@ -584,7 +684,7 @@ impl DestinationConfig {
         &self.id
     }
 
-    /// Authenticated tenant scope bound to this destination.
+    /// Configured tenant scope bound to this destination.
     #[must_use]
     pub const fn tenant_id(&self) -> &TenantId {
         &self.tenant_id
@@ -608,10 +708,16 @@ impl DestinationConfig {
         self.token_secret_ref.as_ref()
     }
 
-    /// Maximum bounded queue depth for this destination.
+    /// Maximum bounded queue depth (item count) for this destination.
     #[must_use]
     pub const fn queue_capacity(&self) -> usize {
         self.queue_capacity
+    }
+
+    /// Maximum bounded queue memory budget in bytes for this destination.
+    #[must_use]
+    pub const fn queue_max_bytes(&self) -> usize {
+        self.queue_max_bytes
     }
 
     /// Maximum items dispatched per transport call.
@@ -620,10 +726,22 @@ impl DestinationConfig {
         self.max_batch_size
     }
 
-    /// Maximum retry attempts per item after transient failures or partial rejections.
+    /// Maximum retry attempts per item after transient failures or indexed partial rejections.
     #[must_use]
     pub const fn max_retries(&self) -> u8 {
         self.max_retries
+    }
+
+    /// Bounded send timeout for isolated per-destination transport dispatch in milliseconds.
+    #[must_use]
+    pub const fn send_timeout_millis(&self) -> u64 {
+        self.send_timeout_millis
+    }
+
+    /// Bounded send timeout for isolated per-destination transport dispatch.
+    #[must_use]
+    pub const fn send_timeout(&self) -> Duration {
+        Duration::from_millis(self.send_timeout_millis)
     }
 
     /// Deterministic operational trace sampling rate (`0..=1000` permille).

@@ -214,7 +214,7 @@ impl DashboardMetric {
 
 /// Pure `const` check comparing byte slices for equality without heap allocation.
 #[must_use]
-pub const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
+pub(crate) const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -289,6 +289,7 @@ pub fn validate_metric_label_key(key: &str) -> Result<(), TelemetryError> {
 pub struct MetricSample {
     metric: DashboardMetric,
     timestamp_unix_nanos: u64,
+    start_timestamp_unix_nanos: Option<u64>,
     value: i64,
     labels: BTreeMap<String, String>,
 }
@@ -344,9 +345,37 @@ impl MetricSample {
         Ok(Self {
             metric,
             timestamp_unix_nanos,
+            start_timestamp_unix_nanos: None,
             value,
             labels,
         })
+    }
+
+    /// Attach a cumulative counter start timestamp (`startTimeUnixNano`) to a [`MetricKind::Counter`]
+    /// sample.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidField`] if this metric is not a cumulative counter or if
+    /// `start_timestamp_unix_nanos > timestamp_unix_nanos`.
+    pub fn with_start_timestamp(
+        mut self,
+        start_timestamp_unix_nanos: u64,
+    ) -> Result<Self, TelemetryError> {
+        if !matches!(self.metric.kind(), MetricKind::Counter) {
+            return Err(TelemetryError::InvalidField {
+                field: "start_timestamp_unix_nanos",
+                reason: "cumulative start timestamp applies only to counter metrics",
+            });
+        }
+        if start_timestamp_unix_nanos > self.timestamp_unix_nanos {
+            return Err(TelemetryError::InvalidField {
+                field: "start_timestamp_unix_nanos",
+                reason: "counter start timestamp must not exceed observation timestamp",
+            });
+        }
+        self.start_timestamp_unix_nanos = Some(start_timestamp_unix_nanos);
+        Ok(self)
     }
 
     /// Dashboard metric instrument.
@@ -361,6 +390,12 @@ impl MetricSample {
         self.timestamp_unix_nanos
     }
 
+    /// Optional cumulative counter start timestamp in Unix nanoseconds.
+    #[must_use]
+    pub const fn start_timestamp_unix_nanos(&self) -> Option<u64> {
+        self.start_timestamp_unix_nanos
+    }
+
     /// Non-negative integer sample value.
     #[must_use]
     pub const fn value(&self) -> i64 {
@@ -371,6 +406,19 @@ impl MetricSample {
     #[must_use]
     pub const fn labels(&self) -> &BTreeMap<String, String> {
         &self.labels
+    }
+
+    /// Deterministic upper-bound queue memory footprint estimate in bytes for this metric sample.
+    #[must_use]
+    pub fn estimated_queue_bytes(&self) -> usize {
+        let mut bytes = 96usize.saturating_add(self.metric.metric_name().len());
+        for (k, v) in &self.labels {
+            bytes = bytes
+                .saturating_add(24)
+                .saturating_add(k.len())
+                .saturating_add(v.len());
+        }
+        bytes
     }
 }
 
@@ -439,6 +487,56 @@ impl MetricCardinalityTracker {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{DashboardMetric, MetricSample, bytes_eq};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn bytes_eq_handles_equal_different_length_and_mismatch() {
+        assert!(bytes_eq(b"", b""));
+        assert!(bytes_eq(b"protocol", b"protocol"));
+        assert!(!bytes_eq(b"protocol", b"protocols"));
+        assert!(!bytes_eq(b"protocol", b"protocoX"));
+    }
+
+    #[test]
+    fn counter_start_timestamp_boundary_and_estimated_queue_bytes_are_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bare = MetricSample::new(
+            DashboardMetric::ExportDropsTotal,
+            1_700_000_000_000_000_000,
+            5,
+            BTreeMap::new(),
+        )?;
+        assert_eq!(
+            bare.estimated_queue_bytes(),
+            96 + DashboardMetric::ExportDropsTotal.metric_name().len()
+        );
+
+        let equal_start = bare.with_start_timestamp(1_700_000_000_000_000_000)?;
+        assert_eq!(
+            equal_start.start_timestamp_unix_nanos(),
+            Some(1_700_000_000_000_000_000)
+        );
+
+        let labeled = MetricSample::new(
+            DashboardMetric::ExportBacklogItems,
+            1_700_000_000_000_000_000,
+            12,
+            BTreeMap::from([("destination_id".to_owned(), "siem-a".to_owned())]),
+        )?;
+        assert_eq!(
+            labeled.estimated_queue_bytes(),
+            96 + DashboardMetric::ExportBacklogItems.metric_name().len()
+                + 24
+                + "destination_id".len()
+                + "siem-a".len()
+        );
+        Ok(())
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
@@ -446,7 +544,10 @@ mod kani_proofs {
         is_forbidden_metric_label_key_exact,
     };
 
+    // Unwind bound 26 covers the 24-entry FORBIDDEN_METRIC_LABEL_KEYS table (+1 loop exit +1
+    // margin) and every key byte comparison inside `bytes_eq` (max key length 18 bytes <= 25).
     #[kani::proof]
+    #[kani::unwind(26)]
     fn kani_metric_label_allowlist_and_denylist_are_strictly_disjoint() {
         let allowed_idx: usize = kani::any();
         kani::assume(allowed_idx < ALLOWED_METRIC_LABEL_KEYS.len());

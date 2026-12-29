@@ -1,14 +1,20 @@
-//! Pinned OTLP `1.12.0` encoders, distinct Splunk HEC NDJSON encoder, and OCSF `1.10.0` bridges.
+//! Pinned OTLP `1.12.0` encoders (binary Protobuf + gRPC framing for `OtlpGrpc`, canonical JSON
+//! for OTLP/HTTP and Grafana OTLP), distinct Splunk HEC JSON encoder with fractional epoch
+//! seconds, and OCSF `1.10.0` bridges.
 //!
 //! Tenant routing attributes (`munio.tenant_id` and Grafana `X-Scope-OrgID`) are stamped
-//! exclusively from authenticated [`DestinationConfig::tenant_id`], never from untrusted caller
-//! metadata. Every exported payload carries `munio.retention_proof =
+//! exclusively from configuration-bound [`DestinationConfig::tenant_id`], never from untrusted
+//! caller metadata. Every exported payload carries `munio.retention_proof =
 //! "not_durable_compliance_retention"` so downstream collectors cannot misclassify telemetry
 //! acknowledgement as durable compliance retention.
+//!
+//! OTLP `schemaUrl` is intentionally omitted because these encoders pin the OTLP transport
+//! protocol version (`1.12.0`, stamped in `munio.otlp_version`) without claiming conformance to a
+//! specific OpenTelemetry Semantic Conventions schema URL.
 
 use std::collections::BTreeMap;
 
-use munio_contracts::mcj1::JsonValue;
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::tenancy::TenantId;
 use munio_evidence::OCSF_SCHEMA_VERSION;
 use munio_evidence::ocsf::{OcsfProjection, project_authenticated_to_ocsf};
@@ -20,8 +26,12 @@ use crate::metrics::{MetricKind, MetricSample};
 use crate::model::{
     ApiActivityAuditRecord, AttributeValue, ProcessObservationRecord, RecordClass, TelemetryRecord,
 };
+use crate::otlp_proto::{
+    GRPC_LOGS_EXPORT_PATH, GRPC_METRICS_EXPORT_PATH, GRPC_TRACES_EXPORT_PATH,
+    encode_logs_grpc_frame, encode_metrics_grpc_frame, encode_traces_grpc_frame,
+};
 
-/// Resource/event attribute key stamping the authenticated tenant scope.
+/// Resource/event attribute key stamping the configuration-bound tenant scope.
 pub const TENANT_SCOPE_ATTRIBUTE_KEY: &str = "munio.tenant_id";
 
 /// Resource/event attribute key declaring telemetry export is not durable compliance retention.
@@ -30,10 +40,11 @@ pub const RETENTION_PROOF_ATTRIBUTE_KEY: &str = "munio.retention_proof";
 /// Canonical value for [`RETENTION_PROOF_ATTRIBUTE_KEY`].
 pub const RETENTION_PROOF_ATTRIBUTE_VALUE: &str = "not_durable_compliance_retention";
 
-/// Pinned OTLP schema URL emitted on OTLP payloads.
-pub const OTLP_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.12.0";
+/// Default low-cardinality OTLP trace span operation name used when a trace record does not
+/// provide an explicit operation name via [`TelemetryRecord::with_trace_span_metadata`].
+pub const DEFAULT_TRACE_SPAN_NAME: &str = "munio.operation";
 
-/// HTTP header name used by Grafana Loki, Mimir, and Tempo for authenticated tenant routing.
+/// HTTP header name used by Grafana Loki, Mimir, and Tempo for tenant routing.
 pub const GRAFANA_SCOPE_HEADER: &str = "X-Scope-OrgID";
 
 /// OCSF `1.10.0` class UID for actual host process start/stop observations (`Process Activity`).
@@ -74,14 +85,20 @@ pub const fn api_activity_ocsf_register_entry() -> ApiActivityOcsfRegisterEntry 
 }
 
 /// Serialized wire payload produced for a single destination batch.
+///
+/// Supports both binary OTLP/gRPC length-prefixed Protobuf frames (`content_type =
+/// "application/grpc"`, [`Self::body_bytes`], [`Self::grpc_service_path`]) and UTF-8 canonical
+/// JSON payloads (`content_type = "application/json"`, [`Self::body`] and [`Self::body_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedPayload {
     protocol: ExportProtocol,
     signal: SignalKind,
     content_type: &'static str,
+    grpc_service_path: Option<&'static str>,
     tenant_id: TenantId,
     item_count: usize,
-    body: String,
+    body_bytes: Vec<u8>,
+    body_is_utf8_text: bool,
     structured_metadata_keys: Vec<String>,
     http_scope_header: Option<(&'static str, String)>,
 }
@@ -99,13 +116,20 @@ impl EncodedPayload {
         self.signal
     }
 
-    /// Wire media type (`application/json` for OTLP JSON, `application/x-ndjson` for Splunk HEC).
+    /// Wire media type (`application/grpc` for OTLP/gRPC binary Protobuf, `application/json` for
+    /// OTLP/HTTP, Grafana OTLP, and Splunk HEC).
     #[must_use]
     pub const fn content_type(&self) -> &'static str {
         self.content_type
     }
 
-    /// Authenticated tenant scope stamped into the payload and routing headers.
+    /// Canonical gRPC HTTP/2 `:path` service method when `protocol == ExportProtocol::OtlpGrpc`.
+    #[must_use]
+    pub const fn grpc_service_path(&self) -> Option<&'static str> {
+        self.grpc_service_path
+    }
+
+    /// Configuration-bound tenant scope stamped into the payload and routing headers.
     #[must_use]
     pub const fn tenant_id(&self) -> &TenantId {
         &self.tenant_id
@@ -117,10 +141,19 @@ impl EncodedPayload {
         self.item_count
     }
 
-    /// Canonical wire payload body.
+    /// Raw serialized wire bytes (gRPC-framed Protobuf for `OtlpGrpc`, UTF-8 JSON for HTTP/HEC).
     #[must_use]
-    pub fn body(&self) -> &str {
-        &self.body
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.body_bytes
+    }
+
+    /// UTF-8 JSON body for HTTP JSON and Splunk HEC payloads (`None` for binary `OtlpGrpc`).
+    #[must_use]
+    pub fn body(&self) -> Option<&str> {
+        if !self.body_is_utf8_text {
+            return None;
+        }
+        std::str::from_utf8(&self.body_bytes).ok()
     }
 
     /// Loki structured metadata keys attached when targeting `GrafanaLokiOtlp`.
@@ -129,7 +162,7 @@ impl EncodedPayload {
         &self.structured_metadata_keys
     }
 
-    /// Optional authenticated tenant HTTP routing header (for Grafana Loki/Mimir/Tempo).
+    /// Optional tenant HTTP routing header (for Grafana Loki/Mimir/Tempo).
     #[must_use]
     pub fn http_scope_header(&self) -> Option<(&'static str, &str)> {
         self.http_scope_header
@@ -139,16 +172,22 @@ impl EncodedPayload {
 }
 
 /// Encode a batch of log, audit, authorization, clinical, or signed-evidence records as pinned
-/// OTLP `1.12.0` JSON (`resourceLogs`).
+/// OTLP `1.12.0` wire data.
 ///
-/// Supports `OtlpGrpc`, `OtlpHttp`, and `GrafanaLokiOtlp`; rejects `SplunkHec`,
-/// `GrafanaMimirOtlp`, and `GrafanaTempoOtlp`.
+/// - `OtlpGrpc`: emits a gRPC length-prefixed binary Protobuf `ExportLogsServiceRequest`
+///   (`content_type = "application/grpc"`, `grpc_service_path = Some(...)`).
+/// - `OtlpHttp` and `GrafanaLokiOtlp`: emit canonical OTLP JSON (`resourceLogs`,
+///   `content_type = "application/json"`). When targeting `GrafanaLokiOtlp`, configured
+///   `loki_structured_metadata_keys` are emitted as a valid OTLP `kvlistValue` under
+///   `loki.structured_metadata`.
+///
+/// Rejects `SplunkHec`, `GrafanaMimirOtlp`, and `GrafanaTempoOtlp`.
 ///
 /// # Errors
 ///
 /// Returns [`TelemetryError::IncompatibleProtocol`] for non-OTLP-log protocols,
 /// [`TelemetryError::InvalidField`] on empty batches or non-log records, or
-/// [`TelemetryError::PayloadEncodingFailed`] if canonical MCJ-1 serialization fails.
+/// [`TelemetryError::PayloadEncodingFailed`] if serialization exceeds wire or MCJ-1 limits.
 pub fn encode_otlp_logs_batch(
     config: &DestinationConfig,
     records: &[TelemetryRecord],
@@ -165,7 +204,6 @@ pub fn encode_otlp_logs_batch(
             reason: "log batch must be non-empty",
         });
     }
-    let mut log_records = Vec::with_capacity(records.len());
     for rec in records {
         if rec.record_class().signal_kind() != SignalKind::Logs {
             return Err(TelemetryError::InvalidField {
@@ -173,6 +211,25 @@ pub fn encode_otlp_logs_batch(
                 reason: "OTLP logs batch requires log-signal records",
             });
         }
+    }
+    if config.protocol() == ExportProtocol::OtlpGrpc {
+        let framed = encode_logs_grpc_frame(config, records)?;
+        return Ok(EncodedPayload {
+            protocol: ExportProtocol::OtlpGrpc,
+            signal: SignalKind::Logs,
+            content_type: "application/grpc",
+            grpc_service_path: Some(GRPC_LOGS_EXPORT_PATH),
+            tenant_id: config.tenant_id().clone(),
+            item_count: records.len(),
+            body_bytes: framed,
+            body_is_utf8_text: false,
+            structured_metadata_keys: Vec::new(),
+            http_scope_header: None,
+        });
+    }
+
+    let mut log_records = Vec::with_capacity(records.len());
+    for rec in records {
         let mut attrs = build_record_otlp_attributes(rec);
         if config.protocol() == ExportProtocol::GrafanaLokiOtlp {
             let structured: Vec<JsonValue> = config
@@ -187,7 +244,7 @@ pub fn encode_otlp_logs_batch(
             if !structured.is_empty() {
                 attrs.push(otlp_kv(
                     "loki.structured_metadata",
-                    otlp_array_value(structured),
+                    otlp_kvlist_value(structured),
                 ));
             }
         }
@@ -222,10 +279,6 @@ pub fn encode_otlp_logs_batch(
     let mut resource_log = BTreeMap::new();
     resource_log.insert("resource".to_owned(), otlp_resource(config));
     resource_log.insert(
-        "schemaUrl".to_owned(),
-        JsonValue::String(OTLP_SCHEMA_URL.to_owned()),
-    );
-    resource_log.insert(
         "scopeLogs".to_owned(),
         JsonValue::Array(vec![JsonValue::Object(scope_log)]),
     );
@@ -245,9 +298,11 @@ pub fn encode_otlp_logs_batch(
         protocol: config.protocol(),
         signal: SignalKind::Logs,
         content_type: "application/json",
+        grpc_service_path: None,
         tenant_id: config.tenant_id().clone(),
         item_count: records.len(),
-        body,
+        body_bytes: body.into_bytes(),
+        body_is_utf8_text: true,
         structured_metadata_keys: config
             .loki_structured_metadata_keys()
             .iter()
@@ -258,15 +313,18 @@ pub fn encode_otlp_logs_batch(
 }
 
 /// Encode a batch of low-cardinality dashboard [`MetricSample`] values as pinned OTLP `1.12.0`
-/// JSON (`resourceMetrics`).
+/// wire data.
 ///
-/// Supports `OtlpGrpc`, `OtlpHttp`, and `GrafanaMimirOtlp`.
+/// - `OtlpGrpc`: emits a gRPC length-prefixed binary Protobuf `ExportMetricsServiceRequest`
+///   (`content_type = "application/grpc"`, `grpc_service_path = Some(...)`).
+/// - `OtlpHttp` and `GrafanaMimirOtlp`: emit canonical OTLP JSON (`resourceMetrics`,
+///   `content_type = "application/json"`).
 ///
 /// # Errors
 ///
 /// Returns [`TelemetryError::IncompatibleProtocol`] for non-metric protocols,
 /// [`TelemetryError::InvalidField`] on empty batches, or
-/// [`TelemetryError::PayloadEncodingFailed`] if canonical serialization fails.
+/// [`TelemetryError::PayloadEncodingFailed`] if serialization exceeds wire or MCJ-1 limits.
 pub fn encode_otlp_metrics_batch(
     config: &DestinationConfig,
     samples: &[MetricSample],
@@ -283,6 +341,21 @@ pub fn encode_otlp_metrics_batch(
             reason: "metric batch must be non-empty",
         });
     }
+    if config.protocol() == ExportProtocol::OtlpGrpc {
+        let framed = encode_metrics_grpc_frame(config, samples)?;
+        return Ok(EncodedPayload {
+            protocol: ExportProtocol::OtlpGrpc,
+            signal: SignalKind::Metrics,
+            content_type: "application/grpc",
+            grpc_service_path: Some(GRPC_METRICS_EXPORT_PATH),
+            tenant_id: config.tenant_id().clone(),
+            item_count: samples.len(),
+            body_bytes: framed,
+            body_is_utf8_text: false,
+            structured_metadata_keys: Vec::new(),
+            http_scope_header: None,
+        });
+    }
 
     let mut metrics_arr = Vec::with_capacity(samples.len());
     for sample in samples {
@@ -293,6 +366,12 @@ pub fn encode_otlp_metrics_batch(
             .collect();
         let mut dp = BTreeMap::new();
         dp.insert("attributes".to_owned(), JsonValue::Array(dp_attrs));
+        if let Some(start_ts) = sample.start_timestamp_unix_nanos() {
+            dp.insert(
+                "startTimeUnixNano".to_owned(),
+                JsonValue::String(start_ts.to_string()),
+            );
+        }
         dp.insert(
             "timeUnixNano".to_owned(),
             JsonValue::String(sample.timestamp_unix_nanos().to_string()),
@@ -341,10 +420,6 @@ pub fn encode_otlp_metrics_batch(
     let mut resource_metric = BTreeMap::new();
     resource_metric.insert("resource".to_owned(), otlp_resource(config));
     resource_metric.insert(
-        "schemaUrl".to_owned(),
-        JsonValue::String(OTLP_SCHEMA_URL.to_owned()),
-    );
-    resource_metric.insert(
         "scopeMetrics".to_owned(),
         JsonValue::Array(vec![JsonValue::Object(scope_metric)]),
     );
@@ -364,23 +439,32 @@ pub fn encode_otlp_metrics_batch(
         protocol: config.protocol(),
         signal: SignalKind::Metrics,
         content_type: "application/json",
+        grpc_service_path: None,
         tenant_id: config.tenant_id().clone(),
         item_count: samples.len(),
-        body,
+        body_bytes: body.into_bytes(),
+        body_is_utf8_text: true,
         structured_metadata_keys: Vec::new(),
         http_scope_header: grafana_scope_header(config),
     })
 }
 
-/// Encode a batch of operational trace spans as pinned OTLP `1.12.0` JSON (`resourceSpans`).
+/// Encode a batch of operational trace spans as pinned OTLP `1.12.0` wire data.
 ///
-/// Supports `OtlpGrpc`, `OtlpHttp`, and `GrafanaTempoOtlp`.
+/// - `OtlpGrpc`: emits a gRPC length-prefixed binary Protobuf `ExportTraceServiceRequest`
+///   (`content_type = "application/grpc"`, `grpc_service_path = Some(...)`).
+/// - `OtlpHttp` and `GrafanaTempoOtlp`: emit canonical OTLP JSON (`resourceSpans`,
+///   `content_type = "application/json"`).
+///
+/// Each span uses a stable low-cardinality operation name (`span_name` or
+/// [`DEFAULT_TRACE_SPAN_NAME`], keeping per-event `event_id` in `munio.event_id`) and preserves
+/// measured span duration (`endTimeUnixNano >= startTimeUnixNano`).
 ///
 /// # Errors
 ///
 /// Returns [`TelemetryError::IncompatibleProtocol`] for non-trace protocols,
 /// [`TelemetryError::InvalidField`] on empty batches or non-trace records, or
-/// [`TelemetryError::PayloadEncodingFailed`] if canonical serialization fails.
+/// [`TelemetryError::PayloadEncodingFailed`] if serialization exceeds wire or MCJ-1 limits.
 pub fn encode_otlp_traces_batch(
     config: &DestinationConfig,
     records: &[TelemetryRecord],
@@ -397,7 +481,6 @@ pub fn encode_otlp_traces_batch(
             reason: "trace batch must be non-empty",
         });
     }
-    let mut spans = Vec::with_capacity(records.len());
     for rec in records {
         if rec.record_class() != RecordClass::OperationalTrace {
             return Err(TelemetryError::InvalidField {
@@ -405,18 +488,44 @@ pub fn encode_otlp_traces_batch(
                 reason: "OTLP traces batch requires operational_trace records",
             });
         }
+    }
+    if config.protocol() == ExportProtocol::OtlpGrpc {
+        let framed = encode_traces_grpc_frame(config, records)?;
+        return Ok(EncodedPayload {
+            protocol: ExportProtocol::OtlpGrpc,
+            signal: SignalKind::Traces,
+            content_type: "application/grpc",
+            grpc_service_path: Some(GRPC_TRACES_EXPORT_PATH),
+            tenant_id: config.tenant_id().clone(),
+            item_count: records.len(),
+            body_bytes: framed,
+            body_is_utf8_text: false,
+            structured_metadata_keys: Vec::new(),
+            http_scope_header: None,
+        });
+    }
+
+    let mut spans = Vec::with_capacity(records.len());
+    for rec in records {
         let (Some(trace_id), Some(span_id)) = (rec.trace_id(), rec.span_id()) else {
             return Err(TelemetryError::InvalidField {
                 field: "trace_id",
                 reason: "missing trace_id or span_id on trace record",
             });
         };
+        let end_ts = rec
+            .end_timestamp_unix_nanos()
+            .unwrap_or(rec.timestamp_unix_nanos());
         let mut span = BTreeMap::new();
         span.insert("traceId".to_owned(), JsonValue::String(trace_id.to_owned()));
         span.insert("spanId".to_owned(), JsonValue::String(span_id.to_owned()));
         span.insert(
             "name".to_owned(),
-            JsonValue::String(rec.event_id().to_owned()),
+            JsonValue::String(
+                rec.span_name()
+                    .unwrap_or(DEFAULT_TRACE_SPAN_NAME)
+                    .to_owned(),
+            ),
         );
         span.insert(
             "startTimeUnixNano".to_owned(),
@@ -424,7 +533,7 @@ pub fn encode_otlp_traces_batch(
         );
         span.insert(
             "endTimeUnixNano".to_owned(),
-            JsonValue::String(rec.timestamp_unix_nanos().to_string()),
+            JsonValue::String(end_ts.to_string()),
         );
         span.insert(
             "attributes".to_owned(),
@@ -439,10 +548,6 @@ pub fn encode_otlp_traces_batch(
 
     let mut resource_span = BTreeMap::new();
     resource_span.insert("resource".to_owned(), otlp_resource(config));
-    resource_span.insert(
-        "schemaUrl".to_owned(),
-        JsonValue::String(OTLP_SCHEMA_URL.to_owned()),
-    );
     resource_span.insert(
         "scopeSpans".to_owned(),
         JsonValue::Array(vec![JsonValue::Object(scope_span)]),
@@ -463,16 +568,18 @@ pub fn encode_otlp_traces_batch(
         protocol: config.protocol(),
         signal: SignalKind::Traces,
         content_type: "application/json",
+        grpc_service_path: None,
         tenant_id: config.tenant_id().clone(),
         item_count: records.len(),
-        body,
+        body_bytes: body.into_bytes(),
+        body_is_utf8_text: true,
         structured_metadata_keys: Vec::new(),
         http_scope_header: grafana_scope_header(config),
     })
 }
 
 /// Encode a batch of log/audit/evidence records as translated Splunk HTTP Event Collector (HEC)
-/// newline-delimited JSON (`application/x-ndjson`).
+/// JSON event objects (`application/json`) preserving fractional epoch seconds in `time`.
 ///
 /// Strictly distinct from OTLP: rejects every OTLP protocol and never embeds `token_secret_ref`
 /// or raw credential values inside the event payload.
@@ -499,6 +606,27 @@ pub fn encode_splunk_hec_batch(
         });
     }
     let tenant_str = config.tenant_id().to_string();
+    let sourcetype_json = JsonValue::String(
+        config
+            .splunk_sourcetype()
+            .unwrap_or("munio:telemetry")
+            .to_owned(),
+    )
+    .to_canonical_string()
+    .map_err(|_| TelemetryError::PayloadEncodingFailed {
+        reason: "failed to serialize Splunk HEC sourcetype",
+    })?;
+    let index_json = match config.splunk_index() {
+        Some(index) => Some(
+            JsonValue::String(index.to_owned())
+                .to_canonical_string()
+                .map_err(|_| TelemetryError::PayloadEncodingFailed {
+                    reason: "failed to serialize Splunk HEC index",
+                })?,
+        ),
+        None => None,
+    };
+
     let mut lines = Vec::with_capacity(records.len());
     for rec in records {
         if rec.record_class().signal_kind() != SignalKind::Logs {
@@ -545,45 +673,158 @@ pub fn encode_splunk_hec_batch(
             );
         }
 
-        let mut envelope = BTreeMap::new();
-        let time_secs =
-            i64::try_from(rec.timestamp_unix_nanos() / 1_000_000_000).map_err(|_| {
-                TelemetryError::PayloadEncodingFailed {
-                    reason: "timestamp exceeds Splunk HEC integer range",
-                }
-            })?;
-        envelope.insert("time".to_owned(), JsonValue::Int(time_secs));
-        envelope.insert(
-            "sourcetype".to_owned(),
-            JsonValue::String(
-                config
-                    .splunk_sourcetype()
-                    .unwrap_or("munio:telemetry")
-                    .to_owned(),
-            ),
-        );
-        if let Some(index) = config.splunk_index() {
-            envelope.insert("index".to_owned(), JsonValue::String(index.to_owned()));
-        }
-        envelope.insert("event".to_owned(), JsonValue::Object(event));
-        let line = JsonValue::Object(envelope)
+        let event_json = JsonValue::Object(event)
             .to_canonical_string()
             .map_err(|_| TelemetryError::PayloadEncodingFailed {
-                reason: "failed to serialize Splunk HEC event line",
+                reason: "failed to serialize Splunk HEC event body",
             })?;
+        let time_literal = format_splunk_hec_time(rec.timestamp_unix_nanos());
+
+        let mut line = String::with_capacity(event_json.len() + 96);
+        line.push_str("{\"event\":");
+        line.push_str(&event_json);
+        if let Some(ref idx_json) = index_json {
+            line.push_str(",\"index\":");
+            line.push_str(idx_json);
+        }
+        line.push_str(",\"sourcetype\":");
+        line.push_str(&sourcetype_json);
+        line.push_str(",\"time\":");
+        line.push_str(&time_literal);
+        line.push('}');
         lines.push(line);
     }
 
     Ok(EncodedPayload {
         protocol: ExportProtocol::SplunkHec,
         signal: SignalKind::Logs,
-        content_type: "application/x-ndjson",
+        content_type: "application/json",
+        grpc_service_path: None,
         tenant_id: config.tenant_id().clone(),
         item_count: records.len(),
-        body: lines.join("\n"),
+        body_bytes: lines.join("\n").into_bytes(),
+        body_is_utf8_text: true,
         structured_metadata_keys: Vec::new(),
         http_scope_header: None,
     })
+}
+
+/// Format Unix nanoseconds as a JSON numeric epoch-seconds literal preserving subsecond precision
+/// for Splunk HEC (`<secs>` when subsecond nanos are zero, `<secs>.<trimmed_nanos>` otherwise).
+fn format_splunk_hec_time(timestamp_unix_nanos: u64) -> String {
+    let secs = timestamp_unix_nanos / 1_000_000_000;
+    let nanos = timestamp_unix_nanos % 1_000_000_000;
+    if nanos == 0 {
+        return secs.to_string();
+    }
+    let frac_padded = format!("{nanos:09}");
+    let frac = frac_padded.trim_end_matches('0');
+    format!("{secs}.{frac}")
+}
+
+/// Conservative upper-bound MCJ-1 `(nodes, string_bytes)` cost of an OTLP JSON outer envelope
+/// (`resourceLogs`/`resourceMetrics`/`resourceSpans`, `resource`, `scope`, and fixed keys).
+pub(crate) const OTLP_JSON_ENVELOPE_OVERHEAD_NODES: usize = 64;
+pub(crate) const OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES: usize = 2_048;
+
+/// Target safety budget for packing one OTLP JSON batch strictly inside MCJ-1 limits.
+pub(crate) const OTLP_JSON_BATCH_MAX_NODES: usize = MCJ1_MAX_NODES;
+pub(crate) const OTLP_JSON_BATCH_MAX_STRING_BYTES: usize = MCJ1_MAX_STRING_BYTES;
+
+/// Estimate the exact upper-bound MCJ-1 `(nodes, string_bytes)` consumed by one log record inside
+/// an OTLP/HTTP or Grafana Loki JSON batch.
+pub(crate) fn estimate_otlp_log_record_mcj1_cost(
+    config: &DestinationConfig,
+    rec: &TelemetryRecord,
+) -> (usize, usize) {
+    let body = rec.body_otlp_budget();
+    // Base LogRecord object + timeUnixNano + severityNumber + severityText + attributes array
+    // + optional traceId/spanId + 3 system attrs (event_id, record_class, optional source_evidence)
+    let mut nodes = 24usize.saturating_add(body.nodes);
+    let mut string_bytes = 256usize
+        .saturating_add(body.string_bytes)
+        .saturating_add(rec.event_id().len())
+        .saturating_add(rec.severity_text().len())
+        .saturating_add(rec.source_evidence_record_id().map_or(0, str::len));
+
+    for (k, v) in rec.attributes() {
+        // Each otlp_kv is: kv object + key string + value object + scalar value = 4 nodes
+        nodes = nodes.saturating_add(4);
+        let val_str_bytes = match v {
+            AttributeValue::String(s) => "stringValue".len().saturating_add(s.len()),
+            AttributeValue::Int(_) => "intValue".len() + 20,
+            AttributeValue::Bool(_) => "boolValue".len(),
+        };
+        string_bytes = string_bytes
+            .saturating_add("key".len() + "value".len())
+            .saturating_add(k.len())
+            .saturating_add(val_str_bytes);
+    }
+
+    if config.protocol() == ExportProtocol::GrafanaLokiOtlp
+        && !config.loki_structured_metadata_keys().is_empty()
+    {
+        // loki.structured_metadata kvlistValue container + matched attribute copies
+        nodes = nodes.saturating_add(6);
+        string_bytes = string_bytes.saturating_add(64);
+        for k in config.loki_structured_metadata_keys() {
+            if let Some(v) = rec.attributes().get(k) {
+                nodes = nodes.saturating_add(4);
+                let val_str_bytes = match v {
+                    AttributeValue::String(s) => "stringValue".len().saturating_add(s.len()),
+                    AttributeValue::Int(_) => "intValue".len() + 20,
+                    AttributeValue::Bool(_) => "boolValue".len(),
+                };
+                string_bytes = string_bytes
+                    .saturating_add("key".len() + "value".len())
+                    .saturating_add(k.len())
+                    .saturating_add(val_str_bytes);
+            }
+        }
+    }
+
+    (nodes, string_bytes)
+}
+
+/// Estimate the upper-bound MCJ-1 `(nodes, string_bytes)` consumed by one metric sample inside an
+/// OTLP/HTTP or Grafana Mimir JSON batch.
+pub(crate) fn estimate_otlp_metric_sample_mcj1_cost(sample: &MetricSample) -> (usize, usize) {
+    let mut nodes = 16usize;
+    let mut string_bytes = 256usize.saturating_add(sample.metric().metric_name().len());
+    for (k, v) in sample.labels() {
+        nodes = nodes.saturating_add(4);
+        string_bytes = string_bytes
+            .saturating_add("key".len() + "value".len() + "stringValue".len())
+            .saturating_add(k.len())
+            .saturating_add(v.len());
+    }
+    (nodes, string_bytes)
+}
+
+/// Estimate the upper-bound MCJ-1 `(nodes, string_bytes)` consumed by one trace span inside an
+/// OTLP/HTTP or Grafana Tempo JSON batch.
+pub(crate) fn estimate_otlp_trace_record_mcj1_cost(rec: &TelemetryRecord) -> (usize, usize) {
+    let mut nodes = 24usize;
+    let mut string_bytes = 320usize
+        .saturating_add(rec.event_id().len())
+        .saturating_add(
+            rec.span_name()
+                .map_or(DEFAULT_TRACE_SPAN_NAME.len(), str::len),
+        )
+        .saturating_add(rec.source_evidence_record_id().map_or(0, str::len));
+    for (k, v) in rec.attributes() {
+        nodes = nodes.saturating_add(4);
+        let val_str_bytes = match v {
+            AttributeValue::String(s) => "stringValue".len().saturating_add(s.len()),
+            AttributeValue::Int(_) => "intValue".len() + 20,
+            AttributeValue::Bool(_) => "boolValue".len(),
+        };
+        string_bytes = string_bytes
+            .saturating_add("key".len() + "value".len())
+            .saturating_add(k.len())
+            .saturating_add(val_str_bytes);
+    }
+    (nodes, string_bytes)
 }
 
 /// Project a cryptographically [`AuthenticatedEvidence`] record into pinned OCSF `1.10.0`
@@ -920,6 +1161,14 @@ fn otlp_array_value(values: Vec<JsonValue>) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+fn otlp_kvlist_value(values: Vec<JsonValue>) -> JsonValue {
+    let mut kvlist = BTreeMap::new();
+    kvlist.insert("values".to_owned(), JsonValue::Array(values));
+    let mut obj = BTreeMap::new();
+    obj.insert("kvlistValue".to_owned(), JsonValue::Object(kvlist));
+    JsonValue::Object(obj)
+}
+
 fn json_to_otlp_any_value(value: &JsonValue) -> JsonValue {
     let mut obj = BTreeMap::new();
     match value {
@@ -942,10 +1191,168 @@ fn json_to_otlp_any_value(value: &JsonValue) -> JsonValue {
                 .iter()
                 .map(|(k, v)| otlp_kv(k, json_to_otlp_any_value(v)))
                 .collect();
-            let mut kvlist = BTreeMap::new();
-            kvlist.insert("values".to_owned(), JsonValue::Array(kvs));
-            obj.insert("kvlistValue".to_owned(), JsonValue::Object(kvlist));
+            return otlp_kvlist_value(kvs);
         }
     }
     JsonValue::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_TRACE_SPAN_NAME, estimate_otlp_log_record_mcj1_cost,
+        estimate_otlp_metric_sample_mcj1_cost, estimate_otlp_trace_record_mcj1_cost,
+    };
+    use crate::config::{
+        DestinationConfig, DestinationId, ExportProtocol, ProtocolOptions, TokenSecretRef,
+    };
+    use crate::metrics::{DashboardMetric, MetricSample};
+    use crate::model::{AttributeValue, RecordClass, TelemetryRecord};
+    use munio_contracts::mcj1::JsonValue;
+    use munio_contracts::tenancy::TenantId;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn test_dest(
+        protocol: ExportProtocol,
+        loki_keys: BTreeSet<String>,
+    ) -> Result<DestinationConfig, Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+        let dest_id = DestinationId::parse("cost-test")?;
+        let secret = TokenSecretRef::parse("openbao://munio/telemetry/token")?;
+        let opts = ProtocolOptions {
+            loki_structured_metadata_keys: loki_keys,
+            ..ProtocolOptions::default()
+        };
+        let endpoint = match protocol {
+            ExportProtocol::GrafanaLokiOtlp => "https://collector.example.net/otlp/v1/logs",
+            _ => "https://collector.example.net/v1/ingest",
+        };
+        Ok(DestinationConfig::new(
+            dest_id,
+            tenant,
+            protocol,
+            endpoint,
+            Some(secret),
+            64,
+            16,
+            2,
+            1_000,
+            opts,
+        )?)
+    }
+
+    #[test]
+    fn mcj1_cost_estimators_return_exact_node_and_string_byte_budgets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "k_str".to_owned(),
+            AttributeValue::String("hello".to_owned()),
+        );
+        attrs.insert("k_int".to_owned(), AttributeValue::Int(42));
+        attrs.insert("k_bool".to_owned(), AttributeValue::Bool(true));
+
+        let log_rec = TelemetryRecord::new(
+            "evt-cost-1",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("body".to_owned()),
+            attrs.clone(),
+            None,
+            None,
+            Some("ev-src-1".to_owned()),
+        )?;
+
+        let expected_attrs_str =
+            ("key".len() + "value".len() + "k_str".len() + "stringValue".len() + "hello".len())
+                + ("key".len() + "value".len() + "k_int".len() + "intValue".len() + 20)
+                + ("key".len() + "value".len() + "k_bool".len() + "boolValue".len());
+        let base_log_nodes = 24 + log_rec.body_otlp_budget().nodes + 3 * 4;
+        let base_log_str = 256
+            + log_rec.body_otlp_budget().string_bytes
+            + "evt-cost-1".len()
+            + "INFO".len()
+            + "ev-src-1".len()
+            + expected_attrs_str;
+
+        // Non-Loki OTLP/HTTP
+        let http_cfg = test_dest(ExportProtocol::OtlpHttp, BTreeSet::new())?;
+        assert_eq!(
+            estimate_otlp_log_record_mcj1_cost(&http_cfg, &log_rec),
+            (base_log_nodes, base_log_str)
+        );
+
+        // Loki with empty structured metadata keys matches non-Loki cost
+        let loki_empty = test_dest(ExportProtocol::GrafanaLokiOtlp, BTreeSet::new())?;
+        assert_eq!(
+            estimate_otlp_log_record_mcj1_cost(&loki_empty, &log_rec),
+            (base_log_nodes, base_log_str)
+        );
+
+        // Loki with matched String/Int/Bool + unmatched structured metadata keys
+        let loki_keys = BTreeSet::from([
+            "k_str".to_owned(),
+            "k_int".to_owned(),
+            "k_bool".to_owned(),
+            "k_missing".to_owned(),
+        ]);
+        let loki_full = test_dest(ExportProtocol::GrafanaLokiOtlp, loki_keys)?;
+        assert_eq!(
+            estimate_otlp_log_record_mcj1_cost(&loki_full, &log_rec),
+            (
+                base_log_nodes + 6 + 3 * 4,
+                base_log_str + 64 + expected_attrs_str,
+            )
+        );
+
+        // Metric sample cost
+        let sample = MetricSample::new(
+            DashboardMetric::ExportBacklogItems,
+            1_700_000_000_000_000_000,
+            7,
+            BTreeMap::from([
+                ("destination_id".to_owned(), "dest-a".to_owned()),
+                ("protocol".to_owned(), "otlp_http".to_owned()),
+            ]),
+        )?;
+        let expected_metric_str = 256
+            + DashboardMetric::ExportBacklogItems.metric_name().len()
+            + ("key".len()
+                + "value".len()
+                + "stringValue".len()
+                + "destination_id".len()
+                + "dest-a".len())
+            + ("key".len()
+                + "value".len()
+                + "stringValue".len()
+                + "protocol".len()
+                + "otlp_http".len());
+        assert_eq!(
+            estimate_otlp_metric_sample_mcj1_cost(&sample),
+            (16 + 2 * 4, expected_metric_str)
+        );
+
+        // Trace record cost
+        let trace_rec = TelemetryRecord::new(
+            "evt-trace-1",
+            RecordClass::OperationalTrace,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            attrs,
+            Some("0123456789abcdef0123456789abcdef".to_owned()),
+            Some("0123456789abcdef".to_owned()),
+            None,
+        )?;
+        let expected_trace_str =
+            320 + "evt-trace-1".len() + DEFAULT_TRACE_SPAN_NAME.len() + expected_attrs_str;
+        assert_eq!(
+            estimate_otlp_trace_record_mcj1_cost(&trace_rec),
+            (24 + 3 * 4, expected_trace_str)
+        );
+        Ok(())
+    }
 }
