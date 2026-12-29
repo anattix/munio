@@ -1332,13 +1332,15 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                 if existing.record != *record {
                     return Ok(RejectionResolution::Unresolved);
                 }
-                Ok(RejectionResolution::ProvenCommitted(AnchorAckRecord {
-                    tenant_id: existing.record.tenant_id.clone(),
-                    trust_root_id: existing.record.trust_root_id,
-                    role_id: existing.record.role_id,
-                    sequence: existing.record.sequence,
-                    checkpoint_digest: existing.checkpoint_digest,
-                }))
+                Ok(RejectionResolution::ProvenCommitted(
+                    AnchorAckRecord::asserted_verified(
+                        existing.record.tenant_id.clone(),
+                        existing.record.trust_root_id,
+                        existing.record.role_id,
+                        existing.record.sequence,
+                        existing.checkpoint_digest,
+                    ),
+                ))
             }
         }
     }
@@ -1487,7 +1489,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                     ));
                 }
                 self.check_anchor_id_against_pin(local, ack_anchor_id)?;
-                if ack_rec.tenant_id == record.tenant_id {
+                if *ack_rec.tenant_id() == record.tenant_id {
                     let ack_scope = self.signing_epoch_scope(ack_anchor_id, &record.tenant_id);
                     enforce_persisted_signing_epoch(
                         local,
@@ -1499,13 +1501,13 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                 }
                 ack_anchor_to_pin = Some(ack_anchor_id);
                 (
-                    AnchorAckState::AssertedVerified(ack_rec.clone()),
+                    AnchorAckState::asserted_verified(ack_rec.clone()),
                     Some(ack_rec),
                 )
             }
-            Err(AnchorTransportError::TimeoutUncertain(_)) => (AnchorAckState::Uncertain, None),
+            Err(AnchorTransportError::TimeoutUncertain(_)) => (AnchorAckState::uncertain(), None),
             Err(AnchorTransportError::Unavailable(_) | AnchorTransportError::LockContention(_)) => {
-                (AnchorAckState::Absent, None)
+                (AnchorAckState::absent(), None)
             }
             Err(
                 AnchorTransportError::PreCommitRejected(TrustAnchorError::Conflict { .. })
@@ -1549,7 +1551,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                     return Err(CoordinatorError::AnchorRejectedCleared(err));
                 }
                 Ok(RejectionResolution::ProvenCommitted(ack_rec)) => (
-                    AnchorAckState::AssertedVerified(ack_rec.clone()),
+                    AnchorAckState::asserted_verified(ack_rec.clone()),
                     Some(ack_rec),
                 ),
                 Ok(RejectionResolution::Unresolved) => {

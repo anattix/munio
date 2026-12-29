@@ -1729,13 +1729,13 @@ fn coordinator_rejects_stale_offline_and_stale_retry_and_enforces_cas()
     assert!(store.pending.is_empty());
 
     // Direct CAS mismatch on InMemoryIntentStore is rejected.
-    let dummy_ack = AnchorAckRecord {
-        tenant_id: t.clone(),
-        trust_root_id: 1,
-        role_id: 1,
-        sequence: 3,
-        checkpoint_digest: Sha512Digest::from_bytes([0x33; 64]),
-    };
+    let dummy_ack = AnchorAckRecord::asserted_verified(
+        t.clone(),
+        1,
+        1,
+        3,
+        Sha512Digest::from_bytes([0x33; 64]),
+    );
     assert!(
         store
             .commit_anchored_advance(
@@ -3162,9 +3162,9 @@ fn hardening_covers_os_rng_nonce_caps_conflict_proof_intent_guards_floors_and_co
         prev_checkpoint_digest: latest_fl.checkpoint_digest,
     };
     let explicit_ack = fl_client.acknowledge_record(explicit_rec.clone())?;
-    assert_eq!(explicit_ack.sequence, 3);
+    assert_eq!(explicit_ack.sequence(), 3);
     assert_eq!(
-        explicit_ack.checkpoint_digest,
+        explicit_ack.checkpoint_digest(),
         explicit_rec.checkpoint_digest()?
     );
 
@@ -3748,7 +3748,18 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
             candidate: 1,
         })
     );
-    for bad_replay in [vec![], vec![valid_entries[0].clone()]] {
+    for (bad_replay, expected_err) in [
+        (
+            vec![],
+            TrustAnchorError::CorruptLog("replay omitted attested current head checkpoint"),
+        ),
+        (
+            vec![valid_entries[0].clone()],
+            TrustAnchorError::CorruptLog(
+                "replay head entry disagrees with attested current head checkpoint",
+            ),
+        ),
+    ] {
         let mut dup_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
             ScriptedLiveTransport {
                 head: Ok(head_ok.clone()),
@@ -3770,7 +3781,7 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
                     state_digest: r2.state_digest,
                 }
             ),
-            Err(TrustAnchorError::Conflict { sequence: 2 })
+            Err(expected_err)
         );
     }
     let _ = (r2, d2, ack2);
@@ -9304,7 +9315,9 @@ fn head_digest_mismatch_on_idempotent_ack_and_pending_retry_fails_closed_with_co
         }
     }
 
-    // 1. VerifiedFreshnessAnchorClient::acknowledge rejects replay/head digest mismatch.
+    // 1. VerifiedFreshnessAnchorClient::acknowledge rejects replay/head digest mismatch
+    //    as an unauthenticated/inconsistent log observation (`CorruptLog` / `Uncertain`) so
+    //    callers preserve pending intents rather than silently withdrawing them.
     let mut client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
         SplitHeadReplayTransport {
             head_auth: &auth_b,
@@ -9318,7 +9331,9 @@ fn head_digest_mismatch_on_idempotent_ack_and_pending_retry_fails_closed_with_co
     )?;
     assert_eq!(
         acknowledge_checkpoint(&mut client, rec_a.to_floor_checkpoint()),
-        Err(TrustAnchorError::Conflict { sequence: 1 })
+        Err(TrustAnchorError::CorruptLog(
+            "replay head entry disagrees with attested current head checkpoint"
+        ))
     );
 
     // 2. AnchorFirstCoordinator::retry_pending_advance rejects local-floor/head digest
@@ -16792,7 +16807,7 @@ fn acknowledge_record_does_not_ratchet_signing_epoch_on_mismatch_or_conflict()
         1,
     )?;
     let ack = client_ok.acknowledge_record(rec_t1)?;
-    assert_eq!(ack.tenant_id, t1);
+    assert_eq!(ack.tenant_id(), &t1);
     assert_eq!(store.load_min_signing_epoch(&scope_t1)?, Some(2));
     Ok(())
 }
@@ -17064,8 +17079,8 @@ fn client_rejects_foreign_trust_coordinates_under_consistent_chain_only_policy()
         2,
     )?;
     let ack = client_ok.acknowledge_record(matching_rec)?;
-    assert_eq!(ack.trust_root_id, 1);
-    assert_eq!(ack.role_id, 1);
+    assert_eq!(ack.trust_root_id(), 1);
+    assert_eq!(ack.role_id(), 1);
     assert_eq!(ok_append_calls.load(Ordering::Relaxed), 1);
     assert_eq!(store.load_min_signing_epoch(&scope)?, Some(2));
     assert_eq!(
@@ -19809,7 +19824,7 @@ fn append_transport_pre_commit_rejection_vs_ambiguous_protocol_error_classificat
                 checkpoint_digest: d_jump,
             },
         )?;
-        assert_eq!(ack_state, AnchorAckState::Uncertain);
+        assert_eq!(ack_state, AnchorAckState::uncertain());
     }
     Ok(())
 }

@@ -30,27 +30,72 @@ pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] = b"munio-app-envelope-class
 /// Result of read-only offline `MNB-1` bundle verification via [`verify_mnb1_bundle`].
 ///
 /// Distinguishes read-only verification (`STORAGE_MUTATED == false`) at the type level from
-/// sink-backed durable import ([`ImportedBundleReport`]).
+/// sink-backed durable import ([`ImportedBundleReport`]). Its inner [`VerifiedImportPlanInput`] is
+/// private so external callers cannot forge or mutate a verification report:
+///
+/// ```compile_fail
+/// use munio_app::bundle::VerifiedBundleReport;
+/// use munio_bundle::VerifiedImportPlanInput;
+///
+/// fn forge(verified_input: VerifiedImportPlanInput) -> VerifiedBundleReport {
+///     VerifiedBundleReport { verified_input }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBundleReport {
-    /// Verified non-executing import plan input produced by `munio-bundle`.
-    pub verified_input: VerifiedImportPlanInput,
+    verified_input: VerifiedImportPlanInput,
 }
 
 impl VerifiedBundleReport {
     /// Type-level proof that [`verify_mnb1_bundle`] performed zero durable storage mutations.
     pub const STORAGE_MUTATED: bool = false;
+
+    /// Returns the verified non-executing import plan input produced by `munio-bundle`.
+    #[must_use]
+    pub const fn verified_input(&self) -> &VerifiedImportPlanInput {
+        &self.verified_input
+    }
+
+    /// Consumes this report and returns the verified non-executing import plan input.
+    #[must_use]
+    pub fn into_verified_input(self) -> VerifiedImportPlanInput {
+        self.verified_input
+    }
 }
 
 /// Result of sink-backed `MNB-1` bundle verification and commit via [`import_mnb1_bundle`].
 ///
 /// Durability of the committed bundle depends strictly on the caller-supplied
 /// [`BundleImportSink`] implementation's `stage_bundle`, `fsync_staged`, and `commit_staged`
-/// guarantees.
+/// guarantees. Its inner [`VerifiedImportPlanInput`] is private so external callers cannot forge
+/// an imported report without completing [`import_mnb1_bundle`]:
+///
+/// ```compile_fail
+/// use munio_app::bundle::ImportedBundleReport;
+/// use munio_bundle::VerifiedImportPlanInput;
+///
+/// fn forge(verified_input: VerifiedImportPlanInput) -> ImportedBundleReport {
+///     ImportedBundleReport { verified_input }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedBundleReport {
-    /// Verified non-executing import plan input committed through the supplied [`BundleImportSink`].
-    pub verified_input: VerifiedImportPlanInput,
+    verified_input: VerifiedImportPlanInput,
+}
+
+impl ImportedBundleReport {
+    /// Returns the verified non-executing import plan input committed through the supplied
+    /// [`BundleImportSink`].
+    #[must_use]
+    pub const fn verified_input(&self) -> &VerifiedImportPlanInput {
+        &self.verified_input
+    }
+
+    /// Consumes this report and returns the verified non-executing import plan input.
+    #[must_use]
+    pub fn into_verified_input(self) -> VerifiedImportPlanInput {
+        self.verified_input
+    }
 }
 
 /// Decrypted non-protected `mne2` recipient envelope authenticated and opened by
@@ -647,7 +692,7 @@ mod tests {
         const { assert!(!VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
         const { assert!(VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
         assert_eq!(
-            verified_only.verified_input.manifest.bundle_id,
+            verified_only.verified_input().manifest().bundle_id,
             "bundle-app-01"
         );
 
@@ -656,10 +701,17 @@ mod tests {
 
         let mut sink = MemBundleSink { committed: None };
         let imported = import_mnb1_bundle(&exported.archive_bytes, &policy, &mut sink)?;
-        assert_eq!(imported.verified_input.manifest.bundle_id, "bundle-app-01");
         assert_eq!(
-            imported.verified_input.manifest_sha512,
-            verified_only.verified_input.manifest_sha512
+            imported.verified_input().manifest().bundle_id,
+            "bundle-app-01"
+        );
+        assert_eq!(
+            imported.verified_input().manifest_sha512(),
+            verified_only.verified_input().manifest_sha512()
+        );
+        assert_eq!(
+            imported.into_verified_input().manifest_sha512(),
+            verified_only.into_verified_input().manifest_sha512()
         );
         let committed = sink
             .committed

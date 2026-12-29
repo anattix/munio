@@ -18,5 +18,8 @@ munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
 munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
 munio-support-profiles = { version = "0.1.0", path = "../munio-support-profiles" }
 
+[dev-dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts", features = ["anchor-witness-gate"] }
+
 [lints]
 workspace = true

@@ -252,11 +252,15 @@ impl core::error::Error for AnchorCheckpointError {}
 ///
 /// `AssertedAnchorCheckpoint` distinguishes an external anchor observation produced by an
 /// authenticated [`FreshnessAnchor`] verification boundary from an arbitrary raw
-/// [`FloorCheckpoint`]. Constructing this wrapper enforces **only** epoch bounds
-/// (`1..=MAX_ADMITTED_FLOOR_EPOCH`); it is not cryptographic proof by itself. Cryptographic
-/// authenticity (signature and trust-root verification) and freshness (bound challenge-nonce head
-/// verification) remain strictly the responsibility of the [`FreshnessAnchor`] adapter that
-/// constructs it.
+/// [`FloorCheckpoint`]. Constructing this wrapper is gated behind the `anchor-witness-gate`
+/// Cargo feature (permitted in production solely for `munio-trust-anchor`) and enforces epoch
+/// bounds (`1..=MAX_ADMITTED_FLOOR_EPOCH`). Cryptographic authenticity (signature and trust-root
+/// verification) and freshness (bound challenge-nonce head verification) remain strictly the
+/// responsibility of the [`FreshnessAnchor`] adapter that constructs it.
+#[cfg_attr(
+    not(feature = "anchor-witness-gate"),
+    doc = "\n```\n# // External callers without `anchor-witness-gate` cannot forge checkpoints.\n```\n\n```compile_fail\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::ports::{AssertedAnchorCheckpoint, FloorCheckpoint};\n\nlet tid = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\").unwrap();\nlet cp = FloorCheckpoint {\n    tenant_id: tid,\n    epoch: 1,\n    state_digest: Sha512Digest::from_bytes([0x11; 64]),\n};\nlet _forged = AssertedAnchorCheckpoint::asserted_verified(cp);\n```"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssertedAnchorCheckpoint(FloorCheckpoint);
 
@@ -268,6 +272,7 @@ impl AssertedAnchorCheckpoint {
     ///
     /// Returns [`AnchorCheckpointError::InvalidEpoch`] if `checkpoint.epoch == 0` or
     /// `checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH`.
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
     pub fn asserted_verified(checkpoint: FloorCheckpoint) -> Result<Self, AnchorCheckpointError> {
         if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH {
             return Err(AnchorCheckpointError::InvalidEpoch);
@@ -311,33 +316,155 @@ pub struct PendingAdvance {
 
 /// Acknowledgement record asserted to have been returned by the independent freshness anchor.
 ///
-/// Pure domain crates (`munio-contracts` and `munio-kernel`) are cryptography-free: this record is
-/// constructed only after an upstream cryptographic verification boundary validates the anchor's
-/// co-signature, freshness binding, and canonical payload framing.
+/// Pure domain crates (`munio-contracts` and `munio-kernel`) are cryptography-free: all fields are
+/// private and construction is restricted behind the `anchor-witness-gate` Cargo feature
+/// (permitted in production solely for `munio-trust-anchor`) so records are minted only after an
+/// upstream cryptographic verification boundary validates the anchor's co-signature, freshness
+/// binding, and canonical payload framing.
+///
+/// ```compile_fail
+/// use munio_contracts::digest::Sha512Digest;
+/// use munio_contracts::ids::TenantId;
+/// use munio_contracts::ports::AnchorAckRecord;
+///
+/// let tid = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab").unwrap();
+/// let _forged = AnchorAckRecord {
+///     tenant_id: tid,
+///     trust_root_id: 1,
+///     role_id: 1,
+///     sequence: 1,
+///     checkpoint_digest: Sha512Digest::from_bytes([0x11; 64]),
+/// };
+/// ```
+#[cfg_attr(
+    not(feature = "anchor-witness-gate"),
+    doc = "\n```compile_fail\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::ports::AnchorAckRecord;\n\nlet tid = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\").unwrap();\nlet _forged = AnchorAckRecord::asserted_verified(\n    tid,\n    1,\n    1,\n    1,\n    Sha512Digest::from_bytes([0x11; 64]),\n);\n```"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchorAckRecord {
-    /// Tenant identifier acknowledged by the anchor.
-    pub tenant_id: TenantId,
-    /// Trust-root identifier acknowledged by the anchor.
-    pub trust_root_id: u64,
-    /// Role identifier acknowledged by the anchor.
-    pub role_id: u64,
-    /// Checkpoint sequence number acknowledged by the anchor.
-    pub sequence: u64,
-    /// Canonical SHA-512 digest bound by the verified anchor acknowledgement.
-    pub checkpoint_digest: Sha512Digest,
+    tenant_id: TenantId,
+    trust_root_id: u64,
+    role_id: u64,
+    sequence: u64,
+    checkpoint_digest: Sha512Digest,
+}
+
+impl AnchorAckRecord {
+    /// Construct an asserted-verified acknowledgement record at the authenticated
+    /// [`FreshnessAnchor`] verification boundary.
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    #[must_use]
+    pub const fn asserted_verified(
+        tenant_id: TenantId,
+        trust_root_id: u64,
+        role_id: u64,
+        sequence: u64,
+        checkpoint_digest: Sha512Digest,
+    ) -> Self {
+        Self {
+            tenant_id,
+            trust_root_id,
+            role_id,
+            sequence,
+            checkpoint_digest,
+        }
+    }
+
+    /// Borrow the tenant identifier acknowledged by the anchor.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the trust-root identifier acknowledged by the anchor.
+    #[must_use]
+    pub const fn trust_root_id(&self) -> u64 {
+        self.trust_root_id
+    }
+
+    /// Return the role identifier acknowledged by the anchor.
+    #[must_use]
+    pub const fn role_id(&self) -> u64 {
+        self.role_id
+    }
+
+    /// Return the checkpoint sequence number acknowledged by the anchor.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Return the canonical SHA-512 digest bound by the verified anchor acknowledgement.
+    #[must_use]
+    pub const fn checkpoint_digest(&self) -> Sha512Digest {
+        self.checkpoint_digest
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnchorAckStateInner {
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    AssertedVerified(AnchorAckRecord),
+    Uncertain,
+    Absent,
 }
 
 /// State of the anchor acknowledgement for a pending floor advance.
+///
+/// Safe non-committing states ([`Self::uncertain`] and [`Self::absent`]) may be constructed by any
+/// caller. Constructing an asserted-verified state (`AnchorAckState::asserted_verified`) is gated
+/// behind the `anchor-witness-gate` Cargo feature (permitted in production solely for
+/// `munio-trust-anchor`).
+#[cfg_attr(
+    not(feature = "anchor-witness-gate"),
+    doc = "\n```compile_fail\nuse munio_contracts::ports::{AnchorAckRecord, AnchorAckState};\n\nfn forge(record: AnchorAckRecord) -> AnchorAckState {\n    AnchorAckState::asserted_verified(record)\n}\n```"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnchorAckState {
-    /// Upstream verification boundary asserted that the independent anchor returned a
-    /// cryptographically verified acknowledgement record.
-    AssertedVerified(AnchorAckRecord),
-    /// Anchor RPC outcome is uncertain (timeout or transport break after send).
-    Uncertain,
-    /// No anchor acknowledgement has been received yet.
-    Absent,
+pub struct AnchorAckState(AnchorAckStateInner);
+
+impl AnchorAckState {
+    /// Construct an asserted-verified anchor acknowledgement state from a verified
+    /// [`AnchorAckRecord`].
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    #[must_use]
+    pub const fn asserted_verified(record: AnchorAckRecord) -> Self {
+        Self(AnchorAckStateInner::AssertedVerified(record))
+    }
+
+    /// Construct an uncertain anchor acknowledgement state (timeout or transport break after
+    /// send).
+    #[must_use]
+    pub const fn uncertain() -> Self {
+        Self(AnchorAckStateInner::Uncertain)
+    }
+
+    /// Construct an absent anchor acknowledgement state (no anchor acknowledgement received yet).
+    #[must_use]
+    pub const fn absent() -> Self {
+        Self(AnchorAckStateInner::Absent)
+    }
+
+    /// Borrow the asserted-verified [`AnchorAckRecord`], if present.
+    #[must_use]
+    pub const fn asserted_record(&self) -> Option<&AnchorAckRecord> {
+        match &self.0 {
+            #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+            AnchorAckStateInner::AssertedVerified(record) => Some(record),
+            AnchorAckStateInner::Uncertain | AnchorAckStateInner::Absent => None,
+        }
+    }
+
+    /// Return `true` when the anchor RPC outcome is uncertain.
+    #[must_use]
+    pub const fn is_uncertain(&self) -> bool {
+        matches!(self.0, AnchorAckStateInner::Uncertain)
+    }
+
+    /// Return `true` when no anchor acknowledgement has been received yet.
+    #[must_use]
+    pub const fn is_absent(&self) -> bool {
+        matches!(self.0, AnchorAckStateInner::Absent)
+    }
 }
 
 /// Storage-neutral port for anchor-first two-phase monotonic trust-floor persistence.
@@ -452,14 +579,14 @@ pub trait FreshnessAnchor {
     ///
     /// Implementations must verify anchor co-signatures, anchor identity pinning, and full
     /// `(tenant_id, trust_root_id, role_id, sequence)` coordinate binding over the canonical
-    /// record committing to `pending.checkpoint_digest` (`state_digest`) before returning
-    /// [`AnchorAckState::AssertedVerified`], and must return [`AnchorAckState::Uncertain`] when a
-    /// transport outcome is uncertain after send.
+    /// record committing to `pending.checkpoint_digest` (`state_digest`) before returning an
+    /// asserted-verified [`AnchorAckState`] (`asserted_record().is_some()`), and must return
+    /// [`AnchorAckState::uncertain`] when a transport outcome is uncertain after send.
     ///
     /// When the anchor already committed a conflicting digest or returns a conflicting signed
     /// record acknowledgement at `pending.sequence`, adapters either fail immediately with an
     /// error whose [`FreshnessAnchorError::kind`] is [`FreshnessAnchorErrorKind::Conflict`] or
-    /// return [`AnchorAckState::AssertedVerified`] with the conflicting digest.
+    /// return an asserted-verified [`AnchorAckState`] carrying the conflicting digest.
     ///
     /// # Errors
     ///
@@ -596,6 +723,28 @@ mod tests {
             assert_eq!(wrapped.checkpoint(), &cp);
             assert_eq!(wrapped.into_checkpoint(), cp);
         }
+
+        let ack_rec = AnchorAckRecord::asserted_verified(tenant_id.clone(), 7, 3, 11, digest);
+        assert_eq!(ack_rec.tenant_id(), &tenant_id);
+        assert_eq!(ack_rec.trust_root_id(), 7);
+        assert_eq!(ack_rec.role_id(), 3);
+        assert_eq!(ack_rec.sequence(), 11);
+        assert_eq!(ack_rec.checkpoint_digest(), digest);
+
+        let verified_state = AnchorAckState::asserted_verified(ack_rec.clone());
+        assert_eq!(verified_state.asserted_record(), Some(&ack_rec));
+        assert!(!verified_state.is_uncertain());
+        assert!(!verified_state.is_absent());
+
+        let uncertain_state = AnchorAckState::uncertain();
+        assert_eq!(uncertain_state.asserted_record(), None);
+        assert!(uncertain_state.is_uncertain());
+        assert!(!uncertain_state.is_absent());
+
+        let absent_state = AnchorAckState::absent();
+        assert_eq!(absent_state.asserted_record(), None);
+        assert!(!absent_state.is_uncertain());
+        assert!(absent_state.is_absent());
         Ok(())
     }
 }

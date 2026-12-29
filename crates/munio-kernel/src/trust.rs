@@ -222,46 +222,38 @@ impl AdvanceOutcome {
 
 /// Decide whether a pending floor advance may commit locally given `ack`.
 ///
-/// Yields [`AdvanceOutcome::Committed`] if and only if `ack` is
-/// [`AnchorAckState::AssertedVerified`] and matches `pending` on `tenant_id`, `trust_root_id`,
-/// `role_id`, `sequence`, and `checkpoint_digest`. An asserted-verified acknowledgement for the
-/// same coordinate with a different `checkpoint_digest` returns [`AdvanceOutcome::Conflict`]; an
-/// asserted-verified acknowledgement for a different `(tenant_id, trust_root_id, role_id,
-/// sequence)` coordinate returns [`AdvanceOutcome::Mismatch`].
+/// Yields [`AdvanceOutcome::Committed`] if and only if `ack` carries an asserted-verified
+/// acknowledgement record ([`AnchorAckState::asserted_record`]) matching `pending` on
+/// `tenant_id`, `trust_root_id`, `role_id`, `sequence`, and `checkpoint_digest`. An
+/// asserted-verified acknowledgement for the same coordinate with a different `checkpoint_digest`
+/// returns [`AdvanceOutcome::Conflict`]; an asserted-verified acknowledgement for a different
+/// `(tenant_id, trust_root_id, role_id, sequence)` coordinate returns [`AdvanceOutcome::Mismatch`].
 #[must_use]
 pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> AdvanceOutcome {
-    match ack {
-        AnchorAckState::AssertedVerified(record) => {
-            let same_coord = record.tenant_id == pending.tenant_id
-                && record.trust_root_id == pending.trust_root_id
-                && record.role_id == pending.role_id
-                && record.sequence == pending.sequence;
-            if !same_coord {
-                AdvanceOutcome::Mismatch
-            } else if record.checkpoint_digest == pending.checkpoint_digest {
-                AdvanceOutcome::Committed
-            } else {
-                AdvanceOutcome::Conflict
-            }
+    if let Some(record) = ack.asserted_record() {
+        let same_coord = record.tenant_id() == &pending.tenant_id
+            && record.trust_root_id() == pending.trust_root_id
+            && record.role_id() == pending.role_id
+            && record.sequence() == pending.sequence;
+        if !same_coord {
+            AdvanceOutcome::Mismatch
+        } else if record.checkpoint_digest() == pending.checkpoint_digest {
+            AdvanceOutcome::Committed
+        } else {
+            AdvanceOutcome::Conflict
         }
-        AnchorAckState::Uncertain => AdvanceOutcome::Unknown,
-        AnchorAckState::Absent => AdvanceOutcome::Pending,
+    } else if ack.is_uncertain() {
+        AdvanceOutcome::Unknown
+    } else {
+        AdvanceOutcome::Pending
     }
 }
-
-/// Maximum admissible reconciled value for any floor vector component
-/// ([`munio_contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`], `u64::MAX - 2`).
-///
-/// Leaving strictly positive headroom below `u64::MAX - 1` and the reserved `u64::MAX` sentinel
-/// guarantees that ordinary checked-successor advances (`max_trusted + 1 < u64::MAX`) remain
-/// possible after reconciliation without prematurely exhausting the epoch space.
-pub const MAX_RECONCILABLE_FLOOR: u64 = MAX_ADMITTED_FLOOR_EPOCH;
 
 /// Maximum caller-supplied `max_receipt_advance` permitted by [`reconcile`].
 ///
 /// Bounding `max_receipt_advance` prevents misconfigured callers (for example passing `u64::MAX`)
 /// from collapsing the anchor-advance fence (`anchor.saturating_add(max_receipt_advance)`) into a
-/// vacuous no-op that allows arbitrary jumps toward [`MAX_RECONCILABLE_FLOOR`].
+/// vacuous no-op that allows arbitrary jumps toward [`MAX_ADMITTED_FLOOR_EPOCH`].
 pub const MAX_RECONCILE_ADVANCE: u64 = 1_000_000;
 
 /// Four-component monotonic floor vector reconciled across restored state, anchor, and receipts.
@@ -342,7 +334,7 @@ pub enum ReconcileOutcome {
     Reconciled(FloorVector),
     /// Anchor or input verification failed, tenant mismatch occurred, an input exceeded the
     /// allowed advance relative to the fresh anchor, or a floor component lacks headroom below
-    /// [`MAX_RECONCILABLE_FLOOR`].
+    /// [`MAX_ADMITTED_FLOOR_EPOCH`].
     RecoveryRequired,
 }
 
@@ -415,10 +407,10 @@ where
         max_gen = max_gen.max(receipt.floors.recovery_generation);
     }
 
-    if trust_floor > MAX_RECONCILABLE_FLOOR
-        || revocation_epoch > MAX_RECONCILABLE_FLOOR
-        || profile_epoch > MAX_RECONCILABLE_FLOOR
-        || max_gen >= MAX_RECONCILABLE_FLOOR
+    if trust_floor > MAX_ADMITTED_FLOOR_EPOCH
+        || revocation_epoch > MAX_ADMITTED_FLOOR_EPOCH
+        || profile_epoch > MAX_ADMITTED_FLOOR_EPOCH
+        || max_gen >= MAX_ADMITTED_FLOOR_EPOCH
     {
         return ReconcileOutcome::RecoveryRequired;
     }
@@ -443,9 +435,9 @@ where
 /// - any component of `restored` or any receipt exceeds the corresponding component of the
 ///   fresh anchor by more than `max_receipt_advance` (preventing an unbounded receipt or stale
 ///   snapshot from jumping floors near `u64::MAX`);
-/// - any reconciled floor component exceeds [`MAX_RECONCILABLE_FLOOR`] (`u64::MAX - 2`), or the
+/// - any reconciled floor component exceeds [`MAX_ADMITTED_FLOOR_EPOCH`] (`u64::MAX - 2`), or the
 ///   maximum observed `recovery_generation` cannot be incremented strictly to a value
-///   `<= MAX_RECONCILABLE_FLOOR`.
+///   `<= MAX_ADMITTED_FLOOR_EPOCH`.
 #[must_use]
 pub fn reconcile(
     expected_tenant: &TenantId,
@@ -749,48 +741,44 @@ mod kani_proofs {
         };
         let ack_kind: u8 = kani::any();
         let ack = match ack_kind {
-            1 => AnchorAckState::AssertedVerified(AnchorAckRecord {
-                tenant_id: symbolic_tenant_id(),
-                trust_root_id: kani::any(),
-                role_id: kani::any(),
-                sequence: kani::any(),
-                checkpoint_digest: Sha512Digest::from_bytes(kani::any()),
-            }),
-            2 => AnchorAckState::Uncertain,
-            _ => AnchorAckState::Absent,
+            1 => AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+                symbolic_tenant_id(),
+                kani::any(),
+                kani::any(),
+                kani::any(),
+                Sha512Digest::from_bytes(kani::any()),
+            )),
+            2 => AnchorAckState::uncertain(),
+            _ => AnchorAckState::absent(),
         };
 
         let outcome = commit_advance(&pending, &ack);
-        match &ack {
-            AnchorAckState::AssertedVerified(record) => {
-                let same_coord = record.tenant_id == pending.tenant_id
-                    && record.trust_root_id == pending.trust_root_id
-                    && record.role_id == pending.role_id
-                    && record.sequence == pending.sequence;
-                if same_coord && record.checkpoint_digest == pending.checkpoint_digest {
-                    assert_eq!(outcome, AdvanceOutcome::Committed);
-                    assert!(outcome.is_success_response());
-                } else if same_coord {
-                    assert_eq!(outcome, AdvanceOutcome::Conflict);
-                    assert!(!outcome.is_success_response());
-                } else {
-                    assert_eq!(outcome, AdvanceOutcome::Mismatch);
-                    assert!(!outcome.is_success_response());
-                }
-            }
-            AnchorAckState::Uncertain => {
-                assert_eq!(outcome, AdvanceOutcome::Unknown);
+        if let Some(record) = ack.asserted_record() {
+            let same_coord = record.tenant_id() == &pending.tenant_id
+                && record.trust_root_id() == pending.trust_root_id
+                && record.role_id() == pending.role_id
+                && record.sequence() == pending.sequence;
+            if same_coord && record.checkpoint_digest() == pending.checkpoint_digest {
+                assert_eq!(outcome, AdvanceOutcome::Committed);
+                assert!(outcome.is_success_response());
+            } else if same_coord {
+                assert_eq!(outcome, AdvanceOutcome::Conflict);
+                assert!(!outcome.is_success_response());
+            } else {
+                assert_eq!(outcome, AdvanceOutcome::Mismatch);
                 assert!(!outcome.is_success_response());
             }
-            AnchorAckState::Absent => {
-                assert_eq!(outcome, AdvanceOutcome::Pending);
-                assert!(!outcome.is_success_response());
-            }
+        } else if ack.is_uncertain() {
+            assert_eq!(outcome, AdvanceOutcome::Unknown);
+            assert!(!outcome.is_success_response());
+        } else {
+            assert_eq!(outcome, AdvanceOutcome::Pending);
+            assert!(!outcome.is_success_response());
         }
         // Independent post-condition: success response implies asserted-verified exact match.
         if outcome.is_success_response() {
             assert_eq!(outcome, AdvanceOutcome::Committed);
-            assert!(matches!(ack, AnchorAckState::AssertedVerified(_)));
+            assert!(ack.asserted_record().is_some());
         }
         kani::cover!(outcome == AdvanceOutcome::Committed);
         kani::cover!(outcome == AdvanceOutcome::Conflict);
@@ -869,10 +857,10 @@ mod kani_proofs {
         } else if let ReconcileOutcome::Reconciled(out) = res {
             // Independent safety invariants on every reconciled output.
             assert!(max_receipt_advance <= MAX_RECONCILE_ADVANCE);
-            assert!(out.trust_floor <= MAX_RECONCILABLE_FLOOR);
-            assert!(out.revocation_epoch <= MAX_RECONCILABLE_FLOOR);
-            assert!(out.profile_epoch <= MAX_RECONCILABLE_FLOOR);
-            assert!(out.recovery_generation <= MAX_RECONCILABLE_FLOOR);
+            assert!(out.trust_floor <= MAX_ADMITTED_FLOOR_EPOCH);
+            assert!(out.revocation_epoch <= MAX_ADMITTED_FLOOR_EPOCH);
+            assert!(out.profile_epoch <= MAX_ADMITTED_FLOOR_EPOCH);
+            assert!(out.recovery_generation <= MAX_ADMITTED_FLOOR_EPOCH);
             assert!(out.trust_floor >= restored.floors.trust_floor);
             assert!(out.trust_floor >= anchor_floors.trust_floor);
             assert!(out.revocation_epoch >= restored.floors.revocation_epoch);
@@ -1417,63 +1405,44 @@ mod tests {
             sequence: 10,
             checkpoint_digest: d1,
         };
-        let matching = AnchorAckRecord {
-            tenant_id: t1.clone(),
-            trust_root_id: 1,
-            role_id: 2,
-            sequence: 10,
-            checkpoint_digest: d1,
-        };
+        let matching = AnchorAckRecord::asserted_verified(t1.clone(), 1, 2, 10, d1);
 
         let committed = commit_advance(
             &pending,
-            &AnchorAckState::AssertedVerified(matching.clone()),
+            &AnchorAckState::asserted_verified(matching.clone()),
         );
         assert_eq!(committed, AdvanceOutcome::Committed);
         assert!(committed.is_success_response());
 
         assert_eq!(
-            commit_advance(&pending, &AnchorAckState::Uncertain),
+            commit_advance(&pending, &AnchorAckState::uncertain()),
             AdvanceOutcome::Unknown
         );
         assert!(!AdvanceOutcome::Unknown.is_success_response());
         assert_eq!(
-            commit_advance(&pending, &AnchorAckState::Absent),
+            commit_advance(&pending, &AnchorAckState::absent()),
             AdvanceOutcome::Pending
         );
         assert!(!AdvanceOutcome::Pending.is_success_response());
 
         // Each coordinate mismatch yields Mismatch (distinct from Absent -> Pending).
         let coord_mismatches = [
-            AnchorAckRecord {
-                tenant_id: t2,
-                ..matching.clone()
-            },
-            AnchorAckRecord {
-                trust_root_id: 99,
-                ..matching.clone()
-            },
-            AnchorAckRecord {
-                role_id: 99,
-                ..matching.clone()
-            },
-            AnchorAckRecord {
-                sequence: 11,
-                ..matching.clone()
-            },
+            AnchorAckRecord::asserted_verified(t2, 1, 2, 10, d1),
+            AnchorAckRecord::asserted_verified(t1.clone(), 99, 2, 10, d1),
+            AnchorAckRecord::asserted_verified(t1.clone(), 1, 99, 10, d1),
+            AnchorAckRecord::asserted_verified(t1.clone(), 1, 2, 11, d1),
         ];
         for bad in coord_mismatches {
-            let outcome = commit_advance(&pending, &AnchorAckState::AssertedVerified(bad));
+            let outcome = commit_advance(&pending, &AnchorAckState::asserted_verified(bad));
             assert_eq!(outcome, AdvanceOutcome::Mismatch);
             assert!(!outcome.is_success_response());
         }
         // Same coordinate with a differing checkpoint digest yields Conflict (equivocation).
         let conflict = commit_advance(
             &pending,
-            &AnchorAckState::AssertedVerified(AnchorAckRecord {
-                checkpoint_digest: d2,
-                ..matching
-            }),
+            &AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+                t1, 1, 2, 10, d2,
+            )),
         );
         assert_eq!(conflict, AdvanceOutcome::Conflict);
         assert!(!conflict.is_success_response());
@@ -1672,9 +1641,9 @@ mod tests {
             reconcile(&t1, &restored, &AnchorRead::Unverifiable, &[], 100),
             ReconcileOutcome::RecoveryRequired
         );
-        // Ceiling checks: all components capped at MAX_RECONCILABLE_FLOOR (u64::MAX - 2),
+        // Ceiling checks: all components capped at MAX_ADMITTED_FLOOR_EPOCH (u64::MAX - 2),
         // leaving successor headroom below u64::MAX - 1 / u64::MAX.
-        assert_eq!(MAX_RECONCILABLE_FLOOR, u64::MAX - 2);
+        assert_eq!(MAX_ADMITTED_FLOOR_EPOCH, u64::MAX - 2);
         let at_ceiling = FloorVector {
             trust_floor: u64::MAX - 2,
             revocation_epoch: u64::MAX - 2,
@@ -1696,27 +1665,27 @@ mod tests {
                 0,
             ),
             ReconcileOutcome::Reconciled(FloorVector {
-                trust_floor: MAX_RECONCILABLE_FLOOR,
-                revocation_epoch: MAX_RECONCILABLE_FLOOR,
-                profile_epoch: MAX_RECONCILABLE_FLOOR,
-                recovery_generation: MAX_RECONCILABLE_FLOOR,
+                trust_floor: MAX_ADMITTED_FLOOR_EPOCH,
+                revocation_epoch: MAX_ADMITTED_FLOOR_EPOCH,
+                profile_epoch: MAX_ADMITTED_FLOOR_EPOCH,
+                recovery_generation: MAX_ADMITTED_FLOOR_EPOCH,
             })
         );
         for exhausted in [
             FloorVector {
-                trust_floor: MAX_RECONCILABLE_FLOOR + 1,
+                trust_floor: MAX_ADMITTED_FLOOR_EPOCH + 1,
                 ..at_ceiling
             },
             FloorVector {
-                revocation_epoch: MAX_RECONCILABLE_FLOOR + 1,
+                revocation_epoch: MAX_ADMITTED_FLOOR_EPOCH + 1,
                 ..at_ceiling
             },
             FloorVector {
-                profile_epoch: MAX_RECONCILABLE_FLOOR + 1,
+                profile_epoch: MAX_ADMITTED_FLOOR_EPOCH + 1,
                 ..at_ceiling
             },
             FloorVector {
-                recovery_generation: MAX_RECONCILABLE_FLOOR,
+                recovery_generation: MAX_ADMITTED_FLOOR_EPOCH,
                 ..at_ceiling
             },
         ] {

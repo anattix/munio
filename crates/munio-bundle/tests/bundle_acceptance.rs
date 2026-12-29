@@ -486,18 +486,18 @@ fn deterministic_export_import_reexport_roundtrip_is_bit_identical_and_preserves
     assert_eq!(sink.abort_calls, 0);
     const { assert!(!munio_bundle::import::VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
     const { assert!(munio_bundle::import::VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
-    assert_eq!(plan_input.verified_evidence_count, 0);
-    assert_eq!(plan_input.verified_object_digests.len(), 2);
-    assert_eq!(plan_input.timestamp_version, 1);
-    assert_eq!(plan_input.snapshot_version, 1);
-    assert_eq!(plan_input.targets_version, 1);
+    assert_eq!(plan_input.verified_evidence_count(), 0);
+    assert_eq!(plan_input.verified_object_digests().len(), 2);
+    assert_eq!(plan_input.timestamp_version(), 1);
+    assert_eq!(plan_input.snapshot_version(), 1);
+    assert_eq!(plan_input.targets_version(), 1);
     assert_eq!(
-        plan_input.provenance,
+        *plan_input.provenance(),
         TenantProvenance::Native {
             tenant_id: t_alpha.clone()
         }
     );
-    assert_eq!(plan_input.manifest.extra_fields, manifest_extra);
+    assert_eq!(plan_input.manifest().extra_fields, manifest_extra);
 
     // Re-export from staged payload and confirm bit-for-bit lossless round-trip.
     let staged = sink
@@ -532,11 +532,11 @@ fn deterministic_export_import_reexport_roundtrip_is_bit_identical_and_preserves
         crypto_selection_ref: staged.manifest.crypto_selection_ref,
         payload_class: staged.manifest.payload_class,
         root_chain: vec![staged.active_root.clone()],
-        timestamp_version: plan_input.timestamp_version,
+        timestamp_version: plan_input.timestamp_version(),
         timestamp_expires_at_epoch_secs: EXPIRES_EPOCH,
-        snapshot_version: plan_input.snapshot_version,
+        snapshot_version: plan_input.snapshot_version(),
         snapshot_expires_at_epoch_secs: EXPIRES_EPOCH,
-        targets_version: plan_input.targets_version,
+        targets_version: plan_input.targets_version(),
         targets_expires_at_epoch_secs: EXPIRES_EPOCH,
         objects: reexport_objects,
         manifest_extra_fields: staged.manifest.extra_fields.clone(),
@@ -649,8 +649,8 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
 
     let mut sink = RecordingSink::default();
     let res = verify_and_import_bundle(&rotated.archive_bytes, &policy, &mut sink)?;
-    assert_eq!(res.active_root.version, 2);
-    assert_eq!(res.active_root.trust_floor_epoch, 2);
+    assert_eq!(res.active_root().version, 2);
+    assert_eq!(res.active_root().trust_floor_epoch, 2);
     assert_eq!(sink.commit_calls, 1);
 
     // Missing old-root signature must fail cross-signing with zero staging.
@@ -865,8 +865,8 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         let mut mh_sink = RecordingSink::default();
         let mh_res =
             verify_and_import_bundle(&multihop_exported.archive_bytes, &mh_policy, &mut mh_sink)?;
-        assert_eq!(mh_res.active_root.version, 3);
-        assert_eq!(mh_res.active_root.trust_floor_epoch, 3);
+        assert_eq!(mh_res.active_root().version, 3);
+        assert_eq!(mh_res.active_root().trust_floor_epoch, 3);
         assert_eq!(mh_sink.commit_calls, 1);
     }
 
@@ -1141,8 +1141,8 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
     };
     let mut ms_sink = RecordingSink::default();
     let ms_res = verify_and_import_bundle(&ms_archive, &ms_policy, &mut ms_sink)?;
-    assert_eq!(ms_res.active_root.version, 3);
-    assert_eq!(ms_res.active_root.trust_floor_epoch, 3);
+    assert_eq!(ms_res.active_root().version, 3);
+    assert_eq!(ms_res.active_root().trust_floor_epoch, 3);
     assert_eq!(ms_sink.commit_calls, 1);
 
     Ok(())
@@ -1489,9 +1489,9 @@ fn foreign_tenant_adoption_ceremony_enforces_provenance_and_zero_execution_autho
     assert_eq!(ok_sink.commit_calls, 1);
     const { assert!(!munio_bundle::import::VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
     const { assert!(munio_bundle::import::VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
-    assert_eq!(adopted_plan.verified_object_digests.len(), 1);
+    assert_eq!(adopted_plan.verified_object_digests().len(), 1);
     assert_eq!(
-        adopted_plan.provenance,
+        *adopted_plan.provenance(),
         TenantProvenance::Adopted {
             source_tenant_id: t_src,
             destination_tenant_id: t_dst,
@@ -1748,7 +1748,7 @@ fn embedded_evidence_records_require_authenticated_verification()
     ok_policy.evidence_verifier = Some(&accept_ev);
     let mut ok_sink = RecordingSink::default();
     let res = verify_and_import_bundle(&exported.archive_bytes, &ok_policy, &mut ok_sink)?;
-    assert_eq!(res.verified_evidence_count, 1);
+    assert_eq!(res.verified_evidence_count(), 1);
     assert_eq!(ok_sink.commit_calls, 1);
     Ok(())
 }
@@ -3562,9 +3562,9 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
 
     let mut sink = RecordingSink::default();
     let imported = verify_and_import_bundle(&exported.archive_bytes, &exact_policy, &mut sink)?;
-    assert_eq!(imported.timestamp_version, 1);
-    assert_eq!(imported.snapshot_version, 1);
-    assert_eq!(imported.targets_version, 1);
+    assert_eq!(imported.timestamp_version(), 1);
+    assert_eq!(imported.snapshot_version(), 1);
+    assert_eq!(imported.targets_version(), 1);
 
     // 2. Exact single-object size boundary for TrustRoot, TrustTimestamp, TrustSnapshot,
     //    TrustTargets, and Object (plus +2 bytes rejection on Object).
@@ -3786,10 +3786,10 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
         &same_floor_policy,
         &mut s_rot,
     )?;
-    assert_eq!(rot_ok.active_root.version, 2);
-    assert_eq!(rot_ok.active_root_sha512, fix_v2_same.root_sha512);
+    assert_eq!(rot_ok.active_root().version, 2);
+    assert_eq!(*rot_ok.active_root_sha512(), fix_v2_same.root_sha512);
     assert_eq!(
-        rot_ok.final_floor_checkpoint,
+        *rot_ok.final_floor_checkpoint(),
         FloorCheckpoint {
             tenant_id: t_alpha.clone(),
             epoch: 1,
@@ -4435,12 +4435,12 @@ fn rejects_non_canonical_mcj1_path_mismatches_and_same_version_tuf_equivocation(
         .pinned_roots
         .get_mut(&ArtifactClass::PolicyBundle)
     {
-        pin.last_timestamp_version = imported.timestamp_version;
-        pin.last_timestamp_sha512 = Some(imported.timestamp_sha512);
-        pin.last_snapshot_version = imported.snapshot_version;
-        pin.last_snapshot_sha512 = Some(imported.snapshot_sha512);
-        pin.last_targets_version = imported.targets_version;
-        pin.last_targets_sha512 = Some(imported.targets_sha512);
+        pin.last_timestamp_version = imported.timestamp_version();
+        pin.last_timestamp_sha512 = Some(*imported.timestamp_sha512());
+        pin.last_snapshot_version = imported.snapshot_version();
+        pin.last_snapshot_sha512 = Some(*imported.snapshot_sha512());
+        pin.last_targets_version = imported.targets_version();
+        pin.last_targets_sha512 = Some(*imported.targets_sha512());
     }
     let mut reimport_sink = RecordingSink::default();
     assert!(
@@ -4456,7 +4456,7 @@ fn rejects_non_canonical_mcj1_path_mismatches_and_same_version_tuf_equivocation(
     // Timestamp equivocation.
     let mut eq_ts = exact_reimport_policy.clone_for_test(&fix, t_alpha.clone(), &crypto);
     if let Some(pin) = eq_ts.pinned_roots.get_mut(&ArtifactClass::PolicyBundle) {
-        pin.last_timestamp_version = imported.timestamp_version;
+        pin.last_timestamp_version = imported.timestamp_version();
         pin.last_timestamp_sha512 = Some(bogus_digest);
     }
     assert_eq!(
@@ -4469,9 +4469,9 @@ fn rejects_non_canonical_mcj1_path_mismatches_and_same_version_tuf_equivocation(
     // Snapshot equivocation.
     let mut eq_sn = sample_policy(t_alpha.clone(), &fix, &crypto);
     if let Some(pin) = eq_sn.pinned_roots.get_mut(&ArtifactClass::PolicyBundle) {
-        pin.last_timestamp_version = imported.timestamp_version;
-        pin.last_timestamp_sha512 = Some(imported.timestamp_sha512);
-        pin.last_snapshot_version = imported.snapshot_version;
+        pin.last_timestamp_version = imported.timestamp_version();
+        pin.last_timestamp_sha512 = Some(*imported.timestamp_sha512());
+        pin.last_snapshot_version = imported.snapshot_version();
         pin.last_snapshot_sha512 = Some(bogus_digest);
     }
     assert_eq!(
@@ -4484,11 +4484,11 @@ fn rejects_non_canonical_mcj1_path_mismatches_and_same_version_tuf_equivocation(
     // Targets equivocation.
     let mut eq_tg = sample_policy(t_alpha.clone(), &fix, &crypto);
     if let Some(pin) = eq_tg.pinned_roots.get_mut(&ArtifactClass::PolicyBundle) {
-        pin.last_timestamp_version = imported.timestamp_version;
-        pin.last_timestamp_sha512 = Some(imported.timestamp_sha512);
-        pin.last_snapshot_version = imported.snapshot_version;
-        pin.last_snapshot_sha512 = Some(imported.snapshot_sha512);
-        pin.last_targets_version = imported.targets_version;
+        pin.last_timestamp_version = imported.timestamp_version();
+        pin.last_timestamp_sha512 = Some(*imported.timestamp_sha512());
+        pin.last_snapshot_version = imported.snapshot_version();
+        pin.last_snapshot_sha512 = Some(*imported.snapshot_sha512());
+        pin.last_targets_version = imported.targets_version();
         pin.last_targets_sha512 = Some(bogus_digest);
     }
     assert_eq!(
@@ -4936,7 +4936,7 @@ fn multihop_threshold_2_key_reuse_and_historical_signature_integrity()
         let pol = make_pin_policy(pin_root)?;
         let mut sink = RecordingSink::default();
         let res = verify_and_import_bundle(&exported.archive_bytes, &pol, &mut sink)?;
-        assert_eq!(res.active_root.version, 3);
+        assert_eq!(res.active_root().version, 3);
         assert_eq!(sink.commit_calls, 1);
         let committed = &sink
             .committed
@@ -5272,9 +5272,9 @@ fn multi_hop_trust_floor_and_anchor_checkpoints_enforce_chain_continuity()
         &make_policy(&r1, d1, Some(cp(1, d1)), Some(cp(3, d3))),
         &mut s_ok,
     )?;
-    assert_eq!(res.active_root.version, 3);
-    assert_eq!(res.active_root_sha512, d3);
-    assert_eq!(res.final_floor_checkpoint, cp(3, d3));
+    assert_eq!(res.active_root().version, 3);
+    assert_eq!(*res.active_root_sha512(), d3);
+    assert_eq!(*res.final_floor_checkpoint(), cp(3, d3));
     assert_eq!(s_ok.commit_calls, 1);
 
     // 2. Truncated [r1, r2] with anchor=(3, d3) -> AnchorEpochAhead.
@@ -5308,7 +5308,7 @@ fn multi_hop_trust_floor_and_anchor_checkpoints_enforce_chain_continuity()
         &make_policy(&r1, d1, Some(cp(1, d1)), Some(cp(2, d2))),
         &mut s_mid,
     )?;
-    assert_eq!(res_mid.final_floor_checkpoint, cp(3, d3));
+    assert_eq!(*res_mid.final_floor_checkpoint(), cp(3, d3));
 
     // 5. Forked intermediate anchor=(2, wrong) on [r1, r2, r3] -> AnchorDigestMismatch.
     assert_eq!(
@@ -5327,7 +5327,7 @@ fn multi_hop_trust_floor_and_anchor_checkpoints_enforce_chain_continuity()
         &make_policy(&r1, d1, Some(cp(1, d1)), Some(cp(1, d1))),
         &mut s_pin,
     )?;
-    assert_eq!(res_pin.final_floor_checkpoint, cp(2, d2));
+    assert_eq!(*res_pin.final_floor_checkpoint(), cp(2, d2));
     assert_eq!(
         verify_and_import_bundle(
             &b2.archive_bytes,
@@ -5344,7 +5344,7 @@ fn multi_hop_trust_floor_and_anchor_checkpoints_enforce_chain_continuity()
         &make_policy(&r2, d2, Some(cp(2, d2)), Some(cp(1, wrong_digest))),
         &mut s_old_anchor,
     )?;
-    assert_eq!(res_old.final_floor_checkpoint, cp(2, d2));
+    assert_eq!(*res_old.final_floor_checkpoint(), cp(2, d2));
 
     // 8. local=None still enforces contiguous epoch advancement from pinned root (1 -> 3 fails).
     let r2_jump = build_root(2, 3, "fm-rk-2", rk2_pub);
@@ -5578,7 +5578,7 @@ fn committed_bundle_record_reexports_losslessly_without_keys_and_enforces_bounds
 
     let mut sink = RecordingSink::default();
     let imported = verify_and_import_bundle(&original.archive_bytes, &policy, &mut sink)?;
-    assert_eq!(imported.active_root.version, 3);
+    assert_eq!(imported.active_root().version, 3);
     let committed = sink
         .committed
         .as_ref()
@@ -5633,7 +5633,10 @@ fn committed_bundle_record_reexports_losslessly_without_keys_and_enforces_bounds
     // Re-importing the key-free re-exported archive succeeds cleanly.
     let mut sink2 = RecordingSink::default();
     let reimported = verify_and_import_bundle(&reexported.archive_bytes, &policy, &mut sink2)?;
-    assert_eq!(reimported.active_root_sha512, imported.active_root_sha512);
+    assert_eq!(
+        reimported.active_root_sha512(),
+        imported.active_root_sha512()
+    );
 
     // Negative validation branches on reexport_committed_bundle.
     let bad_limits = BundleLimits {
@@ -6713,7 +6716,7 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
     });
     let mut ok_sink = RecordingSink::default();
     let ok_res = verify_and_import_bundle(&eq_omitted_v1, &ok_eq_policy, &mut ok_sink)?;
-    assert_eq!(ok_res.active_root.version, 2);
+    assert_eq!(ok_res.active_root().version, 2);
     assert_eq!(ok_sink.commit_calls, 1);
     let ok_eq_committed = &ok_sink
         .committed
@@ -6896,8 +6899,8 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
     }
     let mut adv_ok_sink = RecordingSink::default();
     let adv_ok = verify_and_import_bundle(&adv_omitted_v1, &ok_anchor_policy, &mut adv_ok_sink)?;
-    assert_eq!(adv_ok.active_root.version, 2);
-    assert_eq!(adv_ok.final_floor_checkpoint.epoch, 2);
+    assert_eq!(adv_ok.active_root().version, 2);
+    assert_eq!(adv_ok.final_floor_checkpoint().epoch, 2);
     assert_eq!(adv_ok_sink.commit_calls, 1);
     let adv_committed = &adv_ok_sink
         .committed
@@ -7409,7 +7412,7 @@ fn pre_pin_unsigned_and_self_signed_forged_roots_never_enter_verified_trust_root
         let archive = build_archive_with_pre_pin_v1(include_forged_self_sig)?;
         let mut sink = RecordingSink::default();
         let imported = verify_and_import_bundle(&archive, &policy_pinned_v2, &mut sink)?;
-        assert_eq!(imported.active_root.version, 3);
+        assert_eq!(imported.active_root().version, 3);
         let committed = &sink
             .committed
             .as_ref()
@@ -8456,7 +8459,7 @@ fn reexport_preserves_import_root_signature_ownership_at_or_below_pin()
         )?;
         let mut sink = RecordingSink::default();
         let imported = verify_and_import_bundle(&archive, &policy_pin_v2, &mut sink)?;
-        assert_eq!(imported.active_root.version, 3);
+        assert_eq!(imported.active_root().version, 3);
         let committed = &sink
             .committed
             .as_ref()
@@ -8564,7 +8567,7 @@ fn reexport_preserves_import_root_signature_ownership_at_or_below_pin()
     let mut consec_sink = RecordingSink::default();
     let imported_consec =
         verify_and_import_bundle(&archive_consec, &policy_pin_v3, &mut consec_sink)?;
-    assert_eq!(imported_consec.active_root.version, 4);
+    assert_eq!(imported_consec.active_root().version, 4);
     let committed_consec = &consec_sink
         .committed
         .as_ref()

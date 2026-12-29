@@ -1263,7 +1263,7 @@ fn verified_client_recovers_after_append_committed_ack_lost() -> TestResult {
     };
     assert_eq!(
         faulty_client.acknowledge_pending(&pending1)?,
-        AnchorAckState::Uncertain
+        AnchorAckState::uncertain()
     );
     drop(faulty_client);
 
@@ -1290,13 +1290,13 @@ fn verified_client_recovers_after_append_committed_ack_lost() -> TestResult {
     )?;
     assert_eq!(
         healthy_client.acknowledge_pending(&pending1)?,
-        AnchorAckState::AssertedVerified(AnchorAckRecord {
-            tenant_id: t.clone(),
-            trust_root_id: 1,
-            role_id: 1,
-            sequence: 1,
-            checkpoint_digest: cp1.state_digest,
-        })
+        AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+            t.clone(),
+            1,
+            1,
+            1,
+            cp1.state_digest,
+        ))
     );
     assert_eq!(
         healthy_client
@@ -2096,7 +2096,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
     ));
     assert_eq!(FreshnessAnchor::latest_anchor(&client, &t)?, None);
 
-    // 2. Matching coordinates return verified full-coordinate AnchorAckState::AssertedVerified.
+    // 2. Matching coordinates return verified full-coordinate AnchorAckState.
     let valid_pending = PendingAdvance {
         tenant_id: t.clone(),
         trust_root_id: 7,
@@ -2107,13 +2107,13 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
     let ack = FreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?;
     assert_eq!(
         ack,
-        AnchorAckState::AssertedVerified(AnchorAckRecord {
-            tenant_id: t.clone(),
-            trust_root_id: 7,
-            role_id: 3,
-            sequence: 1,
-            checkpoint_digest: digest,
-        })
+        AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+            t.clone(),
+            7,
+            3,
+            1,
+            digest,
+        ))
     );
     assert_eq!(
         munio_kernel::trust::commit_advance(&valid_pending, &ack),
@@ -2179,7 +2179,7 @@ fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_che
     };
     assert_eq!(
         FreshnessAnchor::acknowledge_pending(&mut faulty_client, &pending_epoch2)?,
-        AnchorAckState::Uncertain
+        AnchorAckState::uncertain()
     );
     Ok(())
 }
@@ -2488,5 +2488,231 @@ fn verified_client_through_app_withdraws_pending_on_local_coordinate_refusal_and
         FreshnessAnchor::latest_anchor(&client, &t)?.map(|cp| cp.checkpoint().clone()),
         Some(good_cp)
     );
+    Ok(())
+}
+
+#[test]
+fn verified_freshness_anchor_client_idempotent_retry_incomplete_or_mismatched_replay_is_uncertain_and_preserves_pending()
+-> TestResult {
+    use munio_app::trust::advance_trust_floor_anchor_first;
+    use munio_contracts::ids::MunioExitCode;
+    use munio_contracts::ports::{
+        AnchoredFloorStore, FreshnessAnchorError, FreshnessAnchorErrorKind, MonotonicFloorStore,
+    };
+
+    #[derive(Clone, Copy)]
+    enum ReplayFault {
+        Empty,
+        MismatchedDigest,
+    }
+
+    struct ReplayFaultTransport<T> {
+        inner: T,
+        fault: ReplayFault,
+    }
+
+    impl<T: AnchorTransport> AnchorTransport for ReplayFaultTransport<T> {
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            self.inner.read_fresh_head(tenant_id, nonce)
+        }
+
+        fn append_checkpoint(
+            &mut self,
+            record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            self.inner.append_checkpoint(record)
+        }
+
+        fn lookup_by_digest(
+            &self,
+            tenant_id: &TenantId,
+            checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.lookup_by_digest(tenant_id, checkpoint_digest)
+        }
+
+        fn replay_from(
+            &self,
+            tenant_id: &TenantId,
+            from_sequence_inclusive: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.replay_from(tenant_id, from_sequence_inclusive)
+        }
+
+        fn read_rollover_marker(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            self.inner.read_rollover_marker(tenant_id)
+        }
+
+        fn replay_range(
+            &self,
+            tenant_id: &TenantId,
+            from_sequence: u64,
+            max_entries: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            match self.fault {
+                ReplayFault::Empty => Ok(Vec::new()),
+                ReplayFault::MismatchedDigest => {
+                    let mut entries =
+                        self.inner
+                            .replay_range(tenant_id, from_sequence, max_entries)?;
+                    if let Some(first) = entries.first_mut() {
+                        first.checkpoint_digest = Sha512Digest::from_bytes([0xEE; 64]);
+                    }
+                    Ok(entries)
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TrackingPendingFloorStore {
+        floors: BTreeMap<TenantId, FloorCheckpoint>,
+        pending: Vec<PendingAdvance>,
+    }
+
+    impl MonotonicFloorStore for TrackingPendingFloorStore {
+        type Error = &'static str;
+
+        fn current_floor(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            Ok(self.floors.get(tenant_id).cloned())
+        }
+
+        fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
+            Err("unanchored compare_and_advance disabled")
+        }
+    }
+
+    impl AnchoredFloorStore for TrackingPendingFloorStore {
+        fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error> {
+            if !self.pending.iter().any(|existing| existing == pending) {
+                self.pending.push(pending.clone());
+            }
+            Ok(())
+        }
+
+        fn withdraw_pending_intent(
+            &mut self,
+            pending: &PendingAdvance,
+        ) -> Result<bool, Self::Error> {
+            let before = self.pending.len();
+            self.pending.retain(|existing| existing != pending);
+            Ok(self.pending.len() != before)
+        }
+
+        fn commit_anchored_advance(
+            &mut self,
+            _pending: &PendingAdvance,
+            _ack: &AnchorAckState,
+            _next: FloorCheckpoint,
+            _latest_anchor: Option<&AssertedAnchorCheckpoint>,
+        ) -> Result<(), Self::Error> {
+            Err("commit must not execute when idempotent head replay fails")
+        }
+    }
+
+    let dir = HermeticTempDir::new("munio-ta-replay-fault-uncertain")?;
+    let anchor_dir = dir.path().join("anchor");
+    let hw_dir = dir.path().join("highwater");
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let gov = distinct_gov_keys(suite, "replay-fault-gov");
+    let (sk, pk) = DeterministicCrypto::epoch1_keypair(suite, "replay-fault-anc");
+    let (sk_clone_a, _) = DeterministicCrypto::epoch1_keypair(suite, "replay-fault-anc");
+    let (sk_clone_b, _) = DeterministicCrypto::epoch1_keypair(suite, "replay-fault-anc");
+
+    let auth = FileAnchorAuthority::open(
+        &anchor_dir,
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_high_water_store(open_test_high_water(&hw_dir)?)
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                pk.clone(),
+                Arc::new(DeterministicCrypto),
+            )),
+        DeterministicCrypto,
+    )?;
+    let verifier = AnchorVerifier::new(test_policy(&gov), &pk, &DeterministicCrypto);
+    let mut seed_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        auth,
+        verifier,
+        CountingNonce(AtomicU64::new(0)),
+        7,
+        3,
+        1,
+    )?;
+    let t = tenant("96969696-9696-4969-8969-969696969696")?;
+    let d1 = Sha512Digest::from_bytes([0x71; 64]);
+    let p1 = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: d1,
+    };
+    let cp1 = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d1,
+    };
+    // Seed sequence 1 on the anchor so subsequent retry hits the `epoch == latest_sequence` path.
+    let _ = FreshnessAnchor::acknowledge_pending(&mut seed_client, &p1)?;
+    drop(seed_client);
+
+    for (idx, (fault, sk_iter)) in [
+        (ReplayFault::Empty, sk_clone_a),
+        (ReplayFault::MismatchedDigest, sk_clone_b),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let auth_fault = FileAnchorAuthority::open(
+            &anchor_dir,
+            AnchorAuthorityConfig::new(suite, sk_iter)
+                .with_high_water_store(reopen_test_high_water(&hw_dir)?)
+                .with_excluded_governance_keys(gov.clone())
+                .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                    pk.clone(),
+                    Arc::new(DeterministicCrypto),
+                )),
+            DeterministicCrypto,
+        )?;
+        let mut faulty_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+            ReplayFaultTransport {
+                inner: auth_fault,
+                fault,
+            },
+            verifier,
+            CountingNonce(AtomicU64::new(100 + idx as u64 * 10)),
+            7,
+            3,
+            1,
+        )?;
+
+        let Err(direct_err) = FreshnessAnchor::acknowledge_pending(&mut faulty_client, &p1) else {
+            return Err("incomplete or mismatched replay must fail closed".into());
+        };
+        assert!(matches!(direct_err, TrustAnchorError::CorruptLog(_)));
+        assert_eq!(direct_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+        let mut store = TrackingPendingFloorStore::default();
+        let Err(app_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut faulty_client, &p1, cp1.clone())
+        else {
+            return Err("expected uncertain storage error preserving pending intent".into());
+        };
+        assert_eq!(app_err.code(), "anchor_acknowledge_failed");
+        assert_eq!(app_err.exit_code(), MunioExitCode::GeneralError);
+        assert_eq!(store.pending, vec![p1.clone()]);
+        assert!(store.floors.is_empty());
+    }
     Ok(())
 }

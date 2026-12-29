@@ -12,6 +12,10 @@ publish.workspace = true
 default = []
 # Opt-in API-surface feature gate exposing `AssertedCustodySeal::ASSERTED_SEAL` for caller-asserted sealing.
 custody-seal-gate = []
+# Opt-in API-surface feature gate exposing anchor-verification witness constructors
+# (`AssertedAnchorCheckpoint::asserted_verified`, `AnchorAckRecord::asserted_verified`,
+# `AnchorAckState::asserted_verified`) strictly for authenticated anchor verification boundaries.
+anchor-witness-gate = []
 
 [dev-dependencies]
 munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }

@@ -187,7 +187,13 @@ where
             "fresh anchor checkpoint epoch is behind already-committed local floor",
         ));
     }
-    if anchor_cp.epoch == candidate.epoch && anchor_cp.state_digest != candidate.state_digest {
+    if anchor_cp.epoch > candidate.epoch {
+        return Err(AppError::policy_refused(
+            "anchor_recovery_ahead_of_local",
+            "fresh anchor checkpoint epoch is ahead of already-committed local floor; recovery is superseded",
+        ));
+    }
+    if anchor_cp.state_digest != candidate.state_digest {
         return Err(AppError::policy_refused(
             "anchor_recovery_digest_mismatch",
             "fresh anchor checkpoint digest disagrees with already-committed local floor",
@@ -255,7 +261,11 @@ where
 ///    strictly preserved for idempotent recovery, and
 /// 6. Durable anchored local commit via [`AnchoredFloorStore::commit_anchored_advance`], passing
 ///    through the authenticated [`AssertedAnchorCheckpoint`] returned earlier without promoting raw
-///    checkpoints.
+///    checkpoints, and
+/// 7. Post-commit read-back verification via [`MonotonicFloorStore::current_floor`] confirming
+///    that the local store now observes the committed tenant and at least `committed_epoch` (with
+///    exact `state_digest` equality when at `committed_epoch`, admitting a higher same-tenant
+///    epoch from a subsequent legitimate monotonic advance).
 ///
 /// # Security
 ///
@@ -365,6 +375,34 @@ where
     store
         .commit_anchored_advance(pending, &ack, candidate, latest_anchor.as_ref())
         .map_err(|err| AppError::storage("floor_store_commit_failed", err.to_string()))?;
+
+    let persisted = store
+        .current_floor(&tenant_id)
+        .map_err(|err| AppError::storage("floor_store_readback_failed", err.to_string()))?;
+    let Some(readback) = persisted else {
+        return Err(AppError::storage(
+            "floor_store_readback_missing",
+            "local floor store reported commit success but read-back returned no checkpoint",
+        ));
+    };
+    if readback.tenant_id != tenant_id {
+        return Err(AppError::storage(
+            "floor_store_readback_tenant_mismatch",
+            "local floor store read-back tenant disagrees with committed checkpoint",
+        ));
+    }
+    if readback.epoch < committed_epoch {
+        return Err(AppError::storage(
+            "floor_store_readback_stale",
+            "local floor store read-back epoch is behind committed checkpoint",
+        ));
+    }
+    if readback.epoch == committed_epoch && readback.state_digest != state_digest {
+        return Err(AppError::storage(
+            "floor_store_readback_digest_mismatch",
+            "local floor store read-back digest disagrees with committed checkpoint",
+        ));
+    }
 
     Ok(FloorAdvanceReport {
         tenant_id,
@@ -660,25 +698,24 @@ mod tests {
             if let Some(state) = self.override_ack.clone() {
                 return Ok(state);
             }
-            let record = AnchorAckRecord {
-                tenant_id: self
-                    .override_tenant_id
+            let record = AnchorAckRecord::asserted_verified(
+                self.override_tenant_id
                     .clone()
                     .unwrap_or_else(|| pending.tenant_id.clone()),
-                trust_root_id: self.override_root_id.unwrap_or(pending.trust_root_id),
-                role_id: self.override_role_id.unwrap_or(pending.role_id),
-                sequence: self.override_sequence.unwrap_or(pending.sequence),
-                checkpoint_digest: self.override_digest.unwrap_or(pending.checkpoint_digest),
-            };
+                self.override_root_id.unwrap_or(pending.trust_root_id),
+                self.override_role_id.unwrap_or(pending.role_id),
+                self.override_sequence.unwrap_or(pending.sequence),
+                self.override_digest.unwrap_or(pending.checkpoint_digest),
+            );
             self.floors.insert(
-                record.tenant_id.clone(),
+                record.tenant_id().clone(),
                 FloorCheckpoint {
-                    tenant_id: record.tenant_id.clone(),
-                    epoch: record.sequence,
-                    state_digest: record.checkpoint_digest,
+                    tenant_id: record.tenant_id().clone(),
+                    epoch: record.sequence(),
+                    state_digest: record.checkpoint_digest(),
                 },
             );
-            Ok(AnchorAckState::AssertedVerified(record))
+            Ok(AnchorAckState::asserted_verified(record))
         }
     }
 
@@ -898,7 +935,7 @@ mod tests {
         anchor.fail_ack_err = None;
 
         // Absent acknowledgement fails closed as pending AND preserves the pending intent.
-        anchor.override_ack = Some(AnchorAckState::Absent);
+        anchor.override_ack = Some(AnchorAckState::absent());
         let Err(pending_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
         else {
@@ -910,7 +947,7 @@ mod tests {
         assert_eq!(store.pending, vec![pending1.clone()]);
 
         // Uncertain acknowledgement fails closed as unknown AND preserves the pending intent.
-        anchor.override_ack = Some(AnchorAckState::Uncertain);
+        anchor.override_ack = Some(AnchorAckState::uncertain());
         let Err(unknown_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
         else {
@@ -1315,8 +1352,8 @@ mod tests {
         assert_eq!(coord_mismatch.exit_code(), MunioExitCode::PolicyRefused);
         anchor.override_role_id = None;
 
-        // 6. Anchor ahead of local floor (epoch 3 > 2) still succeeds when ack verifies exact
-        //    pending coordinates.
+        // 6a. Anchor ahead of local floor (epoch 3 > 2) fails closed because recovery is
+        //     superseded (and real anchor clients reject sequence regression at `epoch < latest`).
         anchor.floors.insert(
             tid.clone(),
             FloorCheckpoint {
@@ -1325,6 +1362,17 @@ mod tests {
                 state_digest: d1,
             },
         );
+        let Err(ahead_recovery) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
+        else {
+            return Err("expected anchor ahead of local recovery refusal".into());
+        };
+        assert_eq!(ahead_recovery.code(), "anchor_recovery_ahead_of_local");
+        assert_eq!(ahead_recovery.exit_code(), MunioExitCode::PolicyRefused);
+
+        // 6b. Anchor matching exact already-committed epoch (2) and digest succeeds when ack
+        //     verifies exact pending coordinates.
+        anchor.floors.insert(tid.clone(), cp2.clone());
         let recovered =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())?;
         assert_eq!(recovered.previous_epoch, 2);
@@ -1597,6 +1645,167 @@ mod tests {
                 })
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn advance_trust_floor_verifies_post_commit_readback_and_admits_concurrent_advance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Clone)]
+        enum ReadbackMode {
+            ReadError,
+            Missing,
+            WrongTenant(TenantId),
+            SilentDrop,
+            WrongDigest(Sha512Digest),
+            ConcurrentAdvance(FloorCheckpoint),
+        }
+
+        struct ReadbackFaultStore {
+            inner: MemFloorStore,
+            mode: ReadbackMode,
+            commit_called: bool,
+        }
+
+        impl MonotonicFloorStore for ReadbackFaultStore {
+            type Error = &'static str;
+
+            fn current_floor(
+                &self,
+                tenant_id: &TenantId,
+            ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+                if !self.commit_called {
+                    return self.inner.current_floor(tenant_id);
+                }
+                match &self.mode {
+                    ReadbackMode::ReadError => Err("simulated readback io error"),
+                    ReadbackMode::Missing => Ok(None),
+                    ReadbackMode::WrongTenant(other) => {
+                        let mut cp = self
+                            .inner
+                            .current_floor(tenant_id)?
+                            .ok_or("missing committed floor")?;
+                        cp.tenant_id = other.clone();
+                        Ok(Some(cp))
+                    }
+                    ReadbackMode::SilentDrop => Ok(Some(FloorCheckpoint {
+                        tenant_id: tenant_id.clone(),
+                        epoch: 0,
+                        state_digest: Sha512Digest::from_bytes([0x00; 64]),
+                    })),
+                    ReadbackMode::WrongDigest(bad) => {
+                        let mut cp = self
+                            .inner
+                            .current_floor(tenant_id)?
+                            .ok_or("missing committed floor")?;
+                        cp.state_digest = *bad;
+                        Ok(Some(cp))
+                    }
+                    ReadbackMode::ConcurrentAdvance(newer) => Ok(Some(newer.clone())),
+                }
+            }
+
+            fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error> {
+                self.inner.compare_and_advance(next)
+            }
+        }
+
+        impl AnchoredFloorStore for ReadbackFaultStore {
+            fn record_pending_intent(
+                &mut self,
+                pending: &PendingAdvance,
+            ) -> Result<(), Self::Error> {
+                self.inner.record_pending_intent(pending)
+            }
+
+            fn withdraw_pending_intent(
+                &mut self,
+                pending: &PendingAdvance,
+            ) -> Result<bool, Self::Error> {
+                self.inner.withdraw_pending_intent(pending)
+            }
+
+            fn commit_anchored_advance(
+                &mut self,
+                pending: &PendingAdvance,
+                ack: &AnchorAckState,
+                next: FloorCheckpoint,
+                latest_anchor: Option<&AssertedAnchorCheckpoint>,
+            ) -> Result<(), Self::Error> {
+                self.commit_called = true;
+                if matches!(self.mode, ReadbackMode::SilentDrop) {
+                    return Ok(());
+                }
+                self.inner
+                    .commit_anchored_advance(pending, ack, next, latest_anchor)
+            }
+        }
+
+        let tid = tenant("555555555555")?;
+        let other_tid = tenant("666666666666")?;
+        let d1 = Sha512Digest::from_bytes([0x31; 64]);
+        let d_bad = Sha512Digest::from_bytes([0x32; 64]);
+        let d_newer = Sha512Digest::from_bytes([0x33; 64]);
+        let p1 = PendingAdvance {
+            tenant_id: tid.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            sequence: 1,
+            checkpoint_digest: d1,
+        };
+        let cp1 = FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 1,
+            state_digest: d1,
+        };
+
+        for (mode, expected_code) in [
+            (ReadbackMode::ReadError, "floor_store_readback_failed"),
+            (ReadbackMode::Missing, "floor_store_readback_missing"),
+            (
+                ReadbackMode::WrongTenant(other_tid),
+                "floor_store_readback_tenant_mismatch",
+            ),
+            (ReadbackMode::SilentDrop, "floor_store_readback_stale"),
+            (
+                ReadbackMode::WrongDigest(d_bad),
+                "floor_store_readback_digest_mismatch",
+            ),
+        ] {
+            let mut store = ReadbackFaultStore {
+                inner: MemFloorStore::default(),
+                mode,
+                commit_called: false,
+            };
+            let mut anchor = MemAnchor::default();
+            let Err(err) =
+                advance_trust_floor_anchor_first(&mut store, &mut anchor, &p1, cp1.clone())
+            else {
+                return Err(format!("expected readback error {expected_code}").into());
+            };
+            assert_eq!(err.code(), expected_code);
+            assert_eq!(err.exit_code(), MunioExitCode::GeneralError);
+        }
+
+        // A concurrent monotonic advance to a higher same-tenant epoch observed during read-back
+        // is admitted even though its state_digest differs from epoch 1.
+        let mut concurrent_store = ReadbackFaultStore {
+            inner: MemFloorStore::default(),
+            mode: ReadbackMode::ConcurrentAdvance(FloorCheckpoint {
+                tenant_id: tid.clone(),
+                epoch: 2,
+                state_digest: d_newer,
+            }),
+            commit_called: false,
+        };
+        let mut anchor = MemAnchor::default();
+        let report =
+            advance_trust_floor_anchor_first(&mut concurrent_store, &mut anchor, &p1, cp1)?;
+        assert_eq!(report.tenant_id, tid);
+        assert_eq!(report.previous_epoch, 0);
+        assert_eq!(report.committed_epoch, 1);
+        assert_eq!(report.state_digest, d1);
+        assert_eq!(report.outcome, AdvanceOutcome::Committed);
         Ok(())
     }
 }

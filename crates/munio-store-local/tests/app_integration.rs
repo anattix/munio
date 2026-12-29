@@ -133,13 +133,15 @@ impl FreshnessAnchor for StubAuthenticatedAnchor {
                     state_digest: pending.checkpoint_digest,
                 };
                 self.latest.insert(pending.tenant_id.clone(), cp);
-                Ok(AnchorAckState::AssertedVerified(AnchorAckRecord {
-                    tenant_id: pending.tenant_id.clone(),
-                    trust_root_id: pending.trust_root_id,
-                    role_id: pending.role_id,
-                    sequence: pending.sequence,
-                    checkpoint_digest: pending.checkpoint_digest,
-                }))
+                Ok(AnchorAckState::asserted_verified(
+                    AnchorAckRecord::asserted_verified(
+                        pending.tenant_id.clone(),
+                        pending.trust_root_id,
+                        pending.role_id,
+                        pending.sequence,
+                        pending.checkpoint_digest,
+                    ),
+                ))
             }
             AnchorReply::OverrideAck(state) => Ok(state.clone()),
             AnchorReply::CommitThenUncertain => {
@@ -149,7 +151,7 @@ impl FreshnessAnchor for StubAuthenticatedAnchor {
                     state_digest: pending.checkpoint_digest,
                 };
                 self.latest.insert(pending.tenant_id.clone(), cp);
-                Ok(AnchorAckState::Uncertain)
+                Ok(AnchorAckState::uncertain())
             }
             AnchorReply::Error(err) => Err(*err),
         }
@@ -383,37 +385,13 @@ fn local_floor_store_anchor_first_rejects_mismatches_and_recovers_after_uncertai
 
     // 1. Mismatched trust_root_id, role_id, tenant_id, or sequence fails closed without committing.
     for bad_ack in [
-        AnchorAckRecord {
-            tenant_id: t.clone(),
-            trust_root_id: 99,
-            role_id: 4,
-            sequence: 1,
-            checkpoint_digest: d1,
-        },
-        AnchorAckRecord {
-            tenant_id: t.clone(),
-            trust_root_id: 9,
-            role_id: 44,
-            sequence: 1,
-            checkpoint_digest: d1,
-        },
-        AnchorAckRecord {
-            tenant_id: other_t,
-            trust_root_id: 9,
-            role_id: 4,
-            sequence: 1,
-            checkpoint_digest: d1,
-        },
-        AnchorAckRecord {
-            tenant_id: t.clone(),
-            trust_root_id: 9,
-            role_id: 4,
-            sequence: 2,
-            checkpoint_digest: d1,
-        },
+        AnchorAckRecord::asserted_verified(t.clone(), 99, 4, 1, d1),
+        AnchorAckRecord::asserted_verified(t.clone(), 9, 44, 1, d1),
+        AnchorAckRecord::asserted_verified(other_t, 9, 4, 1, d1),
+        AnchorAckRecord::asserted_verified(t.clone(), 9, 4, 2, d1),
     ] {
         let mut bad_anchor = StubAuthenticatedAnchor::new(AnchorReply::OverrideAck(
-            AnchorAckState::AssertedVerified(bad_ack),
+            AnchorAckState::asserted_verified(bad_ack),
         ));
         let Err(err) =
             advance_trust_floor_anchor_first(&mut store, &mut bad_anchor, &p1, c1.clone())
@@ -426,15 +404,10 @@ fn local_floor_store_anchor_first_rejects_mismatches_and_recovers_after_uncertai
     }
 
     // 2. Conflicting digest maps to AppError::Conflict without committing locally.
-    let mut conflict_anchor = StubAuthenticatedAnchor::new(AnchorReply::OverrideAck(
-        AnchorAckState::AssertedVerified(AnchorAckRecord {
-            tenant_id: t.clone(),
-            trust_root_id: 9,
-            role_id: 4,
-            sequence: 1,
-            checkpoint_digest: d1_conflict,
-        }),
-    ));
+    let mut conflict_anchor =
+        StubAuthenticatedAnchor::new(AnchorReply::OverrideAck(AnchorAckState::asserted_verified(
+            AnchorAckRecord::asserted_verified(t.clone(), 9, 4, 1, d1_conflict),
+        )));
     let Err(conflict_err) =
         advance_trust_floor_anchor_first(&mut store, &mut conflict_anchor, &p1, c1.clone())
     else {

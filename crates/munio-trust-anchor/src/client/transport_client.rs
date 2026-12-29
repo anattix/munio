@@ -261,7 +261,7 @@ impl SigningEpochFloorStore for InMemorySigningEpochFloorStore {
 /// different record digest fails closed immediately at this adapter boundary with
 /// [`TrustAnchorError::Conflict`] before returning to callers; only after that exact digest match
 /// and co-signature verification succeed does [`FreshnessAnchor::acknowledge_pending`] return
-/// [`AnchorAckState::AssertedVerified`] carrying the authenticated `record.state_digest`.
+/// a verified [`AnchorAckState`] carrying the authenticated `record.state_digest`.
 ///
 /// Callers that need to advance `revocation_epoch`, `profile_epoch`, or `recovery_generation`
 /// independently MUST call [`Self::acknowledge_record`] (or use [`AnchorFirstCoordinator`]) with
@@ -560,7 +560,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
         }
         match commit_advance(
             &pending,
-            &AnchorAckState::AssertedVerified(verified_ack.clone()),
+            &AnchorAckState::asserted_verified(verified_ack.clone()),
         ) {
             AdvanceOutcome::Committed => {
                 if let Err(err) = self.enforce_and_ratchet_signing_epoch_inner(
@@ -973,23 +973,26 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
             } if checkpoint.epoch == latest_sequence => {
                 // Idempotent retry at the exact current anchor head: replay and cryptographically
                 // authenticate the committed head record so retries preserve the exact original
-                // `prev_checkpoint_digest` and floor vector, while any conflicting state or head
-                // digest divergence fails closed with `Conflict`.
+                // `prev_checkpoint_digest` and floor vector. An empty or head-disagreeing replay
+                // is an unauthenticated/inconsistent log observation (`CorruptLog`, classified as
+                // `Uncertain`) so callers preserve pending intents; only a cryptographically
+                // verified same-anchor head entry with differing coordinates or `state_digest`
+                // proves a `Conflict`.
                 let entries = self
                     .transport
                     .replay_range(&checkpoint.tenant_id, checkpoint.epoch, 1)
                     .map_err(map_transport_to_anchor_error)?;
                 let Some(existing) = entries.first() else {
-                    return Err(TrustAnchorError::Conflict {
-                        sequence: checkpoint.epoch,
-                    });
+                    return Err(TrustAnchorError::CorruptLog(
+                        "replay omitted attested current head checkpoint",
+                    ));
                 };
                 if existing.record.sequence != checkpoint.epoch
                     || existing.checkpoint_digest != latest_checkpoint_digest
                 {
-                    return Err(TrustAnchorError::Conflict {
-                        sequence: checkpoint.epoch,
-                    });
+                    return Err(TrustAnchorError::CorruptLog(
+                        "replay head entry disagrees with attested current head checkpoint",
+                    ));
                 }
                 self.verifier.verify_checkpoint_entry(existing)?;
                 if existing.anchor_id != head_anchor_id {
@@ -1138,16 +1141,16 @@ impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
             state_digest: pending.checkpoint_digest,
         };
         match self.acknowledge_checkpoint_inner(checkpoint) {
-            Ok((verified_state_digest, verified_ack)) => {
-                Ok(AnchorAckState::AssertedVerified(AnchorAckRecord {
-                    tenant_id: verified_ack.tenant_id,
-                    trust_root_id: verified_ack.trust_root_id,
-                    role_id: verified_ack.role_id,
-                    sequence: verified_ack.sequence,
-                    checkpoint_digest: verified_state_digest,
-                }))
-            }
-            Err(TrustAnchorError::OutcomeUncertain(_)) => Ok(AnchorAckState::Uncertain),
+            Ok((verified_state_digest, verified_ack)) => Ok(AnchorAckState::asserted_verified(
+                AnchorAckRecord::asserted_verified(
+                    verified_ack.tenant_id().clone(),
+                    verified_ack.trust_root_id(),
+                    verified_ack.role_id(),
+                    verified_ack.sequence(),
+                    verified_state_digest,
+                ),
+            )),
+            Err(TrustAnchorError::OutcomeUncertain(_)) => Ok(AnchorAckState::uncertain()),
             Err(err) => Err(err),
         }
     }

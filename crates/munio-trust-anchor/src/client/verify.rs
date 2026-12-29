@@ -1046,13 +1046,13 @@ impl<'a> AnchorVerifier<'a> {
 
         Ok((
             decoded.anchor_id,
-            AnchorAckRecord {
-                tenant_id: decoded.coordinate.tenant_id,
-                trust_root_id: decoded.coordinate.trust_root_id,
-                role_id: decoded.coordinate.role_id,
-                sequence: decoded.coordinate.sequence,
-                checkpoint_digest: decoded.checkpoint_digest,
-            },
+            AnchorAckRecord::asserted_verified(
+                decoded.coordinate.tenant_id,
+                decoded.coordinate.trust_root_id,
+                decoded.coordinate.role_id,
+                decoded.coordinate.sequence,
+                decoded.checkpoint_digest,
+            ),
         ))
     }
 
@@ -1079,14 +1079,14 @@ impl<'a> AnchorVerifier<'a> {
     ) -> Result<(AnchorId, AnchorAckRecord), TrustAnchorError> {
         let (anchor_id, record) = self.verify_ack_with_anchor_id_signature_only(ack)?;
         let pin_scope = AnchorPinScope {
-            trust_root_id: record.trust_root_id,
-            role_id: record.role_id,
+            trust_root_id: record.trust_root_id(),
+            role_id: record.role_id(),
         };
         self.enforce_and_ratchet_signing_epoch_store(
             signing_epoch_floor_store,
             &pin_scope,
             anchor_id,
-            &record.tenant_id,
+            record.tenant_id(),
             ack.signing_key_set_epoch,
             false,
         )?;

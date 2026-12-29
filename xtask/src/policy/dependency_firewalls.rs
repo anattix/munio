@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::custody_seal::{
     CargoMetadataGraph, CustodySealSourceBudget, MetadataPackage, canonical_or_raw_path,
@@ -24,9 +24,11 @@ use super::custody_seal::{
 };
 use super::rust_lexer::{RustToken, next_rust_token, strip_rust_bom_and_shebang};
 
+const CONTRACTS_CRATE: &str = "munio-contracts";
 const KERNEL_CRATE: &str = "munio-kernel";
 const LEGACY_KERNEL_ANCHOR_TYPES: [&str; 3] =
     ["AnchorAckRecord", "AnchorAckState", "PendingAdvance"];
+const ANCHOR_WITNESS_CONSTRUCTOR_IDENT: &str = "asserted_verified";
 
 const STORE_LOCAL_CRATE: &str = "munio-store-local";
 const TRUST_ANCHOR_CRATE: &str = "munio-trust-anchor";
@@ -162,6 +164,12 @@ const BOOTSTRAP_EMPTY_GOVERNANCE_FEATURE: &str = "bootstrap-empty-governance";
 /// non-dev dependency edges, or forwarded by any manifest feature (including `munio-approver-app`).
 const BOOTSTRAP_FIRST_USE_DISCOVERY_FEATURE: &str = "bootstrap-first-use-discovery";
 
+/// Restricted gate feature on `munio-contracts` that unlocks raw witness constructors for
+/// `AnchorAckRecord`, `AnchorAckState`, and `PendingAdvance`. Only workspace member
+/// `munio-trust-anchor` may enable this feature on a non-dev dependency edge, and no manifest
+/// feature may forward or implicitly activate it.
+pub(super) const ANCHOR_WITNESS_GATE_FEATURE: &str = "anchor-witness-gate";
+
 /// Required registry source for every allowed third-party crate in firewalled non-dev dependency
 /// closures so same-named git, path, or alternate-registry crates fail closed.
 const CRATES_IO_REGISTRY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -208,6 +216,12 @@ fn validate_restricted_anchor_features(graph: &CargoMetadataGraph<'_>) -> Result
             {
                 return Err("firewall-bootstrap-empty-governance-in-non-dev-dep".to_owned());
             }
+            if dep.name == CONTRACTS_CRATE
+                && dep.features.contains(&ANCHOR_WITNESS_GATE_FEATURE)
+                && !(is_workspace_member && pkg.name == TRUST_ANCHOR_CRATE)
+            {
+                return Err("firewall-anchor-witness-gate-in-non-dev-dep".to_owned());
+            }
         }
         // 2. Inspect every `[features]` entry (workspace AND external packages) for forbidden
         //    activation or forwarding.
@@ -223,6 +237,10 @@ fn validate_restricted_anchor_features(graph: &CargoMetadataGraph<'_>) -> Result
                         && target_feat == BOOTSTRAP_FIRST_USE_DISCOVERY_FEATURE
                     {
                         return Err("firewall-bootstrap-first-use-discovery-forwarded".to_owned());
+                    }
+                    if target_crate == CONTRACTS_CRATE && target_feat == ANCHOR_WITNESS_GATE_FEATURE
+                    {
+                        return Err("firewall-anchor-witness-gate-forwarded".to_owned());
                     }
                     if (target_crate == TRUST_ANCHOR_CRATE || target_crate == APPROVER_APP_CRATE)
                         && target_feat == BOOTSTRAP_EMPTY_GOVERNANCE_FEATURE
@@ -253,6 +271,12 @@ fn validate_restricted_anchor_features(graph: &CargoMetadataGraph<'_>) -> Result
                         return Err(
                             "firewall-bootstrap-first-use-discovery-enabled-by-feature".to_owned()
                         );
+                    }
+                    if pkg.name == CONTRACTS_CRATE
+                        && target == ANCHOR_WITNESS_GATE_FEATURE
+                        && feat_key != ANCHOR_WITNESS_GATE_FEATURE
+                    {
+                        return Err("firewall-anchor-witness-gate-enabled-by-feature".to_owned());
                     }
                     if (pkg.name == TRUST_ANCHOR_CRATE || pkg.name == APPROVER_APP_CRATE)
                         && target == BOOTSTRAP_EMPTY_GOVERNANCE_FEATURE
@@ -1161,6 +1185,396 @@ pub(crate) fn validate_no_legacy_kernel_anchor_imports(
             pkg.name == KERNEL_CRATE,
             &mut budget,
         )?;
+    }
+
+    Ok(())
+}
+
+fn is_exact_cfg_test_or_kani_attr(inner: &[RustToken<'_>]) -> bool {
+    matches!(
+        inner,
+        [
+            RustToken::Ident {
+                text: "cfg",
+                raw: false,
+            },
+            RustToken::Punct('('),
+            RustToken::Ident {
+                text: "test" | "kani",
+                raw: false,
+            },
+            RustToken::Punct(')'),
+        ]
+    )
+}
+
+fn is_path_attr(inner: &[RustToken<'_>]) -> bool {
+    matches!(
+        inner,
+        [
+            RustToken::Ident {
+                text: "path",
+                raw: false,
+            },
+            RustToken::Punct('='),
+            ..,
+        ]
+    )
+}
+
+fn find_matching_bracket(tokens: &[RustToken<'_>], open_idx: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    for (offset, &tok) in tokens.get(open_idx..)?.iter().enumerate() {
+        match tok {
+            RustToken::Punct('[') => depth = depth.saturating_add(1),
+            RustToken::Punct(']') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_optional_visibility_and_unsafe(tokens: &[RustToken<'_>], mut idx: usize) -> usize {
+    if matches!(
+        tokens.get(idx),
+        Some(RustToken::Ident {
+            text: "pub",
+            raw: false,
+        })
+    ) {
+        idx += 1;
+        if tokens.get(idx) == Some(&RustToken::Punct('(')) {
+            let mut paren_depth: usize = 1;
+            idx += 1;
+            for tok in &tokens[idx..] {
+                match tok {
+                    RustToken::Punct('(') => paren_depth = paren_depth.saturating_add(1),
+                    RustToken::Punct(')') => paren_depth -= 1,
+                    _ => {}
+                }
+                idx += 1;
+                if paren_depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if matches!(
+        tokens.get(idx),
+        Some(RustToken::Ident {
+            text: "unsafe",
+            raw: false,
+        })
+    ) {
+        idx += 1;
+    }
+    idx
+}
+
+fn match_external_mod_decl<'a>(
+    tokens: &'a [RustToken<'a>],
+    idx: usize,
+) -> Option<(&'a str, usize)> {
+    let after_vis = skip_optional_visibility_and_unsafe(tokens, idx);
+    if matches!(
+        tokens.get(after_vis),
+        Some(RustToken::Ident {
+            text: "mod",
+            raw: false,
+        })
+    ) && let Some(RustToken::Ident { text: mod_name, .. }) = tokens.get(after_vis + 1)
+        && tokens.get(after_vis + 2) == Some(&RustToken::Punct(';'))
+    {
+        return Some((mod_name, after_vis + 3));
+    }
+    None
+}
+
+fn skip_annotated_rust_item(tokens: &[RustToken<'_>], start_idx: usize) -> Option<usize> {
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    for (offset, tok) in tokens[start_idx..].iter().enumerate() {
+        match tok {
+            RustToken::Punct('(') => paren_depth = paren_depth.saturating_add(1),
+            RustToken::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            RustToken::Punct('[') => bracket_depth = bracket_depth.saturating_add(1),
+            RustToken::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+            RustToken::Punct('{') => brace_depth = brace_depth.saturating_add(1),
+            RustToken::Punct('}') => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    return Some(start_idx + offset + 1);
+                }
+            }
+            RustToken::Punct(';') if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                return Some(start_idx + offset + 1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_leading_outer_attrs(
+    tokens: &[RustToken<'_>],
+    start_idx: usize,
+) -> Option<(usize, bool, bool)> {
+    let mut has_cfg_test_or_kani = false;
+    let mut has_path_attr = false;
+    let mut attr_cursor = start_idx;
+    for _ in 0..tokens.len() {
+        let open_bracket = attr_cursor + 1;
+        if tokens.get(attr_cursor) != Some(&RustToken::Punct('#'))
+            || tokens.get(open_bracket) != Some(&RustToken::Punct('['))
+        {
+            break;
+        }
+        let close_idx = find_matching_bracket(tokens, open_bracket)?;
+        let inner = &tokens[open_bracket + 1..close_idx];
+        if is_exact_cfg_test_or_kani_attr(inner) {
+            has_cfg_test_or_kani = true;
+        }
+        if is_path_attr(inner) {
+            has_path_attr = true;
+        }
+        attr_cursor = close_idx + 1;
+    }
+    (attr_cursor > start_idx).then_some((attr_cursor, has_cfg_test_or_kani, has_path_attr))
+}
+
+fn external_module_candidate_paths(declaring_file: &Path, mod_name: &str) -> [PathBuf; 2] {
+    let file_name = declaring_file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let parent = declaring_file.parent().unwrap_or_else(|| Path::new(""));
+    let child_dir = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        parent.to_path_buf()
+    } else if let Some(stem) = declaring_file.file_stem() {
+        parent.join(stem)
+    } else {
+        parent.to_path_buf()
+    };
+    [
+        canonical_or_raw_path(&child_dir.join(format!("{mod_name}.rs"))),
+        canonical_or_raw_path(&child_dir.join(mod_name).join("mod.rs")),
+    ]
+}
+
+fn collect_external_mod_declarations(
+    declaring_file: &Path,
+    tokens: &[RustToken<'_>],
+    cfg_test_targets: &mut BTreeSet<PathBuf>,
+    non_test_targets: &mut BTreeSet<PathBuf>,
+) {
+    let mut idx: usize = 0;
+    for _ in 0..tokens.len() {
+        if tokens.get(idx).is_none() {
+            break;
+        }
+        if let Some((attr_cursor, has_cfg_test_or_kani, has_path_attr)) =
+            parse_leading_outer_attrs(tokens, idx)
+        {
+            if has_cfg_test_or_kani {
+                if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, attr_cursor) {
+                    if !has_path_attr {
+                        for candidate in external_module_candidate_paths(declaring_file, mod_name) {
+                            cfg_test_targets.insert(candidate);
+                        }
+                    }
+                    idx = next_idx;
+                    continue;
+                }
+                if let Some(next_idx) = skip_annotated_rust_item(tokens, attr_cursor) {
+                    idx = next_idx;
+                    continue;
+                }
+            } else if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, attr_cursor)
+            {
+                for candidate in external_module_candidate_paths(declaring_file, mod_name) {
+                    non_test_targets.insert(candidate);
+                }
+                idx = next_idx;
+                continue;
+            }
+            idx = attr_cursor;
+            continue;
+        }
+        if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, idx) {
+            for candidate in external_module_candidate_paths(declaring_file, mod_name) {
+                non_test_targets.insert(candidate);
+            }
+            idx = next_idx;
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+fn validate_anchor_witness_tokens_outside_test_items(
+    tokens: &[RustToken<'_>],
+) -> Result<(), String> {
+    let mut idx: usize = 0;
+    for _ in 0..tokens.len() {
+        let Some(tok) = tokens.get(idx) else {
+            break;
+        };
+        if let Some((attr_cursor, has_cfg_test_or_kani, _)) = parse_leading_outer_attrs(tokens, idx)
+        {
+            if has_cfg_test_or_kani
+                && let Some(next_idx) = skip_annotated_rust_item(tokens, attr_cursor)
+            {
+                idx = next_idx;
+                continue;
+            }
+            idx = attr_cursor;
+            continue;
+        }
+        if let RustToken::Ident {
+            text: ANCHOR_WITNESS_CONSTRUCTOR_IDENT,
+            ..
+        } = tok
+        {
+            return Err("firewall-unauthorized-anchor-witness-construction".to_owned());
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+fn collect_rust_source_files_in_dir(
+    dir: &Path,
+    cargo_target_dir: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|_| "unreadable-anchor-witness-source-dir".to_owned())?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-anchor-witness-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-anchor-witness-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-anchor-witness-source-scan".to_owned());
+        }
+        paths.push((path, file_type));
+    }
+    paths.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (path, file_type) in paths {
+        if file_type.is_dir() {
+            if let Some(target_dir) = cargo_target_dir
+                && canonical_or_raw_path(&path) == target_dir
+            {
+                continue;
+            }
+            collect_rust_source_files_in_dir(&path, cargo_target_dir, out)?;
+        } else if file_type.is_file() && classify_rust_source_extension(&path)? {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Enforce that no workspace crate outside `munio-contracts` and `munio-trust-anchor` invokes
+/// `asserted_verified` anchor-witness constructors in production source code (`src/` or
+/// `build.rs`), even when Cargo workspace feature unification enables
+/// `munio-contracts/anchor-witness-gate` across the workspace build graph.
+///
+/// Exact `#[cfg(test)]` and `#[cfg(kani)]` inline items and external `#[cfg(test)]`/`#[cfg(kani)]`
+/// `mod <name>;` files (unless also declared unconditionally without `#[cfg(test)]`/`#[cfg(kani)]`)
+/// remain permitted for unit tests and Kani proofs.
+pub(crate) fn validate_anchor_witness_gate_source_usage(
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let graph = parse_cargo_metadata_graph(&parsed)?;
+    let cargo_target_dir = graph
+        .target_directory
+        .map(|target| canonical_or_raw_path(&target));
+    let mut budget = CustodySealSourceBudget::default_limits();
+
+    for pkg in &graph.packages {
+        if !graph.workspace_members.contains(pkg.id)
+            || pkg.name == CONTRACTS_CRATE
+            || pkg.name == TRUST_ANCHOR_CRATE
+        {
+            continue;
+        }
+        let Some(manifest_path) = pkg.manifest_path else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(pkg_dir) = Path::new(manifest_path).parent() else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+
+        let build_rs = pkg_dir.join("build.rs");
+        match fs::symlink_metadata(&build_rs) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("symlink-in-anchor-witness-source-scan".to_owned());
+                }
+                if meta.file_type().is_file() {
+                    let content = read_custody_seal_source_bounded(&build_rs, &mut budget)?;
+                    let tokens = tokenize_firewall_rust_source(&content)?;
+                    validate_anchor_witness_tokens_outside_test_items(&tokens)?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("unreadable-anchor-witness-source-dir".to_owned()),
+        }
+
+        let src_dir = pkg_dir.join("src");
+        match fs::symlink_metadata(&src_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("symlink-in-anchor-witness-source-scan".to_owned());
+                }
+                if !meta.file_type().is_dir() {
+                    return Err("unreadable-anchor-witness-source-dir".to_owned());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("unreadable-anchor-witness-source-dir".to_owned()),
+        }
+
+        let mut files = Vec::new();
+        collect_rust_source_files_in_dir(&src_dir, cargo_target_dir.as_deref(), &mut files)?;
+
+        let mut loaded_files: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
+        let mut cfg_test_targets = BTreeSet::new();
+        let mut non_test_targets = BTreeSet::new();
+
+        for file in files {
+            let content = read_custody_seal_source_bounded(&file, &mut budget)?;
+            let tokens = tokenize_firewall_rust_source(&content)?;
+            collect_external_mod_declarations(
+                &file,
+                &tokens,
+                &mut cfg_test_targets,
+                &mut non_test_targets,
+            );
+            loaded_files.push((canonical_or_raw_path(&file), content));
+        }
+
+        for (canon_path, content) in &loaded_files {
+            if cfg_test_targets.contains(canon_path) && !non_test_targets.contains(canon_path) {
+                continue;
+            }
+            let tokens = tokenize_firewall_rust_source(content)?;
+            validate_anchor_witness_tokens_outside_test_items(&tokens)?;
+        }
     }
 
     Ok(())
@@ -3761,6 +4175,351 @@ mod tests {
                 Err("symlink-in-legacy-anchor-import-scan".to_owned())
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn anchor_witness_gate_feature_and_source_usage_enforce_exact_boundaries() -> Result<(), String>
+    {
+        use crate::policy::test_support::create_private_temp_dir;
+
+        // 1. Manifest feature firewall: workspace `munio-trust-anchor` may enable
+        //    `munio-contracts/anchor-witness-gate`, and unrelated feature forwarding / local
+        //    feature activation on `munio-contracts` or other crates stays permitted, while other
+        //    crates enabling `anchor-witness-gate`, forwarding it, or implicitly activating it in
+        //    `munio-contracts` all fail closed.
+        let allowed_trust_anchor_meta = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-trust-anchor#0.1.0\",\"munio-helper#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"features\":{\"anchor-witness-gate\":[],\"extra\":[\"helper\"],\"helper\":[]},\"dependencies\":[]},",
+            "{\"id\":\"munio-helper#0.1.0\",\"name\":\"munio-helper\",\"source\":null,\"features\":{\"anchor-witness-gate\":[],\"alias\":[\"anchor-witness-gate\"]},\"dependencies\":[]},",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{\"fwd_ok\":[\"munio-contracts/helper\",\"munio-helper/anchor-witness-gate\"]},\"dependencies\":[",
+            "{\"name\":\"munio-contracts\",\"kind\":null,\"features\":[\"anchor-witness-gate\"],\"uses_default_features\":true,\"optional\":false},",
+            "{\"name\":\"munio-helper\",\"kind\":null,\"features\":[],\"uses_default_features\":true,\"optional\":false}",
+            "]}",
+            "],\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[\"anchor-witness-gate\"]},",
+            "{\"id\":\"munio-helper#0.1.0\",\"dependencies\":[],\"features\":[]},",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"munio-contracts#0.1.0\",\"munio-helper#0.1.0\"],\"features\":[]}",
+            "]}}"
+        );
+        validate_workspace_dependency_firewalls_with_registry(allowed_trust_anchor_meta, false)?;
+
+        let forbidden_app_dep_meta = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-app#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"features\":{\"anchor-witness-gate\":[]},\"dependencies\":[]},",
+            "{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"features\":{},\"dependencies\":[",
+            "{\"name\":\"munio-contracts\",\"kind\":null,\"features\":[\"anchor-witness-gate\"],\"uses_default_features\":true,\"optional\":false}",
+            "]}",
+            "],\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[\"anchor-witness-gate\"]},",
+            "{\"id\":\"munio-app#0.1.0\",\"dependencies\":[\"munio-contracts#0.1.0\"],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_workspace_dependency_firewalls_with_registry(forbidden_app_dep_meta, false),
+            Err("firewall-anchor-witness-gate-in-non-dev-dep".to_owned())
+        );
+
+        let forbidden_forward_meta = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-trust-anchor#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"features\":{\"anchor-witness-gate\":[]},\"dependencies\":[]},",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{\"leak\":[\"munio-contracts/anchor-witness-gate\"]},\"dependencies\":[",
+            "{\"name\":\"munio-contracts\",\"kind\":null,\"features\":[],\"uses_default_features\":true,\"optional\":false}",
+            "]}",
+            "],\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[]},",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"munio-contracts#0.1.0\"],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_workspace_dependency_firewalls_with_registry(forbidden_forward_meta, false),
+            Err("firewall-anchor-witness-gate-forwarded".to_owned())
+        );
+
+        let forbidden_default_activation_meta = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-contracts#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"features\":{\"default\":[\"anchor-witness-gate\"],\"anchor-witness-gate\":[]},\"dependencies\":[]}",
+            "],\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[\"default\",\"anchor-witness-gate\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_workspace_dependency_firewalls_with_registry(
+                forbidden_default_activation_meta,
+                false
+            ),
+            Err("firewall-anchor-witness-gate-enabled-by-feature".to_owned())
+        );
+
+        // 2. Source-usage scanner: exempts `munio-contracts`, `munio-trust-anchor`, exact
+        //    `#[cfg(test)]`/`#[cfg(kani)]` inline items, and external `#[cfg(test)] mod tests;`
+        //    files, while rejecting production calls, raw idents, `#[cfg(any(test, unix))]`,
+        //    dual-declared modules, `#[path = ...]` bypasses, `build.rs`, and symlinks.
+        let tmp = create_private_temp_dir("anchor-witness-source-usage")?;
+        let root = tmp.path();
+        let contracts_dir = root.join("crates/munio-contracts");
+        let anchor_dir = root.join("crates/munio-trust-anchor");
+        let store_dir = root.join("crates/munio-store-local");
+        let app_dir = root.join("crates/munio-app");
+        let empty_dir = root.join("crates/munio-empty");
+        fs::create_dir_all(contracts_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(anchor_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(store_dir.join("src/floor_store")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(app_dir.join("src/sub")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&empty_dir).map_err(|e| e.to_string())?;
+
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "pub fn asserted_verified() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            anchor_dir.join("src/lib.rs"),
+            "pub fn mint() { munio_contracts::ports::AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(store_dir.join("src/lib.rs"), "mod floor_store;\n").map_err(|e| e.to_string())?;
+        fs::write(
+            store_dir.join("src/floor_store/mod.rs"),
+            "const BEFORE_MOD: usize = 0;\n#[cfg(test)]\nmod tests;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            store_dir.join("src/floor_store/tests.rs"),
+            "fn ok_in_external_test_mod() { AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            app_dir.join("src/lib.rs"),
+            concat!(
+                "// asserted_verified in comment is ignored\n",
+                "pub const DOC: &str = \"asserted_verified\";\n",
+                "pub mod sub;\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    fn ok() { AnchorAckRecord::asserted_verified(); }\n",
+                "}\n",
+                "#[cfg(kani)]\n",
+                "fn proof() { AnchorAckState::asserted_verified(); }\n",
+                "#[cfg(test)]\n",
+                "const TEST_CONST: usize = 1;\n",
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            app_dir.join("src/sub/mod.rs"),
+            "#[cfg(kani)]\npub(crate) mod kani_mod;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            app_dir.join("src/sub/kani_mod.rs"),
+            "fn proof_ext() { PendingAdvance::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(app_dir.join("build.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+        let metadata = format!(
+            concat!(
+                "{{\"workspace_root\":\"{root}\",",
+                "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-trust-anchor#0.1.0\",\"munio-store-local#0.1.0\",\"munio-app#0.1.0\",\"munio-empty#0.1.0\"],",
+                "\"packages\":[",
+                "{{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"manifest_path\":\"{contracts}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"manifest_path\":\"{anchor}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-store-local#0.1.0\",\"name\":\"munio-store-local\",\"source\":null,\"manifest_path\":\"{store}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"manifest_path\":\"{app}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-empty#0.1.0\",\"name\":\"munio-empty\",\"source\":null,\"manifest_path\":\"{empty}\",\"features\":{{}},\"dependencies\":[]}}",
+                "],\"resolve\":{{\"nodes\":[",
+                "{{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"munio-store-local#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"munio-app#0.1.0\",\"dependencies\":[],\"features\":[]}},",
+                "{{\"id\":\"munio-empty#0.1.0\",\"dependencies\":[],\"features\":[]}}",
+                "]}}}}"
+            ),
+            root = esc(root),
+            contracts = esc(&contracts_dir.join("Cargo.toml")),
+            anchor = esc(&anchor_dir.join("Cargo.toml")),
+            store = esc(&store_dir.join("Cargo.toml")),
+            app = esc(&app_dir.join("Cargo.toml")),
+            empty = esc(&empty_dir.join("Cargo.toml")),
+        );
+
+        validate_anchor_witness_gate_source_usage(&metadata)?;
+
+        // Production call in `munio-app` fails closed.
+        let clean_app_lib =
+            fs::read_to_string(app_dir.join("src/lib.rs")).map_err(|e| e.to_string())?;
+        for bad_snippet in [
+            "pub fn forge() { AnchorAckRecord::asserted_verified(); }\n",
+            "pub fn forge_raw() { AnchorAckRecord::r#asserted_verified(); }\n",
+            "#[cfg(any(test, unix))]\nfn sneaky() { AnchorAckRecord::asserted_verified(); }\n",
+        ] {
+            fs::write(app_dir.join("src/lib.rs"), bad_snippet).map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_anchor_witness_gate_source_usage(&metadata),
+                Err("firewall-unauthorized-anchor-witness-construction".to_owned()),
+                "expected rejection for: {bad_snippet}"
+            );
+        }
+        fs::write(app_dir.join("src/lib.rs"), &clean_app_lib).map_err(|e| e.to_string())?;
+
+        // `build.rs` calling `asserted_verified` fails closed.
+        fs::write(
+            app_dir.join("build.rs"),
+            "fn main() { let _ = asserted_verified; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(app_dir.join("build.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+
+        // Dual declaration (`mod tests;` + `#[cfg(test)] mod tests;`) fails closed.
+        fs::write(
+            store_dir.join("src/floor_store/mod.rs"),
+            "mod tests;\n#[cfg(test)]\nmod tests;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+
+        // `#[path = ...]` bypass on `#[cfg(test)] mod tests;` fails closed.
+        fs::write(
+            store_dir.join("src/floor_store/mod.rs"),
+            "#[cfg(test)]\n#[path = \"tests.rs\"]\nmod tests;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(
+            store_dir.join("src/floor_store/mod.rs"),
+            "const BEFORE_MOD: usize = 0;\n#[cfg(test)]\nmod tests;\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Invalid JSON and missing manifest_path fail closed.
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage("{bad"),
+            Err("invalid-cargo-metadata-json".to_owned())
+        );
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&clean_workspace_metadata()),
+            Err("invalid-cargo-metadata-json".to_owned())
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                contracts_dir.join("src/lib.rs"),
+                app_dir.join("src/link.rs"),
+            )
+            .map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_anchor_witness_gate_source_usage(&metadata),
+                Err("symlink-in-anchor-witness-source-scan".to_owned())
+            );
+        }
+
+        // 3. Direct unit coverage of anchor-witness token scanner and source-file walker helpers.
+        let vis_nested = tokenize_firewall_rust_source("pub(in (crate)) unsafe mod x;")?;
+        assert_eq!(skip_optional_visibility_and_unsafe(&vis_nested, 0), 8);
+        assert_eq!(match_external_mod_decl(&vis_nested, 0), Some(("x", 11)));
+        let vis_unsafe_only = tokenize_firewall_rust_source("unsafe mod y;")?;
+        assert_eq!(skip_optional_visibility_and_unsafe(&vis_unsafe_only, 0), 1);
+        assert_eq!(match_external_mod_decl(&vis_unsafe_only, 0), Some(("y", 4)));
+        let vis_unclosed = tokenize_firewall_rust_source("pub(crate")?;
+        assert_eq!(skip_optional_visibility_and_unsafe(&vis_unclosed, 0), 3);
+
+        // `parse_leading_outer_attrs` at offset > 2 distinguishes `+ 1`/`+ 2` from `*`/`-`,
+        // rejects `#![inner]` and standalone `[...]`, and handles unclosed outer attributes.
+        let attr_src =
+            tokenize_firewall_rust_source("fn a() {} #[cfg(test)] #[path = \"p.rs\"] mod t;")?;
+        assert_eq!(parse_leading_outer_attrs(&attr_src, 0), None);
+        assert_eq!(
+            parse_leading_outer_attrs(&attr_src, 6),
+            Some((attr_src.len() - 3, true, true))
+        );
+        let inner_and_brackets =
+            tokenize_firewall_rust_source("fn a() {} #![allow(dead_code)] [1, 2] #[unclosed")?;
+        assert_eq!(inner_and_brackets.get(6), Some(&RustToken::Punct('#')));
+        assert_eq!(inner_and_brackets.get(14), Some(&RustToken::Punct('[')));
+        assert_eq!(inner_and_brackets.get(19), Some(&RustToken::Punct('#')));
+        assert_eq!(parse_leading_outer_attrs(&inner_and_brackets, 6), None);
+        assert_eq!(parse_leading_outer_attrs(&inner_and_brackets, 14), None);
+        assert_eq!(parse_leading_outer_attrs(&inner_and_brackets, 19), None);
+
+        // `skip_annotated_rust_item` exercises nested `()`, `[]`, `{}`, `;` inside delimiters,
+        // `}` inside `()`/`[]`, depth-0 `;`, stray `}`, and unclosed items.
+        let complex_fn = tokenize_firewall_rust_source(
+            "let lead = 0; fn g(x: fn() { let a = [1; 2]; }) -> [u8; { 1 }] { let _ = { (1); }; } fn after() {}",
+        )?;
+        let fn_g_idx = complex_fn
+            .iter()
+            .position(|t| matches!(t, RustToken::Ident { text: "fn", .. }))
+            .ok_or_else(|| "missing fn g".to_owned())?;
+        let fn_after_idx = complex_fn
+            .iter()
+            .rposition(|t| matches!(t, RustToken::Ident { text: "fn", .. }))
+            .ok_or_else(|| "missing fn after".to_owned())?;
+        assert_eq!(
+            skip_annotated_rust_item(&complex_fn, fn_g_idx),
+            Some(fn_after_idx)
+        );
+        let paren_semi =
+            tokenize_firewall_rust_source("let lead = 0; const X: (u8; 1) = (0); fn after() {}")?;
+        let const_idx = paren_semi
+            .iter()
+            .position(|t| matches!(t, RustToken::Ident { text: "const", .. }))
+            .ok_or_else(|| "missing const".to_owned())?;
+        let after_const_idx = paren_semi
+            .iter()
+            .position(|t| matches!(t, RustToken::Ident { text: "fn", .. }))
+            .ok_or_else(|| "missing fn after const".to_owned())?;
+        assert_eq!(
+            skip_annotated_rust_item(&paren_semi, const_idx),
+            Some(after_const_idx)
+        );
+        let bracket_semi =
+            tokenize_firewall_rust_source("const Y: [u8; 1] = [0; 1]; fn tail() {}")?;
+        let tail_idx = bracket_semi
+            .iter()
+            .position(|t| matches!(t, RustToken::Ident { text: "fn", .. }))
+            .ok_or_else(|| "missing fn tail".to_owned())?;
+        assert_eq!(skip_annotated_rust_item(&bracket_semi, 0), Some(tail_idx));
+        let stray_brace = tokenize_firewall_rust_source("} fn after() {}")?;
+        assert_eq!(skip_annotated_rust_item(&stray_brace, 0), None);
+        let unclosed_item = tokenize_firewall_rust_source("fn open() { let x = 1;")?;
+        assert_eq!(skip_annotated_rust_item(&unclosed_item, 0), None);
+
+        // `collect_rust_source_files_in_dir` skips `cargo_target_dir` and non-Rust regular files
+        // while keeping sibling Rust source files.
+        let scan_tmp = create_private_temp_dir("anchor-witness-dir-walk")?;
+        let scan_root = scan_tmp.path();
+        fs::create_dir_all(scan_root.join("target")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(scan_root.join("nested")).map_err(|e| e.to_string())?;
+        fs::write(scan_root.join("target/ignored.rs"), "fn ignored() {}\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(scan_root.join("nested/kept.rs"), "fn kept() {}\n").map_err(|e| e.to_string())?;
+        fs::write(scan_root.join("README.md"), "# not rust\n").map_err(|e| e.to_string())?;
+        let mut walked = Vec::new();
+        let target_canon = canonical_or_raw_path(&scan_root.join("target"));
+        collect_rust_source_files_in_dir(scan_root, Some(&target_canon), &mut walked)?;
+        assert_eq!(walked, vec![scan_root.join("nested/kept.rs")]);
 
         Ok(())
     }

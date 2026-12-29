@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::custody_seal::CUSTODY_SEAL_GATE_FEATURE;
+use super::dependency_firewalls::ANCHOR_WITNESS_GATE_FEATURE;
 use super::rust_lexer::{
     RustToken, next_rust_token, parse_plain_rust_string_literal, skip_rust_ws_and_comments,
 };
@@ -566,7 +567,9 @@ fn is_custody_seal_cfg_spec(spec: &str) -> bool {
     let rhs = skip_rust_ws_and_comments(after_eq);
     match parse_plain_rust_string_literal(rhs) {
         Some((val, tail)) => {
-            val == CUSTODY_SEAL_GATE_FEATURE || !skip_rust_ws_and_comments(tail).is_empty()
+            val == CUSTODY_SEAL_GATE_FEATURE
+                || val == ANCHOR_WITNESS_GATE_FEATURE
+                || !skip_rust_ws_and_comments(tail).is_empty()
         }
         None => true,
     }
@@ -3634,8 +3637,18 @@ width = 80
                 "unauthorized-custody-seal-rustflags-cfg",
             ),
             (
+                "RUSTFLAGS",
+                "--cfg feature=\"anchor-witness-gate\"",
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
                 "CARGO_ENCODED_RUSTFLAGS",
                 "--cfg\x1ffeature=\"custody-seal-gate\"",
+                "unauthorized-custody-seal-rustflags-cfg",
+            ),
+            (
+                "CARGO_ENCODED_RUSTFLAGS",
+                "--cfg\x1ffeature=\"anchor-witness-gate\"",
                 "unauthorized-custody-seal-rustflags-cfg",
             ),
             (

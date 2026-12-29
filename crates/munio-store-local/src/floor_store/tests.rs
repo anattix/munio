@@ -56,13 +56,13 @@ fn make_pending_and_ack(
         sequence: seq,
         checkpoint_digest: d,
     };
-    let ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: tenant.clone(),
-        trust_root_id: 1,
-        role_id: 1,
-        sequence: seq,
-        checkpoint_digest: d,
-    });
+    let ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        tenant.clone(),
+        1,
+        1,
+        seq,
+        d,
+    ));
     let cp = FloorCheckpoint {
         tenant_id: tenant.clone(),
         epoch: seq,
@@ -179,33 +179,33 @@ fn anchored_two_phase_commit_validates_ack_and_pending_coordinates() -> Result<(
     assert_eq!(store.current_floor(&tenant)?, None);
 
     assert!(matches!(
-        store.commit_anchored_advance(&pending, &AnchorAckState::Absent, cp1.clone(), None),
+        store.commit_anchored_advance(&pending, &AnchorAckState::absent(), cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending))
     ));
     assert!(matches!(
-        store.commit_anchored_advance(&pending, &AnchorAckState::Uncertain, cp1.clone(), None),
+        store.commit_anchored_advance(&pending, &AnchorAckState::uncertain(), cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Unknown))
     ));
-    let conflict_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: tenant.clone(),
-        trust_root_id: 1,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: digest(0xBB),
-    });
+    let conflict_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        tenant.clone(),
+        1,
+        1,
+        1,
+        digest(0xBB),
+    ));
     assert!(matches!(
         store.commit_anchored_advance(&pending, &conflict_ack, cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(
             AdvanceOutcome::Conflict
         ))
     ));
-    let mismatch_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: tenant.clone(),
-        trust_root_id: 1,
-        role_id: 2,
-        sequence: 1,
-        checkpoint_digest: digest(0xAA),
-    });
+    let mismatch_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        tenant.clone(),
+        1,
+        2,
+        1,
+        digest(0xAA),
+    ));
     assert!(matches!(
         store.commit_anchored_advance(&pending, &mismatch_ack, cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(
@@ -1196,13 +1196,13 @@ fn tenant_wide_sequences_interleave_across_roles_and_reject_stale_or_conflicting
             sequence: seq,
             checkpoint_digest: d,
         };
-        let ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-            tenant_id: tenant.clone(),
+        let ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+            tenant.clone(),
             trust_root_id,
             role_id,
-            sequence: seq,
-            checkpoint_digest: d,
-        });
+            seq,
+            d,
+        ));
         let cp = FloorCheckpoint {
             tenant_id: tenant.clone(),
             epoch: seq,
@@ -1370,7 +1370,7 @@ fn commit_anchored_advance_freshness_policy_for_some_and_none_anchor() -> Result
     // With `anchor: None`, external latest-checkpoint comparison is omitted, while verified
     // `ack` validation and local monotonic succession remain strictly enforced.
     assert!(matches!(
-        store.commit_anchored_advance(&p1, &AnchorAckState::Absent, cp1.clone(), None),
+        store.commit_anchored_advance(&p1, &AnchorAckState::absent(), cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending))
     ));
     store.commit_anchored_advance(&p1, &ack1, cp1.clone(), None)?;
@@ -3885,13 +3885,13 @@ fn floor_store_commits_recovers_and_repairs_wal_at_minimum_max_bytes_bound()
         epoch: max_epoch,
         state_digest: digest(0xA1),
     };
-    let max_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: t.clone(),
-        trust_root_id: u64::MAX,
-        role_id: u64::MAX,
-        sequence: max_epoch,
-        checkpoint_digest: digest(0xA1),
-    });
+    let max_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        t.clone(),
+        u64::MAX,
+        u64::MAX,
+        max_epoch,
+        digest(0xA1),
+    ));
     let encoded_max_wal = encode_wal(&CommitWalEntry {
         pending: max_pending.clone(),
         anchor: Some(max_cp.clone()),

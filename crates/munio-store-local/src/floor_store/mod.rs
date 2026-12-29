@@ -3,7 +3,7 @@
 //! Enforces `munio_kernel::trust::evaluate_trust_floor` and
 //! `munio_kernel::trust::commit_advance` before persisting any checkpoint. Every floor advance
 //! requires a durably recorded pending intent (`pending.journal`) and verified anchor
-//! acknowledgement (`AnchorAckState::AssertedVerified`), and commits through a durable
+//! acknowledgement ([`AnchorAckState`]), and commits through a durable
 //! write-ahead log (`commit.wal`) under an OS-backed exclusive directory lock so crashes between
 //! active-floor publication and `floors.journal` append recover idempotently on reopen.
 //!
@@ -1031,9 +1031,9 @@ impl LocalFloorStore {
     ///
     /// # Anchor Freshness Policy
     ///
-    /// - `ack` MUST always be [`AnchorAckState::AssertedVerified`] matching every coordinate and
-    ///   digest of `pending`; passing `anchor: None` never bypasses acknowledgement validation or
-    ///   local monotonic successor admission.
+    /// - `ack` MUST always be a verified [`AnchorAckState`] carrying an [`AnchorAckRecord`](munio_contracts::ports::AnchorAckRecord)
+    ///   matching every coordinate and digest of `pending`; passing `anchor: None` never bypasses
+    ///   acknowledgement validation or local monotonic successor admission.
     /// - Passing `anchor: Some(latest)` (wrapped as an [`AssertedAnchorCheckpoint`]) additionally
     ///   enforces freshness against an independently obtained latest external anchor checkpoint
     ///   (`AnchorEpochAhead` and `AnchorDigestMismatch` checks in [`evaluate_trust_floor`]).

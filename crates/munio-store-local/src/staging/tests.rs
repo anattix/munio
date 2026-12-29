@@ -1295,14 +1295,14 @@ fn unix_store_creation_modes_are_owner_only_under_permissive_umask() -> Result<(
             sequence: seq,
             checkpoint_digest: d,
         };
-        let ack = munio_contracts::ports::AnchorAckState::AssertedVerified(
-            munio_contracts::ports::AnchorAckRecord {
-                tenant_id: tenant_id.clone(),
-                trust_root_id: 1,
-                role_id: 1,
-                sequence: seq,
-                checkpoint_digest: d,
-            },
+        let ack = munio_contracts::ports::AnchorAckState::asserted_verified(
+            munio_contracts::ports::AnchorAckRecord::asserted_verified(
+                tenant_id.clone(),
+                1,
+                1,
+                seq,
+                d,
+            ),
         );
         let cp = munio_contracts::ports::FloorCheckpoint {
             tenant_id: tenant_id.clone(),
