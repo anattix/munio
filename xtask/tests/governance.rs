@@ -10576,11 +10576,14 @@ bad_bin_lock.write_text(
     let bin_dir = work.0.join("cargo-bin");
     let decoy_install_root = work.0.join("decoy-cargo-install-root");
     let evil_marker = work.0.join("evil-executed.marker");
+    let summary_path = work.0.join("github-step-summary.md");
 
-    let run_provision = |lockfile: &Path,
-                         archive: Option<&Path>,
-                         extra_args: &[&str],
-                         version_line: &str|
+    let run_provision_with_event = |lockfile: &Path,
+                                    target_cache_dir: &Path,
+                                    archive: Option<&Path>,
+                                    extra_args: &[&str],
+                                    version_line: &str,
+                                    event_name: &str|
      -> Result<std::process::Output, String> {
         let mut cmd = Command::new(&python_bin);
         cmd.arg("-B")
@@ -10604,7 +10607,7 @@ bad_bin_lock.write_text(
             ])
             .arg(lockfile)
             .arg("--cache-dir")
-            .arg(&cache_dir)
+            .arg(target_cache_dir)
             .arg("--bin-dir")
             .arg(&bin_dir);
         if let Some(archive_path) = archive {
@@ -10612,10 +10615,27 @@ bad_bin_lock.write_text(
         }
         cmd.args(extra_args)
             .env("CARGO_INSTALL_ROOT", &decoy_install_root)
+            .env("GITHUB_STEP_SUMMARY", &summary_path)
+            .env("GITHUB_EVENT_NAME", event_name)
             .env("MUNIO_MOCK_VERSION_LINE", version_line)
             .env("MUNIO_EVIL_MARKER", &evil_marker)
             .output()
             .map_err(|e| format!("spawn provision-cargo-tool.py: {e}"))
+    };
+
+    let run_provision = |lockfile: &Path,
+                         archive: Option<&Path>,
+                         extra_args: &[&str],
+                         version_line: &str|
+     -> Result<std::process::Output, String> {
+        run_provision_with_event(
+            lockfile,
+            &cache_dir,
+            archive,
+            extra_args,
+            version_line,
+            "pull_request",
+        )
     };
 
     // 1. --verify-only fails closed on empty cache.
@@ -10716,6 +10736,12 @@ bad_bin_lock.write_text(
     assert!(
         !evil_marker.exists(),
         "tampered cached binary must never be executed during recovery"
+    );
+    let summary_text = fs::read_to_string(&summary_path)
+        .map_err(|e| format!("read isolated step summary: {e}"))?;
+    assert!(
+        summary_text.contains("cache-integrity-mismatch: cargo-nextest@0.9.152"),
+        "tampered cache recovery must append cache-integrity-mismatch to isolated GITHUB_STEP_SUMMARY: {summary_text}"
     );
 
     // 6. Tampered identity.json metadata (toolchain mismatch) and unexpected extra file fail closed.
@@ -10861,6 +10887,58 @@ bad_bin_lock.write_text(
     assert!(
         !bin_dir.join(&bin_name).exists(),
         "failed post-extraction verification must not install unverified binary"
+    );
+
+    // 11. `GITHUB_EVENT_NAME=schedule` enforces cold execution for standard tool archives:
+    //     it fails closed on a populated cache root and provisions cleanly on an empty root.
+    let schedule_cache_dir = work.0.join("schedule-tool-cache");
+    let schedule_cold_ok = run_provision_with_event(
+        &tgz_lock,
+        &schedule_cache_dir,
+        Some(&tgz_archive),
+        &[],
+        "cargo-nextest 0.9.152 (test-fixture)",
+        "schedule",
+    )?;
+    assert!(
+        schedule_cold_ok.status.success(),
+        "schedule cold provisioning on empty cache failed: {}",
+        String::from_utf8_lossy(&schedule_cold_ok.stderr)
+    );
+    let schedule_cold_stderr = String::from_utf8_lossy(&schedule_cold_ok.stderr);
+    assert!(
+        schedule_cold_stderr.contains("cold: true (GITHUB_EVENT_NAME=schedule)"),
+        "schedule cold provisioning must log cold: true: {schedule_cold_stderr}"
+    );
+    let schedule_populated_fail = run_provision_with_event(
+        &tgz_lock,
+        &schedule_cache_dir,
+        Some(&tgz_archive),
+        &[],
+        "cargo-nextest 0.9.152 (test-fixture)",
+        "schedule",
+    )?;
+    assert!(
+        !schedule_populated_fail.status.success(),
+        "schedule event must fail closed when cache root is already populated"
+    );
+    let schedule_populated_stderr = String::from_utf8_lossy(&schedule_populated_fail.stderr);
+    assert!(
+        schedule_populated_stderr.contains("cache-dir-populated"),
+        "schedule populated cache failure must report cache-dir-populated: {schedule_populated_stderr}"
+    );
+    let schedule_unreachable_cache_dir = work.0.join("schedule-unreachable-cache");
+    let schedule_unreachable_fail = run_provision_with_event(
+        &tgz_lock,
+        &schedule_unreachable_cache_dir,
+        None,
+        &[],
+        "cargo-nextest 0.9.152 (test-fixture)",
+        "schedule",
+    )?;
+    assert!(
+        !schedule_unreachable_fail.status.success(),
+        "schedule event must fail closed when cold download is unreachable"
     );
 
     Ok(())
