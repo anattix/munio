@@ -947,46 +947,6 @@ mod kani_proofs {
         };
         assert!(empty_item_writer.write_name_list(&[""]).is_err());
 
-        // Exhaustive symbolic 2-entry `write_name_list` -> `visit_name_list_bytes` round-trip
-        // over all 128 x 128 ASCII single-byte entries without pointer aliasing or dynamic growth.
-        let b0: u8 = kani::any();
-        let b1: u8 = kani::any();
-        kani::assume(b0 < 0x80 && b1 < 0x80);
-        let buf0 = [b0];
-        let buf1 = [b1];
-        let s0_res = std::str::from_utf8(&buf0);
-        let s1_res = std::str::from_utf8(&buf1);
-        assert!(s0_res.is_ok() && s1_res.is_ok());
-        if let (Ok(s0), Ok(s1)) = (s0_res, s1_res) {
-            let mut nl_writer = SshWireWriter {
-                buf: Vec::with_capacity(8),
-            };
-            let write_res = nl_writer.write_name_list(&[s0, s1]);
-            let expected_ok = is_valid_single_alg_byte(b0) && is_valid_single_alg_byte(b1);
-            assert!(write_res.is_ok() == expected_ok);
-            kani::cover!(write_res.is_ok(), "multi-entry name-list round-trips");
-            kani::cover!(write_res.is_err(), "invalid name-list entry rejected");
-
-            if write_res.is_ok() {
-                let encoded = nl_writer.into_bytes();
-                assert!(encoded.len() == 7);
-                let mut nl_reader = SshWireReader::new(&encoded);
-                let mut seen_bytes = [0u8; 2];
-                let mut seen_len = 0usize;
-                let decoded = nl_reader.visit_name_list_bytes(|item| {
-                    assert!(seen_len < 2);
-                    assert!(item.len() == 1);
-                    seen_bytes[seen_len] = item[0];
-                    seen_len += 1;
-                });
-                assert!(decoded.is_ok());
-                assert!(nl_reader.finish().is_ok());
-                assert!(seen_len == 2);
-                assert!(seen_bytes[0] == b0);
-                assert!(seen_bytes[1] == b1);
-            }
-        }
-
         // Exhaustively prove arbitrary 0..=255 wire-frame parsing matches the RFC 4251 predicate
         // without heap allocation or string-index state explosion.
         let raw0: u8 = kani::any();
@@ -1015,6 +975,71 @@ mod kani_proofs {
         kani::cover!(
             raw_res.is_err() && raw0 == b',',
             "adjacent comma empty entry rejected"
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_ssh_wire_write_namelist_roundtrip_no_panic() {
+        let b: u8 = kani::any();
+        kani::assume(b < 0x80);
+        let in_second_slot: bool = kani::any();
+
+        // A 1-byte stack array at fixed offset 0 keeps CBMC pointer aliasing trivial while
+        // exhaustively covering every ASCII byte `0x00..=0x7F` in both slot 0 and slot 1.
+        let byte_buf = [b];
+        let parsed = core::str::from_utf8(&byte_buf);
+        assert!(parsed.is_ok());
+        let mut write_res: Result<(), SshError> = Err(SshError::Wire("unreachable"));
+        if let Ok(sym_entry) = parsed {
+            let entries = if in_second_slot {
+                ["a", sym_entry]
+            } else {
+                [sym_entry, "a"]
+            };
+
+            let mut writer = SshWireWriter {
+                buf: Vec::with_capacity(8),
+            };
+            write_res = writer.write_name_list(&entries);
+            assert!(write_res.is_ok() == is_valid_single_alg_byte(b));
+            if write_res.is_ok() {
+                let encoded = writer.into_bytes();
+                assert!(encoded.len() == 7);
+                let mut reader = SshWireReader::new(&encoded);
+                let mut seen = [0u8; 2];
+                let mut count = 0usize;
+                let dec = reader.visit_name_list_bytes(|item| {
+                    assert!(count < 2);
+                    assert!(item.len() == 1);
+                    seen[count] = item[0];
+                    count += 1;
+                });
+                assert!(dec.is_ok());
+                assert!(reader.finish().is_ok());
+                if in_second_slot {
+                    assert!(count == 2 && seen[0] == b'a' && seen[1] == b);
+                } else {
+                    assert!(count == 2 && seen[0] == b && seen[1] == b'a');
+                }
+            }
+        }
+
+        kani::cover!(
+            write_res.is_ok() && !in_second_slot,
+            "multi-entry name-list round-trips in slot 0"
+        );
+        kani::cover!(
+            write_res.is_ok() && in_second_slot,
+            "multi-entry name-list round-trips in slot 1"
+        );
+        kani::cover!(
+            write_res.is_err() && !in_second_slot,
+            "invalid name-list entry rejected in slot 0"
+        );
+        kani::cover!(
+            write_res.is_err() && in_second_slot,
+            "invalid name-list entry rejected in slot 1"
         );
     }
 

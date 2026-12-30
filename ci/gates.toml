@@ -402,6 +402,7 @@ harnesses = [
     "munio_connector_ssh::host_identity::kani_proofs::kani_host_cert_time_window_with_uncertainty_fails_closed",
     "munio_connector_ssh::wire::kani_proofs::kani_ssh_kexinit_negotiation_never_selects_unadmitted_kex_or_none_cipher",
     "munio_connector_ssh::wire::kani_proofs::kani_ssh_wire_u32_and_namelist_roundtrip_no_panic",
+    "munio_connector_ssh::wire::kani_proofs::kani_ssh_wire_write_namelist_roundtrip_no_panic",
     "munio_contracts::digest::kani_proofs::digest_byte_hex_roundtrip",
     "munio_contracts::digest::kani_proofs::digest_nibble_rejects_uppercase_and_non_hex",
     "munio_contracts::envelope_frame::kani_proofs::kani_chunk_nonce_injective",
