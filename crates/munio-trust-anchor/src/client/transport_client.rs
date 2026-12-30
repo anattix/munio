@@ -533,15 +533,19 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
     /// Verifies the signed anchor acknowledgement against the canonical record digest of `record`
     /// (which commits to `record.state_digest` and the full [`FloorVector`]), rejecting any
     /// conflicting signed acknowledgement at this adapter boundary with
-    /// [`TrustAnchorError::Conflict`].
+    /// [`TrustAnchorError::Conflict`]. Any post-append acknowledgement verification failure that
+    /// would otherwise classify as a confirmed refusal or unauthenticated conflict (for example,
+    /// an oversized or malformed `canonical_subject`) is mapped to
+    /// [`TrustAnchorError::OutcomeUncertain`] so callers preserve durable pending intents.
     ///
     /// # Errors
     ///
     /// Returns [`TrustAnchorError::CoordinateMismatch`] if `record.trust_root_id` or
     /// `record.role_id` differs from the client's bound coordinates or if the acknowledgement's
-    /// coordinates/anchor identity diverge, or another [`TrustAnchorError`] if no anchor identity
-    /// is pinned, or if policy validation, encoding, transport submission, or co-signature
-    /// verification fails.
+    /// coordinates/anchor identity diverge, [`TrustAnchorError::OutcomeUncertain`] if a
+    /// post-append response fails structural or unauthenticated verification after transport
+    /// submission, or another [`TrustAnchorError`] if no anchor identity is pinned, or if policy
+    /// validation, encoding, transport submission, or co-signature verification fails.
     pub fn acknowledge_record(
         &mut self,
         record: AnchoredFloorRecord,
@@ -561,7 +565,8 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
             .map_err(map_append_transport_to_anchor_error)?;
         let (ack_anchor_id, verified_ack) = self
             .verifier
-            .verify_ack_with_anchor_id_signature_only(&ack)?;
+            .verify_ack_with_anchor_id_signature_only(&ack)
+            .map_err(|err| map_post_append_ack_verification_to_uncertain(err, pending.sequence))?;
         if ack_anchor_id != expected_anchor_id {
             return Err(TrustAnchorError::CoordinateMismatch);
         }
@@ -1160,6 +1165,22 @@ fn map_unauthenticated_read_verification_to_uncertain(err: TrustAnchorError) -> 
         FreshnessAnchorErrorKind::ConfirmedRefusal | FreshnessAnchorErrorKind::Conflict => {
             TrustAnchorError::OutcomeUncertain(format!(
                 "unauthenticated anchor recovery evidence rejected: {err}"
+            ))
+        }
+    }
+}
+
+pub(super) fn map_post_append_ack_verification_to_uncertain(
+    err: TrustAnchorError,
+    sequence: u64,
+) -> TrustAnchorError {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    match err.kind() {
+        FreshnessAnchorErrorKind::Uncertain => err,
+        FreshnessAnchorErrorKind::ConfirmedRefusal | FreshnessAnchorErrorKind::Conflict => {
+            TrustAnchorError::OutcomeUncertain(format!(
+                "post-append anchor acknowledgement at sequence {sequence} failed verification: {err}"
             ))
         }
     }

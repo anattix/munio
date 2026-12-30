@@ -3181,3 +3181,280 @@ fn verified_freshness_anchor_client_idempotent_retry_incomplete_or_mismatched_re
     }
     Ok(())
 }
+
+#[test]
+fn app_floor_advance_preserves_pending_intent_on_post_append_ack_validation_errors() -> TestResult {
+    use munio_app::trust::advance_trust_floor_anchor_first;
+    use munio_contracts::ids::MunioExitCode;
+    use munio_contracts::ports::{AnchoredFloorStore, FloorReader};
+
+    const OVERSIZED_CANONICAL_SUBJECT_BYTES: usize = 4_096 + 1;
+
+    #[derive(Default)]
+    struct TrackingPendingFloorStore {
+        floors: BTreeMap<TenantId, FloorCheckpoint>,
+        pending: Vec<PendingAdvance>,
+    }
+
+    impl FloorReader for TrackingPendingFloorStore {
+        type Error = &'static str;
+
+        fn current_floor(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            Ok(self.floors.get(tenant_id).cloned())
+        }
+    }
+
+    impl AnchoredFloorStore for TrackingPendingFloorStore {
+        fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error> {
+            if !self.pending.contains(pending) {
+                self.pending.push(pending.clone());
+            }
+            Ok(())
+        }
+
+        fn withdraw_pending_intent(
+            &mut self,
+            pending: &PendingAdvance,
+        ) -> Result<bool, Self::Error> {
+            let before = self.pending.len();
+            self.pending.retain(|item| item != pending);
+            Ok(self.pending.len() != before)
+        }
+
+        fn commit_anchored_advance(
+            &mut self,
+            pending: &PendingAdvance,
+            _ack: &AnchorAckState,
+            next: FloorCheckpoint,
+            _latest_anchor: Option<&AssertedAnchorCheckpoint>,
+        ) -> Result<(), Self::Error> {
+            self.pending.retain(|item| item != pending);
+            self.floors.insert(next.tenant_id.clone(), next);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum AckPostAppendFault {
+        OversizedCanonicalSubject,
+        MalformedCanonicalSubject,
+        TamperedSignature,
+        WrongAnchorId,
+    }
+
+    struct PostAppendFaultTransport<T> {
+        inner: T,
+        fault: AckPostAppendFault,
+        wrong_anchor_ack: Option<SignedAnchorAck>,
+        signed_malformed_envelope: Option<munio_crypto::verify::CoSignatureEnvelope>,
+    }
+
+    impl<T: AnchorTransport> AnchorTransport for PostAppendFaultTransport<T> {
+        fn append_checkpoint(
+            &mut self,
+            record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            let mut ack = self.inner.append_checkpoint(record)?;
+            match self.fault {
+                AckPostAppendFault::OversizedCanonicalSubject => {
+                    ack.envelope.canonical_subject = vec![b'z'; OVERSIZED_CANONICAL_SUBJECT_BYTES];
+                    Ok(ack)
+                }
+                AckPostAppendFault::MalformedCanonicalSubject => {
+                    ack.envelope = self.signed_malformed_envelope.clone().ok_or_else(|| {
+                        AnchorTransportError::Unavailable(String::from("missing-envelope"))
+                    })?;
+                    Ok(ack)
+                }
+                AckPostAppendFault::TamperedSignature => {
+                    if let Some(first_sig) = ack.envelope.components.first_mut()
+                        && let Some(first_byte) = first_sig.signature.first_mut()
+                    {
+                        *first_byte ^= 0xff;
+                    }
+                    Ok(ack)
+                }
+                AckPostAppendFault::WrongAnchorId => self
+                    .wrong_anchor_ack
+                    .clone()
+                    .ok_or_else(|| AnchorTransportError::Unavailable(String::from("missing-ack"))),
+            }
+        }
+
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            self.inner.read_fresh_head(tenant_id, nonce)
+        }
+
+        fn read_rollover_marker(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            self.inner.read_rollover_marker(tenant_id)
+        }
+
+        fn lookup_by_digest(
+            &self,
+            tenant_id: &TenantId,
+            checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.lookup_by_digest(tenant_id, checkpoint_digest)
+        }
+
+        fn replay_from(
+            &self,
+            tenant_id: &TenantId,
+            from_sequence: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner.replay_from(tenant_id, from_sequence)
+        }
+
+        fn replay_range(
+            &self,
+            tenant_id: &TenantId,
+            from_sequence: u64,
+            max_entries: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            self.inner
+                .replay_range(tenant_id, from_sequence, max_entries)
+        }
+    }
+
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (_, pk) = DeterministicCrypto::epoch1_keypair(suite, "post-append-e2e-anc");
+    let gov = distinct_gov_keys(suite, "post-append-e2e-gov");
+    let t = tenant("77777777-7777-4777-8777-777777777777")?;
+    let d1 = Sha512Digest::from_bytes([0x81; 64]);
+    let p1 = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: d1,
+    };
+    let cp1 = FloorCheckpoint {
+        tenant_id: t.clone(),
+        epoch: 1,
+        state_digest: d1,
+    };
+
+    // Build a valid ack from a second distinct anchor identity sharing the same signing key.
+    let other_dir = HermeticTempDir::new("munio-ta-post-append-other-anchor")?;
+    let (sk_other, _) = DeterministicCrypto::epoch1_keypair(suite, "post-append-e2e-anc");
+    let mut other_auth = FileAnchorAuthority::open(
+        other_dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, sk_other)
+            .with_high_water_store(open_test_high_water(&other_dir.path().join("highwater"))?)
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                pk.clone(),
+                Arc::new(DeterministicCrypto),
+            )),
+        DeterministicCrypto,
+    )?;
+    let wrong_anchor_ack = other_auth.append_checkpoint(AnchoredFloorRecord {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: d1,
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    })?;
+
+    let (sk_malformed, _) = DeterministicCrypto::epoch1_keypair(suite, "post-append-e2e-anc");
+    let signed_malformed_envelope = sign_cosignature_envelope(
+        SignatureDomain::FreshnessAnchor,
+        suite,
+        b"corrupted-canonical-subject",
+        &sk_malformed,
+        &DeterministicCrypto,
+    )?;
+
+    for (idx, (fault, expected_code, expected_exit)) in [
+        (
+            AckPostAppendFault::OversizedCanonicalSubject,
+            "anchor_commit_unknown",
+            MunioExitCode::PolicyRefused,
+        ),
+        (
+            AckPostAppendFault::MalformedCanonicalSubject,
+            "anchor_acknowledge_failed",
+            MunioExitCode::GeneralError,
+        ),
+        (
+            AckPostAppendFault::TamperedSignature,
+            "anchor_acknowledge_failed",
+            MunioExitCode::GeneralError,
+        ),
+        (
+            AckPostAppendFault::WrongAnchorId,
+            "anchor_acknowledge_failed",
+            MunioExitCode::GeneralError,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = HermeticTempDir::new(&format!("munio-ta-post-append-e2e-{idx}"))?;
+        let (sk, _) = DeterministicCrypto::epoch1_keypair(suite, "post-append-e2e-anc");
+        let auth = FileAnchorAuthority::open(
+            dir.path().join("anchor"),
+            AnchorAuthorityConfig::new(suite, sk)
+                .with_high_water_store(open_test_high_water(&dir.path().join("highwater"))?)
+                .with_excluded_governance_keys(gov.clone())
+                .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                    pk.clone(),
+                    Arc::new(DeterministicCrypto),
+                )),
+            DeterministicCrypto,
+        )?;
+        let policy = test_policy(&gov)
+            .with_checkpoint_trust_binding(7, 3)
+            .with_expected_anchor_id(auth.anchor_id());
+        let verifier = AnchorVerifier::new_pinned(policy, &pk, &DeterministicCrypto)?;
+        let mut client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+            PostAppendFaultTransport {
+                inner: auth,
+                fault,
+                wrong_anchor_ack: Some(wrong_anchor_ack.clone()),
+                signed_malformed_envelope: Some(signed_malformed_envelope.clone()),
+            },
+            verifier,
+            CountingNonce(AtomicU64::new(700 + idx as u64 * 10)),
+            7,
+            3,
+            1,
+        )?;
+        let mut store = TrackingPendingFloorStore::default();
+        let Err(err) = advance_trust_floor_anchor_first(&mut store, &mut client, &p1, cp1.clone())
+        else {
+            return Err(format!("case {idx}: post-append ack fault must fail closed").into());
+        };
+        assert_eq!(err.code(), expected_code, "case {idx}");
+        assert_eq!(err.exit_code(), expected_exit, "case {idx}");
+        assert_eq!(
+            store.pending,
+            vec![p1.clone()],
+            "case {idx}: durable pending intent must be preserved after append_checkpoint submission"
+        );
+        assert!(
+            store.floors.is_empty(),
+            "case {idx}: local floor must not commit on unverifiable ack"
+        );
+    }
+
+    Ok(())
+}

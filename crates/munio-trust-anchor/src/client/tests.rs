@@ -19912,3 +19912,260 @@ fn file_anchor_authority_transport_append_distinguishes_pre_commit_refusal_from_
     );
     Ok(())
 }
+
+#[test]
+fn post_append_ack_verification_maps_confirmed_refusal_and_conflict_to_uncertain()
+-> Result<(), TrustAnchorError> {
+    use super::transport_client::map_post_append_ack_verification_to_uncertain;
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    // ConfirmedRefusal and Conflict errors from unverified post-append ack validation MUST be
+    // downgraded to OutcomeUncertain carrying the sequence context so callers never withdraw
+    // a durable pending intent after transport submission.
+    let cap_mapped = map_post_append_ack_verification_to_uncertain(
+        TrustAnchorError::CapacityExceeded("ack canonical subject exceeds max size"),
+        42,
+    );
+    assert!(
+        matches!(cap_mapped, TrustAnchorError::OutcomeUncertain(ref msg) if msg.contains("42") && msg.contains("ack canonical subject exceeds max size")),
+        "expected OutcomeUncertain for CapacityExceeded, got {cap_mapped:?}"
+    );
+    assert_eq!(cap_mapped.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    let invalid_mapped = map_post_append_ack_verification_to_uncertain(
+        TrustAnchorError::InvalidInput("malformed canonical subject"),
+        7,
+    );
+    assert!(
+        matches!(invalid_mapped, TrustAnchorError::OutcomeUncertain(ref msg) if msg.contains("7") && msg.contains("malformed canonical subject")),
+        "expected OutcomeUncertain for InvalidInput, got {invalid_mapped:?}"
+    );
+    assert_eq!(invalid_mapped.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    let conflict_mapped = map_post_append_ack_verification_to_uncertain(
+        TrustAnchorError::Conflict { sequence: 9 },
+        9,
+    );
+    assert!(
+        matches!(conflict_mapped, TrustAnchorError::OutcomeUncertain(ref msg) if msg.contains("9")),
+        "expected OutcomeUncertain for unverified Conflict, got {conflict_mapped:?}"
+    );
+    assert_eq!(conflict_mapped.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    // Already-Uncertain errors preserve their exact variant without double-wrapping.
+    let sig_err = TrustAnchorError::VerificationFailed("bad signature");
+    assert_eq!(
+        map_post_append_ack_verification_to_uncertain(sig_err.clone(), 3),
+        sig_err
+    );
+    let existing_uncertain = TrustAnchorError::OutcomeUncertain(String::from("already-uncertain"));
+    assert_eq!(
+        map_post_append_ack_verification_to_uncertain(existing_uncertain.clone(), 3),
+        existing_uncertain
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn post_append_ack_verification_live_transport_maps_oversized_and_malformed_subject_to_uncertain()
+-> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+    use munio_custody::sign::sign_cosignature_envelope;
+
+    // Live transport check: oversized and validly-signed malformed `canonical_subject` returned
+    // after `append_checkpoint` must produce `OutcomeUncertain` from `acknowledge_record` and
+    // `Ok(AnchorAckState::uncertain())` from `FreshnessAnchor::acknowledge_pending`.
+    let dir = TempDir::new("munio-post-append-ack-uncertain")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-key");
+    let (_, gov) = DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-gov");
+    let keys = [EpochTrustedKeys::new(1, pk.clone())];
+    let mut auth = FileAnchorAuthority::open(
+        dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk.clone())],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+    let tenant = sample_tenant()?;
+    let d1 = Sha512Digest::from_bytes([0x5a; 64]);
+    let rec = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: d1,
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let base_ack = auth.append_checkpoint(rec.clone())?;
+    let mut oversized_ack = base_ack.clone();
+    oversized_ack.envelope.canonical_subject =
+        vec![b'x'; crate::codec::MAX_CANONICAL_SUBJECT_BYTES + 1];
+
+    let (malformed_sk, _) =
+        DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-key");
+    let mut malformed_ack = base_ack;
+    malformed_ack.envelope = sign_cosignature_envelope(
+        SignatureDomain::FreshnessAnchor,
+        suite,
+        b"not-a-valid-canonical-subject",
+        &malformed_sk,
+        &DeterministicAnchorCrypto,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("failed to sign malformed subject"))?;
+
+    let head_dir = TempDir::new("munio-post-append-ack-head")?;
+    let (head_sk, _) = DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-key");
+    let head_auth = FileAnchorAuthority::open(
+        head_dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, head_sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk)],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+    let head_policy = test_hybrid_policy(&gov)
+        .with_expected_anchor_id(head_auth.anchor_id())
+        .with_checkpoint_trust_binding(1, 1);
+    let head_verifier = AnchorVerifier::new_pinned(head_policy, &keys, &DeterministicAnchorCrypto)?;
+
+    struct FixedAckTransport<'a> {
+        ack: SignedAnchorAck,
+        head_auth: &'a FileAnchorAuthority<DeterministicAnchorCrypto>,
+    }
+
+    impl AnchorTransport for FixedAckTransport<'_> {
+        fn append_checkpoint(
+            &mut self,
+            _record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            Ok(self.ack.clone())
+        }
+
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            AnchorTransport::read_fresh_head(self.head_auth, tenant_id, nonce)
+        }
+
+        fn read_rollover_marker(
+            &self,
+            _tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            Ok(None)
+        }
+
+        fn lookup_by_digest(
+            &self,
+            _tenant_id: &TenantId,
+            _checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(None)
+        }
+
+        fn replay_from(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+
+        fn replay_range(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence: u64,
+            _max_entries: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let pending = PendingAdvance {
+        tenant_id: tenant,
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: d1,
+    };
+
+    // Case 0: oversized `canonical_subject` triggers `CapacityExceeded` (`ConfirmedRefusal`)
+    // before signature verification and MUST be mapped to `OutcomeUncertain` / `AnchorAckState::uncertain()`.
+    let mut oversized_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        FixedAckTransport {
+            ack: oversized_ack,
+            head_auth: &head_auth,
+        },
+        head_verifier,
+        SeqNonce(AtomicU64::new(900)),
+        1,
+        1,
+        1,
+    )?;
+    let oversized_err = oversized_client
+        .acknowledge_record(rec.clone())
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput(
+            "expected uncertain ack error for oversized subject",
+        ))?;
+    assert!(
+        matches!(oversized_err, TrustAnchorError::OutcomeUncertain(_)),
+        "expected OutcomeUncertain for oversized subject, got {oversized_err:?}"
+    );
+    assert_eq!(oversized_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+    let oversized_state = FreshnessAnchor::acknowledge_pending(&mut oversized_client, &pending)?;
+    assert_eq!(oversized_state, AnchorAckState::uncertain());
+
+    // Case 1: validly-signed malformed `canonical_subject` returns `VerificationFailed`
+    // (`FreshnessAnchorErrorKind::Uncertain`), preserving its specific variant without
+    // downgrading to `ConfirmedRefusal`.
+    let mut malformed_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        FixedAckTransport {
+            ack: malformed_ack,
+            head_auth: &head_auth,
+        },
+        head_verifier,
+        SeqNonce(AtomicU64::new(910)),
+        1,
+        1,
+        1,
+    )?;
+    let malformed_err =
+        malformed_client
+            .acknowledge_record(rec)
+            .err()
+            .ok_or(TrustAnchorError::InvalidInput(
+                "expected verification failure for malformed subject",
+            ))?;
+    assert!(
+        matches!(malformed_err, TrustAnchorError::VerificationFailed(_)),
+        "expected VerificationFailed for malformed subject, got {malformed_err:?}"
+    );
+    assert_eq!(malformed_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+    let pending_err = FreshnessAnchor::acknowledge_pending(&mut malformed_client, &pending)
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput(
+            "expected uncertain error from acknowledge_pending for malformed subject",
+        ))?;
+    assert_eq!(pending_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    Ok(())
+}
