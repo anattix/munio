@@ -352,7 +352,7 @@ fn parse_proto(src: &str) -> Result<ParsedProto, String> {
     Ok(proto)
 }
 
-fn assert_canonical_carrier_messages(parsed: &ParsedProto) {
+fn canonical_carrier_base_messages() -> BTreeMap<String, ParsedMessage> {
     let expected_canonical = ParsedMessage {
         fields: vec![
             ParsedField {
@@ -435,7 +435,62 @@ fn assert_canonical_carrier_messages(parsed: &ParsedProto) {
     expected_messages.insert("CanonicalCarrier".to_string(), expected_canonical);
     expected_messages.insert("ErrorCarrier".to_string(), expected_error);
     expected_messages.insert("ResponseCarrier".to_string(), expected_response);
+    expected_messages
+}
 
+fn assert_agent_carrier_messages(parsed: &ParsedProto) {
+    assert_eq!(parsed.messages, canonical_carrier_base_messages());
+}
+
+fn assert_cas_carrier_messages(parsed: &ParsedProto) {
+    let mut expected_messages = canonical_carrier_base_messages();
+    expected_messages.insert(
+        "CasChunkCarrier".to_string(),
+        ParsedMessage {
+            fields: vec![
+                ParsedField {
+                    repeated: false,
+                    field_type: "CanonicalCarrier".to_string(),
+                    name: "metadata".to_string(),
+                    number: 1,
+                },
+                ParsedField {
+                    repeated: false,
+                    field_type: "bytes".to_string(),
+                    name: "chunk_data".to_string(),
+                    number: 2,
+                },
+            ],
+            oneofs: BTreeMap::new(),
+            reserved_ranges: Vec::new(),
+        },
+    );
+    let mut chunk_resp_oneofs = BTreeMap::new();
+    chunk_resp_oneofs.insert(
+        "outcome".to_string(),
+        vec![
+            ParsedField {
+                repeated: false,
+                field_type: "CasChunkCarrier".to_string(),
+                name: "success".to_string(),
+                number: 1,
+            },
+            ParsedField {
+                repeated: false,
+                field_type: "ErrorCarrier".to_string(),
+                name: "error".to_string(),
+                number: 2,
+            },
+        ],
+    );
+    expected_messages.insert(
+        "CasChunkResponseCarrier".to_string(),
+        ParsedMessage {
+            fields: Vec::new(),
+            oneofs: chunk_resp_oneofs,
+            reserved_ranges: Vec::new(),
+        },
+    );
     assert_eq!(parsed.messages, expected_messages);
 }
 
@@ -449,7 +504,7 @@ fn agent_and_cas_proto_files_structurally_match_rust_rpc_catalog_and_carriers()
     let parsed_agent = parse_proto(&agent_proto)?;
     assert_eq!(parsed_agent.syntax.as_deref(), Some("proto3"));
     assert_eq!(parsed_agent.package.as_deref(), Some("munio.agent.v1"));
-    assert_canonical_carrier_messages(&parsed_agent);
+    assert_agent_carrier_messages(&parsed_agent);
 
     let expected_agent_rpcs: Vec<ParsedRpc> = AgentRpcMethod::ALL
         .iter()
@@ -464,7 +519,7 @@ fn agent_and_cas_proto_files_structurally_match_rust_rpc_catalog_and_carriers()
             Ok::<_, &'static str>(ParsedRpc {
                 name,
                 request_type: "CanonicalCarrier".to_string(),
-                response_type: "ResponseCarrier".to_string(),
+                response_type: desc.response_carrier.as_proto_type().to_string(),
                 server_streaming: desc.stream_mode == RpcStreamMode::ServerStream,
             })
         })
@@ -476,7 +531,7 @@ fn agent_and_cas_proto_files_structurally_match_rust_rpc_catalog_and_carriers()
     let parsed_cas = parse_proto(&cas_proto)?;
     assert_eq!(parsed_cas.syntax.as_deref(), Some("proto3"));
     assert_eq!(parsed_cas.package.as_deref(), Some("munio.cas.v1"));
-    assert_canonical_carrier_messages(&parsed_cas);
+    assert_cas_carrier_messages(&parsed_cas);
 
     let expected_cas_rpcs: Vec<ParsedRpc> = CasRpcMethod::ALL
         .iter()
@@ -491,7 +546,7 @@ fn agent_and_cas_proto_files_structurally_match_rust_rpc_catalog_and_carriers()
             Ok::<_, &'static str>(ParsedRpc {
                 name,
                 request_type: "CanonicalCarrier".to_string(),
-                response_type: "ResponseCarrier".to_string(),
+                response_type: desc.response_carrier.as_proto_type().to_string(),
                 server_streaming: desc.stream_mode == RpcStreamMode::ServerStream,
             })
         })

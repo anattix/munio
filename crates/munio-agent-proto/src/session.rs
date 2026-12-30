@@ -463,9 +463,10 @@ impl AgentNegotiation {
 /// [`NegotiationPolicy`] or accepting an [`AgentNegotiation`].
 ///
 /// Enforces:
-/// - `hybrid-defense-in-depth`: both suites belong to `hybrid-defense-in-depth`; `mns3 + mne3`
-///   yields `full-diversity` with `profile_exception_ref == None`; `mns2` or `mne2` yields
-///   `reduced-diversity` with `profile_exception_ref == Some(_)`.
+/// - `hybrid-defense-in-depth`: both suites belong to `hybrid-defense-in-depth` and
+///   `profile_selection_ref == None`; `mns3 + mne3` yields `full-diversity` with
+///   `profile_exception_ref == None`; `mns2` or `mne2` yields `reduced-diversity` with
+///   `profile_exception_ref == Some(_)`.
 /// - `cnsa-2.0`: `cnsa2-mlkem1024-aes256gcm-01` paired with `cnsa2-mldsa87-01`
 ///   (`cnsa-single-family`) or `cnsa2-mldsa87-slh256s-01` (`cnsa-hash-hedged`),
 ///   `profile_exception_ref == None`, and `profile_selection_ref == Some(_)`.
@@ -473,7 +474,7 @@ impl AgentNegotiation {
 /// # Errors
 ///
 /// Returns [`ProtoError::CryptoPolicyViolation`] for any cross-profile mixing, missing exception
-/// or profile-selection reference, or unexpected exception reference.
+/// or profile-selection reference, or unexpected exception/profile-selection reference.
 pub fn derive_and_validate_crypto_assurance(
     profile: CryptoProfile,
     envelope_suite: EnvelopeSuite,
@@ -489,6 +490,11 @@ pub fn derive_and_validate_crypto_assurance(
 
     match profile {
         CryptoProfile::HybridDefenseInDepth => {
+            if profile_selection_ref.is_some() {
+                return Err(ProtoError::CryptoPolicyViolation {
+                    reason: "unexpected_profile_selection_ref",
+                });
+            }
             let reduced = matches!(envelope_suite, EnvelopeSuite::Mne2X25519MlKem768)
                 || matches!(signature_suite, SignatureSuite::Mns2Ed25519MlDsa65);
             if reduced {
@@ -1659,7 +1665,8 @@ mod tests {
             );
         }
 
-        // Reduced diversity via signature suite (mns2 + mne3) and CNSA cross-profile mixing.
+        // Reduced diversity via signature suite (mns2 + mne3), inapplicable profile_selection_ref
+        // on hybrid-defense-in-depth, and CNSA cross-profile mixing.
         assert_eq!(
             derive_and_validate_crypto_assurance(
                 CryptoProfile::HybridDefenseInDepth,
@@ -1670,6 +1677,47 @@ mod tests {
             ),
             Ok(AssuranceLabel::ReducedDiversity)
         );
+        assert_eq!(
+            derive_and_validate_crypto_assurance(
+                CryptoProfile::HybridDefenseInDepth,
+                EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                None,
+                Some(&sample_digest(10)),
+            ),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "unexpected_profile_selection_ref"
+            })
+        );
+        assert_eq!(
+            derive_and_validate_crypto_assurance(
+                CryptoProfile::HybridDefenseInDepth,
+                EnvelopeSuite::Mne2X25519MlKem768,
+                SignatureSuite::Mns2Ed25519MlDsa65,
+                Some(&sample_digest(9)),
+                Some(&sample_digest(10)),
+            ),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "unexpected_profile_selection_ref"
+            })
+        );
+        let mut p_with_sel = policy.clone();
+        p_with_sel.profile_selection_ref = Some(sample_digest(10));
+        assert_eq!(
+            p_with_sel.validate_and_derive_assurance(),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "unexpected_profile_selection_ref"
+            })
+        );
+        if let Ok(mut neg_with_sel) = negotiate_agent_session(&hello, &peer, &policy) {
+            neg_with_sel.profile_selection_ref = Some(sample_digest(10));
+            assert_eq!(
+                neg_with_sel.validate(),
+                Err(ProtoError::CryptoPolicyViolation {
+                    reason: "unexpected_profile_selection_ref"
+                })
+            );
+        }
         assert_eq!(
             derive_and_validate_crypto_assurance(
                 CryptoProfile::Cnsa2_0,

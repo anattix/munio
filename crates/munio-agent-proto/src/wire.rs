@@ -167,7 +167,7 @@ fn encode_tag(tag: u32, wire_type: WireType, out: &mut Vec<u8>) {
     encode_varint_u64(key, out);
 }
 
-fn encode_bytes_field(tag: u32, bytes: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode_bytes_field(tag: u32, bytes: &[u8], out: &mut Vec<u8>) {
     encode_tag(tag, WireType::LengthDelimited, out);
     encode_varint_u64(bytes.len() as u64, out);
     out.extend_from_slice(bytes);
@@ -177,7 +177,7 @@ fn encode_string_field(tag: u32, s: &str, out: &mut Vec<u8>) {
     encode_bytes_field(tag, s.as_bytes(), out);
 }
 
-fn decode_key(input: &[u8]) -> Result<(u32, WireType, usize), ProtoError> {
+pub(crate) fn decode_key(input: &[u8]) -> Result<(u32, WireType, usize), ProtoError> {
     let (key, consumed) = decode_varint_u64(input)?;
     let raw_wt = (key & 0x07) as u8;
     let wire_type = WireType::from_u8(raw_wt)?;
@@ -196,7 +196,10 @@ fn decode_key(input: &[u8]) -> Result<(u32, WireType, usize), ProtoError> {
     Ok((tag, wire_type, consumed))
 }
 
-fn read_wire_value(input: &[u8], wire_type: WireType) -> Result<(&[u8], usize), ProtoError> {
+pub(crate) fn read_wire_value(
+    input: &[u8],
+    wire_type: WireType,
+) -> Result<(&[u8], usize), ProtoError> {
     match wire_type {
         WireType::Varint => {
             let (_, consumed) = decode_varint_u64(input)?;
@@ -267,7 +270,7 @@ fn push_unknown_field_bounded(
     Ok(())
 }
 
-fn push_unknown_field(
+pub(crate) fn push_unknown_field(
     unknown_fields: &mut Vec<UnknownField>,
     unknown_bytes: &mut usize,
     tag: u32,
@@ -1536,12 +1539,15 @@ pub struct GoogleRpcStatus {
 }
 
 impl GoogleRpcStatus {
-    /// Construct a `google.rpc.Status` carrying an embedded `ErrorCarrier` after validating error
-    /// precedence between `code`, `detail`, and `ambiguity`.
+    /// Construct a `google.rpc.Status` carrying an embedded `ErrorCarrier` after validating
+    /// `message` byte length against [`MAX_FIELD_STRING_BYTES`] and error precedence between
+    /// `code`, `detail`, and `ambiguity`.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] when `validate_error_precedence` or `ErrorCarrier` encoding fails.
+    /// Returns [`ProtoError::LimitExceeded`] (`"message"`) when `message.len()` exceeds
+    /// [`MAX_FIELD_STRING_BYTES`], or [`ProtoError`] when `validate_error_precedence` or
+    /// `ErrorCarrier` encoding fails.
     pub fn from_error_detail(
         code: GrpcStatusCode,
         package: RpcPackage,
@@ -1549,6 +1555,9 @@ impl GoogleRpcStatus {
         detail: &ErrorDetail,
         ambiguity: OutcomeAmbiguity,
     ) -> Result<Self, ProtoError> {
+        if message.len() > MAX_FIELD_STRING_BYTES {
+            return Err(ProtoError::LimitExceeded { limit: "message" });
+        }
         validate_error_precedence(code, detail, ambiguity)?;
         let carrier = ErrorCarrier::from_detail(detail)?;
         Ok(Self {
@@ -3253,6 +3262,83 @@ mod tests {
         let st_bytes = st.encode();
         let st_len = u32::try_from(st_bytes.len()).unwrap_or(u32::MAX);
         assert_eq!(GoogleRpcStatus::decode(&st_bytes, st_len), Ok(st));
+
+        // GoogleRpcStatus constructor and decoder message length boundaries at 4,096 and 4,097
+        // UTF-8 bytes, for both ASCII and multibyte UTF-8 text.
+        let status_detail = ErrorDetail {
+            code: "authorization".to_string(),
+            message_key: "err.authorization".to_string(),
+            details: BTreeMap::new(),
+            correlation_id: "corr-msg-bound".to_string(),
+            retry_class: RetryClass::Never,
+            retry_after_ms: None,
+        };
+        let ascii_4096 = "m".repeat(MAX_FIELD_STRING_BYTES);
+        let ascii_4097 = "m".repeat(MAX_FIELD_STRING_BYTES + 1);
+        // 2-byte UTF-8 ('é' = 2 bytes): 2,048 chars = 4,096 bytes; + 'a' = 4,097 bytes.
+        let mut utf8_2byte_4096 = "é".repeat(MAX_FIELD_STRING_BYTES / 2);
+        assert_eq!(utf8_2byte_4096.len(), MAX_FIELD_STRING_BYTES);
+        let mut utf8_2byte_4097 = utf8_2byte_4096.clone();
+        utf8_2byte_4097.push('a');
+        assert_eq!(utf8_2byte_4097.len(), MAX_FIELD_STRING_BYTES + 1);
+        // 3-byte UTF-8 ('€' = 3 bytes): 1,365 * 3 + 1 = 4,096 bytes; 1,365 * 3 + 2 = 4,097 bytes.
+        let mut utf8_3byte_4096 = "€".repeat(1365);
+        utf8_3byte_4096.push('x');
+        assert_eq!(utf8_3byte_4096.len(), MAX_FIELD_STRING_BYTES);
+        let mut utf8_3byte_4097 = "€".repeat(1365);
+        utf8_3byte_4097.push('é');
+        assert_eq!(utf8_3byte_4097.len(), MAX_FIELD_STRING_BYTES + 1);
+
+        for ok_msg in [
+            ascii_4096.as_str(),
+            utf8_2byte_4096.as_str(),
+            utf8_3byte_4096.as_str(),
+        ] {
+            let built = GoogleRpcStatus::from_error_detail(
+                GrpcStatusCode::PermissionDenied,
+                RpcPackage::MunioAgentV1,
+                ok_msg,
+                &status_detail,
+                OutcomeAmbiguity::Definite,
+            );
+            assert!(built.is_ok());
+            if let Ok(built_st) = built {
+                let encoded = built_st.encode();
+                let decoded = GoogleRpcStatus::decode(&encoded, DEFAULT_MAX_MESSAGE_BYTES);
+                assert_eq!(decoded, Ok(built_st));
+            }
+        }
+        // Keep utf8_2byte_4096 live without mut warning.
+        utf8_2byte_4096.clear();
+
+        for over_msg in [
+            ascii_4097.as_str(),
+            utf8_2byte_4097.as_str(),
+            utf8_3byte_4097.as_str(),
+        ] {
+            assert_eq!(
+                GoogleRpcStatus::from_error_detail(
+                    GrpcStatusCode::PermissionDenied,
+                    RpcPackage::MunioAgentV1,
+                    over_msg,
+                    &status_detail,
+                    OutcomeAmbiguity::Definite,
+                ),
+                Err(ProtoError::LimitExceeded { limit: "message" })
+            );
+            // Receiver decode also rejects 4,097-byte wire messages even under a large outer cap.
+            let raw_over = GoogleRpcStatus {
+                code: GrpcStatusCode::PermissionDenied,
+                message: over_msg.to_string(),
+                details: Vec::new(),
+                unknown_fields: Vec::new(),
+            }
+            .encode();
+            assert_eq!(
+                GoogleRpcStatus::decode(&raw_over, DEFAULT_MAX_MESSAGE_BYTES),
+                Err(ProtoError::LimitExceeded { limit: "message" })
+            );
+        }
     }
 
     #[test]

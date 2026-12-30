@@ -43,6 +43,27 @@ pub enum RpcStreamMode {
     ServerStream,
 }
 
+/// Wire response carrier message returned by an RPC method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcResponseCarrier {
+    /// Standard `ResponseCarrier` carrying a `CanonicalCarrier` or `ErrorCarrier`.
+    ResponseCarrier,
+    /// Binary-capable `CasChunkResponseCarrier` carrying a `CasChunkCarrier` (canonical
+    /// `CasChunk` metadata + raw Protobuf `bytes` chunk payload) or `ErrorCarrier`.
+    CasChunkResponseCarrier,
+}
+
+impl RpcResponseCarrier {
+    /// Canonical Proto3 response message name in `api/proto/munio/{agent,cas}/v1/*.proto`.
+    #[must_use]
+    pub const fn as_proto_type(self) -> &'static str {
+        match self {
+            Self::ResponseCarrier => "ResponseCarrier",
+            Self::CasChunkResponseCarrier => "CasChunkResponseCarrier",
+        }
+    }
+}
+
 /// All eleven RPC methods exposed by `munio.agent.v1.AgentService`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentRpcMethod {
@@ -95,6 +116,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "EnrollRequest",
                 response_schema: "AgentIdentity",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -103,6 +125,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "AgentHello",
                 response_schema: "AgentNegotiation",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -111,6 +134,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "AgentHello",
                 response_schema: "WorkItem",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::ServerStream,
                 control_record: false,
             },
@@ -119,6 +143,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "ReadArguments",
                 response_schema: "WorkItem",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: false,
             },
@@ -127,6 +152,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "ExecutionLease",
                 response_schema: "ExecutionLease",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -135,6 +161,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "ReceiptBatch",
                 response_schema: "DurableAck",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: false,
             },
@@ -143,6 +170,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "SyncState",
                 response_schema: "SyncState",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -151,6 +179,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "AttestationInput",
                 response_schema: "AttestationAppraisalProfile",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -159,6 +188,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "KemOffer",
                 response_schema: "KemResponse",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -167,6 +197,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "EncryptedEnvelopeRef",
                 response_schema: "DurableAck",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: false,
             },
@@ -175,6 +206,7 @@ impl AgentRpcMethod {
                 package: RpcPackage::MunioAgentV1,
                 request_schema: "KemConfirmation",
                 response_schema: "DurableAck",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -206,6 +238,7 @@ impl CasRpcMethod {
                 package: RpcPackage::MunioCasV1,
                 request_schema: "CasRequest",
                 response_schema: "CasManifest",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: false,
             },
@@ -214,6 +247,7 @@ impl CasRpcMethod {
                 package: RpcPackage::MunioCasV1,
                 request_schema: "CasRequest",
                 response_schema: "CasChunk",
+                response_carrier: RpcResponseCarrier::CasChunkResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: false,
             },
@@ -222,6 +256,7 @@ impl CasRpcMethod {
                 package: RpcPackage::MunioCasV1,
                 request_schema: "CasRequest",
                 response_schema: "CasPresence",
+                response_carrier: RpcResponseCarrier::ResponseCarrier,
                 stream_mode: RpcStreamMode::Unary,
                 control_record: true,
             },
@@ -238,8 +273,11 @@ pub struct RpcDescriptor {
     pub package: RpcPackage,
     /// Expected `CanonicalCarrier.schema_id` on requests.
     pub request_schema: &'static str,
-    /// Expected `CanonicalCarrier.schema_id` on success responses.
+    /// Expected `CanonicalCarrier.schema_id` on success responses (or `CasChunkCarrier.metadata`
+    /// for `CasService/GetChunk`).
     pub response_schema: &'static str,
+    /// Proto3 response message carrier returned by this RPC.
+    pub response_carrier: RpcResponseCarrier,
     /// Streaming cardinality (`Unary` or `ServerStream`).
     pub stream_mode: RpcStreamMode,
     /// Whether messages on this RPC are capped by `max_control_bytes` rather than
@@ -322,6 +360,8 @@ mod tests {
         for method in AgentRpcMethod::ALL {
             let desc = method.descriptor();
             assert_eq!(desc.package, RpcPackage::MunioAgentV1);
+            assert_eq!(desc.response_carrier, RpcResponseCarrier::ResponseCarrier);
+            assert_eq!(desc.response_carrier.as_proto_type(), "ResponseCarrier");
             assert_eq!(desc.package.as_str(), "munio.agent.v1");
             assert_eq!(
                 desc.package.error_carrier_type_url(),
@@ -362,6 +402,20 @@ mod tests {
             assert!(seen_paths.insert(desc.path));
             assert_eq!(resolve_rpc_path(desc.path), Ok(desc));
             assert_eq!(desc.stream_mode, RpcStreamMode::Unary);
+            let expected_carrier = if method == CasRpcMethod::GetChunk {
+                RpcResponseCarrier::CasChunkResponseCarrier
+            } else {
+                RpcResponseCarrier::ResponseCarrier
+            };
+            assert_eq!(desc.response_carrier, expected_carrier);
+            assert_eq!(
+                desc.response_carrier.as_proto_type(),
+                if method == CasRpcMethod::GetChunk {
+                    "CasChunkResponseCarrier"
+                } else {
+                    "ResponseCarrier"
+                }
+            );
             let cap = desc.max_payload_bytes(&limits);
             assert_eq!(desc.check_payload_size(cap as usize, &limits), Ok(()));
             assert!(desc.check_payload_size(cap as usize + 1, &limits).is_err());

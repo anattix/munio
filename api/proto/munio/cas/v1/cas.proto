@@ -22,7 +22,7 @@ message ErrorCarrier {
   bytes error_detail_bytes = 7;
 }
 
-// Exclusive response outcome for read-only CAS RPCs.
+// Exclusive response outcome for canonical MCJ-1 CAS RPCs (`GetManifest`, `HasObjects`).
 message ResponseCarrier {
   oneof outcome {
     CanonicalCarrier success = 1;
@@ -30,9 +30,24 @@ message ResponseCarrier {
   }
 }
 
+// Binary-capable CAS chunk carrier pairing canonical MCJ-1 chunk metadata
+// (`schema_id = "CasChunk"`) with raw chunk payload bytes up to `CAS_CHUNK_BYTES` (1 MiB).
+message CasChunkCarrier {
+  CanonicalCarrier metadata = 1;
+  bytes chunk_data = 2;
+}
+
+// Exclusive response outcome for `CasService.GetChunk`.
+message CasChunkResponseCarrier {
+  oneof outcome {
+    CasChunkCarrier success = 1;
+    ErrorCarrier error = 2;
+  }
+}
+
 // Read-only peer CAS manifest, chunk, and presence service.
 service CasService {
   rpc GetManifest(CanonicalCarrier) returns (ResponseCarrier);
-  rpc GetChunk(CanonicalCarrier) returns (ResponseCarrier);
+  rpc GetChunk(CanonicalCarrier) returns (CasChunkResponseCarrier);
   rpc HasObjects(CanonicalCarrier) returns (ResponseCarrier);
 }
