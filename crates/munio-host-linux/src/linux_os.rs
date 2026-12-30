@@ -3300,4 +3300,247 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn linux_os_fallback_edge_cases_staged_ops_and_remove_file_coverage() -> TestResult {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let clock = StaticClock(1_000);
+        let cancel = AtomicBool::new(false);
+        let ctx = HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancel);
+
+        // 1. Direct coverage for `is_symlink_under_dir` and fallback error/boundary branches.
+        let root = test_temp_dir_any("fallback-edges")?;
+        let sr = &root.0;
+        for rel in [
+            "etc",
+            "proc",
+            "sys",
+            "sys/class",
+            "sys/class/net",
+            "sys/firmware",
+        ] {
+            mkdir_owner_only(&sr.join(rel))?;
+        }
+        fs::write(sr.join("etc/regular.txt"), b"ok")?;
+        symlink("regular.txt", sr.join("etc/link.txt"))?;
+        symlink("loop-self", sr.join("sys/loop-self"))?;
+        symlink(
+            OsStr::from_bytes(b"\xff\xfe-bad-parent"),
+            sr.join("sys/bad-parent-utf8"),
+        )?;
+        symlink(
+            OsStr::from_bytes(b"\xff\xfe-bad-leaf"),
+            sr.join("sys/class/net/bad-leaf-utf8"),
+        )?;
+        fs::write(sr.join("sys/class/net/not-a-dir"), b"file")?;
+        symlink("does-not-exist", sr.join("sys/class/net/dangling0"))?;
+        symlink("../etc", sr.join("sys/firmware/efi"))?;
+        fs::write(
+            sr.join("proc/meminfo"),
+            "MemTotal:       16384000 kB\nMemAvailable:   12000000 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n",
+        )?;
+
+        let sr_fd = openat(CWD, sr.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
+        let etc_fd = openat(&sr_fd, "etc", DIR_OPEN_FLAGS, Mode::empty())?;
+        assert!(is_symlink_under_dir(&etc_fd, "link.txt"));
+        assert!(!is_symlink_under_dir(&etc_fd, "regular.txt"));
+        assert!(!is_symlink_under_dir(&etc_fd, "missing.txt"));
+
+        let reg_fd = openat(&etc_fd, "regular.txt", LEAF_OPATH_FLAGS, Mode::empty())?;
+        let overlong = "a".repeat(300);
+
+        // open_sysroot_dir_nofollow_fallback error branches.
+        assert!(matches!(
+            open_sysroot_dir_nofollow_fallback(&reg_fd, &["etc"], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_nofollow_fallback(&sr_fd, &[overlong.as_str()], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // open_sysroot_leaf_opath_nofollow_fallback empty, missing parent, non-dir root, overlong leaf.
+        assert!(matches!(
+            open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &[], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_leaf_opath_nofollow_fallback(&reg_fd, &["etc", "regular.txt"], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(
+            open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["no-such-dir", "leaf"], &ctx)?
+                .is_none()
+        );
+        assert!(matches!(
+            open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["etc", overlong.as_str()], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // open_sysroot_dir_beneath_symlinks_fallback empty, missing parent, non-dir root, non-UTF-8
+        // intermediate/leaf symlinks, regular-file leaf, overlong leaf, and symlink hop overflow.
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(&sr_fd, &[], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(&reg_fd, &["sys"], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(
+            open_sysroot_dir_beneath_symlinks_fallback(&sr_fd, &["sys", "no-such", "net"], &ctx)?
+                .is_none()
+        );
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "bad-parent-utf8", "child"],
+                &ctx
+            ),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class", "net", "bad-leaf-utf8"],
+                &ctx
+            ),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class", "net", "not-a-dir"],
+                &ctx
+            ),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class", "net", overlong.as_str()],
+                &ctx
+            ),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(&sr_fd, &["sys", "loop-self"], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "loop-self", "child"],
+                &ctx
+            ),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        // read_sysroot_file_bounded_symlinks overlong leaf error.
+        assert!(matches!(
+            read_sysroot_file_bounded_symlinks(&sr_fd, &["etc", overlong.as_str()], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // collect_security_posture rejects symlink at /sys/firmware/efi.
+        assert!(matches!(
+            collect_security_posture(&sr_fd, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        fs::remove_file(sr.join("sys/firmware/efi"))?;
+
+        // collect_network_interfaces fails closed on dangling symlink entry.
+        fs::remove_file(sr.join("sys/class/net/bad-leaf-utf8"))?;
+        fs::remove_file(sr.join("sys/class/net/not-a-dir"))?;
+        assert!(matches!(
+            collect_network_interfaces(&sr_fd, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // open_sysroot_regular_file_required fails closed when proc/cpuinfo is missing.
+        let sr_str = sr.to_str().ok_or("sysroot path must be valid UTF-8")?;
+        let mut sr_ops = LinuxOsSystemOps::new().with_system_root(sr_str);
+        assert!(matches!(
+            sr_ops.collect_facts(FactScope::Hardware, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // 2. LinuxStagedFileCommitOps closed-descriptor and rename-failure error branches.
+        let mut closed_ops = LinuxStagedFileCommitOps {
+            parent_fd: &etc_fd,
+            tmp_name: ".munio-missing-stage.tmp",
+            leaf: "target.conf",
+            tmp_file: None,
+        };
+        assert!(matches!(
+            closed_ops.clear_access_acl(),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            closed_ops.fstat_staged(),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            closed_ops.fchmod_staged(0o600),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            closed_ops.write_staged(b"data", &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            closed_ops.fchown_staged(None, None),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            closed_ops.fsync_staged(),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            closed_ops.rename_into_place(),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        // fsync_parent on a regular file fd exercises the fsync_parent / open errors cleanly.
+        let mut bad_parent_ops = LinuxStagedFileCommitOps {
+            parent_fd: &reg_fd,
+            tmp_name: ".munio-missing-stage.tmp",
+            leaf: "target.conf",
+            tmp_file: None,
+        };
+        assert!(matches!(
+            bad_parent_ops.fsync_parent(),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        bad_parent_ops.unlink_staged();
+
+        // 3. remove_confined_regular_file success (true) and idempotent absent (false).
+        if let Some(trusted) = test_temp_dir_trusted_ancestors("remove-direct", &ctx)? {
+            let managed = trusted.0.join("managed");
+            mkdir_owner_only(&managed)?;
+            let target = managed.join("ephemeral.conf");
+            fs::write(&target, b"temp")?;
+            let managed_str = managed.to_str().ok_or("managed path must be valid UTF-8")?;
+            let target_str = target.to_str().ok_or("target path must be valid UTF-8")?;
+            let policy = FileTargetPolicy::new(vec![HostManagedRoot::parse(managed_str)?]);
+            let resolved =
+                resolve_managed_linux_path(&HostFilePath::parse(target_str)?, &policy, false)?;
+            let ops = LinuxOsSystemOps::new();
+            assert!(ops.remove_confined_regular_file(&resolved, &ctx)?);
+            assert!(!ops.remove_confined_regular_file(&resolved, &ctx)?);
+        }
+
+        // 4. LinuxUnixSocketConnection write_response_frame fails closed on a closed peer socket.
+        let (server_stream, client_stream) = UnixStream::pair()?;
+        drop(client_stream);
+        let mut conn = LinuxUnixSocketConnection::new(server_stream);
+        conn.close_connection();
+        assert!(
+            conn.write_response_frame(b"late", Duration::from_millis(50))
+                .is_err()
+        );
+
+        Ok(())
+    }
 }
