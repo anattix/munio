@@ -975,6 +975,11 @@ impl PendingWorker {
     }
 }
 
+/// Dropping a `TelemetryPipeline` requests cooperative cancellation on any unfinished worker and
+/// joins workers that have already exited, but cannot forcibly terminate or reclaim threads
+/// wedged inside a non-cooperative [`ExportTransport`] implementation. Callers that replace
+/// pipelines repeatedly should enforce a process-wide transport concurrency limit if custom
+/// transports may ignore cancellation.
 impl Drop for PendingWorker {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -1197,6 +1202,10 @@ impl<P: QueuePayload, W, C: QueueConfig, M, Q: QueueStorage<QueuedItem<P>>>
         }
     }
 
+    /// Return a failed in-flight batch to the front of the destination queue while preserving
+    /// relative order within the returned batch. Note that when packing skips earlier items still
+    /// waiting in retry backoff, returning the ready batch to the front places it ahead of those
+    /// backoff-delayed items; subsequent operational eviction follows the resulting queue order.
     fn return_in_flight_items_to_front_fifo(&mut self, items: Vec<QueuedItem<P>>) -> usize {
         let retried = items.len();
         if retried == 0 {
@@ -1486,8 +1495,13 @@ impl TelemetryPipeline {
     /// evidence tenant binding that does not equal `tenant_id`,
     /// [`TelemetryError::NoRoutableDestination`] if `record` is a protected class (`Audit`,
     /// `Authorization`, `ClinicalSafety`, `SignedEvidence`) and no configured destination matches
-    /// `(tenant_id, signal)`, or [`TelemetryError::PayloadEncodingFailed`] if deterministic
-    /// sampling derivation fails unexpectedly.
+    /// `(tenant_id, signal)`, [`TelemetryError::ProtectedRecordNotAdmitted`] if `record` is a
+    /// protected class and every matching destination rejected admission (for example because all
+    /// matching queues were full of protected records or the record exceeded every destination's
+    /// byte budget; partial admission across multiple matching destinations returns `Ok(outcomes)`
+    /// so callers can inspect per-destination results), or
+    /// [`TelemetryError::PayloadEncodingFailed`] if deterministic sampling derivation fails
+    /// unexpectedly.
     pub fn enqueue_record(
         &mut self,
         tenant_id: &TenantId,
@@ -1528,11 +1542,19 @@ impl TelemetryPipeline {
             let outcome = state.enqueue_payload(payload, now_unix_nanos);
             outcomes.insert(id.clone(), outcome);
         }
-        if outcomes.is_empty() && record.record_class().is_protected() {
-            return Err(TelemetryError::NoRoutableDestination {
-                record_class: record.record_class().as_str(),
-                signal: signal.as_str(),
-            });
+        if record.record_class().is_protected() {
+            if outcomes.is_empty() {
+                return Err(TelemetryError::NoRoutableDestination {
+                    record_class: record.record_class().as_str(),
+                    signal: signal.as_str(),
+                });
+            }
+            if !outcomes.values().any(|outcome| outcome.is_enqueued()) {
+                return Err(TelemetryError::ProtectedRecordNotAdmitted {
+                    record_class: record.record_class().as_str(),
+                    rejected_destinations: outcomes.len(),
+                });
+            }
         }
         Ok(outcomes)
     }

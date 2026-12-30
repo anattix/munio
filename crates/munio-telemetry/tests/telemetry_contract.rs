@@ -300,6 +300,13 @@ fn error_display_covers_all_variants() -> TestResult {
             "tenant_id",
         ),
         (
+            TelemetryError::ProtectedRecordNotAdmitted {
+                record_class: "audit",
+                rejected_destinations: 1,
+            },
+            "not admitted by any of 1 matching destination",
+        ),
+        (
             TelemetryError::InvalidField {
                 field: "pid",
                 reason: "zero",
@@ -543,6 +550,8 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
         let tok = TokenSecretRef::parse(valid)?;
         assert_eq!(tok.as_str(), valid);
         assert_eq!(tok.to_string(), valid);
+        assert_eq!(format!("{tok:?}"), "TokenSecretRef([REDACTED])");
+        assert!(!format!("{tok:?}").contains(valid));
     }
     let max_ref = format!(
         "secretref://m/{}",
@@ -569,6 +578,18 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
         "secretref://mount/back\\slash",
         "secretref://mount/bad$char",
         "secretref://mount/has space",
+        "secretref://mount/ghp_1234567890abcdef",
+        "secretref://mount/gho_1234567890abcdef",
+        "secretref://mount/ghu_1234567890abcdef",
+        "secretref://mount/ghs_1234567890abcdef",
+        "secretref://mount/ghr_1234567890abcdef",
+        "secretref://mount/github_pat_1234567890abcdef",
+        "openbao://kv/glpat-1234567890abcdef",
+        "openbao://kv/xoxb-1234567890abcdef",
+        "openbao://kv/xoxp-1234567890abcdef",
+        "kms://vault/AKIAIOSFODNN7EXAMPLE",
+        "kms://vault/ASIAIOSFODNN7EXAMPLE",
+        "secretref://mount/eyJhbGciOiJIUzI1NiJ9.payload.sig",
     ]
     .into_iter()
     .enumerate()
@@ -1308,13 +1329,33 @@ fn model_sampling_untrusted_tenant_rejection_and_records() -> TestResult {
         "account-id",
         "org.id",
         "TENANT:ID",
+        "organization_id",
+        "organisation_id",
+        "organizationid",
+        "organisationid",
+        "grafana_org",
+        "grafana.org",
+        "grafanaorg",
+        "org.name",
+        "service.organization",
+        "service.organisation",
     ] {
         assert!(
             is_untrusted_tenant_attribute_key(alias_spoof),
             "expected untrusted tenant alias `{alias_spoof}` to be rejected"
         );
     }
-    assert!(!is_untrusted_tenant_attribute_key("service.component"));
+    for allowed_key in [
+        "service.component",
+        "storage.origin",
+        "forge.build",
+        "reorganize.step",
+    ] {
+        assert!(
+            !is_untrusted_tenant_attribute_key(allowed_key),
+            "expected benign key `{allowed_key}` to be allowed"
+        );
+    }
 
     // All reserved system attribute keys are rejected case-insensitively on caller records
     for reserved in [
@@ -2770,6 +2811,29 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
         m_start.get("time"),
         Some(&JsonValue::Int(1_700_000_000_123))
     );
+    let Some(JsonValue::Object(proc_obj)) = m_start.get("process") else {
+        return Err("missing required process object in OCSF 1007".into());
+    };
+    let Some(JsonValue::Object(proc_file)) = proc_obj.get("file") else {
+        return Err("missing required process.file object in OCSF 1007".into());
+    };
+    assert_eq!(
+        proc_file.get("name"),
+        Some(&JsonValue::String("muniod".to_owned()))
+    );
+    assert_eq!(
+        proc_file.get("path"),
+        Some(&JsonValue::String("/usr/sbin/muniod".to_owned()))
+    );
+    assert_eq!(proc_file.get("type_id"), Some(&JsonValue::Int(1)));
+    let Some(JsonValue::Object(device_obj)) = m_start.get("device") else {
+        return Err("missing required device object in OCSF 1007".into());
+    };
+    assert_eq!(
+        device_obj.get("uid"),
+        Some(&JsonValue::String("dev-01".to_owned()))
+    );
+    assert_eq!(device_obj.get("type_id"), Some(&JsonValue::Int(0)));
     let Some(JsonValue::Object(actor_obj)) = m_start.get("actor") else {
         return Err("missing required actor object in OCSF 1007".into());
     };
@@ -2858,6 +2922,48 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
     assert_eq!(pid_only_proc.get("pid"), Some(&JsonValue::Int(4242)));
     assert!(!pid_only_proc.contains_key("name"));
     assert!(!stop_actor.contains_key("process"));
+
+    // Verify Windows path, trailing separator, bare name, and root-only fallback for process.file.name
+    for (exec_path, proc_name, expected_file_name) in [
+        (r"C:\Program Files\Munio\muniod.exe", "muniod", "muniod.exe"),
+        ("/usr/sbin/muniod/", "muniod", "muniod"),
+        (r"C:\Munio\agent.exe\", "agent", "agent.exe"),
+        ("worker", "worker-proc", "worker"),
+        ("/", "fallback-proc", "fallback-proc"),
+        (r"\", "win-fallback", "win-fallback"),
+    ] {
+        let obs = ProcessObservationRecord::new(
+            "proc-path-case",
+            1_700_000_001_500,
+            ProcessAction::Start,
+            999,
+            None,
+            proc_name,
+            exec_path,
+            "dev-win",
+            make_actor()?,
+            None,
+        )?;
+        let JsonValue::Object(obj) = project_process_observation_to_ocsf(&obs) else {
+            return Err("expected OCSF 1007 object".into());
+        };
+        let Some(JsonValue::Object(p)) = obj.get("process") else {
+            return Err("missing process object".into());
+        };
+        let Some(JsonValue::Object(f)) = p.get("file") else {
+            return Err("missing process.file object".into());
+        };
+        assert_eq!(
+            f.get("name"),
+            Some(&JsonValue::String(expected_file_name.to_owned())),
+            "unexpected process.file.name for path `{exec_path}`"
+        );
+        assert_eq!(f.get("type_id"), Some(&JsonValue::Int(1)));
+        let Some(JsonValue::Object(d)) = obj.get("device") else {
+            return Err("missing device object".into());
+        };
+        assert_eq!(d.get("type_id"), Some(&JsonValue::Int(0)));
+    }
 
     // 3. Public API activity audit -> native-only (class_uid = None, proposed 6003 pending)
     let reg = api_activity_ocsf_register_entry();
@@ -3326,12 +3432,16 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
         o_evict2.get(&DestinationId::parse("a-loki")?),
         Some(&EnqueueOutcome::EnqueuedEvictedOperational)
     );
-    // Queue now 2/2 protected: audit3 drops fail-closed
-    let o_full = pipeline.enqueue_record(&t_a, &audit3, 14_000_000_000)?;
-    assert_eq!(
-        o_full.get(&DestinationId::parse("a-loki")?),
-        Some(&EnqueueOutcome::DroppedQueueFull)
-    );
+    // Queue now 2/2 protected: audit3 fails closed with typed ProtectedRecordNotAdmitted
+    let Err(TelemetryError::ProtectedRecordNotAdmitted {
+        record_class,
+        rejected_destinations,
+    }) = pipeline.enqueue_record(&t_a, &audit3, 14_000_000_000)
+    else {
+        return Err("expected ProtectedRecordNotAdmitted when all destinations are full of protected records".into());
+    };
+    assert_eq!(record_class, "clinical_safety");
+    assert_eq!(rejected_destinations, 2);
 
     // 3. Metrics cardinality cap on a-mimir (cap = 1)
     let m1 = MetricSample::new(
@@ -4515,12 +4625,18 @@ fn queue_byte_cap_and_atomic_eviction_protect_audit_records_under_memory_pressur
         Some(&EnqueueOutcome::DroppedQueueFull)
     );
 
-    // Oversized protected Audit record exceeding total queue_max_bytes must NOT evict existing items!
+    // Oversized protected Audit record exceeding total queue_max_bytes must NOT evict existing
+    // items and returns typed ProtectedRecordNotAdmitted!
     let huge_audit = make_sized("aud-huge", RecordClass::Audit, MIN_QUEUE_MAX_BYTES + 256)?;
-    assert_eq!(
-        pipeline.enqueue_record(&t_a, &huge_audit, 4)?.get(&dest_id),
-        Some(&EnqueueOutcome::DroppedQueueFull)
-    );
+    let Err(TelemetryError::ProtectedRecordNotAdmitted {
+        record_class,
+        rejected_destinations,
+    }) = pipeline.enqueue_record(&t_a, &huge_audit, 4)
+    else {
+        return Err("expected ProtectedRecordNotAdmitted for oversized audit record".into());
+    };
+    assert_eq!(record_class, "audit");
+    assert_eq!(rejected_destinations, 1);
     let snap_after_huge = pipeline.snapshot_health(5);
     assert_eq!(snap_after_huge[0].backlog_len, 2);
     assert!(snap_after_huge[0].queued_bytes <= MIN_QUEUE_MAX_BYTES);
@@ -6727,5 +6843,208 @@ fn full_queue_memory_bounding_and_fifo_preserving_operational_eviction() -> Test
     let snap_empty = pipeline.snapshot_health(10);
     assert_eq!(snap_empty[0].backlog_len, 0);
     assert_eq!(snap_empty[0].queued_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn direct_log_encoders_enforce_authenticated_evidence_tenant_binding() -> TestResult {
+    let t_a = tenant_a()?;
+    let t_b = tenant_b()?;
+
+    let tenant_a_json = format!(
+        r#"{{"schema_version":"0.2","record_id":"ev-direct-a","tenant_id":"{TENANT_A}","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"execution-receipt","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"plan_digest":"{DIG_B}","step_id":"op-1","recovery_class":"idempotent","outcome":"pass","result":{{"status":"pass","status_id":1}}}}"#
+    );
+    let auth_a = verify_evidence_authenticated(tenant_a_json.as_bytes(), &AcceptAllVerifier)?;
+    let (bound_a, _) = telemetry_record_from_authenticated_evidence(
+        &auth_a,
+        &t_a,
+        1_700_000_000_000_000_000,
+        10_000,
+        100_000,
+    )?;
+    let unbound_log = make_log("unbound-log-1", RecordClass::Audit)?;
+
+    // Check all three OTLP log protocols (HTTP, Loki, gRPC) for matching, mismatching, and mixed batches.
+    for (id_prefix, protocol, endpoint) in [
+        (
+            "http",
+            ExportProtocol::OtlpHttp,
+            "https://otel.example.net/v1/logs",
+        ),
+        (
+            "loki",
+            ExportProtocol::GrafanaLokiOtlp,
+            "https://loki.example.net/otlp/v1/logs",
+        ),
+        (
+            "grpc",
+            ExportProtocol::OtlpGrpc,
+            "https://otel.example.net:4317",
+        ),
+    ] {
+        let dest_a = make_dest(
+            &format!("{id_prefix}-a"),
+            &t_a,
+            protocol,
+            endpoint,
+            None,
+            16,
+            4,
+            1,
+            0,
+            ProtocolOptions::default(),
+        )?;
+        let dest_b = make_dest(
+            &format!("{id_prefix}-b"),
+            &t_b,
+            protocol,
+            endpoint,
+            None,
+            16,
+            4,
+            1,
+            0,
+            ProtocolOptions::default(),
+        )?;
+
+        let ok_single = encode_otlp_logs_batch(&dest_a, std::slice::from_ref(&bound_a))?;
+        assert_eq!(ok_single.tenant_id(), &t_a);
+        assert_eq!(ok_single.item_count(), 1);
+
+        let ok_mixed = encode_otlp_logs_batch(&dest_a, &[unbound_log.clone(), bound_a.clone()])?;
+        assert_eq!(ok_mixed.tenant_id(), &t_a);
+        assert_eq!(ok_mixed.item_count(), 2);
+
+        assert_eq!(
+            encode_otlp_logs_batch(&dest_b, std::slice::from_ref(&bound_a)),
+            Err(TelemetryError::EvidenceTenantMismatch {
+                reason: "record authenticated tenant binding does not match destination tenant_id",
+            })
+        );
+        assert_eq!(
+            encode_otlp_logs_batch(&dest_b, &[unbound_log.clone(), bound_a.clone()]),
+            Err(TelemetryError::EvidenceTenantMismatch {
+                reason: "record authenticated tenant binding does not match destination tenant_id",
+            })
+        );
+    }
+
+    // Check Splunk HEC for matching, mismatching, and mixed batches, plus redacted Debug on config.
+    let hec_a = make_dest(
+        "hec-a",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("openbao://kv/data/munio/hec-a"),
+        16,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let hec_b = make_dest(
+        "hec-b",
+        &t_b,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("openbao://kv/data/munio/hec-b"),
+        16,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let hec_debug = format!("{hec_a:?}");
+    assert!(hec_debug.contains("TokenSecretRef([REDACTED])"));
+    assert!(!hec_debug.contains("openbao://kv/data/munio/hec-a"));
+
+    let ok_hec_single = encode_splunk_hec_batch(&hec_a, std::slice::from_ref(&bound_a))?;
+    assert_eq!(ok_hec_single.tenant_id(), &t_a);
+    assert_eq!(ok_hec_single.item_count(), 1);
+
+    let ok_hec_mixed = encode_splunk_hec_batch(&hec_a, &[unbound_log.clone(), bound_a.clone()])?;
+    assert_eq!(ok_hec_mixed.tenant_id(), &t_a);
+    assert_eq!(ok_hec_mixed.item_count(), 2);
+
+    assert_eq!(
+        encode_splunk_hec_batch(&hec_b, std::slice::from_ref(&bound_a)),
+        Err(TelemetryError::EvidenceTenantMismatch {
+            reason: "record authenticated tenant binding does not match destination tenant_id",
+        })
+    );
+    assert_eq!(
+        encode_splunk_hec_batch(&hec_b, &[unbound_log, bound_a]),
+        Err(TelemetryError::EvidenceTenantMismatch {
+            reason: "record authenticated tenant binding does not match destination tenant_id",
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn protected_record_partial_admission_returns_ok_while_total_rejection_returns_typed_error()
+-> TestResult {
+    let t_a = tenant_a()?;
+    let d_full = make_dest(
+        "prot-full",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel-1.example.net/v1/logs",
+        None,
+        1,
+        1,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let d_room = make_dest(
+        "prot-room",
+        &t_a,
+        ExportProtocol::GrafanaLokiOtlp,
+        "https://loki-2.example.net/otlp/v1/logs",
+        None,
+        2,
+        1,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let id_full = d_full.id().clone();
+    let id_room = d_room.id().clone();
+
+    let mut pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![d_full, d_room], 1_000_000_000)?;
+
+    // First protected audit record enters both destinations (prot-full is now 1/1, prot-room is 1/2).
+    let first = pipeline.enqueue_record(&t_a, &make_log("p-aud-1", RecordClass::Audit)?, 1)?;
+    assert_eq!(first.get(&id_full), Some(&EnqueueOutcome::Enqueued));
+    assert_eq!(first.get(&id_room), Some(&EnqueueOutcome::Enqueued));
+
+    // Second protected audit record: prot-full rejects (DroppedQueueFull), prot-room admits -> Ok!
+    let partial = pipeline.enqueue_record(&t_a, &make_log("p-aud-2", RecordClass::Audit)?, 2)?;
+    assert_eq!(
+        partial.get(&id_full),
+        Some(&EnqueueOutcome::DroppedQueueFull)
+    );
+    assert_eq!(partial.get(&id_room), Some(&EnqueueOutcome::Enqueued));
+
+    // Third protected audit record: both destinations are full of protected records -> Err!
+    let err = pipeline.enqueue_record(&t_a, &make_log("p-aud-3", RecordClass::Audit)?, 3);
+    let Err(TelemetryError::ProtectedRecordNotAdmitted {
+        record_class,
+        rejected_destinations,
+    }) = err
+    else {
+        return Err("expected ProtectedRecordNotAdmitted when every destination rejects".into());
+    };
+    assert_eq!(record_class, "audit");
+    assert_eq!(rejected_destinations, 2);
+    let health = pipeline.snapshot_health(4);
+    assert_eq!(health.len(), 2);
+    assert!(
+        health
+            .iter()
+            .all(|h| h.degraded && h.protected_drops_total >= 1)
+    );
     Ok(())
 }

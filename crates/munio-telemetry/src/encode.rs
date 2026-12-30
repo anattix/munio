@@ -187,7 +187,9 @@ impl EncodedPayload {
 /// # Errors
 ///
 /// Returns [`TelemetryError::IncompatibleProtocol`] for non-OTLP-log protocols,
-/// [`TelemetryError::InvalidField`] on empty batches or non-log records, or
+/// [`TelemetryError::InvalidField`] on empty batches or non-log records,
+/// [`TelemetryError::EvidenceTenantMismatch`] if any record carries an authenticated evidence
+/// tenant binding that does not match `config.tenant_id()`, or
 /// [`TelemetryError::PayloadEncodingFailed`] if serialization exceeds wire or MCJ-1 limits.
 pub fn encode_otlp_logs_batch(
     config: &DestinationConfig,
@@ -195,6 +197,22 @@ pub fn encode_otlp_logs_batch(
 ) -> Result<EncodedPayload, TelemetryError> {
     let refs: Vec<&TelemetryRecord> = records.iter().collect();
     encode_otlp_logs_refs(config, &refs)
+}
+
+fn validate_batch_evidence_tenant_binding(
+    config: &DestinationConfig,
+    records: &[&TelemetryRecord],
+) -> Result<(), TelemetryError> {
+    for &rec in records {
+        if let Some(bound_tenant) = rec.bound_tenant()
+            && bound_tenant != config.tenant_id()
+        {
+            return Err(TelemetryError::EvidenceTenantMismatch {
+                reason: "record authenticated tenant binding does not match destination tenant_id",
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn encode_otlp_logs_refs(
@@ -221,6 +239,7 @@ pub(crate) fn encode_otlp_logs_refs(
             });
         }
     }
+    validate_batch_evidence_tenant_binding(config, records)?;
     if config.protocol() == ExportProtocol::OtlpGrpc {
         let framed = encode_logs_grpc_frame(config, records)?;
         return Ok(EncodedPayload {
@@ -595,7 +614,9 @@ pub(crate) fn encode_otlp_traces_refs(
 /// # Errors
 ///
 /// Returns [`TelemetryError::IncompatibleProtocol`] if `config.protocol()` is not `SplunkHec`,
-/// [`TelemetryError::InvalidField`] on empty batches or non-log records, or
+/// [`TelemetryError::InvalidField`] on empty batches or non-log records,
+/// [`TelemetryError::EvidenceTenantMismatch`] if any record carries an authenticated evidence
+/// tenant binding that does not match `config.tenant_id()`, or
 /// [`TelemetryError::PayloadEncodingFailed`] on serialization failure.
 pub fn encode_splunk_hec_batch(
     config: &DestinationConfig,
@@ -621,6 +642,7 @@ pub(crate) fn encode_splunk_hec_refs(
             reason: "Splunk HEC batch must be non-empty",
         });
     }
+    validate_batch_evidence_tenant_binding(config, records)?;
     let tenant_str = config.tenant_id().to_string();
     let sourcetype_json = JsonValue::String(
         config
@@ -1007,6 +1029,21 @@ pub fn telemetry_record_from_authenticated_evidence(
     Ok((record, projection))
 }
 
+/// Extract the executable file basename for OCSF `process.file.name` supporting both POSIX (`/`)
+/// and Windows (`\`) path separators, falling back to `fallback_name` if the path has no non-empty
+/// leaf segment.
+fn executable_basename<'a>(executable_path: &'a str, fallback_name: &'a str) -> &'a str {
+    let trimmed = executable_path.trim_end_matches(['/', '\\']);
+    let candidate = trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, name)| name);
+    if candidate.is_empty() {
+        fallback_name
+    } else {
+        candidate
+    }
+}
+
 /// Project an actual host process start/stop observation into pinned OCSF `1.10.0` class `1007`
 /// (`Process Activity`).
 ///
@@ -1019,9 +1056,16 @@ pub fn project_process_observation_to_ocsf(obs: &ProcessObservationRecord) -> Js
 
     let mut file = BTreeMap::new();
     file.insert(
+        "name".to_owned(),
+        JsonValue::String(
+            executable_basename(obs.executable_path(), obs.process_name()).to_owned(),
+        ),
+    );
+    file.insert(
         "path".to_owned(),
         JsonValue::String(obs.executable_path().to_owned()),
     );
+    file.insert("type_id".to_owned(), JsonValue::Int(1));
 
     let mut process = BTreeMap::new();
     process.insert("pid".to_owned(), JsonValue::Int(i64::from(obs.pid())));
@@ -1037,6 +1081,7 @@ pub fn project_process_observation_to_ocsf(obs: &ProcessObservationRecord) -> Js
     }
 
     let mut device = BTreeMap::new();
+    device.insert("type_id".to_owned(), JsonValue::Int(0));
     device.insert(
         "uid".to_owned(),
         JsonValue::String(obs.device_id().to_owned()),

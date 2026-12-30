@@ -89,6 +89,15 @@ pub enum TelemetryError {
         /// Signal family required by the record.
         signal: &'static str,
     },
+    /// Protected telemetry record matched one or more destinations, but every matching
+    /// destination rejected admission (for example because all queues were full of protected
+    /// records or the record exceeded every destination's byte budget).
+    ProtectedRecordNotAdmitted {
+        /// Protected record class that was not admitted to any destination.
+        record_class: &'static str,
+        /// Number of matching destinations that rejected admission.
+        rejected_destinations: usize,
+    },
     /// Record or payload field is empty, exceeds bounds, or contains disallowed characters.
     InvalidField {
         /// Static field name that failed validation.
@@ -253,6 +262,15 @@ impl fmt::Display for TelemetryError {
                 write!(
                     f,
                     "no configured telemetry destination matches protected {record_class} ({signal}) record"
+                )
+            }
+            Self::ProtectedRecordNotAdmitted {
+                record_class,
+                rejected_destinations,
+            } => {
+                write!(
+                    f,
+                    "protected {record_class} record was not admitted by any of {rejected_destinations} matching destination(s)"
                 )
             }
             Self::InvalidField { field, reason } => {

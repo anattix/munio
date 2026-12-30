@@ -243,13 +243,47 @@ impl fmt::Display for DestinationId {
     }
 }
 
+/// Reliably identifiable inline token prefixes rejected inside [`TokenSecretRef`] path segments.
+const FORBIDDEN_INLINE_TOKEN_PREFIXES: [&str; 12] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "ASIA",
+    "eyJ",
+];
+
 /// Opaque external token reference resolved out of band by the secret custody plane.
 ///
-/// Rejects raw bearer/HEC tokens, whitespace, control characters, query strings, fragments,
-/// embedded credentials, and path traversal segments so raw secrets never enter telemetry
-/// configuration or plans.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// # Accepted Grammar and Validation Limits
+///
+/// Accepts strictly `<scheme>://<segment>/<segment>[/<segment>...]` up to
+/// [`MAX_SECRET_REF_BYTES`] bytes where `<scheme>` is one of `secretref://`, `openbao://`, or
+/// `kms://`, at least two `/`-separated non-empty segments are present, traversal segments
+/// (`.` / `..`), colons, query/fragment delimiters, whitespace, and non-`[A-Za-z0-9._-]` bytes
+/// are forbidden, and segments starting with reliably identifiable inline token prefixes
+/// (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`, `xoxb-`, `xoxp-`, `AKIA`,
+/// `ASIA`, `eyJ`) are rejected.
+///
+/// Bare raw tokens without an admitted scheme are rejected, and [`fmt::Debug`] always redacts
+/// the inner reference string. Because syntactic validation alone cannot distinguish an opaque
+/// custody path segment from an arbitrary opaque identifier (such as a UUID) wrapped under an
+/// admitted scheme, callers and custody resolvers remain responsible for binding references only
+/// to secret custody paths.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TokenSecretRef(String);
+
+impl fmt::Debug for TokenSecretRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenSecretRef([REDACTED])")
+    }
+}
 
 impl TokenSecretRef {
     /// Parse and validate an opaque secret reference handle.
@@ -258,8 +292,9 @@ impl TokenSecretRef {
     ///
     /// Returns [`TelemetryError::InvalidTokenSecretRef`] when the reference is empty, exceeds
     /// [`MAX_SECRET_REF_BYTES`], lacks an admitted opaque reference scheme (`secretref://`,
-    /// `openbao://`, or `kms://`), or contains whitespace, control bytes, inline token markers,
-    /// query/fragment delimiters, or path traversal.
+    /// `openbao://`, or `kms://`), contains fewer than two path segments, contains disallowed
+    /// characters, colons, query/fragment delimiters, or path traversal, or includes a segment
+    /// matching a known inline token prefix.
     pub fn parse(raw: &str) -> Result<Self, TelemetryError> {
         if raw.is_empty() || raw.len() > MAX_SECRET_REF_BYTES {
             return Err(TelemetryError::InvalidTokenSecretRef {
@@ -292,6 +327,14 @@ impl TokenSecretRef {
             {
                 return Err(TelemetryError::InvalidTokenSecretRef {
                     reason: "secret reference segment contains disallowed bytes",
+                });
+            }
+            if FORBIDDEN_INLINE_TOKEN_PREFIXES
+                .iter()
+                .any(|prefix| segment.starts_with(prefix))
+            {
+                return Err(TelemetryError::InvalidTokenSecretRef {
+                    reason: "secret reference segment matches a known inline token prefix",
                 });
             }
             segment_count += 1;
@@ -714,7 +757,9 @@ impl DestinationConfig {
     /// queue slot storage (`QueuedItem`) for queued and in-flight items, owned heap capacities
     /// (`String`, `Vec`, and conservative `BTreeMap` node upper bounds), and `VecDeque` spare slot
     /// capacity. Allocator metadata/fragmentation, external transport worker buffers, and
-    /// transient per-flush serialization buffers are outside this queue ceiling.
+    /// transient per-flush serialization buffers are outside this queue ceiling. Dropping or
+    /// replacing a pipeline requests cancellation on unfinished transport workers but cannot
+    /// recover threads held inside a non-cooperative `ExportTransport` implementation.
     ///
     /// # Errors
     ///

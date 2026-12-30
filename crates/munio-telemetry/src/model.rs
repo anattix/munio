@@ -80,11 +80,17 @@ pub fn is_reserved_system_attribute_key(key: &str) -> bool {
     lower.starts_with("munio.") || RESERVED_NON_MUNIO_SYSTEM_KEYS.contains(&lower.as_str())
 }
 
-/// Return `true` when `key` attempts to supply or spoof a tenant-routing attribute.
+/// Return `true` when `key` attempts to supply or spoof a tenant- or organization-routing
+/// attribute.
 ///
-/// Normalizes `key` by lowercasing ASCII and stripping `.`, `_`, `-`, and `:` separators before
-/// checking for tenant/organization/account identity aliases (`tenant`, `orgid`, `scopeorg`,
-/// `accountid`, `customerid`).
+/// Enforces two complementary checks (ASCII case-insensitive):
+/// 1. Separator-stripped normalization (removing `.`, `_`, `-`, and `:`) catches compound aliases
+///    (`tenant`, `orgid`, `scopeorg`, `organizationid`, `organisationid`, `grafanaorg`,
+///    `accountid`, `customerid`).
+/// 2. Separator-delimited segment matching (splitting on `.`, `_`, `-`, and `:`) catches
+///    standalone organization-routing tokens (`org`, `organization`, `organisation`) without
+///    rejecting unrelated words that merely contain the substring `org` (such as `storage.origin`
+///    or `forge.build`).
 #[must_use]
 pub fn is_untrusted_tenant_attribute_key(key: &str) -> bool {
     let mut normalized = String::with_capacity(key.len());
@@ -93,11 +99,22 @@ pub fn is_untrusted_tenant_attribute_key(key: &str) -> bool {
             normalized.push(char::from(byte.to_ascii_lowercase()));
         }
     }
-    normalized.contains("tenant")
+    if normalized.contains("tenant")
         || normalized.contains("orgid")
         || normalized.contains("scopeorg")
+        || normalized.contains("organizationid")
+        || normalized.contains("organisationid")
+        || normalized.contains("grafanaorg")
         || normalized.contains("accountid")
         || normalized.contains("customerid")
+    {
+        return true;
+    }
+    key.split(['.', '_', '-', ':']).any(|segment| {
+        segment.eq_ignore_ascii_case("org")
+            || segment.eq_ignore_ascii_case("organization")
+            || segment.eq_ignore_ascii_case("organisation")
+    })
 }
 
 /// Measured MCJ-1 budget footprint of a [`TelemetryRecord::body`] after OTLP `AnyValue` wrapping.

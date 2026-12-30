@@ -40,12 +40,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     control/bidi/invisible-format input validation, rejection of normalized tenant-alias and
     reserved system attributes, and explicit non-retention markers
     (`munio.retention_proof = "not_durable_compliance_retention"`).
-  - Enforced zero sampling and fail-closed unroutable rejection (`NoRoutableDestination`) for
-    protected classes (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`), unbiased
-    64-bit deterministic permille sampling for `OperationalTrace`, post-OTLP-wrapping record
-    body budgets, bounded per-destination item-count and full inline+heap+`VecDeque`-spare byte
-    queues with atomic in-flight capacity reservations across timeout/refill/late-recovery
-    transitions and FIFO-preserving operational eviction, non-blocking borrowed-slice batch
+  - Enforced zero sampling, fail-closed unroutable rejection (`NoRoutableDestination`), and typed
+    total-admission-failure reporting (`ProtectedRecordNotAdmitted`) for protected classes
+    (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`), unbiased 64-bit deterministic
+    permille sampling for `OperationalTrace`, post-OTLP-wrapping record body budgets, bounded
+    per-destination item-count and full inline+heap+`VecDeque`-spare byte queues with atomic
+    in-flight capacity reservations across timeout/refill/late-recovery transitions and
+    queue-order operational eviction (preserving order within each returned ready batch when
+    backoff-delayed items are skipped), non-blocking borrowed-slice batch
     packing with MCJ-1, protobuf, and Splunk HEC byte ceilings plus per-item encoding isolation,
     isolated concurrent per-destination transport dispatch with bounded send timeouts and
     cooperative cancellation, spec-conformant OTLP `1.12.0` empty, non-ASCII/unprintable
