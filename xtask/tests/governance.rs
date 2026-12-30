@@ -763,417 +763,521 @@ fn is_process_alive(pid: &str) -> Result<bool, String> {
 }
 
 #[cfg(unix)]
-#[test]
-fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+const CI_FULL_ALL_CORE_FILES: &[&str] = &[
+    "xtask/src/cli.rs",
+    "xtask/src/policy/mod.rs",
+    "xtask/src/policy/workflow.rs",
+    "xtask/src/policy/matrix.rs",
+    "xtask/src/policy/rust_lexer.rs",
+    "xtask/src/policy/custody_seal.rs",
+    "xtask/src/policy/cargo_config.rs",
+    "xtask/src/policy/io_boundary.rs",
+    "xtask/src/policy/legal.rs",
+    "xtask/src/policy/unsafe_boundary.rs",
+    "xtask/src/hygiene/mod.rs",
+    "xtask/src/hygiene/budget.rs",
+    "xtask/src/hygiene/policy.rs",
+    "xtask/src/hygiene/markup.rs",
+    "xtask/src/hygiene/normalize.rs",
+    "xtask/src/hygiene/ratios.rs",
+    "xtask/src/hygiene/encoded.rs",
+    "xtask/src/hygiene/lifetimes.rs",
+    "xtask/src/hygiene/matching.rs",
+    "xtask/src/hygiene/git.rs",
+    "xtask/src/evidence.rs",
+    "xtask/src/mutants.rs",
+    "xtask/src/policy/dependency_firewalls.rs",
+    "xtask/src/supervisor.rs",
+    "crates/munio-approver-app/src/args.rs",
+    "crates/munio-approver-app/src/commands.rs",
+    "crates/munio-approver-app/src/lib.rs",
+    "crates/munio-approver-app/src/output.rs",
+    "crates/munio-approver-app/src/principal.rs",
+    "crates/munio-approver-verify/src/activation.rs",
+    "crates/munio-approver-verify/src/enrollment.rs",
+    "crates/munio-approver-verify/src/error.rs",
+    "crates/munio-approver-verify/src/plan.rs",
+    "crates/munio-approver-verify/src/subject.rs",
+    "crates/munio-approver-verify/src/verifier.rs",
+    "crates/munio-approver/src/ceremony.rs",
+    "crates/munio-authz/src/admissibility.rs",
+    "crates/munio-authz/src/evaluator.rs",
+    "crates/munio-authz/src/model.rs",
+    "crates/munio-bundle/src/error.rs",
+    "crates/munio-bundle/src/import.rs",
+    "crates/munio-bundle/src/limits.rs",
+    "crates/munio-bundle/src/manifest.rs",
+    "crates/munio-bundle/src/roundtrip.rs",
+    "crates/munio-bundle/src/ustar.rs",
+    "crates/munio-contracts/src/authz.rs",
+    "crates/munio-contracts/src/digest.rs",
+    "crates/munio-contracts/src/envelope_frame.rs",
+    "crates/munio-contracts/src/ids.rs",
+    "crates/munio-contracts/src/mcj1.rs",
+    "crates/munio-contracts/src/mnb1_header.rs",
+    "crates/munio-contracts/src/plan.rs",
+    "crates/munio-contracts/src/protection.rs",
+    "crates/munio-contracts/src/tenancy.rs",
+    "crates/munio-crypto/src/digest.rs",
+    "crates/munio-crypto/src/registry.rs",
+    "crates/munio-crypto/src/roles.rs",
+    "crates/munio-crypto/src/sha256.rs",
+    "crates/munio-crypto/src/sha512.rs",
+    "crates/munio-crypto/src/sha3.rs",
+    "crates/munio-crypto/src/verify.rs",
+    "crates/munio-custody/src/kdf.rs",
+    "crates/munio-custody/src/keyset.rs",
+    "crates/munio-custody/src/mne.rs",
+    "crates/munio-custody/src/protection.rs",
+    "crates/munio-custody/src/secret.rs",
+    "crates/munio-custody/src/sign.rs",
+    "crates/munio-evidence/src/base64.rs",
+    "crates/munio-evidence/src/ocsf.rs",
+    "crates/munio-evidence/src/verifier.rs",
+    "crates/munio-execution/src/aggregates.rs",
+    "crates/munio-execution/src/connector.rs",
+    "crates/munio-execution/src/error.rs",
+    "crates/munio-execution/src/host_ipc.rs",
+    "crates/munio-execution/src/runtime.rs",
+    "crates/munio-execution/src/work_item.rs",
+    "crates/munio-host/src/command.rs",
+    "crates/munio-host/src/error.rs",
+    "crates/munio-host/src/reverify.rs",
+    "crates/munio-host/src/server.rs",
+    "crates/munio-host-linux/src/backend.rs",
+    "crates/munio-host-linux/src/confinement.rs",
+    "crates/munio-host-linux/src/error.rs",
+    "crates/munio-host-linux/src/facts.rs",
+    "crates/munio-host-linux/src/ipc.rs",
+    "crates/munio-host-linux/src/linux_os.rs",
+    "crates/munio-host-linux/src/os_policy.rs",
+    "crates/munio-inventory/src/error.rs",
+    "crates/munio-inventory/src/graph.rs",
+    "crates/munio-inventory/src/identity.rs",
+    "crates/munio-inventory/src/repository.rs",
+    "crates/munio-inventory/src/safety.rs",
+    "crates/munio-inventory/src/snapshot.rs",
+    "crates/munio-kernel/src/authz_gate.rs",
+    "crates/munio-kernel/src/device_safety.rs",
+    "crates/munio-kernel/src/exec_state.rs",
+    "crates/munio-kernel/src/gate.rs",
+    "crates/munio-kernel/src/lease.rs",
+    "crates/munio-kernel/src/merge.rs",
+    "crates/munio-kernel/src/planner.rs",
+    "crates/munio-kernel/src/protection.rs",
+    "crates/munio-kernel/src/quorum.rs",
+    "crates/munio-kernel/src/trust.rs",
+    "crates/munio-kernel/src/window.rs",
+    "crates/munio-patch/src/campaign/admission.rs",
+    "crates/munio-patch/src/campaign/archive.rs",
+    "crates/munio-patch/src/campaign/evidence.rs",
+    "crates/munio-patch/src/campaign/ledger.rs",
+    "crates/munio-patch/src/campaign/mod.rs",
+    "crates/munio-patch/src/campaign/pause.rs",
+    "crates/munio-patch/src/campaign/revision.rs",
+    "crates/munio-patch/src/catalog/bundle.rs",
+    "crates/munio-patch/src/catalog/channel.rs",
+    "crates/munio-patch/src/catalog/decision.rs",
+    "crates/munio-patch/src/catalog/eligibility.rs",
+    "crates/munio-patch/src/catalog/mod.rs",
+    "crates/munio-patch/src/catalog/snapshot.rs",
+    "crates/munio-patch/src/catalog/waiver.rs",
+    "crates/munio-patch/src/error.rs",
+    "crates/munio-patch/src/recovery.rs",
+    "crates/munio-policy/src/compiler.rs",
+    "crates/munio-policy/src/compliance.rs",
+    "crates/munio-policy/src/crypto_adapter.rs",
+    "crates/munio-policy/src/document.rs",
+    "crates/munio-policy/src/error.rs",
+    "crates/munio-policy/src/prune.rs",
+    "crates/munio-policy/src/scope.rs",
+    "crates/munio-secrets/src/auth.rs",
+    "crates/munio-secrets/src/codec.rs",
+    "crates/munio-secrets/src/error.rs",
+    "crates/munio-secrets/src/health.rs",
+    "crates/munio-secrets/src/pki.rs",
+    "crates/munio-secrets/src/provider.rs",
+    "crates/munio-secrets/src/reference.rs",
+    "crates/munio-secrets/src/storage.rs",
+    "crates/munio-selfservice/src/crypto.rs",
+    "crates/munio-selfservice/src/entitlement.rs",
+    "crates/munio-selfservice/src/error.rs",
+    "crates/munio-selfservice/src/model.rs",
+    "crates/munio-selfservice/src/repository.rs",
+    "crates/munio-selfservice/src/request.rs",
+    "crates/munio-selfservice/src/session_cache.rs",
+    "crates/munio-store-local/src/error.rs",
+    "crates/munio-store-local/src/floor_store/compaction.rs",
+    "crates/munio-store-local/src/floor_store/mod.rs",
+    "crates/munio-store-local/src/floor_store/pending.rs",
+    "crates/munio-store-local/src/floor_store/repair.rs",
+    "crates/munio-store-local/src/floor_store/wal.rs",
+    "crates/munio-store-local/src/receipt_journal/mod.rs",
+    "crates/munio-store-local/src/receipt_journal/repair.rs",
+    "crates/munio-store-local/src/receipt_journal/state.rs",
+    "crates/munio-store-local/src/receipt_journal/wal.rs",
+    "crates/munio-store-local/src/receipt_journal/witness.rs",
+    "crates/munio-store-local/src/staging/custody.rs",
+    "crates/munio-store-local/src/staging/lock.rs",
+    "crates/munio-store-local/src/staging/mod.rs",
+    "crates/munio-support-profiles/src/register.rs",
+    "crates/munio-support-profiles/src/resolver.rs",
+    "crates/munio-tenancy/src/break_glass.rs",
+    "crates/munio-tenancy/src/error.rs",
+    "crates/munio-tenancy/src/hierarchy.rs",
+    "crates/munio-tenancy/src/identity.rs",
+    "crates/munio-tenancy/src/tenant.rs",
+    "crates/munio-trust-anchor/src/authority/custody.rs",
+    "crates/munio-trust-anchor/src/authority/high_water.rs",
+    "crates/munio-trust-anchor/src/authority/mod.rs",
+    "crates/munio-trust-anchor/src/client/coordinator.rs",
+    "crates/munio-trust-anchor/src/client/mod.rs",
+    "crates/munio-trust-anchor/src/client/nonce.rs",
+    "crates/munio-trust-anchor/src/client/transport_client.rs",
+    "crates/munio-trust-anchor/src/client/verify.rs",
+    "crates/munio-trust-anchor/src/codec.rs",
+    "crates/munio-trust-anchor/src/error.rs",
+    "crates/munio-trust-anchor/src/fs_guard.rs",
+    "crates/munio-trust-anchor/src/model.rs",
+];
 
-    let root = repo_root()?;
-    let dir = create_private_temp_dir("munio-xtask-ci")?;
-    let _dir_guard = TempDirGuard(dir.clone());
+#[cfg(unix)]
+struct CiFullFixture {
+    _dir_guard: TempDirGuard,
+    root: PathBuf,
+    fixture_root: PathBuf,
+    log_path: PathBuf,
+    fake_cargo: PathBuf,
+    passing_cov_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    descendant_pid_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    bad_core_cov_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    bad_cli_cov_path: PathBuf,
+}
 
-    let log_path = dir.join("cargo-invocations.log");
-    let descendant_pid_path = dir.join("descendant.pid");
-    let fake_cargo = dir.join("fake-cargo.sh");
-    let fixture_root = dir.join("ci-fixture");
-    let json_escape_path = |p: &Path| {
-        p.to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    };
-    let fixture_meta_path = dir.join("fixture-metadata.json");
-    let fixture_metadata_json = format!(
-        r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts","ws:munio-custody","ws:munio-kernel","ws:munio-execution"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},{{"id":"ws:munio-custody","name":"munio-custody","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-kernel","name":"munio-kernel","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-execution","name":"munio-execution","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-custody","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-kernel","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-execution","dependencies":[],"deps":[],"features":[]}}]}}}}"#,
-        json_escape_path(&fixture_root),
-        json_escape_path(&fixture_root.join("crates/munio-contracts/Cargo.toml")),
-        json_escape_path(&fixture_root.join("crates/munio-contracts/src/lib.rs")),
-        json_escape_path(&fixture_root.join("crates/munio-custody/Cargo.toml")),
-        json_escape_path(&fixture_root.join("crates/munio-custody/src/lib.rs")),
-        json_escape_path(&fixture_root.join("crates/munio-kernel/Cargo.toml")),
-        json_escape_path(&fixture_root.join("crates/munio-kernel/src/lib.rs")),
-        json_escape_path(&fixture_root.join("crates/munio-execution/Cargo.toml")),
-        json_escape_path(&fixture_root.join("crates/munio-execution/src/lib.rs")),
-    );
-    fs::write(&fixture_meta_path, fixture_metadata_json)
-        .map_err(|e| format!("write fixture metadata: {e}"))?;
-    let real_cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let real_meta_default_path = dir.join("real-metadata-default.json");
-    let real_meta_all_path = dir.join("real-metadata-all.json");
-    for (extra, out_path) in [
-        (Vec::<&str>::new(), &real_meta_default_path),
-        (vec!["--all-features"], &real_meta_all_path),
-    ] {
-        let mut cmd = Command::new(&real_cargo);
-        cmd.arg("metadata")
-            .arg("--format-version")
-            .arg("1")
-            .arg("--manifest-path")
-            .arg(root.join("Cargo.toml"))
-            .arg("--config")
-            .arg(root.join(".cargo/config.toml"))
-            .args(&extra)
-            .arg("--offline")
-            .arg("--locked");
-        let out = cmd
-            .output()
-            .map_err(|e| format!("capture real cargo metadata: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "capture real cargo metadata failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+#[cfg(unix)]
+impl CiFullFixture {
+    fn setup(prefix: &str, capture_real_metadata: bool) -> Result<Self, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = repo_root()?;
+        let dir = create_private_temp_dir(prefix)?;
+        let dir_guard = TempDirGuard(dir.clone());
+
+        let log_path = dir.join("cargo-invocations.log");
+        let descendant_pid_path = dir.join("descendant.pid");
+        let fake_cargo = dir.join("fake-cargo.sh");
+        let fixture_root = dir.join("ci-fixture");
+        let json_escape_path = |p: &Path| {
+            p.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let fixture_meta_path = dir.join("fixture-metadata.json");
+        let fixture_metadata_json = format!(
+            r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts","ws:munio-custody","ws:munio-kernel","ws:munio-execution"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},{{"id":"ws:munio-custody","name":"munio-custody","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-kernel","name":"munio-kernel","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-execution","name":"munio-execution","version":"0.1.0","edition":"2024","license":"Apache-2.0","license_file":null,"source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-custody","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-kernel","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-execution","dependencies":[],"deps":[],"features":[]}}]}}}}"#,
+            json_escape_path(&fixture_root),
+            json_escape_path(&fixture_root.join("crates/munio-contracts/Cargo.toml")),
+            json_escape_path(&fixture_root.join("crates/munio-contracts/src/lib.rs")),
+            json_escape_path(&fixture_root.join("crates/munio-custody/Cargo.toml")),
+            json_escape_path(&fixture_root.join("crates/munio-custody/src/lib.rs")),
+            json_escape_path(&fixture_root.join("crates/munio-kernel/Cargo.toml")),
+            json_escape_path(&fixture_root.join("crates/munio-kernel/src/lib.rs")),
+            json_escape_path(&fixture_root.join("crates/munio-execution/Cargo.toml")),
+            json_escape_path(&fixture_root.join("crates/munio-execution/src/lib.rs")),
+        );
+        fs::write(&fixture_meta_path, fixture_metadata_json)
+            .map_err(|e| format!("write fixture metadata: {e}"))?;
+
+        let real_meta_default_path = dir.join("real-metadata-default.json");
+        let real_meta_all_path = dir.join("real-metadata-all.json");
+        if capture_real_metadata {
+            let real_cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            for (extra, out_path) in [
+                (Vec::<&str>::new(), &real_meta_default_path),
+                (vec!["--all-features"], &real_meta_all_path),
+            ] {
+                let mut cmd = Command::new(&real_cargo);
+                cmd.arg("metadata")
+                    .arg("--format-version")
+                    .arg("1")
+                    .arg("--manifest-path")
+                    .arg(root.join("Cargo.toml"))
+                    .arg("--config")
+                    .arg(root.join(".cargo/config.toml"))
+                    .args(&extra)
+                    .arg("--offline")
+                    .arg("--locked");
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("capture real cargo metadata: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "capture real cargo metadata failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+                fs::write(out_path, out.stdout)
+                    .map_err(|e| format!("write captured cargo metadata: {e}"))?;
+            }
         }
-        fs::write(out_path, out.stdout)
-            .map_err(|e| format!("write captured cargo metadata: {e}"))?;
-    }
-    let fixture_manifest_path = fixture_root.join("Cargo.toml");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  case \" $* \" in\n    *\" {} \"*) cat '{}' ;;\n    *\" --all-features \"*) cat '{}' ;;\n    *) cat '{}' ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
-        log_path.display(),
-        descendant_pid_path.display(),
-        descendant_pid_path.display(),
-        fixture_manifest_path.display(),
-        fixture_meta_path.display(),
-        real_meta_all_path.display(),
-        real_meta_default_path.display(),
-    );
-    // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
-    let mut script_file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o755)
-        .open(&fake_cargo)
-        .map_err(|e| format!("create fake-cargo: {e}"))?;
-    script_file
-        .write_all(script.as_bytes())
-        .map_err(|e| format!("write fake-cargo: {e}"))?;
-    drop(script_file);
 
-    let all_core = [
-        "xtask/src/cli.rs",
-        "xtask/src/policy/mod.rs",
-        "xtask/src/policy/workflow.rs",
-        "xtask/src/policy/matrix.rs",
-        "xtask/src/policy/rust_lexer.rs",
-        "xtask/src/policy/custody_seal.rs",
-        "xtask/src/policy/cargo_config.rs",
-        "xtask/src/policy/io_boundary.rs",
-        "xtask/src/policy/legal.rs",
-        "xtask/src/policy/unsafe_boundary.rs",
-        "xtask/src/hygiene/mod.rs",
-        "xtask/src/hygiene/budget.rs",
-        "xtask/src/hygiene/policy.rs",
-        "xtask/src/hygiene/markup.rs",
-        "xtask/src/hygiene/normalize.rs",
-        "xtask/src/hygiene/ratios.rs",
-        "xtask/src/hygiene/encoded.rs",
-        "xtask/src/hygiene/lifetimes.rs",
-        "xtask/src/hygiene/matching.rs",
-        "xtask/src/hygiene/git.rs",
-        "xtask/src/evidence.rs",
-        "xtask/src/mutants.rs",
-        "xtask/src/policy/dependency_firewalls.rs",
-        "xtask/src/supervisor.rs",
-        "crates/munio-approver-app/src/args.rs",
-        "crates/munio-approver-app/src/commands.rs",
-        "crates/munio-approver-app/src/lib.rs",
-        "crates/munio-approver-app/src/output.rs",
-        "crates/munio-approver-app/src/principal.rs",
-        "crates/munio-approver-verify/src/activation.rs",
-        "crates/munio-approver-verify/src/enrollment.rs",
-        "crates/munio-approver-verify/src/error.rs",
-        "crates/munio-approver-verify/src/plan.rs",
-        "crates/munio-approver-verify/src/subject.rs",
-        "crates/munio-approver-verify/src/verifier.rs",
-        "crates/munio-approver/src/ceremony.rs",
-        "crates/munio-authz/src/admissibility.rs",
-        "crates/munio-authz/src/evaluator.rs",
-        "crates/munio-authz/src/model.rs",
-        "crates/munio-bundle/src/error.rs",
-        "crates/munio-bundle/src/import.rs",
-        "crates/munio-bundle/src/limits.rs",
-        "crates/munio-bundle/src/manifest.rs",
-        "crates/munio-bundle/src/roundtrip.rs",
-        "crates/munio-bundle/src/ustar.rs",
-        "crates/munio-contracts/src/authz.rs",
-        "crates/munio-contracts/src/digest.rs",
-        "crates/munio-contracts/src/envelope_frame.rs",
-        "crates/munio-contracts/src/ids.rs",
-        "crates/munio-contracts/src/mcj1.rs",
-        "crates/munio-contracts/src/mnb1_header.rs",
-        "crates/munio-contracts/src/plan.rs",
-        "crates/munio-contracts/src/protection.rs",
-        "crates/munio-contracts/src/tenancy.rs",
-        "crates/munio-crypto/src/digest.rs",
-        "crates/munio-crypto/src/registry.rs",
-        "crates/munio-crypto/src/roles.rs",
-        "crates/munio-crypto/src/sha256.rs",
-        "crates/munio-crypto/src/sha512.rs",
-        "crates/munio-crypto/src/sha3.rs",
-        "crates/munio-crypto/src/verify.rs",
-        "crates/munio-custody/src/kdf.rs",
-        "crates/munio-custody/src/keyset.rs",
-        "crates/munio-custody/src/mne.rs",
-        "crates/munio-custody/src/protection.rs",
-        "crates/munio-custody/src/secret.rs",
-        "crates/munio-custody/src/sign.rs",
-        "crates/munio-evidence/src/base64.rs",
-        "crates/munio-evidence/src/ocsf.rs",
-        "crates/munio-evidence/src/verifier.rs",
-        "crates/munio-execution/src/aggregates.rs",
-        "crates/munio-execution/src/connector.rs",
-        "crates/munio-execution/src/error.rs",
-        "crates/munio-execution/src/host_ipc.rs",
-        "crates/munio-execution/src/runtime.rs",
-        "crates/munio-execution/src/work_item.rs",
-        "crates/munio-host/src/command.rs",
-        "crates/munio-host/src/error.rs",
-        "crates/munio-host/src/reverify.rs",
-        "crates/munio-host/src/server.rs",
-        "crates/munio-host-linux/src/backend.rs",
-        "crates/munio-host-linux/src/confinement.rs",
-        "crates/munio-host-linux/src/error.rs",
-        "crates/munio-host-linux/src/facts.rs",
-        "crates/munio-host-linux/src/ipc.rs",
-        "crates/munio-host-linux/src/linux_os.rs",
-        "crates/munio-host-linux/src/os_policy.rs",
-        "crates/munio-inventory/src/error.rs",
-        "crates/munio-inventory/src/graph.rs",
-        "crates/munio-inventory/src/identity.rs",
-        "crates/munio-inventory/src/repository.rs",
-        "crates/munio-inventory/src/safety.rs",
-        "crates/munio-inventory/src/snapshot.rs",
-        "crates/munio-kernel/src/authz_gate.rs",
-        "crates/munio-kernel/src/device_safety.rs",
-        "crates/munio-kernel/src/exec_state.rs",
-        "crates/munio-kernel/src/gate.rs",
-        "crates/munio-kernel/src/lease.rs",
-        "crates/munio-kernel/src/merge.rs",
-        "crates/munio-kernel/src/planner.rs",
-        "crates/munio-kernel/src/protection.rs",
-        "crates/munio-kernel/src/quorum.rs",
-        "crates/munio-kernel/src/trust.rs",
-        "crates/munio-kernel/src/window.rs",
-        "crates/munio-patch/src/campaign/admission.rs",
-        "crates/munio-patch/src/campaign/archive.rs",
-        "crates/munio-patch/src/campaign/evidence.rs",
-        "crates/munio-patch/src/campaign/ledger.rs",
-        "crates/munio-patch/src/campaign/mod.rs",
-        "crates/munio-patch/src/campaign/pause.rs",
-        "crates/munio-patch/src/campaign/revision.rs",
-        "crates/munio-patch/src/catalog/bundle.rs",
-        "crates/munio-patch/src/catalog/channel.rs",
-        "crates/munio-patch/src/catalog/decision.rs",
-        "crates/munio-patch/src/catalog/eligibility.rs",
-        "crates/munio-patch/src/catalog/mod.rs",
-        "crates/munio-patch/src/catalog/snapshot.rs",
-        "crates/munio-patch/src/catalog/waiver.rs",
-        "crates/munio-patch/src/error.rs",
-        "crates/munio-patch/src/recovery.rs",
-        "crates/munio-policy/src/compiler.rs",
-        "crates/munio-policy/src/compliance.rs",
-        "crates/munio-policy/src/crypto_adapter.rs",
-        "crates/munio-policy/src/document.rs",
-        "crates/munio-policy/src/error.rs",
-        "crates/munio-policy/src/prune.rs",
-        "crates/munio-policy/src/scope.rs",
-        "crates/munio-secrets/src/auth.rs",
-        "crates/munio-secrets/src/codec.rs",
-        "crates/munio-secrets/src/error.rs",
-        "crates/munio-secrets/src/health.rs",
-        "crates/munio-secrets/src/pki.rs",
-        "crates/munio-secrets/src/provider.rs",
-        "crates/munio-secrets/src/reference.rs",
-        "crates/munio-secrets/src/storage.rs",
-        "crates/munio-selfservice/src/crypto.rs",
-        "crates/munio-selfservice/src/entitlement.rs",
-        "crates/munio-selfservice/src/error.rs",
-        "crates/munio-selfservice/src/model.rs",
-        "crates/munio-selfservice/src/repository.rs",
-        "crates/munio-selfservice/src/request.rs",
-        "crates/munio-selfservice/src/session_cache.rs",
-        "crates/munio-store-local/src/error.rs",
-        "crates/munio-store-local/src/floor_store/compaction.rs",
-        "crates/munio-store-local/src/floor_store/mod.rs",
-        "crates/munio-store-local/src/floor_store/pending.rs",
-        "crates/munio-store-local/src/floor_store/repair.rs",
-        "crates/munio-store-local/src/floor_store/wal.rs",
-        "crates/munio-store-local/src/receipt_journal/mod.rs",
-        "crates/munio-store-local/src/receipt_journal/repair.rs",
-        "crates/munio-store-local/src/receipt_journal/state.rs",
-        "crates/munio-store-local/src/receipt_journal/wal.rs",
-        "crates/munio-store-local/src/receipt_journal/witness.rs",
-        "crates/munio-store-local/src/staging/custody.rs",
-        "crates/munio-store-local/src/staging/lock.rs",
-        "crates/munio-store-local/src/staging/mod.rs",
-        "crates/munio-support-profiles/src/register.rs",
-        "crates/munio-support-profiles/src/resolver.rs",
-        "crates/munio-tenancy/src/break_glass.rs",
-        "crates/munio-tenancy/src/error.rs",
-        "crates/munio-tenancy/src/hierarchy.rs",
-        "crates/munio-tenancy/src/identity.rs",
-        "crates/munio-tenancy/src/tenant.rs",
-        "crates/munio-trust-anchor/src/authority/custody.rs",
-        "crates/munio-trust-anchor/src/authority/high_water.rs",
-        "crates/munio-trust-anchor/src/authority/mod.rs",
-        "crates/munio-trust-anchor/src/client/coordinator.rs",
-        "crates/munio-trust-anchor/src/client/mod.rs",
-        "crates/munio-trust-anchor/src/client/nonce.rs",
-        "crates/munio-trust-anchor/src/client/transport_client.rs",
-        "crates/munio-trust-anchor/src/client/verify.rs",
-        "crates/munio-trust-anchor/src/codec.rs",
-        "crates/munio-trust-anchor/src/error.rs",
-        "crates/munio-trust-anchor/src/fs_guard.rs",
-        "crates/munio-trust-anchor/src/model.rs",
-    ];
-    let make_segments = |count: u64, covered: u64| -> String {
-        let mut segs = Vec::with_capacity((count as usize) * 2);
-        for line in 1..=count {
-            let hits = u64::from(line <= covered);
-            segs.push(format!("[{line},1,{hits},true,true,false]"));
-            segs.push(format!("[{line},10,0,false,false,false]"));
-        }
-        format!("[{}]", segs.join(","))
-    };
-    let make_cov_json = |trust_covered: u64, cli_covered: u64| -> String {
-        let mut items = Vec::new();
-        for path in all_core {
-            let (count, covered) = if path.ends_with("trust.rs") {
-                (100u64, trust_covered)
-            } else {
-                (20u64, 20u64)
-            };
-            let segments = make_segments(count, covered);
+        let fixture_manifest_path = fixture_root.join("Cargo.toml");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  case \" $* \" in\n    *\" {} \"*) cat '{}' ;;\n    *\" --all-features \"*) cat '{}' ;;\n    *) cat '{}' ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
+            log_path.display(),
+            descendant_pid_path.display(),
+            descendant_pid_path.display(),
+            fixture_manifest_path.display(),
+            fixture_meta_path.display(),
+            real_meta_all_path.display(),
+            real_meta_default_path.display(),
+        );
+        // Create directly with mode 0o755 via open(O_CREAT) so no post-hoc chmod(2) syscall is used.
+        let mut script_file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o755)
+            .open(&fake_cargo)
+            .map_err(|e| format!("create fake-cargo: {e}"))?;
+        script_file
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("write fake-cargo: {e}"))?;
+        drop(script_file);
+
+        let make_segments = |count: u64, covered: u64| -> String {
+            let mut segs = Vec::with_capacity((count as usize) * 2);
+            for line in 1..=count {
+                let hits = u64::from(line <= covered);
+                segs.push(format!("[{line},1,{hits},true,true,false]"));
+                segs.push(format!("[{line},10,0,false,false,false]"));
+            }
+            format!("[{}]", segs.join(","))
+        };
+        let make_cov_json = |trust_covered: u64, cli_covered: u64| -> String {
+            let mut items = Vec::new();
+            for path in CI_FULL_ALL_CORE_FILES {
+                let (count, covered) = if path.ends_with("trust.rs") {
+                    (100u64, trust_covered)
+                } else {
+                    (20u64, 20u64)
+                };
+                let segments = make_segments(count, covered);
+                items.push(format!(
+                    r#"{{"filename":"{}/{path}","segments":{segments},"summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#,
+                    root.display()
+                ));
+            }
+            let cli_segments = make_segments(100, cli_covered);
             items.push(format!(
-                r#"{{"filename":"{}/{path}","segments":{segments},"summary":{{"lines":{{"count":{count},"covered":{covered},"percent":0.0}}}}}}"#,
+                r#"{{"filename":"{}/crates/munio-cli/src/lib.rs","segments":{cli_segments},"summary":{{"lines":{{"count":100,"covered":{cli_covered},"percent":0.0}}}}}}"#,
                 root.display()
             ));
-        }
-        let cli_segments = make_segments(100, cli_covered);
-        items.push(format!(
-            r#"{{"filename":"{}/crates/munio-cli/src/lib.rs","segments":{cli_segments},"summary":{{"lines":{{"count":100,"covered":{cli_covered},"percent":0.0}}}}}}"#,
-            root.display()
-        ));
-        format!(r#"{{"data":[{{"files":[{}]}}]}}"#, items.join(","))
-    };
+            format!(r#"{{"data":[{{"files":[{}]}}]}}"#, items.join(","))
+        };
 
-    let passing_cov_path = dir.join("cov-pass.json");
-    fs::write(&passing_cov_path, make_cov_json(96, 91))
-        .map_err(|e| format!("write cov-pass: {e}"))?;
-    let bad_core_cov_path = dir.join("cov-bad-core.json");
-    fs::write(&bad_core_cov_path, make_cov_json(94, 100))
-        .map_err(|e| format!("write cov-bad-core: {e}"))?;
-    let bad_cli_cov_path = dir.join("cov-bad-cli.json");
-    fs::write(&bad_cli_cov_path, make_cov_json(100, 89))
-        .map_err(|e| format!("write cov-bad-cli: {e}"))?;
+        let passing_cov_path = dir.join("cov-pass.json");
+        fs::write(&passing_cov_path, make_cov_json(96, 91))
+            .map_err(|e| format!("write cov-pass: {e}"))?;
+        #[cfg(target_os = "linux")]
+        let bad_core_cov_path = {
+            let path = dir.join("cov-bad-core.json");
+            fs::write(&path, make_cov_json(94, 100))
+                .map_err(|e| format!("write cov-bad-core: {e}"))?;
+            path
+        };
+        #[cfg(target_os = "linux")]
+        let bad_cli_cov_path = {
+            let path = dir.join("cov-bad-cli.json");
+            fs::write(&path, make_cov_json(100, 89))
+                .map_err(|e| format!("write cov-bad-cli: {e}"))?;
+            path
+        };
+
+        for rel in [
+            "LICENSE",
+            ".gitattributes",
+            "rust-toolchain.toml",
+            "deny.toml",
+            ".cargo/config.toml",
+            "ci/cargo-baseline.toml",
+            "ci/gates.toml",
+            "ci/matrix.toml",
+            "ci/tools.lock.toml",
+            "ci/scripts/provision-cargo-tool.py",
+            "ci/scripts/verify-cargo-config.py",
+            "ci/hygiene-rules.toml",
+            "governance/identities.toml",
+            "governance/inventory.toml",
+            "governance/gatekeeper.toml",
+            "governance/exceptions.toml",
+            "governance/legal-register.toml",
+            "governance/ownership.toml",
+            ".github/CODEOWNERS",
+            ".github/actions/verify-cargo-config/action.yml",
+            ".github/rulesets/branches.json",
+            ".github/rulesets/tags.json",
+            ".github/workflows/ci.yml",
+            ".github/workflows/pr-metadata.yml",
+            ".github/workflows/scheduled.yml",
+            "xtask/src/quality.rs",
+            "xtask/src/main.rs",
+            "xtask/src/lib.rs",
+            "crates/munio-store-local/src/lib.rs",
+            "crates/munio-store-local/src/staging/mod.rs",
+            "crates/munio-store-local/src/staging/custody.rs",
+            "crates/munio-store-local/src/staging/lock.rs",
+            "crates/munio-store-local/src/staging_portable.rs",
+            "crates/munio-store-local/src/windows_probe.rs",
+            "crates/munio-store-local/src/receipt_journal/state.rs",
+            "crates/munio-store-local/src/receipt_journal/portable_state.rs",
+            "crates/munio-store-local/src/floor_store/mod.rs",
+            "supply-chain/config.toml",
+            "supply-chain/audits.toml",
+            "supply-chain/imports.lock",
+            "crates/munio-trust-anchor/Cargo.toml",
+            "crates/munio-store-local/Cargo.toml",
+            "crates/munio-host-linux/Cargo.toml",
+        ] {
+            let dst = fixture_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create fixture dir for {rel}: {e}"))?;
+            }
+            let bytes =
+                fs::read(root.join(rel)).map_err(|e| format!("read {rel} for fixture: {e}"))?;
+            fs::write(&dst, bytes).map_err(|e| format!("write {rel} for fixture: {e}"))?;
+        }
+        write_minimal_offline_workspace(&fixture_root)?;
+        let fixture_ocsf =
+            fixture_root.join("crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json");
+        if let Some(parent) = fixture_ocsf.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create fixture ocsf dir: {e}"))?;
+        }
+        fs::write(&fixture_ocsf, "{}\n").map_err(|e| format!("write fixture ocsf stub: {e}"))?;
+        for adr in [
+            "docs/decisions/0001-topology.md",
+            "docs/decisions/0002-gatekeeper.md",
+            "docs/decisions/0003-compatibility.md",
+            "docs/decisions/0004-rust.md",
+            "docs/decisions/0005-supply-chain.md",
+            "docs/decisions/0006-quality-proofs.md",
+        ] {
+            let dst = fixture_root.join(adr);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create fixture dir for {adr}: {e}"))?;
+            }
+            fs::write(&dst, "# ADR\n").map_err(|e| format!("write {adr} for fixture: {e}"))?;
+        }
+        for target in CI_FULL_ALL_CORE_FILES
+            .iter()
+            .copied()
+            .chain(std::iter::once("crates/munio-cli/src/lib.rs"))
+        {
+            let dst = fixture_root.join(target);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
+            }
+            let mut content = if dst.exists() {
+                fs::read_to_string(&dst).map_err(|e| format!("read {target} for fixture: {e}"))?
+            } else {
+                String::new()
+            };
+            let existing_lines = content.lines().count();
+            if existing_lines < 120 {
+                if !content.is_empty() && !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                for line_no in (existing_lines + 1)..=120usize {
+                    content.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
+                }
+                fs::write(&dst, content).map_err(|e| format!("write {target} for fixture: {e}"))?;
+            }
+        }
+
+        Ok(Self {
+            _dir_guard: dir_guard,
+            root,
+            fixture_root,
+            log_path,
+            fake_cargo,
+            passing_cov_path,
+            #[cfg(target_os = "linux")]
+            descendant_pid_path,
+            #[cfg(target_os = "linux")]
+            bad_core_cov_path,
+            #[cfg(target_os = "linux")]
+            bad_cli_cov_path,
+        })
+    }
+
+    fn fixture_root_str(&self) -> Result<&str, String> {
+        self.fixture_root
+            .to_str()
+            .ok_or_else(|| "non-utf8-fixture-root".to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_registered_kani_cmds(&self) -> Result<Vec<String>, String> {
+        let gates_raw = fs::read_to_string(self.root.join("ci").join("gates.toml"))
+            .map_err(|e| format!("read ci/gates.toml: {e}"))?;
+        let mut in_kani_section = false;
+        let mut in_harnesses_array = false;
+        let mut expected_kani_cmds: Vec<String> = Vec::new();
+        for line in gates_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_kani_section = trimmed == "[gates.kani_proofs]";
+                in_harnesses_array = false;
+                continue;
+            }
+            if !in_kani_section {
+                continue;
+            }
+            if trimmed.starts_with("harnesses") && trimmed.contains('[') {
+                in_harnesses_array = true;
+                continue;
+            }
+            if in_harnesses_array {
+                if trimmed == "]" {
+                    in_harnesses_array = false;
+                    continue;
+                }
+                let entry = trimmed.trim_end_matches(',').trim();
+                if let Some(full_path) = entry.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    let Some((crate_ident, harness_path)) = full_path.split_once("::") else {
+                        return Err(format!("malformed Kani harness entry `{full_path}`"));
+                    };
+                    let pkg = crate_ident.replace('_', "-");
+                    expected_kani_cmds.push(format!(
+                        "kani -p {pkg} --exact --harness {harness_path} --solver cadical"
+                    ));
+                }
+            }
+        }
+        if expected_kani_cmds.is_empty() {
+            return Err("parsed zero Kani harnesses from ci/gates.toml".to_owned());
+        }
+        Ok(expected_kani_cmds)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_full_tier_invokes_all_gates_on_repo_root() -> Result<(), String> {
+    let fixture = CiFullFixture::setup("munio-xtask-ci-full", true)?;
 
     // Build the lightweight repository fixture unconditionally on all Unix hosts and verify
     // `policy-check` passes against it, so non-Linux hosts catch any fixture-file drift before CI.
-    for rel in [
-        "LICENSE",
-        ".gitattributes",
-        "rust-toolchain.toml",
-        "deny.toml",
-        ".cargo/config.toml",
-        "ci/cargo-baseline.toml",
-        "ci/gates.toml",
-        "ci/matrix.toml",
-        "ci/tools.lock.toml",
-        "ci/scripts/provision-cargo-tool.py",
-        "ci/scripts/verify-cargo-config.py",
-        "ci/hygiene-rules.toml",
-        "governance/identities.toml",
-        "governance/inventory.toml",
-        "governance/gatekeeper.toml",
-        "governance/exceptions.toml",
-        "governance/legal-register.toml",
-        "governance/ownership.toml",
-        ".github/CODEOWNERS",
-        ".github/actions/verify-cargo-config/action.yml",
-        ".github/rulesets/branches.json",
-        ".github/rulesets/tags.json",
-        ".github/workflows/ci.yml",
-        ".github/workflows/pr-metadata.yml",
-        ".github/workflows/scheduled.yml",
-        "xtask/src/quality.rs",
-        "xtask/src/main.rs",
-        "xtask/src/lib.rs",
-        "crates/munio-store-local/src/lib.rs",
-        "crates/munio-store-local/src/staging/mod.rs",
-        "crates/munio-store-local/src/staging/custody.rs",
-        "crates/munio-store-local/src/staging/lock.rs",
-        "crates/munio-store-local/src/staging_portable.rs",
-        "crates/munio-store-local/src/windows_probe.rs",
-        "crates/munio-store-local/src/receipt_journal/state.rs",
-        "crates/munio-store-local/src/receipt_journal/portable_state.rs",
-        "crates/munio-store-local/src/floor_store/mod.rs",
-        "supply-chain/config.toml",
-        "supply-chain/audits.toml",
-        "supply-chain/imports.lock",
-        "crates/munio-trust-anchor/Cargo.toml",
-        "crates/munio-store-local/Cargo.toml",
-        "crates/munio-host-linux/Cargo.toml",
-    ] {
-        let dst = fixture_root.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create fixture dir for {rel}: {e}"))?;
-        }
-        let bytes = fs::read(root.join(rel)).map_err(|e| format!("read {rel} for fixture: {e}"))?;
-        fs::write(&dst, bytes).map_err(|e| format!("write {rel} for fixture: {e}"))?;
-    }
-    write_minimal_offline_workspace(&fixture_root)?;
-    let fixture_ocsf =
-        fixture_root.join("crates/munio-evidence/tests/fixtures/ocsf-1.10.0-schema.json");
-    if let Some(parent) = fixture_ocsf.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create fixture ocsf dir: {e}"))?;
-    }
-    fs::write(&fixture_ocsf, "{}\n").map_err(|e| format!("write fixture ocsf stub: {e}"))?;
-    for adr in [
-        "docs/decisions/0001-topology.md",
-        "docs/decisions/0002-gatekeeper.md",
-        "docs/decisions/0003-compatibility.md",
-        "docs/decisions/0004-rust.md",
-        "docs/decisions/0005-supply-chain.md",
-        "docs/decisions/0006-quality-proofs.md",
-    ] {
-        let dst = fixture_root.join(adr);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create fixture dir for {adr}: {e}"))?;
-        }
-        fs::write(&dst, "# ADR\n").map_err(|e| format!("write {adr} for fixture: {e}"))?;
-    }
-    for target in all_core
-        .iter()
-        .copied()
-        .chain(std::iter::once("crates/munio-cli/src/lib.rs"))
-    {
-        let dst = fixture_root.join(target);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create fixture dir for {target}: {e}"))?;
-        }
-        let mut content = if dst.exists() {
-            fs::read_to_string(&dst).map_err(|e| format!("read {target} for fixture: {e}"))?
-        } else {
-            String::new()
-        };
-        let existing_lines = content.lines().count();
-        if existing_lines < 120 {
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
-            }
-            for line_no in (existing_lines + 1)..=120usize {
-                content.push_str(&format!("pub fn stub_{line_no}() -> u64 {{ {line_no} }}\n"));
-            }
-            fs::write(&dst, content).map_err(|e| format!("write {target} for fixture: {e}"))?;
-        }
-    }
-    let fixture_root_str = fixture_root
-        .to_str()
-        .ok_or_else(|| "non-utf8-fixture-root".to_owned())?;
+    let fixture_root_str = fixture.fixture_root_str()?;
     let fixture_policy_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", fixture_root_str])
-        .env("CARGO", &fake_cargo)
+        .env("CARGO", &fixture.fake_cargo)
         .output()
         .map_err(|e| format!("spawn xtask policy-check on ci-fixture: {e}"))?;
     if !fixture_policy_out.status.success() {
@@ -1183,16 +1287,24 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         ));
     }
     let fixture_logged =
-        fs::read_to_string(&log_path).map_err(|e| format!("read fixture log: {e}"))?;
+        fs::read_to_string(&fixture.log_path).map_err(|e| format!("read fixture log: {e}"))?;
     let expected_fixture_meta_default = format!(
         "metadata --format-version 1 --manifest-path {} --config {} --offline --locked",
-        fixture_root.join("Cargo.toml").display(),
-        fixture_root.join(".cargo").join("config.toml").display()
+        fixture.fixture_root.join("Cargo.toml").display(),
+        fixture
+            .fixture_root
+            .join(".cargo")
+            .join("config.toml")
+            .display()
     );
     let expected_fixture_meta_all = format!(
         "metadata --format-version 1 --manifest-path {} --config {} --all-features --offline --locked",
-        fixture_root.join("Cargo.toml").display(),
-        fixture_root.join(".cargo").join("config.toml").display()
+        fixture.fixture_root.join("Cargo.toml").display(),
+        fixture
+            .fixture_root
+            .join(".cargo")
+            .join("config.toml")
+            .display()
     );
     for expected in [&expected_fixture_meta_default, &expected_fixture_meta_all] {
         if !fixture_logged.contains(expected.as_str()) {
@@ -1201,9 +1313,10 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             ));
         }
     }
-    let _ = fs::remove_file(&log_path);
+    let _ = fs::remove_file(&fixture.log_path);
 
-    let root_str = root
+    let root_str = fixture
+        .root
         .to_str()
         .ok_or_else(|| "non-utf8-repo-root".to_owned())?;
 
@@ -1211,14 +1324,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
     // and fails closed on non-Linux hosts where the configured Kani memory ceiling cannot be enforced.
     let ok_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["ci", "--tier", "full", "--root", root_str])
-        .env("CARGO", &fake_cargo)
-        .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
+        .env("CARGO", &fixture.fake_cargo)
+        .env("FAKE_LLVM_COV_JSON", &fixture.passing_cov_path)
         .output()
         .map_err(|e| format!("spawn xtask ci full: {e}"))?;
     #[cfg(not(target_os = "linux"))]
     {
         if ok_out.status.success() {
-            let _ = fs::remove_dir_all(&dir);
             return Err(
                 "xtask ci full unexpectedly succeeded on non-Linux with Kani memory limit set"
                     .to_owned(),
@@ -1226,12 +1338,10 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         }
         let stderr = String::from_utf8_lossy(&ok_out.stderr);
         if !stderr.contains("blocked:") || !stderr.contains("requires Linux") {
-            let _ = fs::remove_dir_all(&dir);
             return Err(format!(
                 "non-Linux xtask ci full did not fail closed with blocked memory-limit error: {stderr}"
             ));
         }
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -1242,16 +1352,16 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
                 String::from_utf8_lossy(&ok_out.stderr)
             ));
         }
-        let logged = fs::read_to_string(&log_path).map_err(|e| format!("read log: {e}"))?;
+        let logged = fs::read_to_string(&fixture.log_path).map_err(|e| format!("read log: {e}"))?;
         let expected_meta_default = format!(
             "metadata --format-version 1 --manifest-path {} --config {} --offline --locked",
-            root.join("Cargo.toml").display(),
-            root.join(".cargo").join("config.toml").display()
+            fixture.root.join("Cargo.toml").display(),
+            fixture.root.join(".cargo").join("config.toml").display()
         );
         let expected_meta_all = format!(
             "metadata --format-version 1 --manifest-path {} --config {} --all-features --offline --locked",
-            root.join("Cargo.toml").display(),
-            root.join(".cargo").join("config.toml").display()
+            fixture.root.join("Cargo.toml").display(),
+            fixture.root.join(".cargo").join("config.toml").display()
         );
         for expected in [
             expected_meta_default.as_str(),
@@ -1313,45 +1423,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         }
         // Derive the complete registered Kani harness set from `ci/gates.toml` and prove 1:1
         // dispatch parity so no newly added harness can silently escape full-tier execution.
-        let gates_raw = fs::read_to_string(root.join("ci").join("gates.toml"))
-            .map_err(|e| format!("read ci/gates.toml: {e}"))?;
-        let mut in_kani_section = false;
-        let mut in_harnesses_array = false;
-        let mut expected_kani_cmds: Vec<String> = Vec::new();
-        for line in gates_raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_kani_section = trimmed == "[gates.kani_proofs]";
-                in_harnesses_array = false;
-                continue;
-            }
-            if !in_kani_section {
-                continue;
-            }
-            if trimmed.starts_with("harnesses") && trimmed.contains('[') {
-                in_harnesses_array = true;
-                continue;
-            }
-            if in_harnesses_array {
-                if trimmed == "]" {
-                    in_harnesses_array = false;
-                    continue;
-                }
-                let entry = trimmed.trim_end_matches(',').trim();
-                if let Some(full_path) = entry.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                    let Some((crate_ident, harness_path)) = full_path.split_once("::") else {
-                        return Err(format!("malformed Kani harness entry `{full_path}`"));
-                    };
-                    let pkg = crate_ident.replace('_', "-");
-                    expected_kani_cmds.push(format!(
-                        "kani -p {pkg} --exact --harness {harness_path} --solver cadical"
-                    ));
-                }
-            }
-        }
-        if expected_kani_cmds.is_empty() {
-            return Err("parsed zero Kani harnesses from ci/gates.toml".to_owned());
-        }
+        let expected_kani_cmds = fixture.parse_registered_kani_cmds()?;
         for cmd in &expected_kani_cmds {
             if !logged.contains(cmd.as_str()) {
                 return Err(format!(
@@ -1380,7 +1452,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             .lines()
             .find(|line| line.starts_with("mutants --no-times --timeout 900"))
             .ok_or_else(|| format!("missing mutants invocation in log:\n{logged}"))?;
-        for required_target in all_core {
+        for required_target in CI_FULL_ALL_CORE_FILES {
             let selector = format!("-f {required_target}");
             if !mutants_line.contains(&selector) {
                 return Err(format!(
@@ -1388,239 +1460,328 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
                 ));
             }
         }
-
-        // Negative coverage fixtures (using `fixture_root` validated above): aggregate > 95%
-        // with one core file at 94%, and CLI at 89%.
-        for (label, cov_path, expected_file) in [
-            ("core-below-95", &bad_core_cov_path, "trust.rs"),
-            ("cli-below-90", &bad_cli_cov_path, "munio-cli/src/lib.rs"),
-        ] {
-            let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-                .args(["ci", "--tier", "full", "--root", fixture_root_str])
-                .env("CARGO", &fake_cargo)
-                .env("FAKE_LLVM_COV_JSON", cov_path)
-                .output()
-                .map_err(|e| format!("spawn xtask ci full ({label}): {e}"))?;
-            if out.status.success() {
-                return Err(format!(
-                    "xtask ci full unexpectedly passed negative coverage fixture `{label}`"
-                ));
-            }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.contains(expected_file) {
-                return Err(format!(
-                    "negative coverage fixture `{label}` stderr did not name `{expected_file}`: {stderr}"
-                ));
-            }
-        }
-
-        // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
-        for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
-            let fail_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-                .args(["ci", "--tier", "full", "--root", fixture_root_str])
-                .env("CARGO", &fake_cargo)
-                .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
-                .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
-                .output()
-                .map_err(|e| format!("spawn xtask ci full ({failing_subcmd}): {e}"))?;
-            if fail_out.status.success() {
-                return Err(format!(
-                    "xtask ci full did not fail closed when `{failing_subcmd}` returned non-zero"
-                ));
-            }
-        }
-
-        // Stalled Kani child must be killed promptly and reported as blocked.
-        let started = std::time::Instant::now();
-        let timeout_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args(["ci", "--tier", "full", "--root", fixture_root_str])
-            .env("CARGO", &fake_cargo)
-            .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
-            .env("SLEEP_ON_SUBCOMMAND", "kani")
-            .env("MUNIO_XTASK_KANI_TIMEOUT_SECS", "1")
-            .output()
-            .map_err(|e| format!("spawn xtask ci full (kani-timeout): {e}"))?;
-        let elapsed = started.elapsed();
-        if timeout_out.status.success() {
-            return Err("xtask ci full unexpectedly passed when kani timed out".to_owned());
-        }
-        let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
-        if !timeout_stderr.contains("blocked:") || !timeout_stderr.contains("exceeded timeout") {
-            return Err(format!(
-                "kani timeout stderr did not report blocked timeout: {timeout_stderr}"
-            ));
-        }
-        if elapsed >= std::time::Duration::from_secs(12) {
-            return Err(format!(
-                "kani timeout did not terminate stalled child promptly: {elapsed:?}"
-            ));
-        }
-        let descendant_pid = fs::read_to_string(&descendant_pid_path)
-            .map_err(|e| format!("read descendant pid: {e}"))?;
-        let descendant_pid = descendant_pid.trim();
-        if descendant_pid.is_empty() {
-            return Err("timeout fixture did not record a descendant pid".to_owned());
-        }
-        // Sanity check: the current test process must be detected as alive.
-        if !is_process_alive(&std::process::id().to_string())? {
-            return Err("is_process_alive failed to detect current live process".to_owned());
-        }
-        // Give the kernel a brief moment to terminate the process-group descendant, then verify dead.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if is_process_alive(descendant_pid)? {
-            let _ = Command::new("/bin/kill")
-                .args(["-9", descendant_pid])
-                .status();
-            return Err(format!(
-                "kani timeout left descendant process {descendant_pid} alive"
-            ));
-        }
-
-        // Non-zero leader exit must also terminate any background descendant in the process group.
-        let _ = fs::remove_file(&descendant_pid_path);
-        let nonzero_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args(["ci", "--tier", "full", "--root", fixture_root_str])
-            .env("CARGO", &fake_cargo)
-            .env("FAKE_LLVM_COV_JSON", &passing_cov_path)
-            .env("FAIL_WITH_DESCENDANT_ON_SUBCOMMAND", "kani")
-            .output()
-            .map_err(|e| format!("spawn xtask ci full (kani-nonzero-descendant): {e}"))?;
-        if nonzero_out.status.success() {
-            return Err("xtask ci full unexpectedly passed when kani exited 42".to_owned());
-        }
-        let nonzero_descendant = fs::read_to_string(&descendant_pid_path)
-            .map_err(|e| format!("read nonzero descendant pid: {e}"))?;
-        let nonzero_descendant = nonzero_descendant.trim();
-        if nonzero_descendant.is_empty() {
-            return Err("nonzero-exit fixture did not record a descendant pid".to_owned());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if is_process_alive(nonzero_descendant)? {
-            let _ = Command::new("/bin/kill")
-                .args(["-9", nonzero_descendant])
-                .status();
-            return Err(format!(
-                "kani non-zero exit left descendant process {nonzero_descendant} alive"
-            ));
-        }
-
-        // Kani log-output verification must fail closed on missing log, failed verification,
-        // unsatisfied cover properties, unreachable harness assertions (regardless of description
-        // text), and unreachable unclassified harness checks even when the subprocess exits 0.
-        for (mode, expected_err) in [
-            ("missing_log", "failed to read kani log"),
-            ("failed", "non-successful verdict"),
-            ("unsat_cover", "UNSATISFIABLE"),
-            (
-                "unreachable_prefixed_assertion",
-                "lack structured compiler provenance",
-            ),
-            (
-                "unreachable_exact_compiler_text_assertion",
-                "lack structured compiler provenance",
-            ),
-            ("unreachable_unclassified_class", "origin is ambiguous"),
-        ] {
-            let bad_kani_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-                .args(["verify-kani", "--root", fixture_root_str])
-                .env("CARGO", &fake_cargo)
-                .env("FAKE_KANI_LOG_MODE", mode)
-                .output()
-                .map_err(|e| format!("spawn xtask verify-kani ({mode}): {e}"))?;
-            if bad_kani_out.status.success() {
-                return Err(format!(
-                    "xtask verify-kani unexpectedly succeeded under FAKE_KANI_LOG_MODE={mode}"
-                ));
-            }
-            let stderr = String::from_utf8_lossy(&bad_kani_out.stderr);
-            if !stderr.contains(expected_err) {
-                return Err(format!(
-                    "verify-kani ({mode}) stderr did not contain `{expected_err}`: {stderr}"
-                ));
-            }
-        }
-
-        // Structured CBMC/Kani compiler-instrumentation property classes and non-harness callee
-        // checks remain accepted when UNREACHABLE alongside satisfied harness cover properties.
-        let structured_compiler_ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args(["verify-kani", "--root", fixture_root_str])
-            .env("CARGO", &fake_cargo)
-            .env(
-                "FAKE_KANI_LOG_MODE",
-                "unreachable_structured_compiler_check",
-            )
-            .output()
-            .map_err(|e| format!("spawn xtask verify-kani (structured compiler checks): {e}"))?;
-        if !structured_compiler_ok.status.success() {
-            return Err(format!(
-                "xtask verify-kani unexpectedly failed for structured compiler checks:\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&structured_compiler_ok.stdout),
-                String::from_utf8_lossy(&structured_compiler_ok.stderr)
-            ));
-        }
-
-        // Sharded `verify-kani --shard` must partition the registered harness list into
-        // exact-once disjoint shards whose union equals the full registered suite.
-        let mut sharded_cmds: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        let mut total_sharded_invocations = 0usize;
-        for shard_spec in ["0/3", "1/3", "2/3"] {
-            let _ = fs::remove_file(&log_path);
-            let shard_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-                .args([
-                    "verify-kani",
-                    "--root",
-                    fixture_root_str,
-                    "--shard",
-                    shard_spec,
-                ])
-                .env("CARGO", &fake_cargo)
-                .output()
-                .map_err(|e| format!("spawn xtask verify-kani --shard {shard_spec}: {e}"))?;
-            if !shard_out.status.success() {
-                return Err(format!(
-                    "xtask verify-kani --shard {shard_spec} failed:\nstdout:\n{}\nstderr:\n{}",
-                    String::from_utf8_lossy(&shard_out.stdout),
-                    String::from_utf8_lossy(&shard_out.stderr)
-                ));
-            }
-            let shard_log = fs::read_to_string(&log_path)
-                .map_err(|e| format!("read shard log ({shard_spec}): {e}"))?;
-            let shard_lines: Vec<&str> = shard_log
-                .lines()
-                .filter(|line| line.starts_with("kani "))
-                .collect();
-            if shard_lines.is_empty() {
-                return Err(format!(
-                    "verify-kani --shard {shard_spec} ran zero harnesses"
-                ));
-            }
-            for line in shard_lines {
-                let prefix = line
-                    .split(" --output-format ")
-                    .next()
-                    .unwrap_or(line)
-                    .to_owned();
-                if !sharded_cmds.insert(prefix.clone()) {
-                    return Err(format!(
-                        "duplicate Kani harness across shards on {shard_spec}: {prefix}"
-                    ));
-                }
-                total_sharded_invocations += 1;
-            }
-        }
-        let expected_set: std::collections::BTreeSet<String> =
-            expected_kani_cmds.iter().cloned().collect();
-        if sharded_cmds != expected_set || total_sharded_invocations != expected_kani_cmds.len() {
-            return Err(format!(
-                "sharded Kani union mismatch: got {total_sharded_invocations} invocations vs {} expected",
-                expected_kani_cmds.len()
-            ));
-        }
-
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ci_full_tier_rejects_negative_coverage_fixtures() -> Result<(), String> {
+    let fixture = CiFullFixture::setup("munio-xtask-ci-cov", false)?;
+    let fixture_root_str = fixture.fixture_root_str()?;
+
+    // Negative coverage fixtures: aggregate > 95% with one core file at 94%, and CLI at 89%.
+    for (label, cov_path, expected_file) in [
+        ("core-below-95", &fixture.bad_core_cov_path, "trust.rs"),
+        (
+            "cli-below-90",
+            &fixture.bad_cli_cov_path,
+            "munio-cli/src/lib.rs",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["ci", "--tier", "full", "--root", fixture_root_str])
+            .env("CARGO", &fixture.fake_cargo)
+            .env("FAKE_LLVM_COV_JSON", cov_path)
+            .output()
+            .map_err(|e| format!("spawn xtask ci full ({label}): {e}"))?;
+        if out.status.success() {
+            return Err(format!(
+                "xtask ci full unexpectedly passed negative coverage fixture `{label}`"
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains(expected_file) {
+            return Err(format!(
+                "negative coverage fixture `{label}` stderr did not name `{expected_file}`: {stderr}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ci_full_tier_fails_closed_on_subcommand_error() -> Result<(), String> {
+    let fixture = CiFullFixture::setup("munio-xtask-ci-fail", false)?;
+    let fixture_root_str = fixture.fixture_root_str()?;
+
+    // Fail-closed propagation: failure in deny, vet, llvm-cov, mutants, or kani must fail xtask.
+    for failing_subcmd in ["deny", "vet", "llvm-cov", "mutants", "kani"] {
+        let fail_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["ci", "--tier", "full", "--root", fixture_root_str])
+            .env("CARGO", &fixture.fake_cargo)
+            .env("FAKE_LLVM_COV_JSON", &fixture.passing_cov_path)
+            .env("FAIL_ON_SUBCOMMAND", failing_subcmd)
+            .output()
+            .map_err(|e| format!("spawn xtask ci full ({failing_subcmd}): {e}"))?;
+        if fail_out.status.success() {
+            return Err(format!(
+                "xtask ci full did not fail closed when `{failing_subcmd}` returned non-zero"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ci_full_tier_terminates_stalled_and_failing_kani_process_groups() -> Result<(), String> {
+    let fixture = CiFullFixture::setup("munio-xtask-ci-kani-pg", false)?;
+    let fixture_root_str = fixture.fixture_root_str()?;
+
+    // Measure prompt Kani child termination directly via `verify-kani` so the bound excludes
+    // unrelated full-tier setup and earlier gate overhead.
+    let direct_started = std::time::Instant::now();
+    let direct_timeout_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify-kani", "--root", fixture_root_str])
+        .env("CARGO", &fixture.fake_cargo)
+        .env("SLEEP_ON_SUBCOMMAND", "kani")
+        .env("MUNIO_XTASK_KANI_TIMEOUT_SECS", "1")
+        .output()
+        .map_err(|e| format!("spawn xtask verify-kani (kani-timeout): {e}"))?;
+    let direct_elapsed = direct_started.elapsed();
+    if direct_timeout_out.status.success() {
+        return Err("xtask verify-kani unexpectedly passed when kani timed out".to_owned());
+    }
+    let direct_stderr = String::from_utf8_lossy(&direct_timeout_out.stderr);
+    if !direct_stderr.contains("blocked:") || !direct_stderr.contains("exceeded timeout") {
+        return Err(format!(
+            "verify-kani timeout stderr did not report blocked timeout: {direct_stderr}"
+        ));
+    }
+    if direct_elapsed >= std::time::Duration::from_secs(12) {
+        return Err(format!(
+            "verify-kani timeout did not terminate stalled child promptly: {direct_elapsed:?}"
+        ));
+    }
+    let direct_descendant_pid = fs::read_to_string(&fixture.descendant_pid_path)
+        .map_err(|e| format!("read direct descendant pid: {e}"))?;
+    let direct_descendant_pid = direct_descendant_pid.trim();
+    if direct_descendant_pid.is_empty() {
+        return Err("direct timeout fixture did not record a descendant pid".to_owned());
+    }
+    // Sanity check: the current test process must be detected as alive.
+    if !is_process_alive(&std::process::id().to_string())? {
+        return Err("is_process_alive failed to detect current live process".to_owned());
+    }
+    // Give the kernel a brief moment to terminate the process-group descendant, then verify dead.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if is_process_alive(direct_descendant_pid)? {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", direct_descendant_pid])
+            .status();
+        return Err(format!(
+            "verify-kani timeout left descendant process {direct_descendant_pid} alive"
+        ));
+    }
+
+    // Stalled Kani child inside `ci --tier full` must propagate blocked timeout and terminate its
+    // process group promptly after Kani child launch.
+    let _ = fs::remove_file(&fixture.descendant_pid_path);
+    let timeout_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["ci", "--tier", "full", "--root", fixture_root_str])
+        .env("CARGO", &fixture.fake_cargo)
+        .env("FAKE_LLVM_COV_JSON", &fixture.passing_cov_path)
+        .env("SLEEP_ON_SUBCOMMAND", "kani")
+        .env("MUNIO_XTASK_KANI_TIMEOUT_SECS", "1")
+        .output()
+        .map_err(|e| format!("spawn xtask ci full (kani-timeout): {e}"))?;
+    let finished_at = std::time::SystemTime::now();
+    if timeout_out.status.success() {
+        return Err("xtask ci full unexpectedly passed when kani timed out".to_owned());
+    }
+    let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+    if !timeout_stderr.contains("blocked:") || !timeout_stderr.contains("exceeded timeout") {
+        return Err(format!(
+            "kani timeout stderr did not report blocked timeout: {timeout_stderr}"
+        ));
+    }
+    let child_launched_at = fs::metadata(&fixture.descendant_pid_path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("stat descendant pid mtime: {e}"))?;
+    let post_launch_elapsed = finished_at
+        .duration_since(child_launched_at)
+        .unwrap_or(std::time::Duration::ZERO);
+    if post_launch_elapsed >= std::time::Duration::from_secs(12) {
+        return Err(format!(
+            "ci full kani timeout did not terminate stalled child promptly after child launch: {post_launch_elapsed:?}"
+        ));
+    }
+    let descendant_pid = fs::read_to_string(&fixture.descendant_pid_path)
+        .map_err(|e| format!("read descendant pid: {e}"))?;
+    let descendant_pid = descendant_pid.trim();
+    if descendant_pid.is_empty() {
+        return Err("timeout fixture did not record a descendant pid".to_owned());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if is_process_alive(descendant_pid)? {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", descendant_pid])
+            .status();
+        return Err(format!(
+            "kani timeout left descendant process {descendant_pid} alive"
+        ));
+    }
+
+    // Non-zero leader exit must also terminate any background descendant in the process group.
+    let _ = fs::remove_file(&fixture.descendant_pid_path);
+    let nonzero_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["ci", "--tier", "full", "--root", fixture_root_str])
+        .env("CARGO", &fixture.fake_cargo)
+        .env("FAKE_LLVM_COV_JSON", &fixture.passing_cov_path)
+        .env("FAIL_WITH_DESCENDANT_ON_SUBCOMMAND", "kani")
+        .output()
+        .map_err(|e| format!("spawn xtask ci full (kani-nonzero-descendant): {e}"))?;
+    if nonzero_out.status.success() {
+        return Err("xtask ci full unexpectedly passed when kani exited 42".to_owned());
+    }
+    let nonzero_descendant = fs::read_to_string(&fixture.descendant_pid_path)
+        .map_err(|e| format!("read nonzero descendant pid: {e}"))?;
+    let nonzero_descendant = nonzero_descendant.trim();
+    if nonzero_descendant.is_empty() {
+        return Err("nonzero-exit fixture did not record a descendant pid".to_owned());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if is_process_alive(nonzero_descendant)? {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", nonzero_descendant])
+            .status();
+        return Err(format!(
+            "kani non-zero exit left descendant process {nonzero_descendant} alive"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_kani_rejects_invalid_logs_and_accepts_structured_compiler_checks() -> Result<(), String> {
+    let fixture = CiFullFixture::setup("munio-xtask-kani-logs", false)?;
+    let fixture_root_str = fixture.fixture_root_str()?;
+
+    // Kani log-output verification must fail closed on missing log, failed verification,
+    // unsatisfied cover properties, unreachable harness assertions (regardless of description
+    // text), and unreachable unclassified harness checks even when the subprocess exits 0.
+    for (mode, expected_err) in [
+        ("missing_log", "failed to read kani log"),
+        ("failed", "non-successful verdict"),
+        ("unsat_cover", "UNSATISFIABLE"),
+        (
+            "unreachable_prefixed_assertion",
+            "lack structured compiler provenance",
+        ),
+        (
+            "unreachable_exact_compiler_text_assertion",
+            "lack structured compiler provenance",
+        ),
+        ("unreachable_unclassified_class", "origin is ambiguous"),
+    ] {
+        let bad_kani_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["verify-kani", "--root", fixture_root_str])
+            .env("CARGO", &fixture.fake_cargo)
+            .env("FAKE_KANI_LOG_MODE", mode)
+            .output()
+            .map_err(|e| format!("spawn xtask verify-kani ({mode}): {e}"))?;
+        if bad_kani_out.status.success() {
+            return Err(format!(
+                "xtask verify-kani unexpectedly succeeded under FAKE_KANI_LOG_MODE={mode}"
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&bad_kani_out.stderr);
+        if !stderr.contains(expected_err) {
+            return Err(format!(
+                "verify-kani ({mode}) stderr did not contain `{expected_err}`: {stderr}"
+            ));
+        }
+    }
+
+    // Structured CBMC/Kani compiler-instrumentation property classes and non-harness callee
+    // checks remain accepted when UNREACHABLE alongside satisfied harness cover properties.
+    let structured_compiler_ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify-kani", "--root", fixture_root_str])
+        .env("CARGO", &fixture.fake_cargo)
+        .env(
+            "FAKE_KANI_LOG_MODE",
+            "unreachable_structured_compiler_check",
+        )
+        .output()
+        .map_err(|e| format!("spawn xtask verify-kani (structured compiler checks): {e}"))?;
+    if !structured_compiler_ok.status.success() {
+        return Err(format!(
+            "xtask verify-kani unexpectedly failed for structured compiler checks:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&structured_compiler_ok.stdout),
+            String::from_utf8_lossy(&structured_compiler_ok.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_kani_shards_partition_registered_harnesses_exact_once() -> Result<(), String> {
+    let fixture = CiFullFixture::setup("munio-xtask-kani-shards", false)?;
+    let fixture_root_str = fixture.fixture_root_str()?;
+    let expected_kani_cmds = fixture.parse_registered_kani_cmds()?;
+
+    // Sharded `verify-kani --shard` must partition the registered harness list into
+    // exact-once disjoint shards whose union equals the full registered suite.
+    let mut sharded_cmds: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut total_sharded_invocations = 0usize;
+    for shard_spec in ["0/3", "1/3", "2/3"] {
+        let _ = fs::remove_file(&fixture.log_path);
+        let shard_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "verify-kani",
+                "--root",
+                fixture_root_str,
+                "--shard",
+                shard_spec,
+            ])
+            .env("CARGO", &fixture.fake_cargo)
+            .output()
+            .map_err(|e| format!("spawn xtask verify-kani --shard {shard_spec}: {e}"))?;
+        if !shard_out.status.success() {
+            return Err(format!(
+                "xtask verify-kani --shard {shard_spec} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&shard_out.stdout),
+                String::from_utf8_lossy(&shard_out.stderr)
+            ));
+        }
+        let shard_log = fs::read_to_string(&fixture.log_path)
+            .map_err(|e| format!("read shard log ({shard_spec}): {e}"))?;
+        let shard_lines: Vec<&str> = shard_log
+            .lines()
+            .filter(|line| line.starts_with("kani "))
+            .collect();
+        if shard_lines.is_empty() {
+            return Err(format!(
+                "verify-kani --shard {shard_spec} ran zero harnesses"
+            ));
+        }
+        for line in shard_lines {
+            let prefix = line
+                .split(" --output-format ")
+                .next()
+                .unwrap_or(line)
+                .to_owned();
+            if !sharded_cmds.insert(prefix.clone()) {
+                return Err(format!(
+                    "duplicate Kani harness across shards on {shard_spec}: {prefix}"
+                ));
+            }
+            total_sharded_invocations += 1;
+        }
+    }
+    let expected_set: std::collections::BTreeSet<String> =
+        expected_kani_cmds.iter().cloned().collect();
+    if sharded_cmds != expected_set || total_sharded_invocations != expected_kani_cmds.len() {
+        return Err(format!(
+            "sharded Kani union mismatch: got {total_sharded_invocations} invocations vs {} expected",
+            expected_kani_cmds.len()
+        ));
+    }
+    Ok(())
 }
 
 fn validate_kani_scan_os_name<'a>(
