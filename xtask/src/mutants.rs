@@ -12,7 +12,14 @@ use crate::hygiene::try_sha256_hex;
 /// Schema version for canonical mutation plan JSON artifacts.
 pub(crate) const MUTATION_PLAN_SCHEMA_VERSION: u64 = 1;
 /// Per-command wall-clock timeout in seconds passed to `cargo mutants --timeout`.
-pub(crate) const DEFAULT_MUTANTS_TIMEOUT_SECONDS: u32 = 300;
+///
+/// `cargo-mutants` applies `--timeout` to the cold full-workspace `Unmutated baseline` `cargo test`
+/// invocation (unit tests, integration tests, and doc-test compilation across all workspace crates
+/// on 2-core CI runners) as well as to individual per-package mutant runs. `900` seconds (15
+/// minutes) provides headroom for full-workspace baseline execution while keeping a deterministic,
+/// fail-closed ceiling well inside the 120-minute mutation-shard job timeout for infinite-looping
+/// mutants.
+pub(crate) const DEFAULT_MUTANTS_TIMEOUT_SECONDS: u32 = 900;
 
 /// Execution interface for invoking `git` during mutation planning and worker verification.
 pub(crate) trait GitRunner {
@@ -2627,7 +2634,7 @@ members = [
 
     #[test]
     fn build_cargo_mutants_args_omits_in_diff_and_targets_requested_files() {
-        assert_eq!(DEFAULT_MUTANTS_TIMEOUT_SECONDS, 300);
+        assert_eq!(DEFAULT_MUTANTS_TIMEOUT_SECONDS, 900);
         let targets = vec_s(&["crates/munio-kernel/src/trust.rs"]);
         assert_eq!(
             build_cargo_mutants_args("/tmp/out", None, &targets),
@@ -2635,7 +2642,7 @@ members = [
                 "mutants",
                 "--no-times",
                 "--timeout",
-                "300",
+                "900",
                 "-o",
                 "/tmp/out",
                 "--exclude-re",
@@ -2650,7 +2657,7 @@ members = [
                 "mutants",
                 "--no-times",
                 "--timeout",
-                "300",
+                "900",
                 "-o",
                 "/tmp/out",
                 "--shard",
@@ -2698,7 +2705,7 @@ members = [
                 "true",
                 "--no-times",
                 "--timeout",
-                "300",
+                "900",
                 "-o",
                 "/tmp/fg",
                 "--package",
