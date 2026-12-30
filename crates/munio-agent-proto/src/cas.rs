@@ -928,10 +928,17 @@ impl VerifiedCasMerkleNode {
 }
 
 /// Shared `O(1)` verification of chunk bytes against an authenticated [`VerifiedCasManifest`].
+///
+/// When `precomputed_digest` is `Some(digest)`, the caller guarantees that `digest` was locally
+/// computed via [`digest_cas_chunk`] over the exact immutable `data` slice (never an untrusted
+/// peer-declared digest), avoiding a duplicate full-chunk hash while still checking manifest
+/// digest, chunk index, exact byte length, and constant-time digest equality against the trusted
+/// manifest entry.
 fn verify_chunk_bytes_against_manifest(
     manifest_digest: &Sha256Digest,
     chunk_index: u32,
     data: &[u8],
+    precomputed_digest: Option<Sha256Digest>,
     verified: &VerifiedCasManifest,
 ) -> Result<Sha256Digest, ProtoError> {
     if !ct_eq_bytes(
@@ -952,7 +959,10 @@ fn verify_chunk_bytes_against_manifest(
             reason: "chunk_length_mismatch",
         });
     }
-    let computed = digest_cas_chunk(data)?;
+    let computed = match precomputed_digest {
+        Some(digest) => digest,
+        None => digest_cas_chunk(data)?,
+    };
     if !ct_eq_bytes(computed.as_bytes(), entry.digest.as_bytes()) {
         return Err(ProtoError::CasIntegrityFailure {
             reason: "chunk_digest_mismatch",
@@ -1045,6 +1055,7 @@ pub struct UnboundCasChunkPayload {
     manifest_digest: Sha256Digest,
     chunk_index: u32,
     data: Vec<u8>,
+    verified_chunk_digest: Option<Sha256Digest>,
 }
 
 impl UnboundCasChunkPayload {
@@ -1056,6 +1067,7 @@ impl UnboundCasChunkPayload {
             manifest_digest,
             chunk_index,
             data,
+            verified_chunk_digest: None,
         }
     }
 
@@ -1094,6 +1106,7 @@ impl UnboundCasChunkPayload {
             &self.manifest_digest,
             self.chunk_index,
             &self.data,
+            self.verified_chunk_digest,
             verified,
         )?;
         Ok(VerifiedCasChunk {
@@ -1242,6 +1255,7 @@ pub struct UnboundCasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
+    computed_chunk_digest: Sha256Digest,
     unknown_fields: Vec<UnknownField>,
 }
 
@@ -1278,13 +1292,16 @@ impl UnboundCasChunkCarrier {
         &self.unknown_fields
     }
 
-    /// Convert this unbound carrier into an [`UnboundCasChunkPayload`] without copying chunk bytes.
+    /// Convert this unbound carrier into an [`UnboundCasChunkPayload`] without copying chunk bytes
+    /// while preserving the locally computed chunk digest so subsequent manifest binding does not
+    /// re-hash the immutable chunk payload.
     #[must_use]
     pub fn into_unbound_payload(self) -> UnboundCasChunkPayload {
         UnboundCasChunkPayload {
             manifest_digest: self.metadata.manifest_digest,
             chunk_index: self.metadata.chunk_index,
             data: self.chunk_data,
+            verified_chunk_digest: Some(self.computed_chunk_digest),
         }
     }
 
@@ -1316,6 +1333,7 @@ pub struct CasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
+    computed_chunk_digest: Sha256Digest,
 }
 
 impl CasChunkCarrier {
@@ -1363,6 +1381,7 @@ impl CasChunkCarrier {
             metadata_carrier,
             metadata,
             chunk_data,
+            computed_chunk_digest: chunk_digest,
         })
     }
 
@@ -1474,6 +1493,7 @@ impl CasChunkCarrier {
             metadata_carrier,
             metadata,
             chunk_data: chunk_raw.to_vec(),
+            computed_chunk_digest: computed,
             unknown_fields,
         })
     }
@@ -1498,6 +1518,7 @@ impl CasChunkCarrier {
             metadata_carrier: self.metadata_carrier,
             metadata: self.metadata,
             chunk_data: self.chunk_data,
+            computed_chunk_digest: self.computed_chunk_digest,
             unknown_fields: Vec::new(),
         }
     }
@@ -2012,14 +2033,16 @@ fn format_peer_label(peer: &AuthenticatedPeerIdentity) -> String {
 ///   - If a previously admitted peer serves corrupt data while saturated,
 ///     [`Self::record_corruption`] revokes its admission immediately and records it in the
 ///     overflow offender evidence buffer (or increments [`Self::untracked_overflow_events`] if the
-///     buffer is full) so it cannot regain access when saturation clears.
+///     buffer is full).
 ///
-/// Operators can recover without discarding unrelated quarantines or admitted peers by reclaiming
-/// enough offender capacity with [`Self::release_peer`] so that retained overflow offenders can
-/// be promoted with at least one slot remaining below [`MAX_TRACKED_CAS_PEERS`], then calling
-/// [`Self::clear_saturation`] (or [`Self::clear_saturation_acknowledging_untracked_overflow`] when
-/// [`Self::untracked_overflow_events`] is non-zero), or perform a full reset via
-/// [`Self::clear_all`].
+/// Operators can recover without discarding unrelated quarantines or admitted peers ONLY while all
+/// overflow offender identities remain retained (`untracked_overflow_events() == 0`): reclaim
+/// enough offender capacity with [`Self::release_peer`] so retained overflow offenders can be
+/// promoted with at least one slot remaining below [`MAX_TRACKED_CAS_PEERS`], then call
+/// [`Self::clear_saturation`]. Once overflow exceeds [`MAX_OVERFLOW_OFFENDER_EVIDENCE`]
+/// (`untracked_overflow_events() > 0`), at least one offender identity could not be retained, so
+/// partial saturation recovery refuses fail-closed and an explicit full reset via
+/// [`Self::clear_all`] is required so no forgotten offender can silently regain eligibility.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CasPeerQuarantine {
     admitted: BTreeSet<AuthenticatedPeerIdentity>,
@@ -2188,7 +2211,28 @@ impl CasPeerQuarantine {
         None
     }
 
-    fn promote_overflow_and_clear_saturation(&mut self) -> Result<(), ProtoError> {
+    /// Clear fail-closed saturation denial for new identities after operator triage **without**
+    /// discarding retained peer quarantines or admitted peers, promoting all retained overflow
+    /// offenders into the main quarantine ledger provided at least one slot remains free below
+    /// [`MAX_TRACKED_CAS_PEERS`] and zero untracked overflow events occurred.
+    ///
+    /// When [`Self::untracked_overflow_events`] is non-zero, offender identities were lost after
+    /// the overflow evidence buffer reached capacity; partial recovery fails closed so no
+    /// forgotten offender can silently regain eligibility, and operators must perform an explicit
+    /// full reset via [`Self::clear_all`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_untracked_overflow_events"`) if
+    /// overflow events exceeded [`MAX_OVERFLOW_OFFENDER_EVIDENCE`] (requiring [`Self::clear_all`]),
+    /// or [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if promoting retained
+    /// overflow offenders would leave the ledger at or above [`MAX_TRACKED_CAS_PEERS`].
+    pub fn clear_saturation(&mut self) -> Result<(), ProtoError> {
+        if self.untracked_overflow_events > 0 {
+            return Err(ProtoError::LimitExceeded {
+                limit: "quarantine_untracked_overflow_events",
+            });
+        }
         if self
             .violation_counts
             .len()
@@ -2203,52 +2247,8 @@ impl CasPeerQuarantine {
             self.violation_counts.insert(offender.clone(), 1);
             self.quarantined.insert(offender);
         }
-        self.untracked_overflow_events = 0;
         self.saturated_denial = false;
         Ok(())
-    }
-
-    /// Clear fail-closed saturation denial for new identities after operator triage **without**
-    /// discarding retained peer quarantines or admitted peers, promoting all retained overflow
-    /// offenders into the main quarantine ledger provided at least one slot remains free below
-    /// [`MAX_TRACKED_CAS_PEERS`] and zero untracked overflow events occurred.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_untracked_overflow_events"`) if
-    /// overflow events exceeded [`MAX_OVERFLOW_OFFENDER_EVIDENCE`] (requiring
-    /// [`Self::clear_saturation_acknowledging_untracked_overflow`] or [`Self::clear_all`]), or
-    /// [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if promoting retained
-    /// overflow offenders would leave the ledger at or above [`MAX_TRACKED_CAS_PEERS`].
-    pub fn clear_saturation(&mut self) -> Result<(), ProtoError> {
-        if self.untracked_overflow_events > 0 {
-            return Err(ProtoError::LimitExceeded {
-                limit: "quarantine_untracked_overflow_events",
-            });
-        }
-        self.promote_overflow_and_clear_saturation()
-    }
-
-    /// Clear fail-closed saturation denial when [`Self::untracked_overflow_events`] is non-zero by
-    /// requiring the operator to acknowledge the exact count of untracked overflow events while
-    /// still promoting all retained overflow offenders into the main quarantine ledger.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtoError::ProtocolIncompatible`] (`"untracked_overflow_count_mismatch"`) if
-    /// `acknowledged_untracked_events != self.untracked_overflow_events()`, or
-    /// [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if promoting retained
-    /// overflow offenders would leave the ledger at or above [`MAX_TRACKED_CAS_PEERS`].
-    pub fn clear_saturation_acknowledging_untracked_overflow(
-        &mut self,
-        acknowledged_untracked_events: u64,
-    ) -> Result<(), ProtoError> {
-        if acknowledged_untracked_events != self.untracked_overflow_events {
-            return Err(ProtoError::ProtocolIncompatible {
-                reason: "untracked_overflow_count_mismatch",
-            });
-        }
-        self.promote_overflow_and_clear_saturation()
     }
 
     /// Whether the offender quarantine ledger has overflowed [`MAX_TRACKED_CAS_PEERS`] and
@@ -3480,8 +3480,9 @@ mod tests {
         assert_eq!(q.violation_count(&peer2), 1);
 
         // Overflow buffer exhaustion (> MAX_OVERFLOW_OFFENDER_EVIDENCE) increments
-        // untracked_overflow_events, blocks plain clear_saturation, and requires exact count
-        // acknowledgement (or clear_all) while still promoting all retained overflow offenders.
+        // untracked_overflow_events and permanently blocks partial clear_saturation recovery
+        // (even after reclaiming main-ledger slots) so forgotten offenders cannot silently regain
+        // eligibility; only an explicit full reset via clear_all can clear saturation.
         let fill_slot = auth_peer("tenant-offender", "fill-slot");
         assert_eq!(q.record_corruption(&fill_slot), Ok(1));
         assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS);
@@ -3522,39 +3523,37 @@ mod tests {
             q.overflow_offender_count(),
             MAX_OVERFLOW_OFFENDER_EVIDENCE - 2
         );
-        // Plain clear_saturation refuses while untracked_overflow_events > 0.
+        // Even after reclaiming plenty of main-ledger slots, partial clear_saturation MUST still
+        // refuse while untracked_overflow_events > 0 so `beyond_buffer` cannot silently regain
+        // eligibility; saturation remains latched and retained overflow offenders stay quarantined.
+        for i in 10..(10 + MAX_OVERFLOW_OFFENDER_EVIDENCE) {
+            let p = auth_peer("tenant-offender", &alloc::format!("peer-{i}"));
+            assert_eq!(q.release_peer(&p), Some(1));
+        }
         assert_eq!(
             q.clear_saturation(),
             Err(ProtoError::LimitExceeded {
                 limit: "quarantine_untracked_overflow_events"
             })
         );
-        // Mismatched acknowledgement count fails closed.
+        assert!(q.is_saturated());
         assert_eq!(
-            q.clear_saturation_acknowledging_untracked_overflow(0),
-            Err(ProtoError::ProtocolIncompatible {
-                reason: "untracked_overflow_count_mismatch"
+            q.overflow_offender_count(),
+            MAX_OVERFLOW_OFFENDER_EVIDENCE - 2
+        );
+        assert_eq!(q.untracked_overflow_events(), 1);
+        assert_eq!(
+            q.check_peer(&beyond_buffer),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated"
             })
         );
         assert_eq!(
-            q.clear_saturation_acknowledging_untracked_overflow(2),
-            Err(ProtoError::ProtocolIncompatible {
-                reason: "untracked_overflow_count_mismatch"
+            q.admit_peer(&beyond_buffer),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated"
             })
         );
-        // Reclaim enough main-ledger slots to promote the remaining 62 overflow offenders + 1 free
-        // slot, then acknowledge exact untracked count == 1.
-        for i in 10..(10 + MAX_OVERFLOW_OFFENDER_EVIDENCE) {
-            let p = auth_peer("tenant-offender", &alloc::format!("peer-{i}"));
-            assert_eq!(q.release_peer(&p), Some(1));
-        }
-        assert_eq!(
-            q.clear_saturation_acknowledging_untracked_overflow(1),
-            Ok(())
-        );
-        assert!(!q.is_saturated());
-        assert_eq!(q.overflow_offender_count(), 0);
-        assert_eq!(q.untracked_overflow_events(), 0);
         let ov2 = auth_peer("tenant-overflow", "ov-2");
         assert_eq!(
             q.check_peer(&ov2),
@@ -3562,6 +3561,8 @@ mod tests {
                 "tenant-overflow/ov-2".to_string()
             ))
         );
+        // Previously admitted healthy peer remains usable while awaiting full reset.
+        assert_eq!(q.check_peer(&healthy_keep), Ok(()));
 
         // Revoking an admitted peer frees its slot cleanly.
         assert!(q.revoke_admitted_peer(&healthy_keep));
@@ -5041,6 +5042,94 @@ mod tests {
             CasChunkResponseCarrier::decode_unbound(&bad_resp_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decoded_chunk_carrier_reuses_locally_computed_digest_on_manifest_binding()
+    -> Result<(), ProtoError> {
+        let data = alloc::vec![0x5Au8; 64];
+        let expected_digest = digest_cas_chunk(&data)?;
+        let manifest = CasManifest {
+            total_bytes: 64,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: alloc::vec![CasChunkEntry {
+                index: 0,
+                length: 64,
+                digest: expected_digest,
+            }],
+        };
+        let file_digest = manifest.file_digest()?;
+        let verified_manifest = manifest.verify_into(&file_digest)?;
+
+        // Direct UnboundCasChunkPayload::new leaves verified_chunk_digest unset and computes it.
+        let direct_payload = UnboundCasChunkPayload::new(file_digest, 0, data.clone());
+        assert_eq!(direct_payload.verified_chunk_digest, None);
+        let direct_verified = direct_payload.bind_to_manifest(&verified_manifest)?;
+        assert_eq!(*direct_verified.chunk_digest(), expected_digest);
+
+        // Producer carrier and decoded wire carrier both retain the locally computed digest.
+        let producer = CasChunkCarrier::build_verified(
+            file_digest,
+            0,
+            data.clone(),
+            DigestAlgorithm::Sha256,
+            "req-single-hash",
+            &[],
+        )?;
+        let wire = producer.encode();
+        let producer_payload = producer.into_unbound().into_unbound_payload();
+        assert_eq!(
+            producer_payload.verified_chunk_digest,
+            Some(expected_digest)
+        );
+        let producer_verified = producer_payload.bind_to_manifest(&verified_manifest)?;
+        assert_eq!(*producer_verified.chunk_digest(), expected_digest);
+
+        let decoded = CasChunkCarrier::decode_unbound(&wire, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
+        assert_eq!(decoded.computed_chunk_digest, expected_digest);
+        let decoded_payload = decoded.into_unbound_payload();
+        assert_eq!(decoded_payload.verified_chunk_digest, Some(expected_digest));
+        let decoded_verified = decoded_payload.bind_to_manifest(&verified_manifest)?;
+        assert_eq!(*decoded_verified.chunk_digest(), expected_digest);
+        assert_eq!(decoded_verified.data(), data.as_slice());
+
+        // Proves verify_chunk_bytes_against_manifest consumes Some(precomputed_digest) directly
+        // without re-hashing `data` while still enforcing manifest digest match.
+        let wrong_digest = Sha256Digest::from_bytes([0xFFu8; 32]);
+        assert_eq!(
+            verify_chunk_bytes_against_manifest(
+                &file_digest,
+                0,
+                &data,
+                Some(wrong_digest),
+                &verified_manifest,
+            ),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "chunk_digest_mismatch",
+            })
+        );
+        // A self-consistent carrier with different chunk bytes still fails against the trusted manifest.
+        let other_data = alloc::vec![0xA5u8; 64];
+        let other_carrier = CasChunkCarrier::build_verified(
+            file_digest,
+            0,
+            other_data,
+            DigestAlgorithm::Sha256,
+            "req-mismatch-hash",
+            &[],
+        )?;
+        let other_decoded = CasChunkCarrier::decode_unbound(
+            &other_carrier.encode(),
+            DEFAULT_MAX_MESSAGE_BYTES,
+            &[],
+        )?;
+        assert_eq!(
+            other_decoded.bind_to_manifest(&verified_manifest),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "chunk_digest_mismatch",
             })
         );
         Ok(())

@@ -51,7 +51,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     receipt-window trackers, relay hop-envelope verification, centralized domain-separated CAS
     chunk/file/Merkle digests (`VerifiedCasManifest`, `VerifiedCasMerkleNode` level-checked tree
     composition, unbound-versus-manifest-bound CAS chunk verification, trust-boundary tenant-scoped
-    bearer capability scopes, and overflow-preserving fail-closed peer-quarantine saturation),
+    holder- and audience-bound, issuer-checked capability scopes, and overflow-preserving fail-closed peer-quarantine saturation),
     workspace dependency firewall and `no_std` cross-target CI enforcement in `xtask`, structural
     protobuf schema drift tests, and six bounded Kani harnesses.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
