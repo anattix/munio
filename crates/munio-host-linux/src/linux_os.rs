@@ -20,7 +20,7 @@ use munio_host::{
 };
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, fchmod, fchown, fremovexattr,
-    fstat, fsync, openat, openat2, readlinkat, renameat, unlinkat,
+    fstat, fsync, openat, openat2, readlinkat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
@@ -933,6 +933,11 @@ fn open_system_root_dir(
     Ok(cur)
 }
 
+fn is_symlink_under_dir(dir_fd: &OwnedFd, name: &str) -> bool {
+    statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
+}
+
 fn run_openat2_with_fallback<FOpen2, FFallback>(
     mut do_openat2: FOpen2,
     mut do_fallback: FFallback,
@@ -955,9 +960,7 @@ where
         {
             do_fallback()
         }
-        Err(Errno::LOOP | Errno::XDEV | Errno::NOTDIR) => {
-            Err(LinuxHostError::PathConfinement(confinement_msg))
-        }
+        Err(Errno::LOOP | Errno::XDEV) => Err(LinuxHostError::PathConfinement(confinement_msg)),
         Err(_) => Err(LinuxHostError::SystemOperationFailed(sys_err_msg)),
     }
 }
@@ -974,9 +977,14 @@ fn open_sysroot_dir_nofollow_fallback(
         cur = match openat(&cur, *seg, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP | Errno::NOTDIR) => {
+            Err(Errno::LOOP) => {
                 return Err(LinuxHostError::PathConfinement(
-                    "Linux fact directory path traverses a symlink or non-directory",
+                    "Linux fact directory path traverses a symlink",
+                ));
+            }
+            Err(Errno::NOTDIR) if is_symlink_under_dir(&cur, seg) => {
+                return Err(LinuxHostError::PathConfinement(
+                    "Linux fact directory path traverses a symlink",
                 ));
             }
             Err(_) => {
@@ -1029,9 +1037,14 @@ fn open_sysroot_leaf_opath_nofollow_fallback(
         cur = match openat(&cur, *parent, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP | Errno::NOTDIR) => {
+            Err(Errno::LOOP) => {
                 return Err(LinuxHostError::PathConfinement(
-                    "Linux fact source parent path traverses a symlink or non-directory",
+                    "Linux fact source parent path traverses a symlink",
+                ));
+            }
+            Err(Errno::NOTDIR) if is_symlink_under_dir(&cur, parent) => {
+                return Err(LinuxHostError::PathConfinement(
+                    "Linux fact source parent path traverses a symlink",
                 ));
             }
             Err(_) => {
@@ -1127,9 +1140,19 @@ fn open_sysroot_dir_beneath_symlinks_fallback(
                 }
                 Err(Errno::NOENT) => return Ok(None),
                 Err(Errno::LOOP | Errno::NOTDIR) => {
-                    let link_cstr = readlinkat(&dir_fd, parent.as_str(), Vec::new()).map_err(
-                        map_conf("Linux sysfs parent is not a directory or readable symlink"),
-                    )?;
+                    let link_cstr = match readlinkat(&dir_fd, parent.as_str(), Vec::new()) {
+                        Ok(target) => target,
+                        Err(Errno::INVAL) => {
+                            return Err(LinuxHostError::SystemOperationFailed(
+                                "Linux sysfs parent is not a directory",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(LinuxHostError::PathConfinement(
+                                "failed to read sysfs intermediate symlink target",
+                            ));
+                        }
+                    };
                     let link_str = link_cstr.to_str().map_err(map_conf(
                         "sysfs intermediate symlink target is not valid UTF-8",
                     ))?;
@@ -3176,6 +3199,10 @@ mod tests {
             open_sysroot_dir_nofollow_fallback(&sr_fd, &["sys", "class-link"], &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
+        assert!(matches!(
+            open_sysroot_dir_nofollow_fallback(&sr_fd, &["etc", "os-release"], &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
         assert!(
             open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["etc", "os-release"], &ctx)?
                 .is_some()
@@ -3186,6 +3213,22 @@ mod tests {
         assert!(matches!(
             open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["sys", "class-link", "net"], &ctx),
             Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_leaf_opath_nofollow_fallback(
+                &sr_fd,
+                &["etc", "os-release", "child"],
+                &ctx
+            ),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["etc", "os-release", "child"],
+                &ctx
+            ),
+            Err(LinuxHostError::SystemOperationFailed(_))
         ));
 
         let dup_sr = || openat(&sr_fd, ".", DIR_OPEN_FLAGS, Mode::empty());
@@ -3231,7 +3274,7 @@ mod tests {
         ));
         assert!(matches!(
             run_openat2_with_fallback(|| Err(Errno::NOTDIR), || Ok(None), "conf", "sys"),
-            Err(LinuxHostError::PathConfinement("conf"))
+            Err(LinuxHostError::SystemOperationFailed("sys"))
         ));
         assert!(matches!(
             run_openat2_with_fallback(|| Err(Errno::ACCESS), || Ok(None), "conf", "sys"),
