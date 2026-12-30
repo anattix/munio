@@ -559,12 +559,36 @@ pub(super) struct WorkflowJob {
     pub(super) continue_on_error: Option<String>,
     pub(super) needs: Vec<String>,
     pub(super) strategy_fail_fast: Option<String>,
+    pub(super) strategy_max_parallel: Option<String>,
     pub(super) has_matrix_include: bool,
     pub(super) matrix_include: Vec<BTreeMap<String, String>>,
     pub(super) matrix_axes: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) container_images: Vec<String>,
     pub(super) steps: Vec<WorkflowStep>,
+}
+
+const MUTATION_SHARDS_MAX_PARALLEL_JOB_ID: &str = "mutation-shards";
+const MUTATION_SHARDS_MAX_PARALLEL_PREFIX: &str = "${{ github.event_name == 'pull_request' && ";
+const MUTATION_SHARDS_MAX_PARALLEL_SUFFIX: &str = " || 64 }}";
+
+pub(super) fn parse_canonical_mutation_max_parallel(raw: &str) -> Option<u32> {
+    if raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = raw.parse::<u32>().ok()?;
+    (val <= crate::cli::DEFAULT_FULL_MUTANT_SHARDS).then_some(val)
+}
+
+pub(super) fn parse_pinned_mutation_shards_max_parallel_expr(expr: &str) -> Option<u32> {
+    let cap_str = expr
+        .strip_prefix(MUTATION_SHARDS_MAX_PARALLEL_PREFIX)?
+        .strip_suffix(MUTATION_SHARDS_MAX_PARALLEL_SUFFIX)?;
+    parse_canonical_mutation_max_parallel(cap_str)
+}
+
+pub(super) fn render_pinned_mutation_shards_max_parallel_expr(cap: u32) -> String {
+    format!("{MUTATION_SHARDS_MAX_PARALLEL_PREFIX}{cap}{MUTATION_SHARDS_MAX_PARALLEL_SUFFIX}")
 }
 
 pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
@@ -1168,6 +1192,32 @@ pub(super) fn parse_workflow_jobs_raw(
                                 }
                                 Err(err) => record_err(&mut current_job_err, &err),
                             },
+                            "max-parallel"
+                                if current_job_id == MUTATION_SHARDS_MAX_PARALLEL_JOB_ID =>
+                            {
+                                match unquote_yaml_scalar_strict(v) {
+                                    Ok(expr) => {
+                                        if parse_pinned_mutation_shards_max_parallel_expr(&expr)
+                                            .is_none()
+                                        {
+                                            record_err(
+                                                &mut current_job_err,
+                                                "unsupported-workflow-yaml",
+                                            );
+                                        } else if current_job
+                                            .strategy_max_parallel
+                                            .replace(expr)
+                                            .is_some()
+                                        {
+                                            record_err(
+                                                &mut current_job_err,
+                                                "duplicate-workflow-yaml-key",
+                                            );
+                                        }
+                                    }
+                                    Err(err) => record_err(&mut current_job_err, &err),
+                                }
+                            }
                             "matrix" => {
                                 if !v.is_empty() {
                                     record_err(&mut current_job_err, "malformed-workflow-yaml");
@@ -4004,6 +4054,7 @@ fn validate_governance_aggregate_job(
         || !job.timeout_minutes.is_some_and(|mins| mins <= 15)
         || !job.env.is_empty()
         || job.strategy_fail_fast.is_some()
+        || job.strategy_max_parallel.is_some()
         || job.has_matrix_include
         || !job.matrix_axes.is_empty()
         || job.needs.len() != 2
@@ -11367,5 +11418,162 @@ jobs:
             uses: Some("actions/cache-helper@0123456789abcdef0123456789abcdef01234567".to_owned()),
             ..WorkflowStep::default()
         }));
+    }
+
+    #[test]
+    fn mutation_shards_strategy_max_parallel_enforces_pinned_expression_and_job_scope() {
+        assert_eq!(parse_canonical_mutation_max_parallel("1"), Some(1));
+        assert_eq!(parse_canonical_mutation_max_parallel("36"), Some(36));
+        assert_eq!(parse_canonical_mutation_max_parallel("64"), Some(64));
+        for bad in [
+            "",
+            "0",
+            "01",
+            "012",
+            "+12",
+            "-1",
+            "12 ",
+            "65",
+            "99999999999",
+        ] {
+            assert_eq!(
+                parse_canonical_mutation_max_parallel(bad),
+                None,
+                "expected canonical cap rejection for `{bad}`"
+            );
+        }
+
+        let valid_expr = render_pinned_mutation_shards_max_parallel_expr(36);
+        assert_eq!(
+            valid_expr,
+            "${{ github.event_name == 'pull_request' && 36 || 64 }}"
+        );
+        assert_eq!(
+            parse_pinned_mutation_shards_max_parallel_expr(&valid_expr),
+            Some(36)
+        );
+        assert_eq!(
+            parse_pinned_mutation_shards_max_parallel_expr(
+                "${{ github.event_name == 'pull_request' && 1 || 64 }}"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            parse_pinned_mutation_shards_max_parallel_expr(
+                "${{ github.event_name == 'pull_request' && 64 || 64 }}"
+            ),
+            Some(64)
+        );
+        for bad_expr in [
+            "12",
+            "${{ github.event_name == 'pull_request' && 0 || 64 }}",
+            "${{ github.event_name == 'pull_request' && 65 || 64 }}",
+            "${{ github.event_name == 'pull_request' && 012 || 64 }}",
+            "${{ github.event_name == 'pull_request' && 36 || 32 }}",
+            "${{ github.event_name == 'push' && 36 || 64 }}",
+        ] {
+            assert_eq!(
+                parse_pinned_mutation_shards_max_parallel_expr(bad_expr),
+                None,
+                "expected expression rejection for `{bad_expr}`"
+            );
+        }
+
+        let good_yaml = "\
+jobs:
+  mutation-shards:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}
+      matrix:
+        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}
+    steps:
+      - run: echo ok
+";
+        let parsed = parse_workflow_jobs_raw(good_yaml, JobParseMode::AllJobsEnvAudit);
+        assert!(parsed.is_ok());
+        if let Ok(jobs) = parsed {
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].2.is_none());
+            assert_eq!(
+                jobs[0].1.strategy_max_parallel.as_deref(),
+                Some("${{ github.event_name == 'pull_request' && 36 || 64 }}")
+            );
+        }
+
+        for (bad_yaml, expected_err) in [
+            (
+                "jobs:\n  other-job:\n    runs-on: ubuntu-24.04\n    strategy:\n      max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}\n    steps:\n      - run: echo ok\n",
+                "unsupported-workflow-yaml",
+            ),
+            (
+                "jobs:\n  mutation-shards:\n    runs-on: ubuntu-24.04\n    strategy:\n      max-parallel: 12\n    steps:\n      - run: echo ok\n",
+                "unsupported-workflow-yaml",
+            ),
+            (
+                "jobs:\n  mutation-shards:\n    runs-on: ubuntu-24.04\n    strategy:\n      max-parallel: ${{ github.event_name == 'pull_request' && 65 || 64 }}\n    steps:\n      - run: echo ok\n",
+                "unsupported-workflow-yaml",
+            ),
+            (
+                "jobs:\n  mutation-shards:\n    runs-on: ubuntu-24.04\n    strategy:\n      max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}\n      max-parallel: ${{ github.event_name == 'pull_request' && 12 || 64 }}\n    steps:\n      - run: echo ok\n",
+                "duplicate-workflow-yaml-key",
+            ),
+            (
+                "jobs:\n  mutation-shards:\n    runs-on: ubuntu-24.04\n    strategy:\n      max-parallel: \"unterminated\n    steps:\n      - run: echo ok\n",
+                "malformed-workflow-yaml",
+            ),
+        ] {
+            let res = parse_workflow_jobs_raw(bad_yaml, JobParseMode::AllJobsEnvAudit);
+            assert!(res.is_ok());
+            if let Ok(jobs) = res {
+                assert_eq!(
+                    jobs[0].2.as_deref(),
+                    Some(expected_err),
+                    "expected `{expected_err}` for:\n{bad_yaml}"
+                );
+            }
+        }
+
+        // Governance aggregate job rejects any `strategy_max_parallel`.
+        let mut agg = WorkflowJob {
+            if_expr: Some("always()".to_owned()),
+            runs_on: Some("ubuntu-24.04".to_owned()),
+            timeout_minutes: Some(5),
+            needs: vec![
+                "rust-governance-linux".to_owned(),
+                "native-platform-tests".to_owned(),
+            ],
+            steps: vec![WorkflowStep {
+                env: BTreeMap::from([
+                    (
+                        "EXEC_RESULT".to_owned(),
+                        "${{ needs.rust-governance-linux.result }}".to_owned(),
+                    ),
+                    (
+                        "MATRIX_RESULT".to_owned(),
+                        "${{ needs.native-platform-tests.result }}".to_owned(),
+                    ),
+                ]),
+                run: Some(
+                    "set -euo pipefail\nif [ \"${EXEC_RESULT}\" != \"success\" ] || [ \"${MATRIX_RESULT}\" != \"success\" ]; then\n  echo \"Governance (${EXEC_RESULT}) or native platform tests (${MATRIX_RESULT}) failed\" >&2\n  exit 1\nfi\n"
+                        .to_owned(),
+                ),
+                ..WorkflowStep::default()
+            }],
+            ..WorkflowJob::default()
+        };
+        assert!(validate_governance_aggregate_job(
+            &agg,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
+        agg.strategy_max_parallel =
+            Some("${{ github.event_name == 'pull_request' && 36 || 64 }}".to_owned());
+        assert!(!validate_governance_aggregate_job(
+            &agg,
+            "rust-governance-linux",
+            "native-platform-tests"
+        ));
     }
 }
