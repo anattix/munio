@@ -2427,6 +2427,17 @@ mod tests {
         assert_eq!(pipe8.error_records().len(), 2);
         assert_eq!(pipe8.dropped_error_records(), 1);
 
+        // Local mark_closed() transitions an Opened pool to Closed and rejects require_opened().
+        let mut p_local_close = RunspacePoolFsm::new(RPID)?;
+        p_local_close.begin_open()?;
+        p_local_close.apply_server_message(&cap_msg)?;
+        p_local_close.apply_server_message(&opened_msg)?;
+        assert_eq!(p_local_close.state(), RunspacePoolState::Opened);
+        p_local_close.require_opened()?;
+        p_local_close.mark_closed();
+        assert_eq!(p_local_close.state(), RunspacePoolState::Closed);
+        assert!(p_local_close.require_opened().is_err());
+
         pool.mark_closed();
         assert_eq!(pool.state(), RunspacePoolState::Closed);
         Ok(())
