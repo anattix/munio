@@ -176,6 +176,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "supply-chain/imports.lock",
         "crates/munio-trust-anchor/Cargo.toml",
         "crates/munio-store-local/Cargo.toml",
+        "crates/munio-host-linux/Cargo.toml",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
         "docs/decisions/0003-compatibility.md",
@@ -929,6 +930,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-host/src/error.rs",
         "crates/munio-host/src/reverify.rs",
         "crates/munio-host/src/server.rs",
+        "crates/munio-host-linux/src/backend.rs",
+        "crates/munio-host-linux/src/confinement.rs",
+        "crates/munio-host-linux/src/error.rs",
+        "crates/munio-host-linux/src/facts.rs",
+        "crates/munio-host-linux/src/ipc.rs",
+        "crates/munio-host-linux/src/linux_os.rs",
+        "crates/munio-host-linux/src/os_policy.rs",
         "crates/munio-inventory/src/error.rs",
         "crates/munio-inventory/src/graph.rs",
         "crates/munio-inventory/src/identity.rs",
@@ -1104,6 +1112,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "supply-chain/imports.lock",
         "crates/munio-trust-anchor/Cargo.toml",
         "crates/munio-store-local/Cargo.toml",
+        "crates/munio-host-linux/Cargo.toml",
     ] {
         let dst = fixture_root.join(rel);
         if let Some(parent) = dst.parent() {

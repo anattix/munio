@@ -14,6 +14,7 @@ members = [
     "crates/munio-evidence",
     "crates/munio-execution",
     "crates/munio-host",
+    "crates/munio-host-linux",
     "crates/munio-inventory",
     "crates/munio-kernel",
     "crates/munio-patch",

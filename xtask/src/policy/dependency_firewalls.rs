@@ -17,6 +17,7 @@ use super::custody_seal::{CargoMetadataGraph, MetadataPackage, parse_cargo_metad
 
 const STORE_LOCAL_CRATE: &str = "munio-store-local";
 const TRUST_ANCHOR_CRATE: &str = "munio-trust-anchor";
+const HOST_LINUX_CRATE: &str = "munio-host-linux";
 const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, "munio-store-pg"];
 const APPROVER_APP_CRATE: &str = "munio-approver-app";
 const APPROVER_LIB_CRATE: &str = "munio-approver";
@@ -98,12 +99,32 @@ const STORE_LOCAL_ALLOWED_EXTERNAL_CRATES: [&str; 7] = [
     "windows-sys",
 ];
 
+/// Allowed third-party (non-workspace) crates in the non-dev transitive dependency closure of
+/// `munio-host-linux` (tightly scoped to target-gated Linux `rustix` safe wrappers).
+const HOST_LINUX_ALLOWED_EXTERNAL_CRATES: [&str; 7] = [
+    "bitflags",
+    "errno",
+    "libc",
+    "linux-raw-sys",
+    "rustix",
+    "windows-link",
+    "windows-sys",
+];
+
 /// Exact admitted feature allowlist for direct non-dev dependencies on `rustix` (with
-/// `default-features = false` required).
+/// `default-features = false` required) across non-host-adapter crates.
 const ADMITTED_RUSTIX_FEATURES: [&str; 4] = ["fs", "process", "std", "use-libc"];
 
+/// Exact admitted feature allowlist for direct non-dev dependencies on `rustix` from
+/// `munio-host-linux` (`net` for `SO_PEERCRED` Unix domain socket peer identity and `system` for
+/// `uname` host fact collection, with `default-features = false` required).
+const HOST_LINUX_ADMITTED_RUSTIX_FEATURES: [&str; 6] =
+    ["fs", "net", "process", "std", "system", "use-libc"];
+
 /// Exact admitted resolved feature closure for `rustix` in `cargo metadata` `resolve.nodes[]`
-/// (`std` implies `alloc`; `use-libc` implies `libc` and `libc_errno`).
+/// for non-host-adapter crates (`std` implies `alloc`; `use-libc` implies `libc` and
+/// `libc_errno`). Additional `net`/`system` features are admitted in the workspace-unified
+/// resolve node ONLY when `munio-host-linux` itself explicitly requests them.
 const ADMITTED_RUSTIX_RESOLVED_FEATURES: [&str; 7] = [
     "alloc",
     "fs",
@@ -265,7 +286,10 @@ fn validate_default_production_resolved_features(
     Ok(())
 }
 
-fn validate_admitted_os_ffi_dependency_features(pkg: &MetadataPackage<'_>) -> Result<(), String> {
+fn validate_admitted_os_ffi_package_edges(
+    pkg: &MetadataPackage<'_>,
+    admitted_direct_rustix: &[&str],
+) -> Result<(), String> {
     for dep in &pkg.dependencies {
         if dep.kind == Some("dev") {
             continue;
@@ -275,7 +299,7 @@ fn validate_admitted_os_ffi_dependency_features(pkg: &MetadataPackage<'_>) -> Re
                 || dep
                     .features
                     .iter()
-                    .any(|feat| !ADMITTED_RUSTIX_FEATURES.contains(feat))
+                    .any(|feat| !admitted_direct_rustix.contains(feat))
             {
                 return Err("firewall-disallowed-rustix-features".to_owned());
             }
@@ -284,7 +308,45 @@ fn validate_admitted_os_ffi_dependency_features(pkg: &MetadataPackage<'_>) -> Re
             return Err("firewall-disallowed-getrandom-features".to_owned());
         }
     }
+    for targets in pkg.features.values() {
+        for &target in targets {
+            if let Some((target_crate, target_feat)) = resolve_feature_target(pkg, target) {
+                if target_crate == "rustix" && !admitted_direct_rustix.contains(&target_feat) {
+                    return Err("firewall-disallowed-rustix-features".to_owned());
+                }
+                if target_crate == "getrandom" {
+                    return Err("firewall-disallowed-getrandom-features".to_owned());
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn host_linux_requested_extra_rustix_features<'a>(
+    name_to_id: &BTreeMap<&'a str, &'a str>,
+    workspace_id_to_pkg: &BTreeMap<&'a str, &'a MetadataPackage<'a>>,
+) -> BTreeSet<&'static str> {
+    let mut extras = BTreeSet::new();
+    let Some(&host_linux_id) = name_to_id.get(HOST_LINUX_CRATE) else {
+        return extras;
+    };
+    let Some(&pkg) = workspace_id_to_pkg.get(host_linux_id) else {
+        return extras;
+    };
+    for dep in &pkg.dependencies {
+        if dep.kind == Some("dev") || dep.name != "rustix" {
+            continue;
+        }
+        for &feat in &dep.features {
+            if feat == "net" {
+                extras.insert("net");
+            } else if feat == "system" {
+                extras.insert("system");
+            }
+        }
+    }
+    extras
 }
 
 fn validate_admitted_os_ffi_closure_features<'a>(
@@ -292,6 +354,8 @@ fn validate_admitted_os_ffi_closure_features<'a>(
     graph: &'a CargoMetadataGraph<'a>,
     all_id_to_name: &BTreeMap<&'a str, &'a str>,
     all_id_to_pkg: &BTreeMap<&'a str, &'a MetadataPackage<'a>>,
+    admitted_direct_rustix: &[&str],
+    admitted_resolved_rustix: &BTreeSet<&str>,
 ) -> Result<(), String> {
     let mut visited_ids = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -303,10 +367,13 @@ fn validate_admitted_os_ffi_closure_features<'a>(
         let Some(node) = graph.resolve_nodes.get(curr) else {
             return Err("firewall-missing-resolve-node".to_owned());
         };
-        if graph.workspace_members.contains(curr)
-            && let Some(pkg) = curr_pkg
-        {
-            validate_admitted_os_ffi_dependency_features(pkg)?;
+        if let Some(pkg) = curr_pkg {
+            let pkg_allowed_rustix = if curr == start_id {
+                admitted_direct_rustix
+            } else {
+                &ADMITTED_RUSTIX_FEATURES
+            };
+            validate_admitted_os_ffi_package_edges(pkg, pkg_allowed_rustix)?;
         }
         for &dep_id in &node.dependencies {
             let Some(&dep_name) = all_id_to_name.get(dep_id) else {
@@ -323,7 +390,7 @@ fn validate_admitted_os_ffi_closure_features<'a>(
                     && dep_node
                         .features
                         .iter()
-                        .any(|feat| !ADMITTED_RUSTIX_RESOLVED_FEATURES.contains(feat))
+                        .any(|feat| !admitted_resolved_rustix.contains(feat))
                 {
                     return Err("firewall-disallowed-rustix-features".to_owned());
                 }
@@ -346,6 +413,7 @@ fn is_management_store_crate(name: &str) -> bool {
 fn all_referenced_firewall_crates() -> Vec<&'static str> {
     let mut out = vec![
         TRUST_ANCHOR_CRATE,
+        HOST_LINUX_CRATE,
         APPROVER_APP_CRATE,
         APPROVER_LIB_CRATE,
         XTASK_CRATE,
@@ -359,11 +427,16 @@ fn all_referenced_firewall_crates() -> Vec<&'static str> {
 }
 
 fn is_full_product_workspace(workspace_names: &BTreeSet<&str>) -> bool {
-    [TRUST_ANCHOR_CRATE, APPROVER_APP_CRATE, APPROVER_LIB_CRATE]
-        .iter()
-        .chain(MANAGEMENT_STORE_CRATES.iter())
-        .chain(MANAGEMENT_SURFACE_CRATES.iter())
-        .any(|name| workspace_names.contains(name))
+    [
+        TRUST_ANCHOR_CRATE,
+        HOST_LINUX_CRATE,
+        APPROVER_APP_CRATE,
+        APPROVER_LIB_CRATE,
+    ]
+    .iter()
+    .chain(MANAGEMENT_STORE_CRATES.iter())
+    .chain(MANAGEMENT_SURFACE_CRATES.iter())
+    .any(|name| workspace_names.contains(name))
 }
 
 fn validate_firewall_crate_names(
@@ -592,9 +665,16 @@ fn validate_dependency_firewalls_graph(
         )?;
     }
 
+    let mut admitted_resolved_rustix: BTreeSet<&str> =
+        ADMITTED_RUSTIX_RESOLVED_FEATURES.iter().copied().collect();
+    for extra in host_linux_requested_extra_rustix_features(&name_to_id, &workspace_id_to_pkg) {
+        admitted_resolved_rustix.insert(extra);
+    }
+
     // 1. Freshness-anchor <-> management-store mutual isolation (covers both explicit store crates
     //    and any future `munio-store-*` workspace crate), plus explicit external dependency and
-    //    OS-FFI feature allowlists for `munio-trust-anchor` and `munio-store-local`.
+    //    OS-FFI feature allowlists for `munio-trust-anchor`, `munio-store-local`, and
+    //    `munio-host-linux`.
     if let Some(&anchor_id) = name_to_id.get(TRUST_ANCHOR_CRATE) {
         let closure =
             resolved_workspace_closure(anchor_id, graph, &all_id_to_name, &all_id_to_pkg)?;
@@ -615,6 +695,8 @@ fn validate_dependency_firewalls_graph(
             graph,
             &all_id_to_name,
             &all_id_to_pkg,
+            &ADMITTED_RUSTIX_FEATURES,
+            &admitted_resolved_rustix,
         )?;
     }
     for (&pkg_name, &pkg_id) in &name_to_id {
@@ -641,6 +723,34 @@ fn validate_dependency_firewalls_graph(
             graph,
             &all_id_to_name,
             &all_id_to_pkg,
+            &ADMITTED_RUSTIX_FEATURES,
+            &admitted_resolved_rustix,
+        )?;
+    }
+    if let Some(&host_linux_id) = name_to_id.get(HOST_LINUX_CRATE) {
+        let closure =
+            resolved_workspace_closure(host_linux_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        if closure.contains(TRUST_ANCHOR_CRATE)
+            || closure.iter().any(|&dep| is_management_store_crate(dep))
+        {
+            return Err("firewall-host-linux-disallowed-workspace-dep".to_owned());
+        }
+        let external_closure =
+            non_dev_external_closure(host_linux_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        for (dep_name, dep_source) in &external_closure {
+            if !HOST_LINUX_ALLOWED_EXTERNAL_CRATES.contains(dep_name)
+                || *dep_source != Some(CRATES_IO_REGISTRY_SOURCE)
+            {
+                return Err("firewall-host-linux-disallowed-external-dep".to_owned());
+            }
+        }
+        validate_admitted_os_ffi_closure_features(
+            host_linux_id,
+            graph,
+            &all_id_to_name,
+            &all_id_to_pkg,
+            &HOST_LINUX_ADMITTED_RUSTIX_FEATURES,
+            &admitted_resolved_rustix,
         )?;
     }
 
@@ -667,6 +777,8 @@ fn validate_dependency_firewalls_graph(
             graph,
             &all_id_to_name,
             &all_id_to_pkg,
+            &ADMITTED_RUSTIX_FEATURES,
+            &admitted_resolved_rustix,
         )?;
         let full_closure =
             resolved_workspace_closure(approver_app_id, graph, &all_id_to_name, &all_id_to_pkg)?;
@@ -678,7 +790,7 @@ fn validate_dependency_firewalls_graph(
     }
 
     // 3. Cross-workspace invariants:
-    //    - Management surfaces must never reach approver crates.
+    //    - Management surfaces must never reach approver crates or privileged Linux host adapters.
     //    - Only `munio-approver-app` may depend on `munio-approver`, and no peer may depend on
     //      `munio-approver-app`.
     //    - No workspace crate may co-link both `munio-trust-anchor` and a management store
@@ -690,6 +802,9 @@ fn validate_dependency_firewalls_graph(
             && (closure.contains(APPROVER_LIB_CRATE) || closure.contains(APPROVER_APP_CRATE))
         {
             return Err("firewall-management-depends-on-approver".to_owned());
+        }
+        if MANAGEMENT_SURFACE_CRATES.contains(&pkg_name) && closure.contains(HOST_LINUX_CRATE) {
+            return Err("firewall-management-depends-on-host-linux".to_owned());
         }
         if pkg_name != APPROVER_APP_CRATE && closure.contains(APPROVER_APP_CRATE) {
             return Err("firewall-approver-app-depended-on-by-peer".to_owned());
@@ -704,6 +819,19 @@ fn validate_dependency_firewalls_graph(
             && closure.iter().any(|&dep| is_management_store_crate(dep))
         {
             return Err("firewall-workspace-crate-links-trust-anchor-and-store".to_owned());
+        }
+        // Prevent any co-linked binary/library from combining `munio-host-linux` with
+        // `munio-trust-anchor` or a management store (`munio-store-*`), which would unify
+        // `rustix/net` and `rustix/system` into protected authority or store crates.
+        let runtime_closure =
+            non_dev_workspace_closure(pkg_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        if runtime_closure.contains(HOST_LINUX_CRATE)
+            && (runtime_closure.contains(TRUST_ANCHOR_CRATE)
+                || runtime_closure
+                    .iter()
+                    .any(|&dep| is_management_store_crate(dep)))
+        {
+            return Err("firewall-workspace-crate-links-host-linux-and-protected-crate".to_owned());
         }
     }
 
@@ -734,6 +862,15 @@ fn validate_dependency_firewalls_graph(
         if closure.contains(XTASK_CRATE) {
             return Err("firewall-workspace-crate-depends-on-xtask".to_owned());
         }
+    }
+
+    for pkg in workspace_id_to_pkg.values() {
+        let allowed_rustix: &[&str] = if pkg.name == HOST_LINUX_CRATE {
+            &HOST_LINUX_ADMITTED_RUSTIX_FEATURES
+        } else {
+            &ADMITTED_RUSTIX_FEATURES
+        };
+        validate_admitted_os_ffi_package_edges(pkg, allowed_rustix)?;
     }
 
     validate_restricted_anchor_features(graph)?;
@@ -884,6 +1021,7 @@ mod tests {
                 ),
                 ("munio-cli", &[("munio-contracts", None)]),
                 ("munio", &[("munio-cli", None)]),
+                ("munio-host-linux", &[("munio-contracts", None)]),
                 ("xtask", &[]),
             ],
             &[
@@ -932,6 +1070,7 @@ mod tests {
                 ),
                 ("munio-cli", &["munio-contracts"]),
                 ("munio", &["munio-cli"]),
+                ("munio-host-linux", &["munio-contracts"]),
                 ("xtask", &[]),
             ],
         )
@@ -960,6 +1099,7 @@ mod tests {
             "munio-approver-app",
             "munio-cli",
             "munio",
+            "munio-host-linux",
             "xtask",
         ]
         .into_iter()
@@ -1422,6 +1562,7 @@ mod tests {
         ])));
         for marker in [
             TRUST_ANCHOR_CRATE,
+            HOST_LINUX_CRATE,
             APPROVER_APP_CRATE,
             APPROVER_LIB_CRATE,
             "munio-store-local",
@@ -2560,5 +2701,433 @@ mod tests {
             validate_graph_only(disallowed_approver_ext),
             Err("firewall-approver-app-disallowed-external-dep".to_owned())
         );
+    }
+
+    #[test]
+    fn host_linux_enforces_external_workspace_and_rustix_feature_firewalls() {
+        // 1. Allowed crates.io external dependencies with exact admitted `rustix` features pass.
+        for allowed in HOST_LINUX_ALLOWED_EXTERNAL_CRATES {
+            let dep_features = if allowed == "rustix" {
+                "\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"],\"uses_default_features\":false"
+            } else {
+                "\"features\":[],\"uses_default_features\":false"
+            };
+            let resolved_features = if allowed == "rustix" {
+                "\"alloc\",\"fs\",\"libc\",\"libc_errno\",\"net\",\"process\",\"std\",\"system\",\"use-libc\""
+            } else {
+                ""
+            };
+            let ok_meta = format!(
+                "{{\"workspace_root\":\"/repo\",\"workspace_members\":[\"munio-host-linux#0.1.0\"],\"packages\":[{{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{{}},\"dependencies\":[{{\"name\":\"{allowed}\",\"kind\":null,{dep_features},\"optional\":false}}]}},{{\"id\":\"{allowed}#1.0.0\",\"name\":\"{allowed}\",\"source\":\"{CRATES_IO_REGISTRY_SOURCE}\",\"features\":{{}},\"dependencies\":[]}}],\"resolve\":{{\"nodes\":[{{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"{allowed}#1.0.0\"],\"features\":[]}},{{\"id\":\"{allowed}#1.0.0\",\"dependencies\":[],\"features\":[{resolved_features}]}}]}}}}"
+            );
+            assert_eq!(validate_graph_only(&ok_meta), Ok(()));
+        }
+
+        // 2. Disallowed external crate or non-crates.io source on `munio-host-linux` fails closed.
+        let disallowed_ext = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"serde\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"serde#1.0.0\",\"name\":\"serde\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"serde#1.0.0\"],\"features\":[]},",
+            "{\"id\":\"serde#1.0.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(disallowed_ext),
+            Err("firewall-host-linux-disallowed-external-dep".to_owned())
+        );
+
+        let non_crates_io_ext = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"git+https://example.invalid/rustix\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(non_crates_io_ext),
+            Err("firewall-host-linux-disallowed-external-dep".to_owned())
+        );
+
+        // 3. Disallowed direct or resolved `rustix` features on `munio-host-linux` fail closed.
+        let bad_direct_feature = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"io_uring\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(bad_direct_feature),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        let bad_resolved_feature = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\",\"system\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\",\"system\",\"thread\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(bad_resolved_feature),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // 4. Coexisting workspace member `munio-trust-anchor` keeps its strict direct ceiling while
+        //    workspace-unified `rustix` resolution admits `net` and `system` from `munio-host-linux`.
+        let unified_workspace_ok = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"process\",\"std\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"alloc\",\"fs\",\"libc\",\"libc_errno\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"]}",
+            "]}}"
+        );
+        assert_eq!(validate_graph_only(unified_workspace_ok), Ok(()));
+
+        // Non-host-linux crate still cannot request `rustix/net` directly even when `munio-host-linux`
+        // is present in the workspace.
+        let other_crate_requests_net = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"net\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},\"dependencies\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"net\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(other_crate_requests_net),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // A transitive dependency inside a non-host-linux closure cannot enable `rustix/net`
+        // (via `[dependencies]` or `[features]`) even when `munio-host-linux` legitimately requests
+        // `rustix/net` and `rustix/system` in the same workspace.
+        let transitive_dep_requests_net = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"errno\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"errno#0.3.14\",\"name\":\"errno\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"net\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"errno#0.3.14\"],\"features\":[]},",
+            "{\"id\":\"errno#0.3.14\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(transitive_dep_requests_net),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        let transitive_feature_enables_system = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"errno\",\"kind\":null,\"features\":[\"extra\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"errno#0.3.14\",\"name\":\"errno\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{\"extra\":[\"rustix/system\"]},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"errno#0.3.14\"],\"features\":[]},",
+            "{\"id\":\"errno#0.3.14\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[\"extra\"]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(transitive_feature_enables_system),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // When `munio-host-linux` does NOT request `net`/`system`, resolved `rustix` cannot carry them.
+        let unexpected_resolved_net_without_host_linux_request = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(unexpected_resolved_net_without_host_linux_request),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // Dev-dependency `rustix/net` and non-`rustix` deps with `net`/`system` features on
+        // `munio-host-linux` must never authorize extra resolved `rustix` features.
+        let dev_rustix_net_and_other_dep = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\",\"munio-host#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host#0.1.0\",\"name\":\"munio-host\",\"source\":null,\"features\":{\"net\":[],\"system\":[]},\"dependencies\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[",
+            "{\"name\":\"munio-host\",\"kind\":null,\"features\":[\"net\",\"system\"],\"uses_default_features\":false,\"optional\":false},",
+            "{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false},",
+            "{\"name\":\"rustix\",\"kind\":\"dev\",\"features\":[\"net\"],\"uses_default_features\":false,\"optional\":false}",
+            "]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host#0.1.0\",\"dependencies\":[],\"features\":[\"net\",\"system\"]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"munio-host#0.1.0\",\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(dev_rustix_net_and_other_dep),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        let unexpected_resolved_system_without_host_linux_request = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\",\"system\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(unexpected_resolved_system_without_host_linux_request),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // Non-host-linux workspace members may never directly request `rustix/net` even when
+        // `munio-host-linux` legitimately requests it in the same workspace.
+        let sibling_workspace_member_requests_net = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-trust-anchor#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(sibling_workspace_member_requests_net),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // Transitive workspace dependencies inside `munio-host-linux`'s closure may never directly
+        // request `rustix/net` even when `munio-host-linux` legitimately requests it.
+        let host_linux_workspace_dep_requests_net = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-host#0.1.0\",\"munio-host-linux#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-host#0.1.0\",\"name\":\"munio-host\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"name\":\"munio-host-linux\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[",
+            "{\"name\":\"munio-host\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false},",
+            "{\"name\":\"rustix\",\"kind\":null,\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}",
+            "]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-host#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"munio-host-linux#0.1.0\",\"dependencies\":[\"munio-host#0.1.0\",\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"fs\",\"net\",\"process\",\"std\",\"system\",\"use-libc\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(host_linux_workspace_dep_requests_net),
+            Err("firewall-disallowed-rustix-features".to_owned())
+        );
+
+        // 5. `munio-host-linux` must not reach `munio-trust-anchor` or management stores, and
+        //    management surfaces must never reach `munio-host-linux`.
+        let host_to_anchor = make_metadata(
+            &[
+                ("munio-trust-anchor", &[]),
+                ("munio-host-linux", &[("munio-trust-anchor", None)]),
+            ],
+            &[
+                ("munio-trust-anchor", &[]),
+                ("munio-host-linux", &["munio-trust-anchor"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&host_to_anchor),
+            Err("firewall-host-linux-disallowed-workspace-dep".to_owned())
+        );
+
+        let host_to_store = make_metadata(
+            &[
+                ("munio-store-local", &[]),
+                ("munio-host-linux", &[("munio-store-local", None)]),
+            ],
+            &[
+                ("munio-store-local", &[]),
+                ("munio-host-linux", &["munio-store-local"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&host_to_store),
+            Err("firewall-host-linux-disallowed-workspace-dep".to_owned())
+        );
+
+        let mgmt_to_host = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-cli", &[("munio-host-linux", None)]),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-cli", &["munio-host-linux"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&mgmt_to_host),
+            Err("firewall-management-depends-on-host-linux".to_owned())
+        );
+
+        // No third workspace binary/crate may co-link `munio-host-linux` with `munio-trust-anchor`
+        // or a management store (`munio-store-local`) in its non-dev closure.
+        let colink_host_and_anchor = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-orchestrator",
+                    &[("munio-host-linux", None), ("munio-trust-anchor", None)],
+                ),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-orchestrator",
+                    &["munio-host-linux", "munio-trust-anchor"],
+                ),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&colink_host_and_anchor),
+            Err("firewall-workspace-crate-links-host-linux-and-protected-crate".to_owned())
+        );
+
+        let colink_host_and_store = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-store-local", &[]),
+                (
+                    "munio-orchestrator",
+                    &[("munio-host-linux", None), ("munio-store-local", None)],
+                ),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-store-local", &[]),
+                (
+                    "munio-orchestrator",
+                    &["munio-host-linux", "munio-store-local"],
+                ),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&colink_host_and_store),
+            Err("firewall-workspace-crate-links-host-linux-and-protected-crate".to_owned())
+        );
+
+        // Dev-only co-dependency does not violate the non-dev co-link check.
+        let dev_only_colink_ok = make_metadata(
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-test-harness",
+                    &[
+                        ("munio-host-linux", Some("dev")),
+                        ("munio-trust-anchor", None),
+                    ],
+                ),
+            ],
+            &[
+                ("munio-host-linux", &[]),
+                ("munio-trust-anchor", &[]),
+                (
+                    "munio-test-harness",
+                    &["munio-host-linux", "munio-trust-anchor"],
+                ),
+            ],
+        );
+        assert_eq!(validate_graph_only(&dev_only_colink_ok), Ok(()));
     }
 }

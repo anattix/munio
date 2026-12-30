@@ -22,7 +22,7 @@ notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (ow
 [[exemptions.rustix]]
 version = "1.1.6"
 criteria = "safe-to-deploy"
-notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (owner = supply-chain, review_by = 2027-03-07): typed Unix syscall wrappers (fs, process, std, use-libc) used by munio-trust-anchor and munio-store-local for dirfd-relative custody operations while preserving #![forbid(unsafe_code)]."
+notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (owner = supply-chain, review_by = 2027-03-07): typed Unix syscall wrappers used by munio-trust-anchor and munio-store-local (fs, process, std, use-libc) for dirfd-relative custody operations and by munio-host-linux on Linux targets (fs, net, process, std, system, use-libc) for confined file operations, SO_PEERCRED peer identity, and uname fact collection while preserving #![forbid(unsafe_code)]."
 
 [[exemptions.windows-sys]]
 version = "0.61.2"

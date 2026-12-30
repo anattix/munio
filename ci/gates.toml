@@ -170,6 +170,12 @@ paths = [
     "crates/munio-host/src/error.rs",
     "crates/munio-host/src/reverify.rs",
     "crates/munio-host/src/server.rs",
+    "crates/munio-host-linux/src/backend.rs",
+    "crates/munio-host-linux/src/confinement.rs",
+    "crates/munio-host-linux/src/error.rs",
+    "crates/munio-host-linux/src/facts.rs",
+    "crates/munio-host-linux/src/ipc.rs",
+    "crates/munio-host-linux/src/os_policy.rs",
     "crates/munio-inventory/src/error.rs",
     "crates/munio-inventory/src/graph.rs",
     "crates/munio-inventory/src/identity.rs",
@@ -259,6 +265,14 @@ paths = [
     "crates/munio-trust-anchor/src/fs_guard.rs",
     "crates/munio-trust-anchor/src/model.rs",
 ]
+minimum_line_percent_per_file = 95
+maximum_surviving_viable_non_equivalent_mutants_per_file = 0
+
+[coverage.linux_decisions]
+owner = "lead"
+decision = "ADR-0006"
+target_os = "linux"
+paths = ["crates/munio-host-linux/src/linux_os.rs"]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
 
@@ -427,6 +441,10 @@ harnesses = [
     "munio_host::command::kani_proofs::kani_windows_short_name_tilde_rejected",
     "munio_host::error::kani_proofs::kani_wire_error_sanitization_collapses_auth_oracles",
     "munio_host::reverify::kani_proofs::kani_action_matches_plan_kind_partition",
+    "munio_host_linux::confinement::kani_proofs::kani_linux_file_mode_blocks_special_and_disallowed_bits",
+    "munio_host_linux::confinement::kani_proofs::kani_linux_relative_path_confinement",
+    "munio_host_linux::confinement::kani_proofs::kani_sysctl_key_to_proc_sys_path_confined",
+    "munio_host_linux::ipc::kani_proofs::kani_linux_ipc_timeout_and_peercred_bounds",
     "munio_inventory::safety::kani_proofs::kani_assertion_freshness_enforces_attestation_binding_window_and_age",
     "munio_inventory::safety::kani_proofs::kani_evaluate_profile_safety_enforces_intrusive_allow_invariants",
     "munio_inventory::safety::kani_proofs::kani_override_validation_enforces_attestation_separation_scope_and_ttl",

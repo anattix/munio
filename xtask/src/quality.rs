@@ -808,6 +808,22 @@ fn read_confined_coverage_source_with_limit(
     validate_confined_read_bytes(rel_path, bytes, max_bytes)
 }
 
+fn collect_coverage_sources_for_os(
+    repo_root: &Path,
+    rules: &[crate::evidence::CoverageRule],
+    host_os: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut source_files = BTreeMap::new();
+    for rule in rules {
+        if !rule.applies_to_os(host_os) {
+            continue;
+        }
+        let source = read_confined_coverage_source(repo_root, &rule.path, &rule.section)?;
+        source_files.insert(rule.path.clone(), source);
+    }
+    Ok(source_files)
+}
+
 /// Run `cargo llvm-cov` and verify per-file production-only coverage floors declared in
 /// `ci/gates.toml`.
 pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
@@ -816,11 +832,8 @@ pub(crate) fn run_verify_coverage(repo_root: &Path) -> Result<(), String> {
     validate_supported_llvm_version(&rustc_vv)?;
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
-    let mut source_files = BTreeMap::new();
-    for rule in parse_coverage_rules(&gates_toml)? {
-        let source = read_confined_coverage_source(repo_root, &rule.path, &rule.section)?;
-        source_files.insert(rule.path, source);
-    }
+    let rules = parse_coverage_rules(&gates_toml)?;
+    let source_files = collect_coverage_sources_for_os(repo_root, &rules, std::env::consts::OS)?;
     let cargo = cargo_bin();
     let cov_json = run_step_capture_stdout(
         repo_root,
@@ -2070,6 +2083,40 @@ mod tests {
                 timeout: 0,
                 unviable: 0,
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_coverage_sources_for_os_skips_non_matching_target_os() -> Result<(), String> {
+        let dir = create_exclusive_temp_dir_with_override(
+            "munio-xtask-cov-os-filter-test",
+            test_temp_dir_override(),
+        )?;
+        let _guard = TempDirGuard(dir.clone());
+        let src_dir = dir.join("crates/demo/src");
+        fs::create_dir_all(&src_dir).map_err(|e| format!("create src dir: {e}"))?;
+        fs::write(src_dir.join("lib.rs"), "pub fn ok() -> u32 { 1 }\n")
+            .map_err(|e| format!("write lib.rs: {e}"))?;
+
+        let gates_toml = concat!(
+            "[coverage.shared]\n",
+            "paths = [\"crates/demo/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "[coverage.linux_only]\n",
+            "target_os = \"linux\"\n",
+            "paths = [\"crates/demo/src/linux_os.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+        );
+        let rules = parse_coverage_rules(gates_toml)?;
+
+        let macos_sources = collect_coverage_sources_for_os(&dir, &rules, "macos")?;
+        assert_eq!(macos_sources.len(), 1);
+        assert!(macos_sources.contains_key("crates/demo/src/lib.rs"));
+
+        assert!(
+            collect_coverage_sources_for_os(&dir, &rules, "linux").is_err(),
+            "linux host must fail closed when linux-only coverage source is missing"
         );
         Ok(())
     }
