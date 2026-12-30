@@ -419,7 +419,9 @@ impl DigestAlgorithm {
         match raw {
             "sha256" => Ok(Self::Sha256),
             "sha512" => Ok(Self::Sha512),
-            other => Err(ProtoError::UnsupportedDigestAlgorithm(other.to_string())),
+            other => Err(ProtoError::UnsupportedDigestAlgorithm(
+                crate::error::bound_diagnostic_string(other),
+            )),
         }
     }
 
@@ -694,7 +696,7 @@ impl CanonicalCarrier {
         if carrier.schema_id != expected_schema {
             return Err(ProtoError::SchemaMismatch {
                 expected: expected_schema,
-                actual: carrier.schema_id,
+                actual: crate::error::bound_diagnostic_string(&carrier.schema_id),
             });
         }
         Ok(carrier)
@@ -865,7 +867,9 @@ impl CanonicalCarrier {
 
         for ext in &critical_extensions {
             if !supported_critical_extensions.contains(&ext.as_str()) {
-                return Err(ProtoError::UnknownCriticalExtension(ext.clone()));
+                return Err(ProtoError::UnknownCriticalExtension(
+                    crate::error::bound_diagnostic_string(ext),
+                ));
             }
         }
 
@@ -1030,7 +1034,9 @@ impl RetryClass {
             "after_reauth" => Ok(Self::AfterReauth),
             "after_operator" => Ok(Self::AfterOperator),
             "query_outcome" => Ok(Self::QueryOutcome),
-            other => Err(ProtoError::InvalidRetryClass(other.to_string())),
+            other => Err(ProtoError::InvalidRetryClass(
+                crate::error::bound_diagnostic_string(other),
+            )),
         }
     }
 }
@@ -1462,25 +1468,57 @@ impl ResponseCarrier {
 }
 
 /// Minimal Proto3 `google.protobuf.Any` message (`tag 1 = type_url`, `tag 2 = value`), preserving
-/// unknown Proto3 fields losslessly and rejecting duplicate singular tags fail-closed.
+/// unknown Proto3 fields losslessly and rejecting duplicate singular tags or oversized fields
+/// fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtobufAny {
+    type_url: String,
+    value: Vec<u8>,
+    unknown_fields: Vec<UnknownField>,
+}
+
+impl ProtobufAny {
+    /// Construct a validated `google.protobuf.Any` message after enforcing
+    /// `type_url.len() <= MAX_FIELD_STRING_BYTES`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] (`"type_url"`) when `type_url` exceeds
+    /// [`MAX_FIELD_STRING_BYTES`].
+    pub fn new(type_url: impl Into<String>, value: Vec<u8>) -> Result<Self, ProtoError> {
+        let type_url = type_url.into();
+        if type_url.len() > MAX_FIELD_STRING_BYTES {
+            return Err(ProtoError::LimitExceeded { limit: "type_url" });
+        }
+        Ok(Self {
+            type_url,
+            value,
+            unknown_fields: Vec::new(),
+        })
+    }
+
     /// Type URL (e.g. `"type.googleapis.com/munio.agent.v1.ErrorCarrier"`).
-    pub type_url: String,
+    #[must_use]
+    pub fn type_url(&self) -> &str {
+        &self.type_url
+    }
+
     /// Serialized Proto3 payload bytes.
-    pub value: Vec<u8>,
+    #[must_use]
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
     ///
     /// Preserved unknown fields receive no cryptographic integrity guarantee from [`ProtobufAny`]
     /// and must never drive authorization or trusted behavior.
-    pub unknown_fields: Vec<UnknownField>,
-}
-
-impl ProtobufAny {
-    /// Encode this `google.protobuf.Any` message into Proto3 wire bytes, preserving any retained
-    /// unknown fields.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn unknown_fields(&self) -> &[UnknownField] {
+        &self.unknown_fields
+    }
+
+    fn encode_raw(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.type_url.len() + self.value.len() + 16);
         if !self.type_url.is_empty() {
             encode_string_field(1, &self.type_url, &mut out);
@@ -1492,6 +1530,23 @@ impl ProtobufAny {
             unknown.encode_into(&mut out);
         }
         out
+    }
+
+    /// Encode this `google.protobuf.Any` message into Proto3 wire bytes within `max_bytes`,
+    /// preserving any retained unknown fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::MessageTooLarge`] when the encoded wire length exceeds `max_bytes`.
+    pub fn encode(&self, max_bytes: u32) -> Result<Vec<u8>, ProtoError> {
+        let out = self.encode_raw();
+        if out.len() > max_bytes as usize {
+            return Err(ProtoError::MessageTooLarge {
+                actual: out.len(),
+                limit: max_bytes,
+            });
+        }
+        Ok(out)
     }
 
     /// Decode a `google.protobuf.Any` message from Proto3 wire bytes.
@@ -1568,26 +1623,66 @@ impl ProtobufAny {
 
 /// Minimal Proto3 `google.rpc.Status` message encoded inside the `grpc-status-details-bin`
 /// trailer (`tag 1 = code`, `tag 2 = message`, `tag 3 = repeated google.protobuf.Any details`),
-/// preserving unknown Proto3 fields losslessly and rejecting duplicate singular tags fail-closed.
+/// preserving unknown Proto3 fields losslessly and rejecting duplicate singular tags or budget
+/// violations fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoogleRpcStatus {
-    /// Canonical gRPC status code (`0..=16`).
-    pub code: GrpcStatusCode,
-    /// Human-readable status summary.
-    pub message: String,
-    /// Attached structured detail payloads.
-    pub details: Vec<ProtobufAny>,
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// # Integrity Boundary
-    ///
-    /// Unknown fields are preserved solely for Proto3 wire-format round-trip fidelity and are NOT
-    /// authenticated or integrity-covered by any signature on embedded payloads. Security-sensitive
-    /// consumers MUST ignore unknown fields when making authorization or trust decisions.
-    pub unknown_fields: Vec<UnknownField>,
+    code: GrpcStatusCode,
+    message: String,
+    details: Vec<ProtobufAny>,
+    unknown_fields: Vec<UnknownField>,
 }
 
 impl GoogleRpcStatus {
+    /// Construct a validated `google.rpc.Status` message after enforcing
+    /// [`MAX_FIELD_STRING_BYTES`] on `message`, [`MAX_STATUS_DETAILS`] on `details`, and the
+    /// shared aggregate unknown-field count ([`MAX_UNKNOWN_FIELDS`]) and byte
+    /// ([`MAX_UNKNOWN_FIELD_BYTES`]) budgets across all nested [`ProtobufAny`] details.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] when `message`, `details`, or aggregate nested
+    /// unknown-field budgets exceed their limits.
+    pub fn new(
+        code: GrpcStatusCode,
+        message: impl Into<String>,
+        details: Vec<ProtobufAny>,
+    ) -> Result<Self, ProtoError> {
+        let message = message.into();
+        if message.len() > MAX_FIELD_STRING_BYTES {
+            return Err(ProtoError::LimitExceeded { limit: "message" });
+        }
+        if details.len() > MAX_STATUS_DETAILS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "status_details",
+            });
+        }
+        let mut total_unknown_count: usize = 0;
+        let mut total_unknown_bytes: usize = 0;
+        for any in &details {
+            total_unknown_count = total_unknown_count.saturating_add(any.unknown_fields.len());
+            if total_unknown_count > MAX_UNKNOWN_FIELDS {
+                return Err(ProtoError::LimitExceeded {
+                    limit: "max_unknown_fields",
+                });
+            }
+            for unknown in &any.unknown_fields {
+                total_unknown_bytes = total_unknown_bytes.saturating_add(unknown.raw_value.len());
+                if total_unknown_bytes > MAX_UNKNOWN_FIELD_BYTES {
+                    return Err(ProtoError::LimitExceeded {
+                        limit: "max_unknown_field_bytes",
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            code,
+            message,
+            details,
+            unknown_fields: Vec::new(),
+        })
+    }
+
     /// Construct a `google.rpc.Status` carrying an embedded `ErrorCarrier` after validating
     /// `message` byte length against [`MAX_FIELD_STRING_BYTES`] and error precedence between
     /// `code`, `detail`, and `ambiguity`.
@@ -1604,27 +1699,49 @@ impl GoogleRpcStatus {
         detail: &ErrorDetail,
         ambiguity: OutcomeAmbiguity,
     ) -> Result<Self, ProtoError> {
-        if message.len() > MAX_FIELD_STRING_BYTES {
-            return Err(ProtoError::LimitExceeded { limit: "message" });
-        }
         validate_error_precedence(code, detail, ambiguity)?;
         let carrier = ErrorCarrier::from_detail(detail)?;
-        Ok(Self {
-            code,
-            message: message.to_string(),
-            details: alloc::vec![ProtobufAny {
-                type_url: package.error_carrier_type_url().to_string(),
-                value: carrier.encode(),
-                unknown_fields: Vec::new(),
-            }],
-            unknown_fields: Vec::new(),
-        })
+        let any = ProtobufAny::new(package.error_carrier_type_url(), carrier.encode())?;
+        Self::new(code, message, alloc::vec![any])
+    }
+
+    /// Canonical gRPC status code (`0..=16`).
+    #[must_use]
+    pub const fn code(&self) -> GrpcStatusCode {
+        self.code
+    }
+
+    /// Human-readable status summary.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Attached structured detail payloads.
+    #[must_use]
+    pub fn details(&self) -> &[ProtobufAny] {
+        &self.details
+    }
+
+    /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// # Integrity Boundary
+    ///
+    /// Unknown fields are preserved solely for Proto3 wire-format round-trip fidelity and are NOT
+    /// authenticated or integrity-covered by any signature on embedded payloads. Security-sensitive
+    /// consumers MUST ignore unknown fields when making authorization or trust decisions.
+    #[must_use]
+    pub fn unknown_fields(&self) -> &[UnknownField] {
+        &self.unknown_fields
     }
 
     /// Encode this `google.rpc.Status` into Proto3 wire bytes suitable for
-    /// `grpc-status-details-bin`, preserving any retained unknown fields.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    /// `grpc-status-details-bin` within `max_bytes`, preserving any retained unknown fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::MessageTooLarge`] when the encoded wire length exceeds `max_bytes`.
+    pub fn encode(&self, max_bytes: u32) -> Result<Vec<u8>, ProtoError> {
         let mut out = Vec::new();
         let code_i32 = self.code.as_i32();
         if code_i32 != 0 {
@@ -1635,13 +1752,19 @@ impl GoogleRpcStatus {
             encode_string_field(2, &self.message, &mut out);
         }
         for any in &self.details {
-            let encoded_any = any.encode();
+            let encoded_any = any.encode_raw();
             encode_bytes_field(3, &encoded_any, &mut out);
         }
         for unknown in &self.unknown_fields {
             unknown.encode_into(&mut out);
         }
-        out
+        if out.len() > max_bytes as usize {
+            return Err(ProtoError::MessageTooLarge {
+                actual: out.len(),
+                limit: max_bytes,
+            });
+        }
+        Ok(out)
     }
 
     /// Decode a `google.rpc.Status` from `grpc-status-details-bin` bytes.
@@ -2227,9 +2350,22 @@ mod tests {
         );
         assert!(status.is_ok());
         if let Ok(st) = status {
-            let encoded = st.encode();
-            let decoded = GoogleRpcStatus::decode(&encoded, DEFAULT_MAX_MESSAGE_BYTES);
-            assert_eq!(decoded, Ok(st.clone()));
+            let encoded = st.encode(DEFAULT_MAX_MESSAGE_BYTES);
+            assert!(encoded.is_ok());
+            if let Ok(encoded) = encoded {
+                let decoded = GoogleRpcStatus::decode(&encoded, DEFAULT_MAX_MESSAGE_BYTES);
+                assert_eq!(decoded, Ok(st.clone()));
+            }
+            assert_eq!(st.code(), GrpcStatusCode::FailedPrecondition);
+            assert_eq!(st.message(), "precondition failed");
+            assert_eq!(st.details().len(), 1);
+            assert_eq!(
+                st.details()[0].type_url(),
+                RpcPackage::MunioAgentV1.error_carrier_type_url()
+            );
+            assert!(!st.details()[0].value().is_empty());
+            assert!(st.details()[0].unknown_fields().is_empty());
+            assert!(st.unknown_fields().is_empty());
             assert_eq!(
                 st.extract_verified_error_detail(
                     RpcPackage::MunioAgentV1,
@@ -2248,17 +2384,20 @@ mod tests {
             );
 
             // Duplicate matching ErrorCarrier details rejected.
-            let mut dup_st = st;
-            let first = dup_st.details[0].clone();
-            dup_st.details.push(first);
-            assert_eq!(
-                dup_st.extract_verified_error_detail(
-                    RpcPackage::MunioAgentV1,
-                    DEFAULT_MAX_MESSAGE_BYTES,
-                    OutcomeAmbiguity::Definite,
-                ),
-                Err(ProtoError::AmbiguousResponseOutcome)
-            );
+            let first = st.details()[0].clone();
+            let dup_st =
+                GoogleRpcStatus::new(st.code(), st.message(), alloc::vec![first.clone(), first]);
+            assert!(dup_st.is_ok());
+            if let Ok(dup_st) = dup_st {
+                assert_eq!(
+                    dup_st.extract_verified_error_detail(
+                        RpcPackage::MunioAgentV1,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        OutcomeAmbiguity::Definite,
+                    ),
+                    Err(ProtoError::AmbiguousResponseOutcome)
+                );
+            }
         }
 
         // Post-submission ambiguous CANCELLED allows QueryOutcome with matching error code.
@@ -2972,12 +3111,11 @@ mod tests {
 
         // ProtobufAny edge cases: empty encode/decode, size limit, wrong wire type, duplicate
         // singular tags, and unknown-field preservation.
-        let empty_any = ProtobufAny {
-            type_url: String::new(),
-            value: Vec::new(),
-            unknown_fields: Vec::new(),
+        let empty_any = match ProtobufAny::new("", Vec::new()) {
+            Ok(a) => a,
+            Err(_) => return,
         };
-        assert!(empty_any.encode().is_empty());
+        assert_eq!(empty_any.encode(16), Ok(Vec::new()));
         assert_eq!(ProtobufAny::decode(&[], 16), Ok(empty_any));
         assert_eq!(
             ProtobufAny::decode(&[0u8; 5], 4),
@@ -3009,12 +3147,13 @@ mod tests {
             wire_type: WireType::Varint,
             raw_value: alloc::vec![1],
         };
-        let mut any_with_unk = ProtobufAny {
-            type_url: "t".to_string(),
-            value: b"v".to_vec(),
-            unknown_fields: Vec::new(),
-        }
-        .encode();
+        let mut any_with_unk = match ProtobufAny::new("t", b"v".to_vec()) {
+            Ok(a) => match a.encode(64) {
+                Ok(b) => b,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
         any_unk.encode_into(&mut any_with_unk);
         let decoded_any = ProtobufAny::decode(&any_with_unk, 64);
         assert_eq!(
@@ -3026,18 +3165,16 @@ mod tests {
             })
         );
         if let Ok(a) = decoded_any {
-            assert_eq!(a.encode(), any_with_unk);
+            assert_eq!(a.encode(64), Ok(any_with_unk));
         }
 
         // GoogleRpcStatus edge cases: Ok/empty encode, size limit, wire types, duplicate singular
         // tags, invalid code, detail cap, unknown-field preservation.
-        let ok_status = GoogleRpcStatus {
-            code: GrpcStatusCode::Ok,
-            message: String::new(),
-            details: Vec::new(),
-            unknown_fields: Vec::new(),
+        let ok_status = match GoogleRpcStatus::new(GrpcStatusCode::Ok, "", Vec::new()) {
+            Ok(s) => s,
+            Err(_) => return,
         };
-        assert!(ok_status.encode().is_empty());
+        assert_eq!(ok_status.encode(16), Ok(Vec::new()));
         assert_eq!(GoogleRpcStatus::decode(&[], 16), Ok(ok_status));
         assert_eq!(
             GoogleRpcStatus::decode(&[0u8; 5], 4),
@@ -3222,7 +3359,7 @@ mod tests {
             })
         );
         if let Ok(s) = decoded_st_unk {
-            assert_eq!(s.encode(), st_unk);
+            assert_eq!(s.encode(64), Ok(st_unk));
         }
     }
 
@@ -3337,23 +3474,46 @@ mod tests {
             let resp_len = u32::try_from(resp_bytes.len()).unwrap_or(u32::MAX);
             assert!(ResponseCarrier::decode_and_verify(&resp_bytes, resp_len, "s", &[]).is_ok());
         }
-        let any = ProtobufAny {
-            type_url: "type.googleapis.com/munio.agent.v1.ErrorCarrier".to_string(),
-            value: alloc::vec![1, 2, 3],
-            unknown_fields: Vec::new(),
+        let any = match ProtobufAny::new(
+            "type.googleapis.com/munio.agent.v1.ErrorCarrier",
+            alloc::vec![1, 2, 3],
+        ) {
+            Ok(a) => a,
+            Err(_) => return,
         };
-        let any_bytes = any.encode();
+        let any_bytes = match any.encode(DEFAULT_MAX_MESSAGE_BYTES) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
         let any_len = u32::try_from(any_bytes.len()).unwrap_or(u32::MAX);
+        assert_eq!(any.encode(any_len), Ok(any_bytes.clone()));
+        assert_eq!(
+            any.encode(any_len - 1),
+            Err(ProtoError::MessageTooLarge {
+                actual: any_bytes.len(),
+                limit: any_len - 1,
+            })
+        );
         assert_eq!(ProtobufAny::decode(&any_bytes, any_len), Ok(any));
 
-        let st = GoogleRpcStatus {
-            code: GrpcStatusCode::PermissionDenied,
-            message: "denied".to_string(),
-            details: Vec::new(),
-            unknown_fields: Vec::new(),
+        let st = match GoogleRpcStatus::new(GrpcStatusCode::PermissionDenied, "denied", Vec::new())
+        {
+            Ok(s) => s,
+            Err(_) => return,
         };
-        let st_bytes = st.encode();
+        let st_bytes = match st.encode(DEFAULT_MAX_MESSAGE_BYTES) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
         let st_len = u32::try_from(st_bytes.len()).unwrap_or(u32::MAX);
+        assert_eq!(st.encode(st_len), Ok(st_bytes.clone()));
+        assert_eq!(
+            st.encode(st_len - 1),
+            Err(ProtoError::MessageTooLarge {
+                actual: st_bytes.len(),
+                limit: st_len - 1,
+            })
+        );
         assert_eq!(GoogleRpcStatus::decode(&st_bytes, st_len), Ok(st));
 
         // GoogleRpcStatus constructor and decoder message length boundaries at 4,096 and 4,097
@@ -3396,9 +3556,12 @@ mod tests {
             );
             assert!(built.is_ok());
             if let Ok(built_st) = built {
-                let encoded = built_st.encode();
-                let decoded = GoogleRpcStatus::decode(&encoded, DEFAULT_MAX_MESSAGE_BYTES);
-                assert_eq!(decoded, Ok(built_st));
+                let encoded = built_st.encode(DEFAULT_MAX_MESSAGE_BYTES);
+                assert!(encoded.is_ok());
+                if let Ok(encoded) = encoded {
+                    let decoded = GoogleRpcStatus::decode(&encoded, DEFAULT_MAX_MESSAGE_BYTES);
+                    assert_eq!(decoded, Ok(built_st));
+                }
             }
         }
         // Keep utf8_2byte_4096 live without mut warning.
@@ -3419,18 +3582,213 @@ mod tests {
                 ),
                 Err(ProtoError::LimitExceeded { limit: "message" })
             );
+            assert_eq!(
+                GoogleRpcStatus::new(GrpcStatusCode::PermissionDenied, over_msg, Vec::new()),
+                Err(ProtoError::LimitExceeded { limit: "message" })
+            );
             // Receiver decode also rejects 4,097-byte wire messages even under a large outer cap.
-            let raw_over = GoogleRpcStatus {
-                code: GrpcStatusCode::PermissionDenied,
-                message: over_msg.to_string(),
-                details: Vec::new(),
-                unknown_fields: Vec::new(),
-            }
-            .encode();
+            let mut raw_over = Vec::new();
+            encode_tag(1, WireType::Varint, &mut raw_over);
+            encode_varint_u64(
+                u64::from(GrpcStatusCode::PermissionDenied.as_i32().cast_unsigned()),
+                &mut raw_over,
+            );
+            encode_string_field(2, over_msg, &mut raw_over);
             assert_eq!(
                 GoogleRpcStatus::decode(&raw_over, DEFAULT_MAX_MESSAGE_BYTES),
                 Err(ProtoError::LimitExceeded { limit: "message" })
             );
+        }
+
+        // ProtobufAny::new enforces MAX_FIELD_STRING_BYTES on type_url.
+        assert!(ProtobufAny::new(ascii_4096.clone(), Vec::new()).is_ok());
+        assert_eq!(
+            ProtobufAny::new(ascii_4097, Vec::new()),
+            Err(ProtoError::LimitExceeded { limit: "type_url" })
+        );
+
+        // GoogleRpcStatus::new enforces MAX_STATUS_DETAILS and aggregate nested unknown-field
+        // count and byte budgets across decoded ProtobufAny details.
+        let empty_detail = match ProtobufAny::new("", Vec::new()) {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        assert!(
+            GoogleRpcStatus::new(
+                GrpcStatusCode::Internal,
+                &ascii_4096,
+                alloc::vec![empty_detail.clone(); MAX_STATUS_DETAILS],
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            GoogleRpcStatus::new(
+                GrpcStatusCode::Internal,
+                "too many",
+                alloc::vec![empty_detail; MAX_STATUS_DETAILS + 1],
+            ),
+            Err(ProtoError::LimitExceeded {
+                limit: "status_details"
+            })
+        );
+
+        let build_decoded_any_with_unknowns =
+            |count: usize, payload_len: usize| -> Option<ProtobufAny> {
+                let mut buf = Vec::new();
+                let val = alloc::vec![0xCDu8; payload_len];
+                for i in 0..count {
+                    let tag = 10u32 + (i as u32);
+                    if payload_len == 0 {
+                        encode_tag(tag, WireType::Varint, &mut buf);
+                        buf.push(1);
+                    } else {
+                        encode_bytes_field(tag, &val, &mut buf);
+                    }
+                }
+                ProtobufAny::decode(&buf, DEFAULT_MAX_MESSAGE_BYTES).ok()
+            };
+        if let (Some(any32), Some(any33)) = (
+            build_decoded_any_with_unknowns(32, 0),
+            build_decoded_any_with_unknowns(33, 0),
+        ) {
+            assert_eq!(any32.unknown_fields().len(), 32);
+            assert!(
+                GoogleRpcStatus::new(
+                    GrpcStatusCode::Internal,
+                    "exact count",
+                    alloc::vec![any32.clone(), any32.clone()],
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                GoogleRpcStatus::new(
+                    GrpcStatusCode::Internal,
+                    "over count",
+                    alloc::vec![any33, any32],
+                ),
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_unknown_fields"
+                })
+            );
+        }
+
+        // GoogleRpcStatus::unknown_fields exposes preserved unknown wire fields.
+        let mut status_with_unknown = Vec::new();
+        encode_tag(1, WireType::Varint, &mut status_with_unknown);
+        encode_varint_u64(
+            u64::from(GrpcStatusCode::Internal.as_i32().cast_unsigned()),
+            &mut status_with_unknown,
+        );
+        encode_string_field(2, "with-unknown", &mut status_with_unknown);
+        encode_tag(9, WireType::Varint, &mut status_with_unknown);
+        encode_varint_u64(7, &mut status_with_unknown);
+        let decoded_status_res =
+            GoogleRpcStatus::decode(&status_with_unknown, DEFAULT_MAX_MESSAGE_BYTES);
+        assert!(decoded_status_res.is_ok());
+        if let Ok(decoded_status) = decoded_status_res {
+            assert_eq!(decoded_status.unknown_fields().len(), 1);
+            assert_eq!(decoded_status.unknown_fields()[0].tag, 9);
+        }
+        let half_unk = MAX_UNKNOWN_FIELD_BYTES / 2;
+        if let (Some(any_half_a), Some(any_half_b), Some(any_half_plus_one)) = (
+            build_decoded_any_with_unknowns(1, half_unk),
+            build_decoded_any_with_unknowns(1, MAX_UNKNOWN_FIELD_BYTES - half_unk),
+            build_decoded_any_with_unknowns(1, (MAX_UNKNOWN_FIELD_BYTES - half_unk) + 1),
+        ) {
+            assert!(
+                GoogleRpcStatus::new(
+                    GrpcStatusCode::Internal,
+                    "exact bytes",
+                    alloc::vec![any_half_a.clone(), any_half_b],
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                GoogleRpcStatus::new(
+                    GrpcStatusCode::Internal,
+                    "over bytes",
+                    alloc::vec![any_half_a, any_half_plus_one],
+                ),
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_unknown_field_bytes"
+                })
+            );
+        }
+
+        // Oversized multibyte diagnostic values are bounded at construction across wire errors
+        // (both stored String length and derived Debug rendering).
+        let long_multibyte = "€".repeat(80); // 240 UTF-8 bytes > MAX_DIAGNOSTIC_VALUE_BYTES (128).
+        let alg_err = DigestAlgorithm::parse(&long_multibyte);
+        assert!(
+            matches!(alg_err, Err(ProtoError::UnsupportedDigestAlgorithm(_))),
+            "expected bounded UnsupportedDigestAlgorithm, got {alg_err:?}"
+        );
+        if let Err(ProtoError::UnsupportedDigestAlgorithm(ref stored)) = alg_err {
+            assert!(stored.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+            assert!(stored.ends_with("..."));
+            assert!(alloc::format!("{alg_err:?}").len() < long_multibyte.len());
+        }
+
+        let retry_err = RetryClass::parse(&long_multibyte);
+        assert!(
+            matches!(retry_err, Err(ProtoError::InvalidRetryClass(_))),
+            "expected bounded InvalidRetryClass, got {retry_err:?}"
+        );
+        if let Err(ProtoError::InvalidRetryClass(ref stored)) = retry_err {
+            assert!(stored.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+            assert!(stored.ends_with("..."));
+            assert!(alloc::format!("{retry_err:?}").len() < long_multibyte.len());
+        }
+
+        let schema_carrier_res = CanonicalCarrier::build_verified(
+            &long_multibyte,
+            r#"{"k":1}"#,
+            DigestAlgorithm::Sha256,
+            "req-long-schema",
+            &[],
+        );
+        assert!(schema_carrier_res.is_ok());
+        if let Ok(long_schema_carrier) = schema_carrier_res {
+            let schema_err = CanonicalCarrier::decode_and_verify(
+                &long_schema_carrier.encode(),
+                DEFAULT_MAX_MESSAGE_BYTES,
+                "ExpectedSchema",
+                &[],
+            );
+            assert!(
+                matches!(schema_err, Err(ProtoError::SchemaMismatch { .. })),
+                "expected bounded SchemaMismatch, got {schema_err:?}"
+            );
+            if let Err(ProtoError::SchemaMismatch { ref actual, .. }) = schema_err {
+                assert!(actual.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+                assert!(actual.ends_with("..."));
+                assert!(alloc::format!("{schema_err:?}").len() < long_multibyte.len());
+            }
+        }
+
+        let ext_carrier_res = CanonicalCarrier::build_verified(
+            "ExpectedSchema",
+            r#"{"k":1}"#,
+            DigestAlgorithm::Sha256,
+            "req-long-ext",
+            &[long_multibyte.as_str()],
+        );
+        assert!(ext_carrier_res.is_ok());
+        if let Ok(long_ext_carrier) = ext_carrier_res {
+            let ext_err = CanonicalCarrier::decode_any_schema_and_verify(
+                &long_ext_carrier.encode(),
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+            );
+            assert!(
+                matches!(ext_err, Err(ProtoError::UnknownCriticalExtension(_))),
+                "expected bounded UnknownCriticalExtension, got {ext_err:?}"
+            );
+            if let Err(ProtoError::UnknownCriticalExtension(ref stored)) = ext_err {
+                assert!(stored.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+                assert!(stored.ends_with("..."));
+                assert!(alloc::format!("{ext_err:?}").len() < long_multibyte.len());
+            }
         }
     }
 

@@ -416,9 +416,15 @@ pub struct AgentNegotiation {
 }
 
 impl AgentNegotiation {
-    /// Re-verify all cryptographic profile, suite, assurance-label, exception/selection
-    /// reference, signing-key-set epoch range (`min_key_set_epoch..=current_key_set_epoch`), and
-    /// limit invariants on an [`AgentNegotiation`] received over the wire.
+    /// Re-verify self-contained syntactic, cryptographic profile, suite, assurance-label,
+    /// exception/selection reference, signing-key-set epoch range
+    /// (`min_key_set_epoch..=current_key_set_epoch`), and limit invariants on an
+    /// [`AgentNegotiation`] received over the wire.
+    ///
+    /// This method validates the negotiation payload in isolation and does **not** verify that a
+    /// peer's reply matches an agent's prior [`AgentHello`] offer. Agents validating a server
+    /// negotiation response against their own [`AgentHello`] MUST call
+    /// [`Self::verify_against_hello`].
     ///
     /// # Errors
     ///
@@ -476,6 +482,89 @@ impl AgentNegotiation {
                 reason: "assurance_label_mismatch",
             });
         }
+        Ok(())
+    }
+
+    /// Verify that an [`AgentNegotiation`] received over the wire is both internally valid
+    /// ([`Self::validate`]) and strictly bound to the originating [`AgentHello`] offer:
+    ///
+    /// - `hello` passes [`AgentHello::validate`] and `self` passes [`Self::validate`],
+    /// - `tenant_id` and `agent_id` match `hello` in constant time,
+    /// - `protocol_train` and `key_set_epoch` match `hello`,
+    /// - `transport_binding`, `crypto_profile`, `envelope_suite`, and `signature_suite` were all
+    ///   offered by `hello`,
+    /// - `negotiated_schema_versions` and `negotiated_capabilities` are subsets of `hello`, and
+    /// - `effective_limits` do not exceed `hello.requested_limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] when `hello` or `self` fails validation or when any negotiated
+    /// field deviates from `hello`.
+    pub fn verify_against_hello(
+        &self,
+        hello: &AgentHello,
+        min_key_set_epoch: u64,
+        current_key_set_epoch: u64,
+    ) -> Result<(), ProtoError> {
+        hello.validate()?;
+        self.validate(min_key_set_epoch, current_key_set_epoch)?;
+
+        let tenant_matches = ct_eq_bytes(self.tenant_id.as_bytes(), hello.tenant_id.as_bytes());
+        let agent_matches = ct_eq_bytes(self.agent_id.as_bytes(), hello.agent_id.as_bytes());
+        if !(tenant_matches && agent_matches) {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "authenticated_identity_mismatch",
+            });
+        }
+        if self.protocol_train != hello.protocol_train {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "protocol_train_mismatch",
+            });
+        }
+        if self.key_set_epoch != hello.key_set_epoch {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_mismatch",
+            });
+        }
+        if !hello.transport_bindings.contains(&self.transport_binding) {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "transport_binding_not_offered",
+            });
+        }
+        if !hello.offered_crypto_profiles.contains(&self.crypto_profile) {
+            return Err(ProtoError::CryptoPolicyViolation {
+                reason: "profile_not_offered",
+            });
+        }
+        if !hello.offered_envelope_suites.contains(&self.envelope_suite) {
+            return Err(ProtoError::CryptoPolicyViolation {
+                reason: "envelope_suite_not_offered",
+            });
+        }
+        if !hello
+            .offered_signature_suites
+            .contains(&self.signature_suite)
+        {
+            return Err(ProtoError::CryptoPolicyViolation {
+                reason: "signature_suite_not_offered",
+            });
+        }
+        for schema in &self.negotiated_schema_versions {
+            if !hello.schema_versions.contains(schema) {
+                return Err(ProtoError::ProtocolIncompatible {
+                    reason: "negotiated_schema_not_offered",
+                });
+            }
+        }
+        for cap in &self.negotiated_capabilities {
+            if !hello.capabilities.contains(cap) {
+                return Err(ProtoError::ProtocolIncompatible {
+                    reason: "negotiated_capability_not_offered",
+                });
+            }
+        }
+        self.effective_limits
+            .enforce_within_quota(&hello.requested_limits)?;
         Ok(())
     }
 }
@@ -609,7 +698,9 @@ pub fn negotiate_agent_session(
             .iter()
             .any(|s| s == ext)
         {
-            return Err(ProtoError::UnknownCriticalExtension(ext.clone()));
+            return Err(ProtoError::UnknownCriticalExtension(
+                crate::error::bound_diagnostic_string(ext),
+            ));
         }
     }
 
@@ -968,7 +1059,9 @@ impl RelayHopEnvelope {
     pub fn record_hop(&mut self, relay_id: &str) -> Result<(), ProtoError> {
         validate_non_empty_id(relay_id, "relay_id")?;
         if self.visited_relays.iter().any(|seen| seen == relay_id) {
-            return Err(ProtoError::RelayLoopDetected(relay_id.to_string()));
+            return Err(ProtoError::RelayLoopDetected(
+                crate::error::bound_diagnostic_string(relay_id),
+            ));
         }
         let next_hops = self.visited_relays.len() + 1;
         if next_hops > usize::from(self.max_hops) {
@@ -2052,5 +2145,221 @@ mod tests {
                 limit: "negotiated_capabilities"
             })
         );
+    }
+
+    #[test]
+    fn agent_negotiation_verify_against_hello_enforces_all_offer_bindings() {
+        let hello = base_hello();
+        let peer = base_peer();
+        let policy = base_policy();
+        let floor = policy.min_key_set_epoch;
+        let current = policy.current_key_set_epoch;
+        let base_neg = match negotiate_agent_session(&hello, &peer, &policy) {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        assert_eq!(
+            base_neg.verify_against_hello(&hello, floor, current),
+            Ok(())
+        );
+
+        // Invalid hello fails first.
+        let mut invalid_hello = hello.clone();
+        invalid_hello.agent_id.clear();
+        assert_eq!(
+            base_neg.verify_against_hello(&invalid_hello, floor, current),
+            Err(ProtoError::MissingRequiredField { field: "agent_id" })
+        );
+
+        // Invalid negotiation (e.g., epoch below floor) fails before offer checks.
+        let mut below_floor = base_neg.clone();
+        below_floor.key_set_epoch = floor - 1;
+        assert_eq!(
+            below_floor.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_below_floor"
+            })
+        );
+
+        // Mismatched tenant_id.
+        let mut wrong_tenant = base_neg.clone();
+        wrong_tenant.tenant_id = "tenant-other".to_string();
+        assert_eq!(
+            wrong_tenant.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "authenticated_identity_mismatch"
+            })
+        );
+
+        // Mismatched agent_id.
+        let mut wrong_agent = base_neg.clone();
+        wrong_agent.agent_id = "agent-other".to_string();
+        assert_eq!(
+            wrong_agent.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "authenticated_identity_mismatch"
+            })
+        );
+
+        // Mismatched protocol_train.
+        let mut wrong_train = base_neg.clone();
+        wrong_train.protocol_train = hello.protocol_train + 1;
+        assert_eq!(
+            wrong_train.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "protocol_train_mismatch"
+            })
+        );
+
+        // Mismatched key_set_epoch (still within floor..=current so self.validate() passes).
+        let mut wrong_epoch = base_neg.clone();
+        wrong_epoch.key_set_epoch = floor;
+        assert_ne!(wrong_epoch.key_set_epoch, hello.key_set_epoch);
+        assert_eq!(
+            wrong_epoch.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_mismatch"
+            })
+        );
+
+        // Unoffered transport_binding.
+        let mut h2_only_hello = hello.clone();
+        h2_only_hello.transport_bindings = vec![TransportBinding::H2GrpcV1];
+        assert_eq!(base_neg.transport_binding, TransportBinding::H3MunioGrpcV1);
+        assert_eq!(
+            base_neg.verify_against_hello(&h2_only_hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "transport_binding_not_offered"
+            })
+        );
+
+        // Unoffered crypto_profile (internally consistent CNSA 2.0 negotiation vs hybrid-only hello).
+        let mut hybrid_only_hello = hello.clone();
+        hybrid_only_hello.offered_crypto_profiles = vec![CryptoProfile::HybridDefenseInDepth];
+        let mut cnsa_neg = base_neg.clone();
+        cnsa_neg.crypto_profile = CryptoProfile::Cnsa2_0;
+        cnsa_neg.envelope_suite = EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm;
+        cnsa_neg.signature_suite = SignatureSuite::Cnsa2MlDsa87;
+        cnsa_neg.assurance_label = AssuranceLabel::CnsaSingleFamily;
+        cnsa_neg.profile_exception_ref = None;
+        cnsa_neg.profile_selection_ref = Some(Sha512Digest::from_bytes([0x44u8; 64]));
+        assert_eq!(cnsa_neg.validate(floor, current), Ok(()));
+        assert_eq!(
+            cnsa_neg.verify_against_hello(&hybrid_only_hello, floor, current),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "profile_not_offered"
+            })
+        );
+
+        // Unoffered envelope_suite (internally consistent ReducedDiversity with Mne2 vs Mne3-only hello).
+        let mut mne3_only_hello = hello.clone();
+        mne3_only_hello.offered_envelope_suites = vec![EnvelopeSuite::Mne3X25519MlKem768Hqc3];
+        let mut unoffered_env = base_neg.clone();
+        unoffered_env.envelope_suite = EnvelopeSuite::Mne2X25519MlKem768;
+        unoffered_env.assurance_label = AssuranceLabel::ReducedDiversity;
+        unoffered_env.profile_exception_ref = Some(Sha512Digest::from_bytes([0x55u8; 64]));
+        assert_eq!(unoffered_env.validate(floor, current), Ok(()));
+        assert_eq!(
+            unoffered_env.verify_against_hello(&mne3_only_hello, floor, current),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "envelope_suite_not_offered"
+            })
+        );
+
+        // Unoffered signature_suite (internally consistent ReducedDiversity with Mns2 vs Mns3-only hello).
+        let mut mns3_only_hello = hello.clone();
+        mns3_only_hello.offered_signature_suites = vec![SignatureSuite::Mns3Ed25519MlDsa65Slh192s];
+        let mut unoffered_sig = base_neg.clone();
+        unoffered_sig.signature_suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        unoffered_sig.assurance_label = AssuranceLabel::ReducedDiversity;
+        unoffered_sig.profile_exception_ref = Some(Sha512Digest::from_bytes([0x66u8; 64]));
+        assert_eq!(unoffered_sig.validate(floor, current), Ok(()));
+        assert_eq!(
+            unoffered_sig.verify_against_hello(&mns3_only_hello, floor, current),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "signature_suite_not_offered"
+            })
+        );
+
+        // Unoffered negotiated schema version.
+        let mut extra_schema = base_neg.clone();
+        extra_schema
+            .negotiated_schema_versions
+            .push("9.9".to_string());
+        assert_eq!(
+            extra_schema.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "negotiated_schema_not_offered"
+            })
+        );
+
+        // Unoffered negotiated capability.
+        let mut extra_cap = base_neg.clone();
+        extra_cap
+            .negotiated_capabilities
+            .push("cap.unoffered".to_string());
+        assert_eq!(
+            extra_cap.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "negotiated_capability_not_offered"
+            })
+        );
+
+        // effective_limits exceeding hello.requested_limits.
+        let mut widened_limits = base_neg;
+        let mut tighter_hello = hello;
+        tighter_hello.requested_limits.max_message_bytes =
+            widened_limits.effective_limits.max_message_bytes - 1;
+        assert_eq!(
+            widened_limits.verify_against_hello(&tighter_hello, floor, current),
+            Err(ProtoError::LimitExceeded {
+                limit: "quota_max_message_bytes"
+            })
+        );
+        widened_limits.effective_limits.max_message_bytes =
+            tighter_hello.requested_limits.max_message_bytes;
+        assert_eq!(
+            widened_limits.verify_against_hello(&tighter_hello, floor, current),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn session_and_relay_errors_bound_stored_and_debug_diagnostics() {
+        let mut hello = base_hello();
+        let peer = base_peer();
+        let policy = base_policy();
+        let long_multibyte = "€".repeat(80); // 240 UTF-8 bytes > MAX_DIAGNOSTIC_VALUE_BYTES (128).
+        assert!(long_multibyte.len() <= MAX_FIELD_STRING_BYTES);
+
+        hello.critical_extensions = vec![long_multibyte.clone()];
+        let ext_err = negotiate_agent_session(&hello, &peer, &policy);
+        assert!(
+            matches!(ext_err, Err(ProtoError::UnknownCriticalExtension(_))),
+            "expected bounded UnknownCriticalExtension, got {ext_err:?}"
+        );
+        if let Err(ProtoError::UnknownCriticalExtension(ref stored)) = ext_err {
+            assert!(stored.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+            assert!(stored.ends_with("..."));
+            let dbg = alloc::format!("{ext_err:?}");
+            assert!(dbg.len() < long_multibyte.len());
+        }
+
+        let env_res = RelayHopEnvelope::new(2);
+        assert!(env_res.is_ok());
+        if let Ok(mut env) = env_res {
+            assert_eq!(env.record_hop(&long_multibyte), Ok(()));
+            let loop_err = env.record_hop(&long_multibyte);
+            assert!(
+                matches!(loop_err, Err(ProtoError::RelayLoopDetected(_))),
+                "expected bounded RelayLoopDetected, got {loop_err:?}"
+            );
+            if let Err(ProtoError::RelayLoopDetected(ref stored)) = loop_err {
+                assert!(stored.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+                assert!(stored.ends_with("..."));
+                let dbg = alloc::format!("{loop_err:?}");
+                assert!(dbg.len() < long_multibyte.len());
+            }
+        }
     }
 }

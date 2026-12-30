@@ -1153,9 +1153,9 @@ fn step_runs_no_std_cross_target_check(step: &WorkflowStep) -> bool {
     };
     lines
         == [
-            "rustup target add wasm32-unknown-unknown",
-            "cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown",
-            "cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown",
+            "rustup target add wasm32v1-none",
+            "cargo check -p munio-agent-proto --locked --target wasm32v1-none",
+            "cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none",
         ]
 }
 
@@ -2416,9 +2416,9 @@ jobs:
         env:
           RUSTFLAGS: \"-D warnings\"
         run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown
-          cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown
+          rustup target add wasm32v1-none
+          cargo check -p munio-agent-proto --locked --target wasm32v1-none
+          cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci
@@ -5778,40 +5778,40 @@ jobs:
                 &[("RUSTFLAGS", "-A warnings")]
             )));
             assert!(step_runs_no_std_cross_target_check(&make_shell_step(
-                "rustup target add wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown",
+                "rustup target add wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --locked --target wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none",
                 &[("RUSTFLAGS", "-D warnings")]
             )));
             assert!(!step_runs_no_std_cross_target_check(&make_shell_step(
-                "rustup target add wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown",
+                "rustup target add wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --locked --target wasm32v1-none",
                 &[("RUSTFLAGS", "-D warnings")]
             )));
             assert!(!step_runs_no_std_cross_target_check(&make_shell_step(
-                "rustup target add wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown",
+                "rustup target add wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --locked --target wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none",
                 &[]
             )));
             assert!(!step_runs_no_std_cross_target_check(&make_shell_step(
-                "rustup target add wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown",
+                "rustup target add wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --locked --target wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none",
                 &[("RUSTFLAGS", "-D warnings"), ("EXTRA", "1")]
             )));
             assert!(!step_runs_no_std_cross_target_check(&make_shell_step(
-                "rustup target add wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown\n\
-                 cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown",
+                "rustup target add wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --locked --target wasm32v1-none\n\
+                 cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none",
                 &[("RUSTFLAGS", "-A warnings")]
             )));
             assert!(!step_runs_no_std_cross_target_check(&WorkflowStep {
                 continue_on_error: Some("true".to_owned()),
                 ..make_shell_step(
-                    "rustup target add wasm32-unknown-unknown\n\
-                     cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown\n\
-                     cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown",
+                    "rustup target add wasm32v1-none\n\
+                     cargo check -p munio-agent-proto --locked --target wasm32v1-none\n\
+                     cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none",
                     &[("RUSTFLAGS", "-D warnings")]
                 )
             }));
@@ -5864,7 +5864,7 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 "      - name: Clippy check\n        run: |\n          cargo clippy --workspace --all-targets --locked -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\n",
                 "      - name: Windows cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add x86_64-pc-windows-msvc\n          cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n          cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings\n",
                 "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
-                "      - name: No-std cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add wasm32-unknown-unknown\n          cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown\n          cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown\n",
+                "      - name: No-std cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add wasm32v1-none\n          cargo check -p munio-agent-proto --locked --target wasm32v1-none\n          cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none\n",
                 "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
                 "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
                 "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",

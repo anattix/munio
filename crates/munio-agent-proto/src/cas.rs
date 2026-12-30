@@ -2004,7 +2004,7 @@ impl CasCapabilityScope {
 }
 
 fn format_peer_label(peer: &AuthenticatedPeerIdentity) -> String {
-    alloc::format!("{}/{}", peer.tenant_id, peer.agent_id)
+    crate::error::bound_diagnostic_string(&alloc::format!("{}/{}", peer.tenant_id, peer.agent_id))
 }
 
 /// Fail-closed quarantine and bounded admission ledger for transport-authenticated CAS peers.
@@ -5132,6 +5132,26 @@ mod tests {
                 reason: "chunk_digest_mismatch",
             })
         );
+
+        // Quarantined peer labels bound stored & Debug diagnostics on both admit_peer and check_peer.
+        let mut ledger = CasPeerQuarantine::new();
+        let long_peer = AuthenticatedPeerIdentity {
+            tenant_id: "€".repeat(50),
+            agent_id: "é".repeat(60),
+        };
+        assert_eq!(ledger.record_corruption(&long_peer), Ok(1));
+        for res in [ledger.admit_peer(&long_peer), ledger.check_peer(&long_peer)] {
+            assert!(
+                matches!(res, Err(ProtoError::PeerQuarantined(_))),
+                "expected bounded PeerQuarantined, got {res:?}"
+            );
+            if let Err(ProtoError::PeerQuarantined(ref stored)) = res {
+                assert!(stored.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+                assert!(stored.ends_with("..."));
+                let dbg = alloc::format!("{res:?}");
+                assert!(dbg.len() < long_peer.tenant_id.len() + long_peer.agent_id.len());
+            }
+        }
         Ok(())
     }
 }

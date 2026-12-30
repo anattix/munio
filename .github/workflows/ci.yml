@@ -91,9 +91,9 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown
-          cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown
+          rustup target add wasm32v1-none
+          cargo check -p munio-agent-proto --locked --target wasm32v1-none
+          cargo check -p munio-agent-proto --all-features --locked --target wasm32v1-none
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci

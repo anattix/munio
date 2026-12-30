@@ -663,7 +663,7 @@ pub fn validate_error_precedence(
     let Some(mapping) = status.error_mapping() else {
         return Err(ProtoError::StatusCategoryMismatch {
             status: status.as_str(),
-            detail_code: detail.code.clone(),
+            detail_code: crate::error::bound_diagnostic_string(&detail.code),
         });
     };
 
@@ -700,7 +700,7 @@ pub fn validate_error_precedence(
     if !category_ok {
         return Err(ProtoError::StatusCategoryMismatch {
             status: status.as_str(),
-            detail_code: detail.code.clone(),
+            detail_code: crate::error::bound_diagnostic_string(&detail.code),
         });
     }
 
@@ -1770,5 +1770,32 @@ mod tests {
             ),
             Ok(())
         );
+
+        // Oversized multibyte detail.code is bounded at construction on both Ok and mismatch paths.
+        let long_code = "€".repeat(80); // 240 UTF-8 bytes > MAX_DIAGNOSTIC_VALUE_BYTES (128).
+        let long_detail = ErrorDetail {
+            code: long_code.clone(),
+            message_key: "err.long".to_string(),
+            details: alloc::collections::BTreeMap::new(),
+            correlation_id: "corr-long".to_string(),
+            retry_class: RetryClass::Never,
+            retry_after_ms: None,
+        };
+        for status in [GrpcStatusCode::Ok, GrpcStatusCode::PermissionDenied] {
+            let err = validate_error_precedence(status, &long_detail, OutcomeAmbiguity::Definite);
+            assert!(
+                matches!(err, Err(ProtoError::StatusCategoryMismatch { .. })),
+                "expected bounded StatusCategoryMismatch, got {err:?}"
+            );
+            if let Err(ProtoError::StatusCategoryMismatch {
+                ref detail_code, ..
+            }) = err
+            {
+                assert!(detail_code.len() <= crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+                assert!(detail_code.ends_with("..."));
+                let dbg = alloc::format!("{err:?}");
+                assert!(dbg.len() < long_code.len());
+            }
+        }
     }
 }
