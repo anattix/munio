@@ -145,14 +145,27 @@ impl WinRmEndpoint {
     }
 }
 
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 fn validate_hostname(host: &str) -> Result<(), WinRmError> {
     if host.is_empty() {
         return Err(WinRmError::Validation("invalid winrm hostname"));
     }
-    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        if host.parse::<Ipv4Addr>().is_err() {
-            return Err(WinRmError::Validation("invalid winrm IPv4 address"));
-        }
+    if host.parse::<Ipv4Addr>().is_ok() {
         return Ok(());
     }
     if host.len() > 253 {
@@ -160,6 +173,8 @@ fn validate_hostname(host: &str) -> Result<(), WinRmError> {
             "winrm DNS hostname exceeds 253 bytes",
         ));
     }
+    let mut all_numeric = true;
+    let mut last_label = "";
     for label in host.split('.') {
         let bytes = label.as_bytes();
         if bytes.is_empty()
@@ -172,6 +187,15 @@ fn validate_hostname(host: &str) -> Result<(), WinRmError> {
         {
             return Err(WinRmError::Validation("invalid winrm hostname"));
         }
+        if !is_numeric_label(label) {
+            all_numeric = false;
+        }
+        last_label = label;
+    }
+    if all_numeric || is_numeric_label(last_label) {
+        return Err(WinRmError::Validation(
+            "numeric or non-canonical IPv4 hostname is rejected",
+        ));
     }
     Ok(())
 }
@@ -223,15 +247,379 @@ impl ServerCertSignatureHash {
 /// enrollment pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerCertBindingMaterial {
-    /// Raw X.509 DER bytes of the verified live leaf server certificate plus its signature hash
-    /// algorithm. The core computes the RFC 5929 §4.1 certificate hash directly and verifies that
-    /// `SHA-512(cert_der)` matches `WinRmTransportObservation::server_cert_sha512`.
+    /// Raw X.509 DER bytes of the verified live leaf server certificate. The core parses the
+    /// certificate's X.509 `signatureAlgorithm` directly from DER (requiring exact equality with
+    /// `TBSCertificate.signature`), derives the RFC 5929 §4.1 certificate hash directly, and
+    /// verifies that `SHA-512(cert_der)` matches `WinRmTransportObservation::server_cert_sha512`.
     Der {
         /// Verified live server leaf certificate DER bytes (`1..=MAX_SERVER_CERT_DER_BYTES`).
         cert_der: Vec<u8>,
-        /// Signature hash algorithm of the leaf server certificate.
-        signature_hash: ServerCertSignatureHash,
     },
+}
+
+/// Minimal strict canonical ASN.1 DER cursor used to inspect X.509 leaf certificate
+/// `signatureAlgorithm` fields without external FFI or unbounded parsing.
+struct DerCursor<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DerCursor<'a> {
+    const fn new(input: &'a [u8]) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.pos == self.input.len()
+    }
+
+    fn peek_tag(&self) -> Option<u8> {
+        self.input.get(self.pos).copied()
+    }
+
+    /// Read one canonical DER TLV, returning `(tag, full_tlv_bytes, value_bytes)`.
+    fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), WinRmError> {
+        let start = self.pos;
+        let tag = *self
+            .input
+            .get(self.pos)
+            .ok_or(WinRmError::Validation("truncated DER TLV tag"))?;
+        if (tag & 0x1F) == 0x1F {
+            return Err(WinRmError::Validation(
+                "unsupported high-tag-number DER tag in X.509 certificate",
+            ));
+        }
+        self.pos += 1;
+
+        let len_first = *self
+            .input
+            .get(self.pos)
+            .ok_or(WinRmError::Validation("truncated DER TLV length"))?;
+        self.pos += 1;
+
+        let value_len = if len_first < 0x80 {
+            usize::from(len_first)
+        } else if len_first == 0x80 {
+            return Err(WinRmError::Validation(
+                "indefinite BER length is forbidden in X.509 DER",
+            ));
+        } else {
+            let num_octets = usize::from(len_first & 0x7F);
+            if num_octets > 4 {
+                return Err(WinRmError::Validation(
+                    "invalid DER long-form length octet count in X.509 certificate",
+                ));
+            }
+            let len_bytes = self
+                .input
+                .get(self.pos..self.pos + num_octets)
+                .ok_or(WinRmError::Validation("truncated DER long-form length"))?;
+            if len_bytes[0] == 0 {
+                return Err(WinRmError::Validation(
+                    "non-canonical leading zero in DER length",
+                ));
+            }
+            self.pos += num_octets;
+            let mut acc = 0usize;
+            for &b in len_bytes {
+                acc = (acc << 8) + usize::from(b);
+            }
+            if acc < 0x80 {
+                return Err(WinRmError::Validation(
+                    "non-minimal DER long-form length encoding",
+                ));
+            }
+            acc
+        };
+
+        let end = self
+            .pos
+            .checked_add(value_len)
+            .ok_or(WinRmError::Validation("DER TLV length overflow"))?;
+        let value = self
+            .input
+            .get(self.pos..end)
+            .ok_or(WinRmError::Validation("truncated DER TLV value"))?;
+        self.pos = end;
+        Ok((tag, &self.input[start..end], value))
+    }
+
+    fn read_expected(&mut self, expected_tag: u8) -> Result<(&'a [u8], &'a [u8]), WinRmError> {
+        let (tag, tlv, val) = self.read_tlv()?;
+        if tag != expected_tag {
+            return Err(WinRmError::Validation(
+                "unexpected ASN.1 DER tag in X.509 certificate",
+            ));
+        }
+        Ok((tlv, val))
+    }
+}
+
+const DER_TAG_INTEGER: u8 = 0x02;
+const DER_TAG_BIT_STRING: u8 = 0x03;
+const DER_TAG_NULL: u8 = 0x05;
+const DER_TAG_OID: u8 = 0x06;
+const DER_TAG_SEQUENCE: u8 = 0x30;
+const DER_TAG_CTX_EXPLICIT_0: u8 = 0xA0;
+const DER_TAG_CTX_EXPLICIT_1: u8 = 0xA1;
+const DER_TAG_CTX_EXPLICIT_2: u8 = 0xA2;
+const DER_TAG_CTX_EXPLICIT_3: u8 = 0xA3;
+
+// RSA PKCS#1 v1.5 signature algorithm OIDs (RFC 3279 / RFC 4055 / RFC 8017)
+const OID_MD5_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04];
+const OID_SHA1_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05];
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D];
+
+// RSASSA-PSS and MGF1 OIDs (RFC 4055 / RFC 8017)
+const OID_RSASSA_PSS: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
+const OID_MGF1: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08];
+
+// ECDSA signature algorithm OIDs (RFC 3279 / RFC 5758)
+const OID_ECDSA_WITH_SHA1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
+const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04];
+
+// Standalone hash algorithm OIDs (used inside RSASSA-PSS-params)
+const OID_HASH_SHA1: &[u8] = &[0x2B, 0x0E, 0x03, 0x02, 0x1A];
+const OID_HASH_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_HASH_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_HASH_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
+fn verify_optional_der_null(cursor: &mut DerCursor<'_>) -> Result<(), WinRmError> {
+    if cursor.is_empty() {
+        return Ok(());
+    }
+    let (_, val) = cursor.read_expected(DER_TAG_NULL)?;
+    if !val.is_empty() || !cursor.is_empty() {
+        return Err(WinRmError::Validation(
+            "invalid AlgorithmIdentifier NULL parameters in X.509 certificate",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_canonical_non_negative_der_int(val: &[u8]) -> Result<(), WinRmError> {
+    if val.is_empty() || (val[0] & 0x80) != 0 {
+        return Err(WinRmError::Validation(
+            "invalid negative or empty DER INTEGER in X.509 certificate",
+        ));
+    }
+    if val.len() > 1 && val[0] == 0x00 && (val[1] & 0x80) == 0 {
+        return Err(WinRmError::Validation(
+            "non-canonical leading zero in DER INTEGER",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_hash_alg_identifier(alg_seq_val: &[u8]) -> Result<ServerCertSignatureHash, WinRmError> {
+    let mut c = DerCursor::new(alg_seq_val);
+    let (_, oid) = c.read_expected(DER_TAG_OID)?;
+    verify_optional_der_null(&mut c)?;
+    match oid {
+        OID_HASH_SHA1 => Ok(ServerCertSignatureHash::Sha1),
+        OID_HASH_SHA256 => Ok(ServerCertSignatureHash::Sha256),
+        OID_HASH_SHA384 => Ok(ServerCertSignatureHash::Sha384),
+        OID_HASH_SHA512 => Ok(ServerCertSignatureHash::Sha512),
+        _ => Err(WinRmError::Validation(
+            "unsupported RSASSA-PSS hash algorithm for RFC 5929 channel binding",
+        )),
+    }
+}
+
+fn parse_rsassa_pss_signature_hash(
+    params_seq_val: &[u8],
+) -> Result<ServerCertSignatureHash, WinRmError> {
+    let mut c = DerCursor::new(params_seq_val);
+    let mut hash_alg = ServerCertSignatureHash::Sha1;
+
+    if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_0) {
+        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_0)?;
+        let mut inner = DerCursor::new(explicit);
+        let (_, alg_val) = inner.read_expected(DER_TAG_SEQUENCE)?;
+        if !inner.is_empty() {
+            return Err(WinRmError::Validation(
+                "trailing bytes inside RSASSA-PSS hashAlgorithm",
+            ));
+        }
+        hash_alg = parse_hash_alg_identifier(alg_val)?;
+    }
+
+    if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_1) {
+        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_1)?;
+        let mut inner = DerCursor::new(explicit);
+        let (_, mgf_seq) = inner.read_expected(DER_TAG_SEQUENCE)?;
+        if !inner.is_empty() {
+            return Err(WinRmError::Validation(
+                "trailing bytes inside RSASSA-PSS maskGenAlgorithm",
+            ));
+        }
+        let mut mgf = DerCursor::new(mgf_seq);
+        let (_, mgf_oid) = mgf.read_expected(DER_TAG_OID)?;
+        if mgf_oid != OID_MGF1 {
+            return Err(WinRmError::Validation(
+                "unsupported RSASSA-PSS mask generation function (only MGF1 is admitted)",
+            ));
+        }
+        let (_, mgf_hash_seq) = mgf.read_expected(DER_TAG_SEQUENCE)?;
+        if !mgf.is_empty() {
+            return Err(WinRmError::Validation(
+                "trailing bytes inside RSASSA-PSS MGF1 parameters",
+            ));
+        }
+        let mgf_hash = parse_hash_alg_identifier(mgf_hash_seq)?;
+        if mgf_hash != hash_alg {
+            return Err(WinRmError::Validation(
+                "RSASSA-PSS MGF1 hash algorithm does not match hashAlgorithm",
+            ));
+        }
+    }
+
+    if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_2) {
+        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_2)?;
+        let mut inner = DerCursor::new(explicit);
+        let (_, salt_val) = inner.read_expected(DER_TAG_INTEGER)?;
+        if !inner.is_empty() {
+            return Err(WinRmError::Validation(
+                "trailing bytes inside RSASSA-PSS saltLength",
+            ));
+        }
+        verify_canonical_non_negative_der_int(salt_val)?;
+    }
+
+    if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_3) {
+        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_3)?;
+        let mut inner = DerCursor::new(explicit);
+        let (_, trailer_val) = inner.read_expected(DER_TAG_INTEGER)?;
+        if !inner.is_empty() || trailer_val != [0x01] {
+            return Err(WinRmError::Validation(
+                "unsupported RSASSA-PSS trailerField (must be 1)",
+            ));
+        }
+    }
+
+    if !c.is_empty() {
+        return Err(WinRmError::Validation(
+            "unexpected or out-of-order fields in RSASSA-PSS-params",
+        ));
+    }
+    Ok(hash_alg)
+}
+
+fn parse_x509_cert_signature_hash(cert_der: &[u8]) -> Result<ServerCertSignatureHash, WinRmError> {
+    let mut root = DerCursor::new(cert_der);
+    let (_, cert_seq) = root.read_expected(DER_TAG_SEQUENCE)?;
+    if !root.is_empty() {
+        return Err(WinRmError::Validation(
+            "trailing bytes after X.509 Certificate SEQUENCE",
+        ));
+    }
+
+    let mut cert = DerCursor::new(cert_seq);
+    let (_, tbs_val) = cert.read_expected(DER_TAG_SEQUENCE)?;
+    let (outer_sig_alg_tlv, outer_sig_alg_val) = cert.read_expected(DER_TAG_SEQUENCE)?;
+    let (_, sig_bits) = cert.read_expected(DER_TAG_BIT_STRING)?;
+    if sig_bits.is_empty() || sig_bits[0] > 7 || !cert.is_empty() {
+        return Err(WinRmError::Validation(
+            "malformed X.509 Certificate signatureValue or trailing fields",
+        ));
+    }
+
+    let mut tbs = DerCursor::new(tbs_val);
+    if tbs.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_0) {
+        let (_, ver_explicit) = tbs.read_expected(DER_TAG_CTX_EXPLICIT_0)?;
+        let mut ver = DerCursor::new(ver_explicit);
+        let (_, ver_int) = ver.read_expected(DER_TAG_INTEGER)?;
+        if ver_int.is_empty() || !ver.is_empty() {
+            return Err(WinRmError::Validation(
+                "malformed X.509 TBSCertificate version field",
+            ));
+        }
+    }
+    let (_, serial_val) = tbs.read_expected(DER_TAG_INTEGER)?;
+    if serial_val.is_empty() {
+        return Err(WinRmError::Validation(
+            "empty X.509 TBSCertificate serialNumber",
+        ));
+    }
+    let (tbs_sig_alg_tlv, _) = tbs.read_expected(DER_TAG_SEQUENCE)?;
+    if tbs_sig_alg_tlv != outer_sig_alg_tlv {
+        return Err(WinRmError::Validation(
+            "X.509 Certificate.signatureAlgorithm does not match TBSCertificate.signature",
+        ));
+    }
+
+    let mut alg = DerCursor::new(outer_sig_alg_val);
+    let (_, oid) = alg.read_expected(DER_TAG_OID)?;
+    match oid {
+        OID_MD5_WITH_RSA => {
+            verify_optional_der_null(&mut alg)?;
+            Ok(ServerCertSignatureHash::Md5)
+        }
+        OID_SHA1_WITH_RSA => {
+            verify_optional_der_null(&mut alg)?;
+            Ok(ServerCertSignatureHash::Sha1)
+        }
+        OID_SHA256_WITH_RSA => {
+            verify_optional_der_null(&mut alg)?;
+            Ok(ServerCertSignatureHash::Sha256)
+        }
+        OID_SHA384_WITH_RSA => {
+            verify_optional_der_null(&mut alg)?;
+            Ok(ServerCertSignatureHash::Sha384)
+        }
+        OID_SHA512_WITH_RSA => {
+            verify_optional_der_null(&mut alg)?;
+            Ok(ServerCertSignatureHash::Sha512)
+        }
+        OID_ECDSA_WITH_SHA1 => {
+            if !alg.is_empty() {
+                return Err(WinRmError::Validation(
+                    "ECDSA signature AlgorithmIdentifier must omit parameters",
+                ));
+            }
+            Ok(ServerCertSignatureHash::Sha1)
+        }
+        OID_ECDSA_WITH_SHA256 => {
+            if !alg.is_empty() {
+                return Err(WinRmError::Validation(
+                    "ECDSA signature AlgorithmIdentifier must omit parameters",
+                ));
+            }
+            Ok(ServerCertSignatureHash::Sha256)
+        }
+        OID_ECDSA_WITH_SHA384 => {
+            if !alg.is_empty() {
+                return Err(WinRmError::Validation(
+                    "ECDSA signature AlgorithmIdentifier must omit parameters",
+                ));
+            }
+            Ok(ServerCertSignatureHash::Sha384)
+        }
+        OID_ECDSA_WITH_SHA512 => {
+            if !alg.is_empty() {
+                return Err(WinRmError::Validation(
+                    "ECDSA signature AlgorithmIdentifier must omit parameters",
+                ));
+            }
+            Ok(ServerCertSignatureHash::Sha512)
+        }
+        OID_RSASSA_PSS => {
+            let (_, pss_params_val) = alg.read_expected(DER_TAG_SEQUENCE)?;
+            if !alg.is_empty() {
+                return Err(WinRmError::Validation(
+                    "trailing bytes after RSASSA-PSS parameters",
+                ));
+            }
+            parse_rsassa_pss_signature_hash(pss_params_val)
+        }
+        _ => Err(WinRmError::Validation(
+            "unsupported X.509 certificate signatureAlgorithm for RFC 5929 channel binding",
+        )),
+    }
 }
 
 /// RFC 5929 §4.1 `tls-server-end-point` channel binding derived from the live server certificate.
@@ -246,22 +634,26 @@ pub struct TlsChannelBinding {
 }
 
 impl TlsChannelBinding {
-    /// Derive the standards-defined RFC 5929 §4.1 `tls-server-end-point` certificate hash from the
-    /// live server certificate DER bytes and its signature hash algorithm.
+    /// Derive the standards-defined RFC 5929 §4.1 `tls-server-end-point` certificate hash directly
+    /// from the live server leaf certificate X.509 DER bytes.
+    ///
+    /// Parses the certificate's `signatureAlgorithm` directly from canonical ASN.1 DER (verifying
+    /// exact byte equality with `TBSCertificate.signature`) rather than trusting any caller-supplied
+    /// hash algorithm hint. Rejects malformed DER, mismatched inner/outer signature algorithms,
+    /// SHA-224, Ed25519/Ed448, and unknown signature algorithms fail-closed.
     ///
     /// # Errors
     ///
-    /// Returns [`WinRmError::Validation`] if `cert_der` is empty or exceeds
-    /// [`MAX_SERVER_CERT_DER_BYTES`], or [`WinRmError::Transport`] if hashing fails.
-    pub fn from_server_cert_der(
-        cert_der: &[u8],
-        signature_hash: ServerCertSignatureHash,
-    ) -> Result<Self, WinRmError> {
+    /// Returns [`WinRmError::Validation`] if `cert_der` is empty, exceeds
+    /// [`MAX_SERVER_CERT_DER_BYTES`], is malformed X.509 DER, or uses an unsupported signature
+    /// algorithm, or [`WinRmError::Transport`] if hashing fails.
+    pub fn from_server_cert_der(cert_der: &[u8]) -> Result<Self, WinRmError> {
         if cert_der.is_empty() || cert_der.len() > MAX_SERVER_CERT_DER_BYTES {
             return Err(WinRmError::Validation(
                 "live server certificate DER must be within 1..=MAX_SERVER_CERT_DER_BYTES",
             ));
         }
+        let signature_hash = parse_x509_cert_signature_hash(cert_der)?;
         let cert_hash = match signature_hash {
             ServerCertSignatureHash::Md5
             | ServerCertSignatureHash::Sha1
@@ -508,11 +900,8 @@ impl WinRmTlsPolicy {
             .server_cert_binding
             .as_ref()
             .ok_or(WinRmError::UnknownHostIdentity)?;
-        let ServerCertBindingMaterial::Der {
-            cert_der,
-            signature_hash,
-        } = material;
-        let binding = TlsChannelBinding::from_server_cert_der(cert_der, *signature_hash)?;
+        let ServerCertBindingMaterial::Der { cert_der } = material;
+        let binding = TlsChannelBinding::from_server_cert_der(cert_der)?;
         let der_sha512 = try_sha512(cert_der).map_err(|_| {
             WinRmError::Transport("failed to compute SHA-512 over live server cert DER")
         })?;
@@ -544,18 +933,49 @@ impl fmt::Debug for HttpSoapRequest {
     }
 }
 
-/// Bounded HTTP response returned by a [`WinRmTransport::post_soap`] exchange.
+/// Validated, bounded HTTP/1.1 SOAP response produced exclusively by [`decode_http_soap_response`].
+///
+/// Fields are private so callers and transport adapters cannot bypass RFC 9112 framing,
+/// `Transfer-Encoding` smuggling rejection, `Content-Length` enforcement, or HTTP `200`
+/// `Content-Type` validation by constructing an arbitrary `WinRmHttpResponse` directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinRmHttpResponse {
-    /// HTTP status code (for example `200`, `401`, `500`).
-    pub status_code: u16,
-    /// Optional `WWW-Authenticate` response header value (used for Negotiate challenges and
-    /// Kerberos mutual authentication).
-    pub www_authenticate: Option<String>,
-    /// Optional `Content-Type` header value.
-    pub content_type: Option<String>,
-    /// Raw response body bytes (bounded to [`MAX_HTTP_BODY_BYTES`]).
-    pub body: Vec<u8>,
+    status_code: u16,
+    www_authenticate: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+impl WinRmHttpResponse {
+    /// HTTP status code (`100..=599`, for example `200`, `401`, `500`).
+    #[must_use]
+    pub const fn status_code(&self) -> u16 {
+        self.status_code
+    }
+
+    /// Optional combined `WWW-Authenticate` response header value.
+    #[must_use]
+    pub fn www_authenticate(&self) -> Option<&str> {
+        self.www_authenticate.as_deref()
+    }
+
+    /// Optional `Content-Type` response header value.
+    #[must_use]
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    /// Borrow the validated response body bytes (bounded to [`MAX_HTTP_BODY_BYTES`]).
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Consume this response and return the validated response body bytes.
+    #[must_use]
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
 }
 
 /// Encode a strict HTTP/1.1 `POST /wsman` request carrying `soap_xml` directly into a single
@@ -627,7 +1047,10 @@ Content-Length: {}\r\n",
 }
 
 /// Decode a strict bounded HTTP/1.1 SOAP response, rejecting:
-/// - Missing `\r\n\r\n` header terminator or oversized header/body sections;
+/// - Frames exceeding `MAX_HTTP_HEADER_BYTES + 4 + MAX_HTTP_BODY_BYTES` before scanning;
+/// - Missing `\r\n\r\n` header terminator within the bounded header window;
+/// - Non-HTTP/1.1 responses, out-of-range status codes (outside `100..=599`), missing RFC 9112 §4
+///   `SP` after status code, or unsafe/oversized reason phrases;
 /// - Invalid RFC 9112 §5.1 / RFC 9110 §5.6.2 header field names (including any whitespace before
 ///   `:`);
 /// - Duplicate `Content-Length` headers or `Transfer-Encoding` smuggling;
@@ -638,17 +1061,18 @@ Content-Length: {}\r\n",
 ///
 /// Returns [`WinRmError::WsMan`] on any HTTP/1.1 framing or smuggling violation.
 pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmError> {
-    let header_end = raw
+    if raw.len() > MAX_HTTP_HEADER_BYTES + 4 + MAX_HTTP_BODY_BYTES {
+        return Err(WinRmError::WsMan(
+            "HTTP response exceeds maximum bounded frame size",
+        ));
+    }
+    let header_scan_limit = raw.len().min(MAX_HTTP_HEADER_BYTES + 4);
+    let header_end = raw[..header_scan_limit]
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or(WinRmError::WsMan(
-            "HTTP response missing CRLF header terminator",
+            "HTTP response missing CRLF header terminator within MAX_HTTP_HEADER_BYTES",
         ))?;
-    if header_end > MAX_HTTP_HEADER_BYTES {
-        return Err(WinRmError::WsMan(
-            "HTTP response header section exceeds MAX_HTTP_HEADER_BYTES",
-        ));
-    }
     let header_text = std::str::from_utf8(&raw[..header_end])
         .map_err(|_| WinRmError::WsMan("HTTP response headers are not valid UTF-8"))?;
     let mut lines = header_text.split("\r\n");
@@ -752,24 +1176,35 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
     })
 }
 
+const MAX_HTTP_REASON_PHRASE_BYTES: usize = 256;
+
 fn parse_http_status_line(line: &str) -> Result<u16, WinRmError> {
     let rest = line
         .strip_prefix("HTTP/1.1 ")
         .ok_or(WinRmError::WsMan("HTTP response must use HTTP/1.1"))?;
-    let code_str = rest
-        .get(..3)
-        .ok_or(WinRmError::WsMan("truncated HTTP status code"))?;
-    if !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(WinRmError::WsMan("non-numeric HTTP status code"));
+    let bytes = rest.as_bytes();
+    if bytes.len() < 4 {
+        return Err(WinRmError::WsMan(
+            "truncated HTTP status line (expected 3-digit code and SP)",
+        ));
     }
-    if let Some(after) = rest.as_bytes().get(3)
-        && *after != b' '
+    if !matches!(bytes[0], b'1'..=b'5') || !bytes[1].is_ascii_digit() || !bytes[2].is_ascii_digit()
     {
+        return Err(WinRmError::WsMan(
+            "HTTP status code must be 3 ASCII digits in 100..=599",
+        ));
+    }
+    if bytes[3] != b' ' {
         return Err(WinRmError::WsMan("malformed HTTP status line delimiter"));
     }
-    code_str
-        .parse::<u16>()
-        .map_err(|_| WinRmError::WsMan("invalid HTTP status code"))
+    let reason = &rest[4..];
+    if reason.len() > MAX_HTTP_REASON_PHRASE_BYTES || !is_safe_http_header_value(reason) {
+        return Err(WinRmError::WsMan("invalid HTTP status reason phrase"));
+    }
+    let code = u16::from(bytes[0] - b'0') * 100
+        + u16::from(bytes[1] - b'0') * 10
+        + u16::from(bytes[2] - b'0');
+    Ok(code)
 }
 
 /// RFC 9110 §5.6.2 `token` (`1*tchar`) syntax validator for HTTP/1.1 header field names.
@@ -890,7 +1325,8 @@ pub trait WinRmTransport {
     ) -> Result<(Self::Connection, WinRmTransportObservation), WinRmError>;
 
     /// Send a pre-encoded, zeroizing HTTP/1.1 SOAP 1.2 `POST` `request` over `conn`, enforcing
-    /// the mandatory finite wall-clock `deadline`, and return the bounded HTTP response.
+    /// the mandatory finite wall-clock `deadline`, and return the raw bounded HTTP/1.1 response
+    /// bytes (which the core always decodes and validates via [`decode_http_soap_response`]).
     ///
     /// # Errors
     ///
@@ -901,14 +1337,14 @@ pub trait WinRmTransport {
         conn: &mut Self::Connection,
         request: &HttpSoapRequest,
         deadline: Instant,
-    ) -> Result<WinRmHttpResponse, WinRmError>;
+    ) -> Result<Vec<u8>, WinRmError>;
 
     /// Close the active HTTPS connection cleanly.
     fn close(&mut self, conn: Self::Connection);
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use munio_approver_verify::subject::ImpactClass;
     use munio_approver_verify::verifier::TrustedEpochFloors;
     use munio_contracts::ids::TenantId;
@@ -919,78 +1355,396 @@ mod tests {
 
     use super::*;
 
-    const SAMPLE_CERT_DER: &[u8] = b"\x30\x82\x01\x0aSAMPLE-LIVE-SERVER-CERT-DER-BYTES";
+    pub(crate) fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + val.len());
+        out.push(tag);
+        let len = val.len();
+        if len < 0x80 {
+            out.push(u8::try_from(len).unwrap_or(0));
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(u8::try_from(len).unwrap_or(0));
+        } else if len <= 0xFFFF {
+            out.push(0x82);
+            let [hi, lo] = u16::try_from(len).unwrap_or(0).to_be_bytes();
+            out.extend_from_slice(&[hi, lo]);
+        } else {
+            out.push(0x83);
+            let [_, b1, b2, b3] = u32::try_from(len).unwrap_or(0).to_be_bytes();
+            out.extend_from_slice(&[b1, b2, b3]);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    pub(crate) fn alg_rsa_with_null(oid: &[u8]) -> Vec<u8> {
+        let mut inner = der_tlv(DER_TAG_OID, oid);
+        inner.extend_from_slice(&der_tlv(DER_TAG_NULL, &[]));
+        der_tlv(DER_TAG_SEQUENCE, &inner)
+    }
+
+    fn alg_oid_only(oid: &[u8]) -> Vec<u8> {
+        der_tlv(DER_TAG_SEQUENCE, &der_tlv(DER_TAG_OID, oid))
+    }
+
+    fn alg_rsassa_pss(
+        hash_oid: Option<&[u8]>,
+        mgf_oid: Option<&[u8]>,
+        mgf_hash_oid: Option<&[u8]>,
+        salt_int: Option<&[u8]>,
+        trailer_int: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut params = Vec::new();
+        if let Some(h) = hash_oid {
+            let h_alg = alg_rsa_with_null(h);
+            params.extend_from_slice(&der_tlv(DER_TAG_CTX_EXPLICIT_0, &h_alg));
+        }
+        if let Some(m) = mgf_oid {
+            let mut mgf_inner = der_tlv(DER_TAG_OID, m);
+            if let Some(mh) = mgf_hash_oid {
+                mgf_inner.extend_from_slice(&alg_oid_only(mh));
+            }
+            let mgf_seq = der_tlv(DER_TAG_SEQUENCE, &mgf_inner);
+            params.extend_from_slice(&der_tlv(DER_TAG_CTX_EXPLICIT_1, &mgf_seq));
+        }
+        if let Some(salt) = salt_int {
+            let s_int = der_tlv(DER_TAG_INTEGER, salt);
+            params.extend_from_slice(&der_tlv(DER_TAG_CTX_EXPLICIT_2, &s_int));
+        }
+        if let Some(tr) = trailer_int {
+            let t_int = der_tlv(DER_TAG_INTEGER, tr);
+            params.extend_from_slice(&der_tlv(DER_TAG_CTX_EXPLICIT_3, &t_int));
+        }
+        let mut inner = der_tlv(DER_TAG_OID, OID_RSASSA_PSS);
+        inner.extend_from_slice(&der_tlv(DER_TAG_SEQUENCE, &params));
+        der_tlv(DER_TAG_SEQUENCE, &inner)
+    }
+
+    pub(crate) fn build_test_x509_der(sig_alg_der: &[u8], extra_tbs: &[u8]) -> Vec<u8> {
+        let ver = der_tlv(DER_TAG_CTX_EXPLICIT_0, &der_tlv(DER_TAG_INTEGER, &[0x02]));
+        let serial = der_tlv(DER_TAG_INTEGER, &[0x01]);
+        let mut tbs_inner = Vec::new();
+        tbs_inner.extend_from_slice(&ver);
+        tbs_inner.extend_from_slice(&serial);
+        tbs_inner.extend_from_slice(sig_alg_der);
+        tbs_inner.extend_from_slice(extra_tbs);
+        let tbs = der_tlv(DER_TAG_SEQUENCE, &tbs_inner);
+        let sig_bits = der_tlv(DER_TAG_BIT_STRING, &[0x00, 0xAA, 0xBB]);
+        let mut cert_inner = Vec::new();
+        cert_inner.extend_from_slice(&tbs);
+        cert_inner.extend_from_slice(sig_alg_der);
+        cert_inner.extend_from_slice(&sig_bits);
+        der_tlv(DER_TAG_SEQUENCE, &cert_inner)
+    }
+
+    fn sample_cert_der_sha256() -> Vec<u8> {
+        build_test_x509_der(
+            &alg_rsa_with_null(OID_SHA256_WITH_RSA),
+            b"SAMPLE-LIVE-SERVER-CERT-DER-SHA256",
+        )
+    }
+
+    fn sample_cert_der_sha384() -> Vec<u8> {
+        build_test_x509_der(
+            &alg_rsa_with_null(OID_SHA384_WITH_RSA),
+            b"SAMPLE-LIVE-SERVER-CERT-DER-SHA384",
+        )
+    }
 
     #[test]
-    fn rfc5929_channel_binding_known_answer_vectors_for_all_signature_hashes()
+    fn rfc5929_channel_binding_parses_x509_signature_algorithms_and_rejects_malformed_der()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Independent KAT over empty-ish fixed DER bytes "abc" (known FIPS 180-4 vectors):
-        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-        // SHA-384("abc") = cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed
-        //                  8086072ba1e7cc2358baeca134c825a7
-        // SHA-512("abc") = ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a
-        //                  2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
-        let sha256_abc: [u8; 32] = [
-            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-            0xf2, 0x00, 0x15, 0xad,
-        ];
-        let sha384_abc: [u8; 48] = [
-            0xcb, 0x00, 0x75, 0x3f, 0x45, 0xa3, 0x5e, 0x8b, 0xb5, 0xa0, 0x3d, 0x69, 0x9a, 0xc6,
-            0x50, 0x07, 0x27, 0x2c, 0x32, 0xab, 0x0e, 0xde, 0xd1, 0x63, 0x1a, 0x8b, 0x60, 0x5a,
-            0x43, 0xff, 0x5b, 0xed, 0x80, 0x86, 0x07, 0x2b, 0xa1, 0xe7, 0xcc, 0x23, 0x58, 0xba,
-            0xec, 0xa1, 0x34, 0xc8, 0x25, 0xa7,
-        ];
-        let sha512_abc: [u8; 64] = [
-            0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba, 0xcc, 0x41, 0x73, 0x49, 0xae, 0x20,
-            0x41, 0x31, 0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2, 0x0a, 0x9e, 0xee, 0xe6,
-            0x4b, 0x55, 0xd3, 0x9a, 0x21, 0x92, 0x99, 0x2a, 0x27, 0x4f, 0xc1, 0xa8, 0x36, 0xba,
-            0x3c, 0x23, 0xa3, 0xfe, 0xeb, 0xbd, 0x45, 0x4d, 0x44, 0x23, 0x64, 0x3c, 0xe8, 0x0e,
-            0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f,
-        ];
-
-        for sig in [
-            ServerCertSignatureHash::Md5,
-            ServerCertSignatureHash::Sha1,
-            ServerCertSignatureHash::Sha256,
+        // 1. All RSA PKCS#1 v1.5 OIDs (with NULL and omitted NULL), all ECDSA OIDs, and RSASSA-PSS
+        //    derive the exact RFC 5929 §4.1 digest over the raw certificate DER bytes.
+        for (alg, expected_sig, expected_len) in [
+            (
+                alg_rsa_with_null(OID_MD5_WITH_RSA),
+                ServerCertSignatureHash::Md5,
+                32usize,
+            ),
+            (
+                alg_oid_only(OID_MD5_WITH_RSA),
+                ServerCertSignatureHash::Md5,
+                32,
+            ),
+            (
+                alg_rsa_with_null(OID_SHA1_WITH_RSA),
+                ServerCertSignatureHash::Sha1,
+                32,
+            ),
+            (
+                alg_rsa_with_null(OID_SHA256_WITH_RSA),
+                ServerCertSignatureHash::Sha256,
+                32,
+            ),
+            (
+                alg_rsa_with_null(OID_SHA384_WITH_RSA),
+                ServerCertSignatureHash::Sha384,
+                48,
+            ),
+            (
+                alg_rsa_with_null(OID_SHA512_WITH_RSA),
+                ServerCertSignatureHash::Sha512,
+                64,
+            ),
+            (
+                alg_oid_only(OID_ECDSA_WITH_SHA1),
+                ServerCertSignatureHash::Sha1,
+                32,
+            ),
+            (
+                alg_oid_only(OID_ECDSA_WITH_SHA256),
+                ServerCertSignatureHash::Sha256,
+                32,
+            ),
+            (
+                alg_oid_only(OID_ECDSA_WITH_SHA384),
+                ServerCertSignatureHash::Sha384,
+                48,
+            ),
+            (
+                alg_oid_only(OID_ECDSA_WITH_SHA512),
+                ServerCertSignatureHash::Sha512,
+                64,
+            ),
+            // RSASSA-PSS default empty params -> SHA-1 (RFC 4055) -> SHA-256 RFC 5929 binding.
+            (
+                alg_rsassa_pss(None, None, None, None, None),
+                ServerCertSignatureHash::Sha1,
+                32,
+            ),
+            (
+                alg_rsassa_pss(
+                    Some(OID_HASH_SHA1),
+                    Some(OID_MGF1),
+                    Some(OID_HASH_SHA1),
+                    Some(&[20]),
+                    Some(&[0x01]),
+                ),
+                ServerCertSignatureHash::Sha1,
+                32,
+            ),
+            (
+                alg_rsassa_pss(
+                    Some(OID_HASH_SHA256),
+                    Some(OID_MGF1),
+                    Some(OID_HASH_SHA256),
+                    Some(&[0x00, 0x80]),
+                    Some(&[0x01]),
+                ),
+                ServerCertSignatureHash::Sha256,
+                32,
+            ),
+            (
+                alg_rsassa_pss(
+                    Some(OID_HASH_SHA384),
+                    Some(OID_MGF1),
+                    Some(OID_HASH_SHA384),
+                    Some(&[48]),
+                    None,
+                ),
+                ServerCertSignatureHash::Sha384,
+                48,
+            ),
+            (
+                alg_rsassa_pss(
+                    Some(OID_HASH_SHA512),
+                    Some(OID_MGF1),
+                    Some(OID_HASH_SHA512),
+                    Some(&[64]),
+                    Some(&[0x01]),
+                ),
+                ServerCertSignatureHash::Sha512,
+                64,
+            ),
         ] {
-            let cb = TlsChannelBinding::from_server_cert_der(b"abc", sig)?;
-            assert_eq!(cb.signature_hash(), sig);
-            assert_eq!(cb.cert_hash(), &sha256_abc);
+            let cert = build_test_x509_der(&alg, b"kat-tbs-payload");
+            let cb = TlsChannelBinding::from_server_cert_der(&cert)?;
+            assert_eq!(cb.signature_hash(), expected_sig);
+            assert_eq!(cb.signature_hash().binding_hash_len(), expected_len);
+            assert_eq!(cb.cert_hash().len(), expected_len);
             let app = cb.gss_application_data();
-            assert_eq!(app.len(), 21 + 32);
+            assert_eq!(app.len(), 21 + expected_len);
             assert_eq!(&app[..21], b"tls-server-end-point:");
-            assert_eq!(&app[21..], &sha256_abc);
+            assert_eq!(&app[21..], cb.cert_hash());
+            match expected_sig {
+                ServerCertSignatureHash::Md5
+                | ServerCertSignatureHash::Sha1
+                | ServerCertSignatureHash::Sha256 => {
+                    assert_eq!(cb.cert_hash(), try_sha256(&cert)?.as_bytes());
+                }
+                ServerCertSignatureHash::Sha384 => {
+                    assert_eq!(cb.cert_hash(), try_sha384(&cert)?.as_bytes());
+                }
+                ServerCertSignatureHash::Sha512 => {
+                    assert_eq!(cb.cert_hash(), try_sha512(&cert)?.as_bytes());
+                }
+            }
         }
 
-        let cb384 =
-            TlsChannelBinding::from_server_cert_der(b"abc", ServerCertSignatureHash::Sha384)?;
-        assert_eq!(cb384.signature_hash(), ServerCertSignatureHash::Sha384);
-        assert_eq!(cb384.cert_hash(), &sha384_abc);
-        assert_eq!(cb384.gss_application_data().len(), 21 + 48);
-        assert_eq!(&cb384.gss_application_data()[21..], &sha384_abc);
-
-        let cb512 =
-            TlsChannelBinding::from_server_cert_der(b"abc", ServerCertSignatureHash::Sha512)?;
-        assert_eq!(cb512.signature_hash(), ServerCertSignatureHash::Sha512);
-        assert_eq!(cb512.cert_hash(), &sha512_abc);
-        assert_eq!(cb512.gss_application_data().len(), 21 + 64);
-        assert_eq!(&cb512.gss_application_data()[21..], &sha512_abc);
-
-        assert_eq!(ServerCertSignatureHash::Md5.binding_hash_len(), 32);
-        assert_eq!(ServerCertSignatureHash::Sha1.binding_hash_len(), 32);
-        assert_eq!(ServerCertSignatureHash::Sha256.binding_hash_len(), 32);
-        assert_eq!(ServerCertSignatureHash::Sha384.binding_hash_len(), 48);
-        assert_eq!(ServerCertSignatureHash::Sha512.binding_hash_len(), 64);
-        assert!(
-            TlsChannelBinding::from_server_cert_der(b"", ServerCertSignatureHash::Sha256).is_err()
+        // 2. X.509 v1 certificate (no explicit [0] version tag) is accepted cleanly.
+        let sha256_alg = alg_rsa_with_null(OID_SHA256_WITH_RSA);
+        let mut v1_tbs_inner = der_tlv(DER_TAG_INTEGER, &[0x07]);
+        v1_tbs_inner.extend_from_slice(&sha256_alg);
+        let mut v1_cert_inner = der_tlv(DER_TAG_SEQUENCE, &v1_tbs_inner);
+        v1_cert_inner.extend_from_slice(&sha256_alg);
+        v1_cert_inner.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x00, 0x01]));
+        let v1_cert = der_tlv(DER_TAG_SEQUENCE, &v1_cert_inner);
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&v1_cert)?.signature_hash(),
+            ServerCertSignatureHash::Sha256
         );
+
+        // 3. Reject empty, oversized, non-canonical DER, mismatched TBS vs outer signatureAlgorithm,
+        //    illegal ECDSA NULL parameters, malformed RSASSA-PSS params, and unknown OIDs.
+        assert!(TlsChannelBinding::from_server_cert_der(b"").is_err());
         assert!(
-            TlsChannelBinding::from_server_cert_der(
-                &vec![0xAA; MAX_SERVER_CERT_DER_BYTES + 1],
-                ServerCertSignatureHash::Sha256
-            )
+            TlsChannelBinding::from_server_cert_der(&vec![0x30; MAX_SERVER_CERT_DER_BYTES + 1])
+                .is_err()
+        );
+
+        // Trailing bytes after outer Certificate SEQUENCE.
+        let mut trailing_outer = sample_cert_der_sha256();
+        trailing_outer.push(0x00);
+        assert!(TlsChannelBinding::from_server_cert_der(&trailing_outer).is_err());
+
+        // Mismatched TBSCertificate.signature (SHA-256) vs Certificate.signatureAlgorithm (SHA-384).
+        let sha384_alg = alg_rsa_with_null(OID_SHA384_WITH_RSA);
+        let mut mismatch_tbs_inner = der_tlv(DER_TAG_INTEGER, &[0x01]);
+        mismatch_tbs_inner.extend_from_slice(&sha256_alg);
+        let mut mismatch_cert_inner = der_tlv(DER_TAG_SEQUENCE, &mismatch_tbs_inner);
+        mismatch_cert_inner.extend_from_slice(&sha384_alg);
+        mismatch_cert_inner.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x00, 0x01]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&der_tlv(
+                DER_TAG_SEQUENCE,
+                &mismatch_cert_inner
+            ))
             .is_err()
+        );
+
+        // ECDSA with forbidden NULL parameters.
+        for ecdsa_oid in [
+            OID_ECDSA_WITH_SHA1,
+            OID_ECDSA_WITH_SHA256,
+            OID_ECDSA_WITH_SHA384,
+            OID_ECDSA_WITH_SHA512,
+        ] {
+            let bad_ecdsa = build_test_x509_der(&alg_rsa_with_null(ecdsa_oid), b"x");
+            assert!(TlsChannelBinding::from_server_cert_der(&bad_ecdsa).is_err());
+        }
+
+        // RSA with malformed NULL (non-empty value or trailing byte).
+        let mut bad_null_inner = der_tlv(DER_TAG_OID, OID_SHA256_WITH_RSA);
+        bad_null_inner.extend_from_slice(&der_tlv(DER_TAG_NULL, &[0x00]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&build_test_x509_der(
+                &der_tlv(DER_TAG_SEQUENCE, &bad_null_inner),
+                b"x"
+            ))
+            .is_err()
+        );
+        let mut trailing_rsa_inner = der_tlv(DER_TAG_OID, OID_SHA256_WITH_RSA);
+        trailing_rsa_inner.extend_from_slice(&der_tlv(DER_TAG_NULL, &[]));
+        trailing_rsa_inner.extend_from_slice(&der_tlv(DER_TAG_NULL, &[]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&build_test_x509_der(
+                &der_tlv(DER_TAG_SEQUENCE, &trailing_rsa_inner),
+                b"x"
+            ))
+            .is_err()
+        );
+
+        // Unknown signature OID.
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&build_test_x509_der(
+                &alg_oid_only(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x7F]),
+                b"x"
+            ))
+            .is_err()
+        );
+
+        // RSASSA-PSS rejections: non-MGF1, MGF1 hash mismatch, negative/empty/non-canonical salt,
+        // wrong trailerField, unsupported hash OID, trailing bytes in RSASSA-PSS-params.
+        for bad_pss in [
+            alg_rsassa_pss(
+                Some(OID_HASH_SHA256),
+                Some(OID_HASH_SHA256), // not MGF1
+                Some(OID_HASH_SHA256),
+                None,
+                None,
+            ),
+            alg_rsassa_pss(
+                Some(OID_HASH_SHA256),
+                Some(OID_MGF1),
+                Some(OID_HASH_SHA384), // MGF1 hash mismatch
+                None,
+                None,
+            ),
+            alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, Some(&[]), None), // empty salt
+            alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, Some(&[0x80]), None), // negative salt
+            alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, Some(&[0x00, 0x01]), None), // non-canonical salt
+            alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, None, Some(&[0x02])), // bad trailerField
+            alg_rsassa_pss(Some(OID_MD5_WITH_RSA), None, None, None, None), // unsupported hash OID
+        ] {
+            assert!(
+                TlsChannelBinding::from_server_cert_der(&build_test_x509_der(&bad_pss, b"x"))
+                    .is_err()
+            );
+        }
+
+        // Low-level DER rejections: indefinite length, non-minimal long form, leading zero length,
+        // high-tag-number, length > 4 octets, invalid signature BIT STRING unused bits (8), empty serial.
+        for bad_der in [
+            vec![0x30, 0x80, 0x00, 0x00],
+            vec![0x30, 0x81, 0x02, 0x05, 0x00],
+            vec![0x30, 0x82, 0x00, 0x80],
+            vec![0x3F, 0x01, 0x00],
+            vec![0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00],
+            vec![0x30],
+            vec![0x30, 0x05, 0x01],
+        ] {
+            assert!(TlsChannelBinding::from_server_cert_der(&bad_der).is_err());
+        }
+        // Bad BIT STRING unused bits = 8
+        let mut bad_bs_cert = der_tlv(DER_TAG_SEQUENCE, &v1_tbs_inner);
+        bad_bs_cert.extend_from_slice(&sha256_alg);
+        bad_bs_cert.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x08, 0x01]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&der_tlv(DER_TAG_SEQUENCE, &bad_bs_cert))
+                .is_err()
+        );
+        // Empty serial number
+        let mut empty_serial_tbs = der_tlv(DER_TAG_INTEGER, &[]);
+        empty_serial_tbs.extend_from_slice(&sha256_alg);
+        let mut empty_serial_cert = der_tlv(DER_TAG_SEQUENCE, &empty_serial_tbs);
+        empty_serial_cert.extend_from_slice(&sha256_alg);
+        empty_serial_cert.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x00, 0x01]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&der_tlv(DER_TAG_SEQUENCE, &empty_serial_cert))
+                .is_err()
+        );
+
+        // Exact MAX_SERVER_CERT_DER_BYTES boundary with a structurally valid X.509 DER certificate.
+        let base_cert = build_test_x509_der(&sha256_alg, &[]);
+        // Account for potential 2->3 byte DER length transitions when padding to 65,536 bytes.
+        let mut pad_len = MAX_SERVER_CERT_DER_BYTES - base_cert.len();
+        let mut exact_cert = build_test_x509_der(&sha256_alg, &vec![0x00u8; pad_len]);
+        for _ in 0..8 {
+            if exact_cert.len() == MAX_SERVER_CERT_DER_BYTES {
+                break;
+            }
+            if exact_cert.len() > MAX_SERVER_CERT_DER_BYTES {
+                pad_len -= exact_cert.len() - MAX_SERVER_CERT_DER_BYTES;
+            } else {
+                pad_len += MAX_SERVER_CERT_DER_BYTES - exact_cert.len();
+            }
+            exact_cert = build_test_x509_der(&sha256_alg, &vec![0x00u8; pad_len]);
+        }
+        assert_eq!(exact_cert.len(), MAX_SERVER_CERT_DER_BYTES);
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&exact_cert)?.signature_hash(),
+            ServerCertSignatureHash::Sha256
         );
         Ok(())
     }
@@ -1033,6 +1787,14 @@ mod tests {
             "999.999.999.999:5986",
             "1.2.3:5986",
             "123:5986",
+            "0x7f000001:5986",
+            "0X7F000001:5986",
+            "2130706433:5986",
+            "0177.0.0.1:5986",
+            "127.1:5986",
+            "127.0.1:5986",
+            "host.123:5986",
+            "0x7f.0.0.1:5986",
             "fd00::1",
             "[fd00::1",
             "[notv6]:5986",
@@ -1053,7 +1815,10 @@ mod tests {
     fn tls_policy_enforces_pinned_unpinned_valid_unpinned_invalid_and_pq_floor()
     -> Result<(), Box<dyn std::error::Error>> {
         let tenant_id = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
-        let pin = try_sha512(SAMPLE_CERT_DER)?;
+        let sample_sha256_der = sample_cert_der_sha256();
+        let sample_sha384_der = sample_cert_der_sha384();
+        let pin = try_sha512(&sample_sha256_der)?;
+        let pin_384 = try_sha512(&sample_sha384_der)?;
         let wrong_pin = Sha512Digest::from_bytes([0xCD; 64]);
         let profile = ConnectorProfile::new(
             tenant_id.clone(),
@@ -1073,8 +1838,7 @@ mod tests {
             tls_named_group: String::from("X25519MLKEM768"),
             server_cert_sha512: Some(pin),
             server_cert_binding: Some(ServerCertBindingMaterial::Der {
-                cert_der: SAMPLE_CERT_DER.to_vec(),
-                signature_hash: ServerCertSignatureHash::Sha256,
+                cert_der: sample_sha256_der.clone(),
             }),
             server_chain_verified: false,
             server_hostname_verified_for: None,
@@ -1130,7 +1894,7 @@ mod tests {
 
         // Pinned matching observation succeeds and derives RFC 5929 SHA-256 cert hash (32 bytes).
         let cb = policy.verify_observation(&obs, None)?;
-        assert_eq!(cb.cert_hash(), try_sha256(SAMPLE_CERT_DER)?.as_bytes());
+        assert_eq!(cb.cert_hash(), try_sha256(&sample_sha256_der)?.as_bytes());
 
         // Live mTLS client certificate + issuer verification succeeds on exact match and fails
         // closed on missing/mismatched client cert or issuer.
@@ -1149,7 +1913,7 @@ mod tests {
             policy
                 .verify_observation(&obs_mtls, Some(&mtls_binding))?
                 .cert_hash(),
-            try_sha256(SAMPLE_CERT_DER)?.as_bytes()
+            try_sha256(&sample_sha256_der)?.as_bytes()
         );
         let mut obs_bad_issuer = obs_mtls.clone();
         obs_bad_issuer.client_issuer_sha512 = Some(Sha512Digest::from_bytes([0x99; 64]));
@@ -1167,8 +1931,7 @@ mod tests {
         // Mismatched DER bytes vs server_cert_sha512 fail closed with HostKeyMismatch.
         let mut mismatch_der = obs.clone();
         mismatch_der.server_cert_binding = Some(ServerCertBindingMaterial::Der {
-            cert_der: b"DIFFERENT-CERT-DER".to_vec(),
-            signature_hash: ServerCertSignatureHash::Sha256,
+            cert_der: sample_sha384_der.clone(),
         });
         assert_eq!(
             policy.verify_observation(&mismatch_der, None),
@@ -1232,10 +1995,9 @@ mod tests {
         let unpinned_valid = WinRmTransportObservation {
             tls_version: TlsVersion::Tls13,
             tls_named_group: String::from("X25519MLKEM768"),
-            server_cert_sha512: Some(pin),
+            server_cert_sha512: Some(pin_384),
             server_cert_binding: Some(ServerCertBindingMaterial::Der {
-                cert_der: SAMPLE_CERT_DER.to_vec(),
-                signature_hash: ServerCertSignatureHash::Sha384,
+                cert_der: sample_sha384_der.clone(),
             }),
             server_chain_verified: true,
             server_hostname_verified_for: Some(String::from("WIN01.EXAMPLE.COM")),
@@ -1252,7 +2014,7 @@ mod tests {
             unpinned_policy
                 .verify_observation(&unpinned_valid, None)?
                 .cert_hash(),
-            try_sha384(SAMPLE_CERT_DER)?.as_bytes()
+            try_sha384(&sample_sha384_der)?.as_bytes()
         );
 
         // Unpinned invalid cases: missing chain verification, wrong hostname, missing hostname.
@@ -1280,19 +2042,24 @@ mod tests {
     fn make_spnego_auth_header_of_exact_len(
         total_header_len: usize,
     ) -> Result<AuthHeader, WinRmError> {
-        // "Negotiate " (10 bytes) + base64(0xA1 0x82 hi lo [body...])
+        // "Negotiate " (10 bytes) + base64(canonical RFC 4178 NegTokenResp with responseToken)
         let b64_len = total_header_len - "Negotiate ".len();
-        // Choose exact raw byte length whose standard base64 length equals b64_len.
-        // Base64 always emits a multiple of 4 chars: 4 * ceil(raw_len / 3) == b64_len.
         assert_eq!(b64_len % 4, 0);
         let raw_len = (b64_len / 4) * 3;
-        let body_len = raw_len - 4;
-        const SPNEGO_NEG_TOKEN_TARG_TAG: u8 = 0xA1;
-        const DER_LONG_FORM_TWO_OCTETS: u8 = 0x82;
-        let [hi, lo] = u16::try_from(body_len).unwrap_or(0).to_be_bytes();
-        let mut der = Vec::with_capacity(raw_len);
-        der.extend_from_slice(&[SPNEGO_NEG_TOKEN_TARG_TAG, DER_LONG_FORM_TWO_OCTETS, hi, lo]);
-        der.resize(raw_len, 0x00);
+        // NegTokenResp:
+        //   0xA1 0x82 hi lo (4)
+        //     0x30 0x82 hi lo (4)
+        //       0xA0 0x03 0x0A 0x01 0x00 (5: negState = accept-completed)
+        //       0xA2 0x82 hi lo (4)
+        //         0x04 0x82 hi lo (4) + payload (raw_len - 21)
+        let payload_len = raw_len - 21;
+        let payload = vec![0x41u8; payload_len];
+        let octets = der_tlv(0x04, &payload);
+        let resp_token = der_tlv(0xA2, &octets);
+        let mut seq_body = vec![0xA0, 0x03, 0x0A, 0x01, 0x00];
+        seq_body.extend_from_slice(&resp_token);
+        let der = der_tlv(0xA1, &der_tlv(0x30, &seq_body));
+        assert_eq!(der.len(), raw_len);
         let raw = format!("Negotiate {}", crate::wsman::encode_base64_strict(&der));
         assert_eq!(raw.len(), total_header_len);
         AuthHeader::new(raw)
@@ -1302,13 +2069,15 @@ mod tests {
     fn http_soap_framing_roundtrip_and_smuggling_rejections()
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.example.com:5986")?;
-        let auth = AuthHeader::new(String::from("Negotiate YAoGBisGAQUFAqAA"))?;
+        let auth = AuthHeader::new(String::from(
+            "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=",
+        ))?;
         let req = encode_http_soap_request(&ep, "/wsman", Some(&auth), b"<s/>")?;
         assert!(!req.as_bytes().is_empty());
         assert_eq!(format!("{req:?}"), "HttpSoapRequest([REDACTED])");
         assert!(
             std::str::from_utf8(req.as_bytes())?
-                .contains("Authorization: Negotiate YAoGBisGAQUFAqAA\r\n")
+                .contains("Authorization: Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=\r\n")
         );
         assert!(encode_http_soap_request(&ep, "wsman", None, b"<s/>").is_err());
         assert!(encode_http_soap_request(&ep, "/wsman", None, b"").is_err());
@@ -1317,37 +2086,78 @@ mod tests {
 
         let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nWWW-Authenticate: Negotiate oRQ=\r\nContent-Length: 4\r\n\r\n<s/>";
         let decoded = decode_http_soap_response(resp_raw)?;
+        assert_eq!(decoded.status_code(), 200);
+        assert_eq!(decoded.www_authenticate(), Some("Negotiate oRQ="));
         assert_eq!(
-            decoded,
-            WinRmHttpResponse {
-                status_code: 200,
-                www_authenticate: Some(String::from("Negotiate oRQ=")),
-                content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                body: b"<s/>".to_vec(),
-            }
+            decoded.content_type(),
+            Some("application/soap+xml;charset=UTF-8")
         );
+        assert_eq!(decoded.body(), b"<s/>");
 
         // RFC 9110 §5.3: repeated WWW-Authenticate header lines are combined with ", " and empty
         // lines are ignored cleanly.
         let multi_www = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nWWW-Authenticate:   \r\nWWW-Authenticate: Kerberos\r\nContent-Length: 0\r\n\r\n";
         let decoded_multi = decode_http_soap_response(multi_www)?;
         assert_eq!(
-            decoded_multi.www_authenticate.as_deref(),
+            decoded_multi.www_authenticate(),
             Some("Negotiate, Kerberos")
         );
         assert_eq!(
             crate::auth::validate_www_authenticate_challenge(
-                decoded_multi.www_authenticate.as_deref().unwrap_or("")
+                decoded_multi.www_authenticate().unwrap_or("")
             )?,
             None
         );
 
+        // RFC 9112 §4 status-line bounds: empty reason phrase after mandatory SP is valid,
+        // 128-byte reason phrase with HTAB is valid, status 100 and 599 are valid, while
+        // status < 100 or >= 600, missing SP, control chars, and >128-byte reason phrases fail.
+        assert_eq!(
+            decode_http_soap_response(
+                b"HTTP/1.1 200 \r\nContent-Type: application/soap+xml\r\nContent-Length: 0\r\n\r\n"
+            )?
+            .status_code(),
+            200
+        );
+        assert_eq!(
+            decode_http_soap_response(b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n")?
+                .status_code(),
+            100
+        );
+        assert_eq!(
+            decode_http_soap_response(b"HTTP/1.1 599 Err\r\nContent-Length: 0\r\n\r\n")?
+                .status_code(),
+            599
+        );
+        let exact_reason = format!("OK\t{}", "R".repeat(MAX_HTTP_REASON_PHRASE_BYTES - 3));
+        assert_eq!(exact_reason.len(), MAX_HTTP_REASON_PHRASE_BYTES);
+        let exact_reason_resp = format!(
+            "HTTP/1.1 200 {exact_reason}\r\nContent-Type: application/soap+xml\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(
+            decode_http_soap_response(exact_reason_resp.as_bytes())?.status_code(),
+            200
+        );
+
         // Reject smuggling, RFC 9112 §5.1 whitespace-before-colon / non-token field names,
-        // duplicate headers, bad content type, wrong content length, bad status.
+        // duplicate headers, bad content type, wrong content length, bad status/reason, oversized frame.
         let mut bad_cases: Vec<Vec<u8>> = vec![
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n".to_vec(),
             b"HTTP/1.0 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: 4\r\n\r\n<s/>".to_vec(),
             b"HTTP/1.1 20\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200\r\nContent-Type: application/soap+xml\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 099 Bad\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 600 Bad\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 999 Bad\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 Bad\x07Reason\r\nContent-Type: application/soap+xml\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 Bad\x7FReason\r\nContent-Type: application/soap+xml\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            format!(
+                "HTTP/1.1 200 {}\r\nContent-Type: application/soap+xml\r\nContent-Length: 0\r\n\r\n",
+                "R".repeat(MAX_HTTP_REASON_PHRASE_BYTES + 1)
+            )
+            .into_bytes(),
+            vec![b'X'; MAX_HTTP_BODY_BYTES + 1],
+            vec![b'A'; MAX_HTTP_HEADER_BYTES + 64],
             b"HTTP/1.1 20A OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
             b"HTTP/1.1 200X OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/soap+xml\r\nContent-Length: 4\r\n\r\n<s/>".to_vec(),
@@ -1431,7 +2241,8 @@ mod tests {
         }
 
         // Direct TLS 1.2 exception acceptance & TLS 1.1 rejection on WinRmTlsPolicy.
-        let exc_pin = try_sha512(SAMPLE_CERT_DER)?;
+        let exc_cert_der = sample_cert_der_sha256();
+        let exc_pin = try_sha512(&exc_cert_der)?;
         let exc_policy = WinRmTlsPolicy {
             endpoint: ep.clone(),
             admitted_tls_groups: vec!["x25519"],
@@ -1444,8 +2255,7 @@ mod tests {
             tls_named_group: String::from("x25519"),
             server_cert_sha512: Some(exc_pin),
             server_cert_binding: Some(ServerCertBindingMaterial::Der {
-                cert_der: SAMPLE_CERT_DER.to_vec(),
-                signature_hash: ServerCertSignatureHash::Sha256,
+                cert_der: exc_cert_der.clone(),
             }),
             server_chain_verified: false,
             server_hostname_verified_for: None,
@@ -1458,8 +2268,7 @@ mod tests {
             tls_named_group: String::from("x25519"),
             server_cert_sha512: Some(exc_pin),
             server_cert_binding: Some(ServerCertBindingMaterial::Der {
-                cert_der: SAMPLE_CERT_DER.to_vec(),
-                signature_hash: ServerCertSignatureHash::Sha256,
+                cert_der: exc_cert_der,
             }),
             server_chain_verified: false,
             server_hostname_verified_for: None,
@@ -1610,20 +2419,298 @@ mod tests {
         .into_bytes();
         exact_body_resp.extend_from_slice(&exact_body);
         assert_eq!(
-            decode_http_soap_response(&exact_body_resp)?.body.len(),
+            decode_http_soap_response(&exact_body_resp)?.body().len(),
             MAX_HTTP_BODY_BYTES
         );
-
-        // Exact MAX_SERVER_CERT_DER_BYTES boundary for TlsChannelBinding::from_server_cert_der.
         assert_eq!(MAX_SERVER_CERT_DER_BYTES, 65_536);
-        let exact_cert = vec![0x30u8; MAX_SERVER_CERT_DER_BYTES];
-        let _ =
-            TlsChannelBinding::from_server_cert_der(&exact_cert, ServerCertSignatureHash::Sha256)?;
-        let over_cert = vec![0x30u8; MAX_SERVER_CERT_DER_BYTES + 1];
-        assert!(matches!(
-            TlsChannelBinding::from_server_cert_der(&over_cert, ServerCertSignatureHash::Sha256),
-            Err(WinRmError::Validation(_))
+        Ok(())
+    }
+
+    #[test]
+    fn x509_der_rsassa_pss_and_certificate_structure_edge_cases() -> Result<(), WinRmError> {
+        let sha256_alg = alg_rsa_with_null(OID_SHA256_WITH_RSA);
+
+        // 1. Trailing bytes after outer Certificate SEQUENCE.
+        let mut cert_with_trailing = build_test_x509_der(&sha256_alg, b"x");
+        cert_with_trailing.push(0x00);
+        assert!(TlsChannelBinding::from_server_cert_der(&cert_with_trailing).is_err());
+
+        // 2. Malformed Certificate: empty signature BIT STRING, trailing field after signatureValue.
+        let mut v1_tbs = der_tlv(DER_TAG_INTEGER, &[0x01]);
+        v1_tbs.extend_from_slice(&sha256_alg);
+        let tbs_seq = der_tlv(DER_TAG_SEQUENCE, &v1_tbs);
+        let mut empty_bs_cert = tbs_seq.clone();
+        empty_bs_cert.extend_from_slice(&sha256_alg);
+        empty_bs_cert.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&der_tlv(DER_TAG_SEQUENCE, &empty_bs_cert))
+                .is_err()
+        );
+        let mut trailing_field_cert = tbs_seq;
+        trailing_field_cert.extend_from_slice(&sha256_alg);
+        trailing_field_cert.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x00, 0x01]));
+        trailing_field_cert.extend_from_slice(&der_tlv(DER_TAG_NULL, &[]));
+        assert!(
+            TlsChannelBinding::from_server_cert_der(&der_tlv(
+                DER_TAG_SEQUENCE,
+                &trailing_field_cert
+            ))
+            .is_err()
+        );
+
+        // 3. Malformed TBSCertificate explicit [0] version (empty INTEGER or trailing bytes inside [0]).
+        for bad_ver_inner in [
+            der_tlv(DER_TAG_INTEGER, &[]),
+            [
+                der_tlv(DER_TAG_INTEGER, &[0x02]),
+                der_tlv(DER_TAG_NULL, &[]),
+            ]
+            .concat(),
+        ] {
+            let mut bad_tbs = der_tlv(DER_TAG_CTX_EXPLICIT_0, &bad_ver_inner);
+            bad_tbs.extend_from_slice(&der_tlv(DER_TAG_INTEGER, &[0x01]));
+            bad_tbs.extend_from_slice(&sha256_alg);
+            let mut cert_body = der_tlv(DER_TAG_SEQUENCE, &bad_tbs);
+            cert_body.extend_from_slice(&sha256_alg);
+            cert_body.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x00, 0x01]));
+            assert!(
+                TlsChannelBinding::from_server_cert_der(&der_tlv(DER_TAG_SEQUENCE, &cert_body))
+                    .is_err()
+            );
+        }
+
+        // 4. RSASSA-PSS trailing bytes inside [0], [1], MGF1 params, [2], [3], out-of-order fields,
+        //    and trailing bytes after RSASSA-PSS-params SEQUENCE in AlgorithmIdentifier.
+        let hash_alg_seq = der_tlv(DER_TAG_SEQUENCE, &der_tlv(DER_TAG_OID, OID_HASH_SHA256));
+        let mgf1_inner_valid = [der_tlv(DER_TAG_OID, OID_MGF1), hash_alg_seq.clone()].concat();
+        let wrap_pss = |pss_params_inner: &[u8]| {
+            let mut alg_inner = der_tlv(DER_TAG_OID, OID_RSASSA_PSS);
+            alg_inner.extend_from_slice(&der_tlv(DER_TAG_SEQUENCE, pss_params_inner));
+            der_tlv(DER_TAG_SEQUENCE, &alg_inner)
+        };
+
+        // Valid PSS with non-zero canonical salt (0x00, 0x80 = 128) and trailerField = 1.
+        let valid_pss_canonical_salt = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                der_tlv(
+                    DER_TAG_CTX_EXPLICIT_1,
+                    &der_tlv(DER_TAG_SEQUENCE, &mgf1_inner_valid),
+                ),
+                der_tlv(
+                    DER_TAG_CTX_EXPLICIT_2,
+                    &der_tlv(DER_TAG_INTEGER, &[0x00, 0x80]),
+                ),
+                der_tlv(DER_TAG_CTX_EXPLICIT_3, &der_tlv(DER_TAG_INTEGER, &[0x01])),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&build_test_x509_der(
+                &valid_pss_canonical_salt,
+                b"ok-pss"
+            ))?
+            .signature_hash(),
+            ServerCertSignatureHash::Sha256
+        );
+
+        let trailing_in_ctx0 = wrap_pss(&der_tlv(
+            DER_TAG_CTX_EXPLICIT_0,
+            &[hash_alg_seq.clone(), der_tlv(DER_TAG_NULL, &[])].concat(),
         ));
+        let trailing_in_ctx1 = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                der_tlv(
+                    DER_TAG_CTX_EXPLICIT_1,
+                    &[
+                        der_tlv(DER_TAG_SEQUENCE, &mgf1_inner_valid),
+                        der_tlv(DER_TAG_NULL, &[]),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let trailing_in_mgf1 = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                der_tlv(
+                    DER_TAG_CTX_EXPLICIT_1,
+                    &der_tlv(
+                        DER_TAG_SEQUENCE,
+                        &[mgf1_inner_valid, der_tlv(DER_TAG_NULL, &[])].concat(),
+                    ),
+                ),
+            ]
+            .concat(),
+        );
+        let trailing_in_ctx2 = wrap_pss(&der_tlv(
+            DER_TAG_CTX_EXPLICIT_2,
+            &[
+                der_tlv(DER_TAG_INTEGER, &[0x20]),
+                der_tlv(DER_TAG_NULL, &[]),
+            ]
+            .concat(),
+        ));
+        let trailing_in_ctx3 = wrap_pss(&der_tlv(
+            DER_TAG_CTX_EXPLICIT_3,
+            &[
+                der_tlv(DER_TAG_INTEGER, &[0x01]),
+                der_tlv(DER_TAG_NULL, &[]),
+            ]
+            .concat(),
+        ));
+        let out_of_order_pss = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_2, &der_tlv(DER_TAG_INTEGER, &[0x20])),
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+            ]
+            .concat(),
+        );
+        let mut trailing_after_pss_params_inner = der_tlv(DER_TAG_OID, OID_RSASSA_PSS);
+        trailing_after_pss_params_inner.extend_from_slice(&der_tlv(DER_TAG_SEQUENCE, &[]));
+        trailing_after_pss_params_inner.extend_from_slice(&der_tlv(DER_TAG_NULL, &[]));
+        let trailing_after_pss_params = der_tlv(DER_TAG_SEQUENCE, &trailing_after_pss_params_inner);
+
+        for bad_alg in [
+            trailing_in_ctx0,
+            trailing_in_ctx1,
+            trailing_in_mgf1,
+            trailing_in_ctx2,
+            trailing_in_ctx3,
+            out_of_order_pss,
+            trailing_after_pss_params,
+        ] {
+            assert!(
+                TlsChannelBinding::from_server_cert_der(&build_test_x509_der(&bad_alg, b"bad"))
+                    .is_err()
+            );
+        }
+
+        // 5. Exercise HTTP framing, hostname hex-prefix, DER length/tag boundaries,
+        //    RSASSA-PSS saltLength=0, and signatureValue BIT STRING unused_bits=7.
+        assert!(WinRmEndpoint::parse("foo.0x:5986").is_ok());
+
+        // DER tag & length exact boundary assertions.
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x1F, 0x01, 0x00]),
+            Err(WinRmError::Validation(
+                "unsupported high-tag-number DER tag in X.509 certificate"
+            ))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x30, 0x80, 0x00, 0x00]),
+            Err(WinRmError::Validation(
+                "indefinite BER length is forbidden in X.509 DER"
+            ))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x30, 0x84, 0x01, 0x00, 0x00, 0x00]),
+            Err(WinRmError::Validation("truncated DER TLV value"))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00]),
+            Err(WinRmError::Validation(
+                "invalid DER long-form length octet count in X.509 certificate"
+            ))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[
+                0x30, 0x86, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
+            ]),
+            Err(WinRmError::Validation(
+                "invalid DER long-form length octet count in X.509 certificate"
+            ))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x30, 0x81, 0x80]),
+            Err(WinRmError::Validation("truncated DER TLV value"))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x30, 0x81, 0x7F]),
+            Err(WinRmError::Validation(
+                "non-minimal DER long-form length encoding"
+            ))
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&[0x30, 0x81, 0x01, 0x00]),
+            Err(WinRmError::Validation(
+                "non-minimal DER long-form length encoding"
+            ))
+        );
+        // 2-octet length with non-zero high and low bytes (0x0105 = 261 bytes) verifies `+`.
+        let cert_261 = build_test_x509_der(&sha256_alg, &[0xAB; 240]);
+        assert!(cert_261.len() > 260);
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&cert_261)?.signature_hash(),
+            ServerCertSignatureHash::Sha256
+        );
+
+        // Valid RSASSA-PSS with saltLength = 0 (single-byte 0x00 canonical INTEGER).
+        let valid_pss_zero_salt = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                der_tlv(DER_TAG_CTX_EXPLICIT_2, &der_tlv(DER_TAG_INTEGER, &[0x00])),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&build_test_x509_der(
+                &valid_pss_zero_salt,
+                b"zero-salt"
+            ))?
+            .signature_hash(),
+            ServerCertSignatureHash::Sha256
+        );
+
+        // Valid Certificate with signatureValue BIT STRING carrying exact max unused_bits = 7.
+        let mut valid_tbs = der_tlv(DER_TAG_INTEGER, &[0x01]);
+        valid_tbs.extend_from_slice(&sha256_alg);
+        let mut max_unused_sig_cert = der_tlv(DER_TAG_SEQUENCE, &valid_tbs);
+        max_unused_sig_cert.extend_from_slice(&sha256_alg);
+        max_unused_sig_cert.extend_from_slice(&der_tlv(DER_TAG_BIT_STRING, &[0x07, 0x80]));
+        assert_eq!(
+            TlsChannelBinding::from_server_cert_der(&der_tlv(
+                DER_TAG_SEQUENCE,
+                &max_unused_sig_cert
+            ))?
+            .signature_hash(),
+            ServerCertSignatureHash::Sha256
+        );
+
+        // Exact maximum bounded HTTP/1.1 frame size (MAX_HTTP_HEADER_BYTES + 4 + MAX_HTTP_BODY_BYTES),
+        // +1 byte, and +2 bytes.
+        let max_hdr_prefix = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: {MAX_HTTP_BODY_BYTES}\r\nX-Pad: "
+        );
+        let max_hdr_pad = "P".repeat(MAX_HTTP_HEADER_BYTES - max_hdr_prefix.len());
+        let mut exact_max_frame = format!("{max_hdr_prefix}{max_hdr_pad}\r\n\r\n").into_bytes();
+        exact_max_frame.resize(MAX_HTTP_HEADER_BYTES + 4 + MAX_HTTP_BODY_BYTES, b'b');
+        assert_eq!(
+            decode_http_soap_response(&exact_max_frame)?.body().len(),
+            MAX_HTTP_BODY_BYTES
+        );
+        exact_max_frame.push(b'x');
+        assert_eq!(
+            decode_http_soap_response(&exact_max_frame),
+            Err(WinRmError::WsMan(
+                "HTTP response exceeds maximum bounded frame size"
+            ))
+        );
+        exact_max_frame.push(b'x');
+        assert_eq!(
+            decode_http_soap_response(&exact_max_frame),
+            Err(WinRmError::WsMan(
+                "HTTP response exceeds maximum bounded frame size"
+            ))
+        );
+
+        let mut truncated_status = b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n".to_vec();
+        assert!(decode_http_soap_response(&truncated_status).is_err());
+        truncated_status.clear();
+        assert!(decode_http_soap_response(&truncated_status).is_err());
+
         Ok(())
     }
 }
@@ -1644,8 +2731,10 @@ mod kani_proofs {
         ];
         if let Ok(s) = std::str::from_utf8(&buf) {
             let res = parse_http_status_line(s);
-            let expected_ok =
-                b0.is_ascii_digit() && b1.is_ascii_digit() && b2.is_ascii_digit() && delim == b' ';
+            let expected_ok = matches!(b0, b'1'..=b'5')
+                && b1.is_ascii_digit()
+                && b2.is_ascii_digit()
+                && delim == b' ';
             assert_eq!(res.is_ok(), expected_ok);
             kani::cover!(res.is_ok());
             kani::cover!(res.is_err());

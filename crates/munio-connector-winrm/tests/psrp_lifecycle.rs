@@ -16,15 +16,16 @@ use munio_connector_winrm::{
     PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_ERROR_RECORD, PSRP_MSG_INFORMATION_RECORD,
     PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_RUNSPACEPOOL_STATE,
     PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_WARNING_RECORD, PsrpFragmenter, PsrpMessage,
-    PsrpReassembler, RunspacePoolState, SecretBytes, ServerCertBindingMaterial,
-    ServerCertSignatureHash, TlsChannelBinding, WSMAN_FAULT_CODE_OPERATION_TIMEDOUT,
-    WinRmAuthMechanism, WinRmAuthProvider, WinRmConnector, WinRmConnectorConfig, WinRmEndpoint,
-    WinRmError, WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation,
-    decode_base64_strict, decode_fragment_stream, decode_http_soap_response, encode_base64_strict,
-    encode_http_soap_request, encode_psrp_string, parse_document,
+    PsrpReassembler, RunspacePoolState, SecretBytes, ServerCertBindingMaterial, TlsChannelBinding,
+    WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WinRmAuthMechanism, WinRmAuthProvider, WinRmConnector,
+    WinRmConnectorConfig, WinRmEndpoint, WinRmError, WinRmTlsPolicy, WinRmTransport,
+    WinRmTransportObservation, XmlElement, decode_base64_strict, decode_fragment_stream,
+    decode_http_soap_response, encode_base64_strict, encode_http_soap_request, encode_psrp_string,
+    parse_document,
 };
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
+use munio_contracts::mcj1::{JsonValue, parse as parse_mcj1};
 use munio_crypto::digest::try_sha512;
 use munio_crypto::registry::CryptoProfile;
 use munio_execution::{
@@ -48,14 +49,98 @@ const ACTION_SEND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/she
 const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive";
 const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
 
-const CLIENT_SPNEGO_TOKEN_HDR: &str = "Negotiate YAoGBisGAQUFAqAA";
-const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oQUwAwoBAA==";
-const SERVER_SPNEGO_CONTINUE_HDR: &str = "Negotiate oQUwAwoBAQ==";
+const CLIENT_SPNEGO_TOKEN_HDR: &str = "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=";
+const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oQcwBaADCgEA";
+const SERVER_SPNEGO_CONTINUE_HDR: &str = "Negotiate oQcwBaADCgEB";
 
-const MOCK_SERVER_LEAF_DER: &[u8] = b"munio-integration-mock-winrm-server-leaf-cert-der-v1";
+fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if val.len() < 128 {
+        out.push(u8::try_from(val.len()).unwrap_or(0));
+    } else if val.len() <= 0xFF {
+        out.push(0x81);
+        out.push(u8::try_from(val.len()).unwrap_or(0));
+    } else {
+        out.push(0x82);
+        let len_u16 = u16::try_from(val.len()).unwrap_or(0);
+        out.extend_from_slice(&len_u16.to_be_bytes());
+    }
+    out.extend_from_slice(val);
+    out
+}
+
+fn mock_server_cert_der() -> Vec<u8> {
+    let oid_sha256_rsa: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+    let mut alg_inner = der_tlv(0x06, oid_sha256_rsa);
+    alg_inner.extend_from_slice(&der_tlv(0x05, &[]));
+    let alg_id = der_tlv(0x30, &alg_inner);
+    let mut tbs_inner = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    tbs_inner.extend_from_slice(&der_tlv(0x02, &[0x01]));
+    tbs_inner.extend_from_slice(&alg_id);
+    tbs_inner.extend_from_slice(&der_tlv(
+        0x04,
+        b"munio-integration-mock-winrm-server-leaf-cert-der-v1",
+    ));
+    let mut cert_inner = der_tlv(0x30, &tbs_inner);
+    cert_inner.extend_from_slice(&alg_id);
+    cert_inner.extend_from_slice(&der_tlv(0x03, &[0x00, 0x01, 0x02]));
+    der_tlv(0x30, &cert_inner)
+}
+
+fn http_raw_resp(
+    status: u16,
+    www_auth: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    };
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    if let Some(wa) = www_auth {
+        head.push_str("WWW-Authenticate: ");
+        head.push_str(wa);
+        head.push_str("\r\n");
+    }
+    if let Some(ct) = content_type {
+        head.push_str("Content-Type: ");
+        head.push_str(ct);
+        head.push_str("\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut raw = head.into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+fn find_payload_json_in_clixml(elem: &XmlElement) -> Option<&str> {
+    let has_name = elem
+        .children
+        .iter()
+        .any(|c| c.local_name == "S" && c.attr("N") == Some("N") && c.text == "PayloadJson");
+    if has_name
+        && let Some(val) = elem
+            .children
+            .iter()
+            .find(|c| c.local_name == "S" && c.attr("N") == Some("V"))
+    {
+        return Some(val.text.as_str());
+    }
+    for child in &elem.children {
+        if let Some(found) = find_payload_json_in_clixml(child) {
+            return Some(found);
+        }
+    }
+    None
+}
 
 fn mock_server_pin() -> Result<Sha512Digest, Box<dyn std::error::Error>> {
-    Ok(try_sha512(MOCK_SERVER_LEAF_DER)?)
+    Ok(try_sha512(&mock_server_cert_der())?)
 }
 
 fn default_obs(cert_pin: Sha512Digest) -> WinRmTransportObservation {
@@ -64,8 +149,7 @@ fn default_obs(cert_pin: Sha512Digest) -> WinRmTransportObservation {
         tls_named_group: String::from("X25519MLKEM768"),
         server_cert_sha512: Some(cert_pin),
         server_cert_binding: Some(ServerCertBindingMaterial::Der {
-            cert_der: MOCK_SERVER_LEAF_DER.to_vec(),
-            signature_hash: ServerCertSignatureHash::Sha256,
+            cert_der: mock_server_cert_der(),
         }),
         server_chain_verified: true,
         server_hostname_verified_for: Some(String::from("win01.corp.example")),
@@ -85,6 +169,7 @@ enum ScriptedReply {
     WrongRelatesTo,
     WrongCommandId,
     WrongPidInOutput,
+    TamperedOutputBinding,
     ErrorRecordOnlyNoOutput,
     OutputPlusNonTerminatingErrorAndInfo,
     PipelineFailedState,
@@ -248,10 +333,50 @@ impl MockWinRmServer {
         self.captured_commands_clixml
             .push(msg.data_xml().to_owned());
 
-        let out_json = self
+        let raw_out_json = self
             .step_outputs
             .pop_front()
             .unwrap_or_else(|| String::from("{\"status\":\"failed\"}"));
+
+        // Bind scripted output to the exact request's PayloadJson invocation fields.
+        let out_json = {
+            let doc = parse_document(msg.data_xml().as_bytes())?;
+            let payload_str = find_payload_json_in_clixml(&doc.root).ok_or(WinRmError::Psrp(
+                "mock server missing PayloadJson in CLIXML",
+            ))?;
+            let JsonValue::Object(req_map) = parse_mcj1(payload_str)
+                .map_err(|_| WinRmError::Psrp("mock server invalid PayloadJson"))?
+            else {
+                return Err(WinRmError::Psrp("mock server PayloadJson not an object"));
+            };
+            let JsonValue::Object(mut out_map) = parse_mcj1(&raw_out_json)
+                .map_err(|_| WinRmError::Psrp("mock server invalid scripted output JSON"))?
+            else {
+                return Err(WinRmError::Psrp(
+                    "mock server scripted output not an object",
+                ));
+            };
+            for key in [
+                "command",
+                "target_id",
+                "step_id",
+                "plan_digest",
+                "invocation_nonce",
+            ] {
+                if let Some(val) = req_map.get(key) {
+                    if key == "invocation_nonce"
+                        && matches!(self.reply_override, ScriptedReply::TamperedOutputBinding)
+                    {
+                        out_map.insert(String::from(key), JsonValue::String("00".repeat(32)));
+                    } else {
+                        out_map.insert(String::from(key), val.clone());
+                    }
+                }
+            }
+            JsonValue::Object(out_map)
+                .to_canonical_string()
+                .map_err(|_| WinRmError::Psrp("mock server failed to canonicalize output JSON"))?
+        };
 
         match self.reply_override {
             ScriptedReply::WrongPidInOutput => {
@@ -453,7 +578,7 @@ impl WinRmTransport for MockWinRmServer {
         conn: &mut Self::Connection,
         request: &HttpSoapRequest,
         _deadline: Instant,
-    ) -> Result<WinRmHttpResponse, WinRmError> {
+    ) -> Result<Vec<u8>, WinRmError> {
         if conn.closed || conn.id == 0 {
             return Err(WinRmError::ConnectionLost("connection already closed"));
         }
@@ -504,12 +629,12 @@ impl WinRmTransport for MockWinRmServer {
 
         if action == ACTION_CREATE && self.inject_401_negotiate_once {
             self.inject_401_negotiate_once = false;
-            return Ok(WinRmHttpResponse {
-                status_code: 401,
-                www_authenticate: Some(String::from(SERVER_SPNEGO_CONTINUE_HDR)),
-                content_type: None,
-                body: Vec::new(),
-            });
+            return Ok(http_raw_resp(
+                401,
+                Some(SERVER_SPNEGO_CONTINUE_HDR),
+                None,
+                &[],
+            ));
         }
 
         if action == ACTION_RECEIVE && self.inject_receive_timeout_once {
@@ -521,12 +646,12 @@ impl WinRmTransport for MockWinRmServer {
 <s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\" Machine=\"win01.corp.example\"/></s:Detail>\
 </s:Fault>"
             );
-            return Ok(WinRmHttpResponse {
-                status_code: 500,
-                www_authenticate: None,
-                content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                body: Self::make_response_envelope(&message_id, &fault_body),
-            });
+            return Ok(http_raw_resp(
+                500,
+                None,
+                Some("application/soap+xml;charset=UTF-8"),
+                &Self::make_response_envelope(&message_id, &fault_body),
+            ));
         }
 
         let applies = self.fail_on_action.is_none_or(|target| target == action);
@@ -536,20 +661,25 @@ impl WinRmTransport for MockWinRmServer {
                     return Err(WinRmError::ConnectionLost("simulated network drop"));
                 }
                 ScriptedReply::HttpStatus(code, raw) => {
-                    return Ok(WinRmHttpResponse {
-                        status_code: *code,
-                        www_authenticate: Some(String::from(SERVER_SPNEGO_COMPLETE_HDR)),
-                        content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                        body: raw.clone(),
-                    });
+                    let wa = if *code == 401 {
+                        Some(SERVER_SPNEGO_CONTINUE_HDR)
+                    } else {
+                        Some(SERVER_SPNEGO_COMPLETE_HDR)
+                    };
+                    return Ok(http_raw_resp(
+                        *code,
+                        wa,
+                        Some("application/soap+xml;charset=UTF-8"),
+                        raw,
+                    ));
                 }
                 ScriptedReply::RawXml(raw) => {
-                    return Ok(WinRmHttpResponse {
-                        status_code: 200,
-                        www_authenticate: Some(String::from(SERVER_SPNEGO_COMPLETE_HDR)),
-                        content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                        body: raw.clone(),
-                    });
+                    return Ok(http_raw_resp(
+                        200,
+                        Some(SERVER_SPNEGO_COMPLETE_HDR),
+                        Some("application/soap+xml;charset=UTF-8"),
+                        raw,
+                    ));
                 }
                 _ => {}
             }
@@ -565,7 +695,7 @@ impl WinRmTransport for MockWinRmServer {
             if applies && matches!(self.reply_override, ScriptedReply::MissingMutualAuthHeader) {
                 None
             } else {
-                Some(String::from(SERVER_SPNEGO_COMPLETE_HDR))
+                Some(SERVER_SPNEGO_COMPLETE_HDR)
             };
 
         match action.as_str() {
@@ -622,12 +752,12 @@ impl WinRmTransport for MockWinRmServer {
                         self.active_shell_id
                     )
                 };
-                Ok(WinRmHttpResponse {
-                    status_code: 200,
-                    www_authenticate: www_auth,
-                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                    body: Self::make_response_envelope(&relates, &body_inner),
-                })
+                Ok(http_raw_resp(
+                    200,
+                    www_auth,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    &Self::make_response_envelope(&relates, &body_inner),
+                ))
             }
             ACTION_COMMAND => {
                 self.command_calls += 1;
@@ -670,12 +800,12 @@ impl WinRmTransport for MockWinRmServer {
                     "<rsp:CommandResponse><rsp:CommandId>{}</rsp:CommandId></rsp:CommandResponse>",
                     self.active_command_id
                 );
-                Ok(WinRmHttpResponse {
-                    status_code: 200,
-                    www_authenticate: www_auth,
-                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                    body: Self::make_response_envelope(&relates, &body_inner),
-                })
+                Ok(http_raw_resp(
+                    200,
+                    www_auth,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    &Self::make_response_envelope(&relates, &body_inner),
+                ))
             }
             ACTION_SEND => {
                 self.send_calls += 1;
@@ -731,12 +861,12 @@ impl WinRmTransport for MockWinRmServer {
                     }
                     self.pending_command_reasm = Some((expected_cid, reasm));
                 }
-                Ok(WinRmHttpResponse {
-                    status_code: 200,
-                    www_authenticate: www_auth,
-                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                    body: Self::make_response_envelope(&relates, "<rsp:SendResponse/>"),
-                })
+                Ok(http_raw_resp(
+                    200,
+                    www_auth,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    &Self::make_response_envelope(&relates, "<rsp:SendResponse/>"),
+                ))
             }
             ACTION_RECEIVE => {
                 if self.pending_command_reasm.is_some() {
@@ -751,12 +881,13 @@ impl WinRmTransport for MockWinRmServer {
                         String::new()
                     } else {
                         let b64 = encode_base64_strict(&wire);
-                        let effective_cmd_id =
-                            if matches!(self.reply_override, ScriptedReply::WrongCommandId) {
-                                Some(String::from("CMD-OTHER-9999"))
-                            } else {
-                                cmd_id.clone()
-                            };
+                        let effective_cmd_id = if cmd_id.is_some()
+                            && matches!(self.reply_override, ScriptedReply::WrongCommandId)
+                        {
+                            Some(String::from("CMD-OTHER-9999"))
+                        } else {
+                            cmd_id.clone()
+                        };
                         match effective_cmd_id {
                             Some(cid) => {
                                 format!(
@@ -789,30 +920,30 @@ impl WinRmTransport for MockWinRmServer {
                 };
                 let body_inner =
                     format!("<rsp:ReceiveResponse>{stream_xml}{state_xml}</rsp:ReceiveResponse>");
-                Ok(WinRmHttpResponse {
-                    status_code: 200,
-                    www_authenticate: www_auth,
-                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                    body: Self::make_response_envelope(&relates, &body_inner),
-                })
+                Ok(http_raw_resp(
+                    200,
+                    www_auth,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    &Self::make_response_envelope(&relates, &body_inner),
+                ))
             }
             ACTION_SIGNAL => {
                 self.signal_calls += 1;
-                Ok(WinRmHttpResponse {
-                    status_code: 200,
-                    www_authenticate: www_auth,
-                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                    body: Self::make_response_envelope(&relates, "<rsp:SignalResponse/>"),
-                })
+                Ok(http_raw_resp(
+                    200,
+                    www_auth,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    &Self::make_response_envelope(&relates, "<rsp:SignalResponse/>"),
+                ))
             }
             ACTION_DELETE => {
                 self.delete_calls += 1;
-                Ok(WinRmHttpResponse {
-                    status_code: 200,
-                    www_authenticate: www_auth,
-                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
-                    body: Self::make_response_envelope(&relates, ""),
-                })
+                Ok(http_raw_resp(
+                    200,
+                    www_auth,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    &Self::make_response_envelope(&relates, ""),
+                ))
             }
             _ => Err(WinRmError::WsMan("unexpected WS-Man action in mock server")),
         }
@@ -1067,10 +1198,7 @@ fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
     assert_eq!(session.observation().tls_named_group, "X25519MLKEM768");
 
     // Standards-defined RFC 5929 §4.1 SHA-256 certificate hash over live leaf DER.
-    let expected_cb = TlsChannelBinding::from_server_cert_der(
-        MOCK_SERVER_LEAF_DER,
-        ServerCertSignatureHash::Sha256,
-    )?;
+    let expected_cb = TlsChannelBinding::from_server_cert_der(&mock_server_cert_der())?;
     assert_eq!(connector.auth_provider().initial_calls, 1);
     assert_eq!(connector.auth_provider().challenge_calls, 1);
     assert_eq!(connector.auth_provider().mutual_verify_calls, 1);
@@ -1666,17 +1794,38 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
     assert_eq!(c_loop.transport_adapter().delete_calls, 1);
     assert_eq!(c_loop.transport_adapter().close_calls, 1);
 
-    // 5. Wrong CommandId in ReceiveResponse stream -> fails closed.
+    // 5. Wrong CommandId in ReceiveResponse stream -> returns ConnectionLost + poisons session.
     let mut c_cid = make_connector(ScriptedReply::WrongCommandId, Some(ACTION_RECEIVE), 4)?;
     let mut sess = c_cid.acquire(&appraisal, &credential)?;
-    assert!(c_cid.execute_step(&mut sess, &input).is_err());
+    assert_eq!(
+        c_cid.execute_step(&mut sess, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
+    assert!(sess.is_poisoned());
     c_cid.release(sess);
 
-    // 6. Cross-pipeline PID injection in PSRP output -> fails closed.
+    // 6. Cross-pipeline PID injection in PSRP output -> returns ConnectionLost + poisons session.
     let mut c_pid = make_connector(ScriptedReply::WrongPidInOutput, Some(ACTION_COMMAND), 4)?;
     let mut sess = c_pid.acquire(&appraisal, &credential)?;
-    assert!(c_pid.execute_step(&mut sess, &input).is_err());
+    assert_eq!(
+        c_pid.execute_step(&mut sess, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
+    assert!(sess.is_poisoned());
     c_pid.release(sess);
+
+    // 6b. Tampered invocation_nonce in structured JSON output -> fails closed (IntegrityMismatch).
+    let mut c_tamper = make_connector(
+        ScriptedReply::TamperedOutputBinding,
+        Some(ACTION_COMMAND),
+        4,
+    )?;
+    let mut sess = c_tamper.acquire(&appraisal, &credential)?;
+    assert!(matches!(
+        c_tamper.execute_step(&mut sess, &input),
+        Err(ExecutionError::IntegrityMismatch(_))
+    ));
+    c_tamper.release(sess);
 
     // 7. PSRP ERROR_RECORD with no authoritative output -> uncertain effect (ConnectionLost) &
     //    boot probe Err.
@@ -1706,17 +1855,25 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
     );
     c_pfail.release(sess);
 
-    // 9. WS-Man CommandState Done before terminal PIPELINE_STATE -> fails closed.
+    // 9. WS-Man CommandState Done before terminal PIPELINE_STATE -> returns ConnectionLost + poisons.
     let mut c_done = make_connector(ScriptedReply::PrematureCommandDone, Some(ACTION_COMMAND), 4)?;
     let mut sess = c_done.acquire(&appraisal, &credential)?;
-    assert!(c_done.execute_step(&mut sess, &input).is_err());
+    assert_eq!(
+        c_done.execute_step(&mut sess, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
+    assert!(sess.is_poisoned());
     c_done.release(sess);
 
-    // 10. Exceeding max_receive_rounds during pipeline execution -> fails closed.
+    // 10. Exceeding max_receive_rounds during pipeline execution -> returns ConnectionLost + poisons.
     let mut c_ploop = make_connector(ScriptedReply::Normal, None, 2)?;
     let mut sess = c_ploop.acquire(&appraisal, &credential)?;
     c_ploop.transport_adapter_mut().reply_override = ScriptedReply::EmptyReceiveLoop;
-    assert!(c_ploop.execute_step(&mut sess, &input).is_err());
+    assert_eq!(
+        c_ploop.execute_step(&mut sess, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
+    assert!(sess.is_poisoned());
     c_ploop.release(sess);
 
     // 11. Server SESSION_CAPABILITY carrying a non-zero RPID violates [MS-PSRP] §2.2.2.1 ->
@@ -1747,12 +1904,9 @@ fn http11_soap_framing_roundtrip_with_ipv6_endpoint() -> Result<(), Box<dyn std:
         std::str::from_utf8(body)?
     );
     let parsed = decode_http_soap_response(raw_resp.as_bytes())?;
-    assert_eq!(parsed.status_code, 200);
-    assert_eq!(
-        parsed.www_authenticate.as_deref(),
-        Some(SERVER_SPNEGO_COMPLETE_HDR)
-    );
-    assert_eq!(parsed.body, body);
+    assert_eq!(parsed.status_code(), 200);
+    assert_eq!(parsed.www_authenticate(), Some(SERVER_SPNEGO_COMPLETE_HDR));
+    assert_eq!(parsed.body(), body);
     Ok(())
 }
 
@@ -1860,7 +2014,7 @@ fn post_command_failure_sends_signal_and_poisons_session() -> Result<(), Box<dyn
     let (appraisal, credential, input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
 
-    // 1. max_receive_rounds exhaustion during pipeline -> Signal(terminate) + poisoned session.
+    // 1. max_receive_rounds exhaustion during pipeline -> returns ConnectionLost + Signal + poisoned.
     let mut c_rounds = WinRmConnector::new(
         krb_config(
             "win01.corp.example:5986",
@@ -1872,7 +2026,10 @@ fn post_command_failure_sends_signal_and_poisons_session() -> Result<(), Box<dyn
     )?;
     let mut sess_1 = c_rounds.acquire(&appraisal, &credential)?;
     c_rounds.transport_adapter_mut().reply_override = ScriptedReply::EmptyReceiveLoop;
-    assert!(c_rounds.execute_step(&mut sess_1, &input).is_err());
+    assert_eq!(
+        c_rounds.execute_step(&mut sess_1, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
     assert_eq!(c_rounds.transport_adapter().signal_calls, 1);
     assert!(sess_1.is_poisoned());
     let posts_after_poison = c_rounds.transport_adapter().post_calls;
@@ -1882,7 +2039,7 @@ fn post_command_failure_sends_signal_and_poisons_session() -> Result<(), Box<dyn
     assert_eq!(c_rounds.transport_adapter().delete_calls, 1);
     assert_eq!(c_rounds.transport_adapter().close_calls, 1);
 
-    // 2. Wrong CommandId in ReceiveResponse -> Signal(terminate) + poisoned session.
+    // 2. Wrong CommandId in ReceiveResponse -> returns ConnectionLost + Signal + poisoned.
     let mut srv_cid = MockWinRmServer::new(default_obs(cert_pin));
     srv_cid.reply_override = ScriptedReply::WrongCommandId;
     srv_cid.fail_on_action = Some(ACTION_RECEIVE);
@@ -1896,7 +2053,10 @@ fn post_command_failure_sends_signal_and_poisons_session() -> Result<(), Box<dyn
         MockAuthProvider::new(),
     )?;
     let mut sess_2 = c_cid.acquire(&appraisal, &credential)?;
-    assert!(c_cid.execute_step(&mut sess_2, &input).is_err());
+    assert_eq!(
+        c_cid.execute_step(&mut sess_2, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
     assert_eq!(c_cid.transport_adapter().signal_calls, 1);
     assert!(sess_2.is_poisoned());
     c_cid.release(sess_2);

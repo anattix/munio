@@ -198,8 +198,8 @@ fn http_soap_response_decoder_fuzz_and_framing_properties() -> Result<(), Box<dy
         .into_bytes();
         cl_wire.extend_from_slice(&body);
         let cl_resp = decode_http_soap_response(&cl_wire)?;
-        assert_eq!(cl_resp.status_code, 200);
-        assert_eq!(cl_resp.body, body);
+        assert_eq!(cl_resp.status_code(), 200);
+        assert_eq!(cl_resp.body(), body.as_slice());
 
         // Transfer-Encoding: chunked is unconditionally rejected to prevent HTTP smuggling.
         let mut ch_wire =

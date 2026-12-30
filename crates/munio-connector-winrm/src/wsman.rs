@@ -8,6 +8,9 @@ use crate::xml::{XmlDocument, XmlElement, escape_xml_attr, escape_xml_text, pars
 /// Canonical WS-Man SOAP 1.2 content type required on every WinRM request and response.
 pub const WSMAN_SOAP_CONTENT_TYPE: &str = "application/soap+xml;charset=UTF-8";
 
+/// Prefix for all `[MS-PSRP]` PowerShell WS-Man ResourceURIs.
+const PSRP_RESOURCE_URI_PREFIX: &str = "http://schemas.microsoft.com/powershell/";
+
 /// Default WS-Man ResourceURI for `[MS-PSRP]` PowerShell remoting shells.
 pub const DEFAULT_PSRP_RESOURCE_URI: &str =
     "http://schemas.microsoft.com/powershell/Microsoft.PowerShell";
@@ -293,6 +296,28 @@ fn validate_operation_timeout_secs(secs: u32) -> Result<(), WinRmError> {
     Ok(())
 }
 
+fn validate_psrp_resource_uri(resource_uri: &str) -> Result<(), WinRmError> {
+    let Some(config_name) = resource_uri.strip_prefix(PSRP_RESOURCE_URI_PREFIX) else {
+        return Err(WinRmError::Validation(
+            "wsman PSRP resource_uri must use the Microsoft PowerShell namespace",
+        ));
+    };
+    if config_name.is_empty()
+        || config_name.len() > crate::auth::MAX_JEA_CONFIG_NAME_LEN
+        || config_name.starts_with('.')
+        || config_name.ends_with('.')
+        || config_name.contains("..")
+        || !config_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(WinRmError::Validation(
+            "wsman PSRP resource_uri configuration name is invalid",
+        ));
+    }
+    Ok(())
+}
+
 /// Format a 16-byte `.NET` / `[MS-DTYP]` mixed-endian GUID as canonical lowercase hyphenated text.
 ///
 /// The first three fields (`Data1`, `Data2`, `Data3`) are decoded in little-endian byte order
@@ -401,14 +426,10 @@ pub fn build_create_envelope(
     operation_timeout_secs: u32,
 ) -> Result<Vec<u8>, WinRmError> {
     validate_https_url(to_url)?;
+    validate_psrp_resource_uri(resource_uri)?;
     validate_wsman_id(message_id, "invalid wsman message_id")?;
     validate_wsman_id(shell_id_hint, "invalid wsman shell_id")?;
     validate_operation_timeout_secs(operation_timeout_secs)?;
-    if !resource_uri.starts_with("http://schemas.microsoft.com/powershell/") {
-        return Err(WinRmError::Validation(
-            "wsman PSRP resource_uri must use the Microsoft PowerShell namespace",
-        ));
-    }
     if creation_fragments.is_empty() {
         return Err(WinRmError::Validation(
             "wsman Create creation_fragments must be non-empty",
@@ -456,6 +477,7 @@ pub fn build_command_envelope(
     operation_timeout_secs: u32,
 ) -> Result<Vec<u8>, WinRmError> {
     validate_https_url(to_url)?;
+    validate_psrp_resource_uri(resource_uri)?;
     validate_wsman_id(message_id, "invalid wsman message_id")?;
     validate_wsman_id(shell_id, "invalid wsman shell_id")?;
     validate_wsman_id(command_id, "invalid wsman command_id")?;
@@ -512,6 +534,7 @@ pub fn build_send_envelope(
     operation_timeout_secs: u32,
 ) -> Result<Vec<u8>, WinRmError> {
     validate_https_url(to_url)?;
+    validate_psrp_resource_uri(resource_uri)?;
     validate_wsman_id(message_id, "invalid wsman message_id")?;
     validate_wsman_id(shell_id, "invalid wsman shell_id")?;
     validate_wsman_id(command_id, "invalid wsman command_id")?;
@@ -555,6 +578,7 @@ pub fn build_receive_envelope(
     operation_timeout_secs: u32,
 ) -> Result<Vec<u8>, WinRmError> {
     validate_https_url(to_url)?;
+    validate_psrp_resource_uri(resource_uri)?;
     validate_wsman_id(message_id, "invalid wsman message_id")?;
     validate_wsman_id(shell_id, "invalid wsman shell_id")?;
     validate_operation_timeout_secs(operation_timeout_secs)?;
@@ -600,6 +624,7 @@ pub fn build_signal_terminate_envelope(
     operation_timeout_secs: u32,
 ) -> Result<Vec<u8>, WinRmError> {
     validate_https_url(to_url)?;
+    validate_psrp_resource_uri(resource_uri)?;
     validate_wsman_id(message_id, "invalid wsman message_id")?;
     validate_wsman_id(shell_id, "invalid wsman shell_id")?;
     validate_wsman_id(command_id, "invalid wsman command_id")?;
@@ -640,6 +665,7 @@ pub fn build_delete_envelope(
     operation_timeout_secs: u32,
 ) -> Result<Vec<u8>, WinRmError> {
     validate_https_url(to_url)?;
+    validate_psrp_resource_uri(resource_uri)?;
     validate_wsman_id(message_id, "invalid wsman message_id")?;
     validate_wsman_id(shell_id, "invalid wsman shell_id")?;
     validate_operation_timeout_secs(operation_timeout_secs)?;
@@ -661,10 +687,43 @@ pub fn build_delete_envelope(
     build_soap_envelope(&header, "")
 }
 
+const fn is_disallowed_fault_char(ch: char) -> bool {
+    if ch.is_control() {
+        return true;
+    }
+    let cp = ch as u32;
+    // Strip Unicode Line/Paragraph Separators (Zl/Zp) and Format characters (Cf), including
+    // directional overrides/isolates, zero-width controls, BOM, soft hyphen, and tag characters.
+    matches!(
+        cp,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 fn truncate_fault_text(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
-        if ch.is_control() {
+        if is_disallowed_fault_char(ch) {
             continue;
         }
         if out.len() + ch.len_utf8() > MAX_FAULT_FIELD_LEN {
@@ -1588,6 +1647,81 @@ mod tests {
              </wsmid:IdentifyResponse></s:Body></s:Envelope>"
         );
         assert!(parse_identify_response(mixed_identify.as_bytes()).is_err());
+
+        // Fault text sanitization strips Unicode Cf / Zl / Zp format and bidi controls without
+        // dropping printable text.
+        let mut hostile_reason = String::from("ok");
+        for cp in [
+            0x00ADu32, 0x061C, 0x200B, 0x2028, 0x2029, 0x202E, 0x2066, 0xFEFF, 0xE0020,
+        ] {
+            if let Some(ch) = char::from_u32(cp) {
+                hostile_reason.push(ch);
+            }
+        }
+        hostile_reason.push_str("end");
+        assert_eq!(truncate_fault_text(&hostile_reason), "okend");
+        let fault_bidi = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+             <s:Header><a:RelatesTo>uuid:bidi-1</a:RelatesTo></s:Header>\
+             <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code>\
+             <s:Reason><s:Text>{hostile_reason}</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_soap_fault(fault_bidi.as_bytes(), "uuid:bidi-1"),
+            Err(WinRmError::SoapFault {
+                code: String::from("s:Receiver"),
+                reason: String::from("okend"),
+                wsman_fault_code: None,
+            })
+        );
+
+        // Strict PSRP ResourceURI validation across all six WS-Man envelope builders.
+        let ok_uri = "http://schemas.microsoft.com/powershell/Munio.Jea_1-a";
+        let to = "https://win01.corp.example:5986/wsman";
+        let mid = "uuid:11111111-1111-4111-8111-111111111111";
+        let sid = "SHELL-1";
+        let cid = "CMD-1";
+        assert!(build_create_envelope(to, ok_uri, mid, sid, b"abc", 30).is_ok());
+        assert!(build_command_envelope(to, ok_uri, mid, sid, cid, b"abc", 30).is_ok());
+        assert!(build_send_envelope(to, ok_uri, mid, sid, cid, b"abc", true, 30).is_ok());
+        assert!(build_receive_envelope(to, ok_uri, mid, sid, Some(cid), 30).is_ok());
+        assert!(build_signal_terminate_envelope(to, ok_uri, mid, sid, cid, 30).is_ok());
+        assert!(build_delete_envelope(to, ok_uri, mid, sid, 30).is_ok());
+
+        let exact_jea_uri = format!(
+            "{PSRP_RESOURCE_URI_PREFIX}{}",
+            "a".repeat(crate::auth::MAX_JEA_CONFIG_NAME_LEN)
+        );
+        let over1_jea_uri = format!("{exact_jea_uri}a");
+        let over2_jea_uri = format!("{exact_jea_uri}aa");
+        assert!(build_create_envelope(to, &exact_jea_uri, mid, sid, b"abc", 30).is_ok());
+        assert!(build_create_envelope(to, &over1_jea_uri, mid, sid, b"abc", 30).is_err());
+        assert!(build_create_envelope(to, &over2_jea_uri, mid, sid, b"abc", 30).is_err());
+
+        for bad_uri in [
+            "",
+            "https://schemas.microsoft.com/powershell/Microsoft.PowerShell",
+            "http://evil.example/powershell/Microsoft.PowerShell",
+            "http://schemas.microsoft.com/powershell/",
+            "http://schemas.microsoft.com/powershell/a/b",
+            "http://schemas.microsoft.com/powershell/bad name",
+            "http://schemas.microsoft.com/powershell/foo?bar=1",
+            "http://schemas.microsoft.com/powershell/foo#frag",
+            "http://schemas.microsoft.com/powershell/..",
+            "http://schemas.microsoft.com/powershell/.leadingdot",
+            "http://schemas.microsoft.com/powershell/trailingdot.",
+            "http://schemas.microsoft.com/powershell/a..b",
+        ] {
+            assert!(
+                build_create_envelope(to, bad_uri, mid, sid, b"abc", 30).is_err(),
+                "expected Create rejection for bad_uri={bad_uri:?}"
+            );
+            assert!(build_command_envelope(to, bad_uri, mid, sid, cid, b"abc", 30).is_err());
+            assert!(build_send_envelope(to, bad_uri, mid, sid, cid, b"abc", true, 30).is_err());
+            assert!(build_receive_envelope(to, bad_uri, mid, sid, Some(cid), 30).is_err());
+            assert!(build_signal_terminate_envelope(to, bad_uri, mid, sid, cid, 30).is_err());
+            assert!(build_delete_envelope(to, bad_uri, mid, sid, 30).is_err());
+        }
         Ok(())
     }
 }

@@ -371,7 +371,6 @@ pub(crate) fn parse_document_with_budget(
         ns_intern: BTreeMap::new(),
         active_ns: BTreeMap::new(),
     };
-    parser.skip_ws();
     if parser.starts_with(b"<?xml") {
         parser.parse_xml_decl()?;
     }
@@ -706,9 +705,15 @@ impl<'a> XmlParser<'a> {
         let mut seen_encoding = false;
         let mut seen_standalone = false;
         loop {
+            let before_ws = sub.pos;
             sub.skip_ws();
             if sub.pos == sub.bytes().len() {
                 break;
+            }
+            if sub.pos == before_ws {
+                return Err(WinRmError::Xml(
+                    "expected whitespace before XML declaration attribute",
+                ));
             }
             let name = sub.parse_name_slice()?;
             sub.skip_ws();
@@ -732,6 +737,9 @@ impl<'a> XmlParser<'a> {
                     if seen_encoding {
                         return Err(WinRmError::Xml("duplicate attribute in XML declaration"));
                     }
+                    if !seen_version || seen_standalone {
+                        return Err(WinRmError::Xml("XML declaration attributes out of order"));
+                    }
                     if !val.eq_ignore_ascii_case("utf-8") {
                         return Err(WinRmError::Xml("only UTF-8 XML encoding is supported"));
                     }
@@ -740,6 +748,9 @@ impl<'a> XmlParser<'a> {
                 "standalone" => {
                     if seen_standalone {
                         return Err(WinRmError::Xml("duplicate attribute in XML declaration"));
+                    }
+                    if !seen_version {
+                        return Err(WinRmError::Xml("XML declaration attributes out of order"));
                     }
                     if val != "yes" && val != "no" {
                         return Err(WinRmError::Xml(
@@ -1747,6 +1758,33 @@ mod tests {
         assert!(mixed.root.simple_text().is_err());
         let simple = parse_document(b"<r>pure</r>")?;
         assert_eq!(simple.root.simple_text()?, "pure");
+
+        // XML 1.0 §2.8 declaration grammar: no leading whitespace before `<?xml`, mandatory
+        // whitespace between pseudo-attributes, and strict `version -> encoding -> standalone`
+        // ordering.
+        assert!(
+            parse_document(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?><r/>")
+                .is_ok()
+        );
+        assert!(parse_document(b"<?xml version=\"1.0\" standalone=\"yes\"?><r/>").is_ok());
+        for bad_decl in [
+            &b" <?xml version=\"1.0\"?><r/>"[..],
+            &b"\n<?xml version=\"1.0\"?><r/>"[..],
+            &b"<!-- c --><?xml version=\"1.0\"?><r/>"[..],
+            &b"<?xml version=\"1.0\"encoding=\"UTF-8\"?><r/>"[..],
+            &b"<?xml version=\"1.0\"standalone=\"yes\"?><r/>"[..],
+            &b"<?xml version=\"1.0\" encoding=\"UTF-8\"standalone=\"no\"?><r/>"[..],
+            &b"<?xml encoding=\"UTF-8\" version=\"1.0\"?><r/>"[..],
+            &b"<?xml standalone=\"yes\" version=\"1.0\"?><r/>"[..],
+            &b"<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><r/>"[..],
+            &b"<?xml version=\"1.0\" version=\"1.0\"?><r/>"[..],
+        ] {
+            assert!(
+                parse_document(bad_decl).is_err(),
+                "expected XML declaration grammar rejection for {:?}",
+                std::str::from_utf8(bad_decl)
+            );
+        }
         Ok(())
     }
 }

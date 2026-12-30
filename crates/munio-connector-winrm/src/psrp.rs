@@ -135,7 +135,7 @@ fn hex_nibble(b: u8) -> Option<u16> {
 }
 
 fn is_psrp_escape_at(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() < 7 || bytes[0] != b'_' || bytes[1] != b'x' || bytes[6] != b'_' {
+    if bytes.len() < 7 || bytes[0] != b'_' || !matches!(bytes[1], b'x' | b'X') || bytes[6] != b'_' {
         return None;
     }
     let h0 = hex_nibble(bytes[2])?;
@@ -143,6 +143,24 @@ fn is_psrp_escape_at(bytes: &[u8]) -> Option<u16> {
     let h2 = hex_nibble(bytes[4])?;
     let h3 = hex_nibble(bytes[5])?;
     Some((h0 << 12) + (h1 << 8) + (h2 << 4) + h3)
+}
+
+fn parse_psrp_escape_8(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 11 || bytes[0] != b'_' || !matches!(bytes[1], b'x' | b'X') || bytes[10] != b'_'
+    {
+        return None;
+    }
+    let h0 = u32::from(hex_nibble(bytes[2])?);
+    let h1 = u32::from(hex_nibble(bytes[3])?);
+    let h2 = u32::from(hex_nibble(bytes[4])?);
+    let h3 = u32::from(hex_nibble(bytes[5])?);
+    let h4 = u32::from(hex_nibble(bytes[6])?);
+    let h5 = u32::from(hex_nibble(bytes[7])?);
+    let h6 = u32::from(hex_nibble(bytes[8])?);
+    let h7 = u32::from(hex_nibble(bytes[9])?);
+    Some(
+        (h0 << 28) + (h1 << 24) + (h2 << 20) + (h3 << 16) + (h4 << 12) + (h5 << 8) + (h6 << 4) + h7,
+    )
 }
 
 fn format_psrp_code_unit(unit: u16) -> [u8; 7] {
@@ -198,42 +216,72 @@ fn encode_psrp_char(ch: char) -> Result<PsrpEncodedChar, WinRmError> {
 }
 
 fn decode_psrp_escape_at(bytes: &[u8]) -> Result<Option<(char, usize)>, WinRmError> {
-    let Some(unit) = is_psrp_escape_at(bytes) else {
-        return Ok(None);
-    };
-    if (0xD800..=0xDBFF).contains(&unit) {
-        let Some(low) = is_psrp_escape_at(&bytes[7..]) else {
+    if let Some(unit) = is_psrp_escape_at(bytes) {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            let Some(low) = is_psrp_escape_at(&bytes[7..]) else {
+                return Err(WinRmError::Psrp(
+                    "unpaired UTF-16 high surrogate in PSRP string escape",
+                ));
+            };
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(WinRmError::Psrp(
+                    "UTF-16 high surrogate not followed by low surrogate in PSRP string escape",
+                ));
+            }
+            let scalar = 0x1_0000u32 + (u32::from(unit - 0xD800) << 10) + u32::from(low - 0xDC00);
+            let ch = char::from_u32(scalar).ok_or(WinRmError::Psrp(
+                "invalid combined UTF-16 surrogate scalar in PSRP string escape",
+            ))?;
+            return Ok(Some((ch, 14)));
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
             return Err(WinRmError::Psrp(
-                "unpaired UTF-16 high surrogate in PSRP string escape",
-            ));
-        };
-        if !(0xDC00..=0xDFFF).contains(&low) {
-            return Err(WinRmError::Psrp(
-                "UTF-16 high surrogate not followed by low surrogate in PSRP string escape",
+                "unpaired UTF-16 low surrogate in PSRP string escape",
             ));
         }
-        let scalar = 0x1_0000u32 + (u32::from(unit - 0xD800) << 10) + u32::from(low - 0xDC00);
+        let ch = char::from_u32(u32::from(unit))
+            .ok_or(WinRmError::Psrp("invalid BMP scalar in PSRP string escape"))?;
+        return Ok(Some((ch, 7)));
+    }
+    if let Some(scalar) = parse_psrp_escape_8(bytes) {
         let ch = char::from_u32(scalar).ok_or(WinRmError::Psrp(
-            "invalid combined UTF-16 surrogate scalar in PSRP string escape",
+            "invalid 8-hex Unicode scalar in PSRP string escape",
         ))?;
-        return Ok(Some((ch, 14)));
+        return Ok(Some((ch, 11)));
     }
-    if (0xDC00..=0xDFFF).contains(&unit) {
-        return Err(WinRmError::Psrp(
-            "unpaired UTF-16 low surrogate in PSRP string escape",
-        ));
+    Ok(None)
+}
+
+fn decode_psrp_escape_at_lossy(bytes: &[u8]) -> Option<(char, usize)> {
+    if let Some(unit) = is_psrp_escape_at(bytes) {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if let Some(low) = is_psrp_escape_at(&bytes[7..])
+                && (0xDC00..=0xDFFF).contains(&low)
+            {
+                let scalar =
+                    0x1_0000u32 + (u32::from(unit - 0xD800) << 10) + u32::from(low - 0xDC00);
+                return Some((char::from_u32(scalar).unwrap_or('\u{FFFD}'), 14));
+            }
+            return Some(('\u{FFFD}', 7));
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            return Some(('\u{FFFD}', 7));
+        }
+        return Some((char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'), 7));
     }
-    let ch = char::from_u32(u32::from(unit))
-        .ok_or(WinRmError::Psrp("invalid BMP scalar in PSRP string escape"))?;
-    Ok(Some((ch, 7)))
+    if let Some(scalar) = parse_psrp_escape_8(bytes) {
+        return Some((char::from_u32(scalar).unwrap_or('\u{FFFD}'), 11));
+    }
+    None
 }
 
 /// Encode `raw` according to `[MS-PSRP]` §2.2.5.3.1 string encoding (`_xHHHH_`) prior to XML
 /// character-entity escaping.
 ///
 /// Escapes:
-/// - Leading `_` of any literal `_xHHHH_` substring (`_x005F_`) so peer decoding preserves
-///   literal escape-shaped payloads verbatim;
+/// - Leading `_` of every `_x` or `_X` sequence (`_x005F_`) so peer decoders (`XmlConvert.DecodeName`
+///   4-hex `_xHHHH_` and 8-hex `_xHHHHHHHH_` forms, upper- or lowercase) preserve literal
+///   escape-shaped payloads verbatim without delimiter injection;
 /// - Control characters (`U+0000..=U+001F`, `U+007F..=U+009F`) and non-XML-1.0 characters
 ///   (`U+FFFE`, `U+FFFF`);
 /// - Supplementary Unicode scalars (`U+10000..=U+10FFFF`) as UTF-16 surrogate pairs
@@ -251,7 +299,7 @@ pub fn encode_psrp_string(raw: &str) -> Result<String, WinRmError> {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(ch) = rest.chars().next() {
-        if ch == '_' && is_psrp_escape_at(rest.as_bytes()).is_some() {
+        if ch == '_' && matches!(rest.as_bytes().get(1), Some(b'x' | b'X')) {
             // Advance by 1 byte so overlapping chains like `_x005F_x0041_` protect every `_`.
             push_psrp_ascii_bytes(&mut out, &format_psrp_code_unit(0x005F))?;
             rest = &rest[1..];
@@ -274,15 +322,17 @@ pub fn encode_psrp_string(raw: &str) -> Result<String, WinRmError> {
     Ok(out)
 }
 
-/// Decode a `[MS-PSRP]` §2.2.5.3.1 `_xHHHH_`-escaped CLIXML string (already XML-unescaped).
+/// Decode a `[MS-PSRP]` §2.2.5.3.1 `_xHHHH_` / `_xHHHHHHHH_`-escaped CLIXML string (already
+/// XML-unescaped).
 ///
-/// Reconstructs UTF-16 surrogate pairs (`_xD800..=DBFF__xDC00..=DFFF_`) and fails closed on
-/// unpaired high or low surrogates or oversized outputs.
+/// Reconstructs UTF-16 surrogate pairs (`_xD800..=DBFF__xDC00..=DFFF_`), decodes 8-hex scalar
+/// escapes (`_[xX]HHHHHHHH_`), and fails closed on unpaired surrogates, invalid scalars, or
+/// oversized outputs.
 ///
 /// # Errors
 ///
-/// Returns [`WinRmError::Psrp`] on unpaired UTF-16 surrogates or strings exceeding
-/// [`crate::xml::MAX_XML_TEXT_BYTES`].
+/// Returns [`WinRmError::Psrp`] on unpaired UTF-16 surrogates, invalid 8-hex scalars, or strings
+/// exceeding [`crate::xml::MAX_XML_TEXT_BYTES`].
 pub fn decode_psrp_string(encoded: &str) -> Result<String, WinRmError> {
     if encoded.len() > crate::xml::MAX_XML_TEXT_BYTES {
         return Err(WinRmError::Psrp(
@@ -293,6 +343,36 @@ pub fn decode_psrp_string(encoded: &str) -> Result<String, WinRmError> {
     let mut rest = encoded;
     while let Some(ch) = rest.chars().next() {
         if let Some((decoded, consumed)) = decode_psrp_escape_at(rest.as_bytes())? {
+            out.push(decoded);
+            rest = &rest[consumed..];
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a `[MS-PSRP]` §2.2.5.3.1 CLIXML diagnostic/informational string, substituting
+/// `U+FFFD` for unpaired UTF-16 surrogates or invalid 8-hex Unicode scalars while still enforcing
+/// [`crate::xml::MAX_XML_TEXT_BYTES`].
+///
+/// Used for non-authoritative informational and non-terminating error records so Windows UTF-16
+/// filenames or diagnostic strings containing lone surrogates do not abort pipeline completion.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Psrp`] if `encoded` exceeds [`crate::xml::MAX_XML_TEXT_BYTES`].
+pub fn decode_psrp_string_lossy(encoded: &str) -> Result<String, WinRmError> {
+    if encoded.len() > crate::xml::MAX_XML_TEXT_BYTES {
+        return Err(WinRmError::Psrp(
+            "PSRP encoded string exceeds MAX_XML_TEXT_BYTES",
+        ));
+    }
+    let mut out = String::with_capacity(encoded.len());
+    let mut rest = encoded;
+    while let Some(ch) = rest.chars().next() {
+        if let Some((decoded, consumed)) = decode_psrp_escape_at_lossy(rest.as_bytes()) {
             out.push(decoded);
             rest = &rest[consumed..];
         } else {
@@ -1326,7 +1406,7 @@ impl PipelineFsm {
         stream: PipelineInfoStream,
         raw_text: &str,
     ) -> Result<(), WinRmError> {
-        let message = decode_psrp_string(raw_text)?;
+        let message = decode_psrp_string_lossy(raw_text)?;
         let next_bytes = self.info_bytes.saturating_add(message.len());
         if self.info_records.len() >= MAX_PIPELINE_INFO_RECORDS
             || next_bytes > MAX_PIPELINE_INFO_BYTES
@@ -1341,7 +1421,7 @@ impl PipelineFsm {
     }
 
     fn push_error_record(&mut self, raw_text: &str) -> Result<(), WinRmError> {
-        let message = decode_psrp_string(raw_text)?;
+        let message = decode_psrp_string_lossy(raw_text)?;
         let next_bytes = self.error_bytes.saturating_add(message.len());
         if self.error_records.len() >= MAX_PIPELINE_ERROR_RECORDS
             || next_bytes > MAX_PIPELINE_ERROR_BYTES
@@ -1391,41 +1471,28 @@ impl PipelineFsm {
                 Ok(())
             }
             PSRP_MSG_ERROR_RECORD => {
-                let err_raw = extract_clixml_property(doc, "Message")
-                    .or_else(|| extract_clixml_string(doc))
-                    .unwrap_or("remote psrp error record");
+                let err_raw =
+                    extract_error_record_message(doc).unwrap_or("remote psrp error record");
                 self.push_error_record(err_raw)
             }
             PSRP_MSG_PROGRESS_RECORD => {
-                let raw = extract_clixml_property(doc, "Activity")
-                    .or_else(|| extract_clixml_property(doc, "StatusDescription"))
-                    .or_else(|| extract_clixml_string(doc))
-                    .unwrap_or("progress");
+                let raw = extract_progress_record_message(doc).unwrap_or("progress");
                 self.push_info_record(PipelineInfoStream::Progress, raw)
             }
             PSRP_MSG_VERBOSE_RECORD => {
-                let raw = extract_clixml_string(doc)
-                    .or_else(|| extract_clixml_property(doc, "Message"))
-                    .unwrap_or("verbose");
+                let raw = extract_stream_record_message(doc).unwrap_or("verbose");
                 self.push_info_record(PipelineInfoStream::Verbose, raw)
             }
             PSRP_MSG_WARNING_RECORD => {
-                let raw = extract_clixml_string(doc)
-                    .or_else(|| extract_clixml_property(doc, "Message"))
-                    .unwrap_or("warning");
+                let raw = extract_stream_record_message(doc).unwrap_or("warning");
                 self.push_info_record(PipelineInfoStream::Warning, raw)
             }
             PSRP_MSG_DEBUG_RECORD => {
-                let raw = extract_clixml_string(doc)
-                    .or_else(|| extract_clixml_property(doc, "Message"))
-                    .unwrap_or("debug");
+                let raw = extract_stream_record_message(doc).unwrap_or("debug");
                 self.push_info_record(PipelineInfoStream::Debug, raw)
             }
             PSRP_MSG_INFORMATION_RECORD => {
-                let raw = extract_clixml_property(doc, "MessageData")
-                    .or_else(|| extract_clixml_property(doc, "Message"))
-                    .or_else(|| extract_clixml_string(doc))
-                    .unwrap_or("information");
+                let raw = extract_information_record_message(doc).unwrap_or("information");
                 self.push_info_record(PipelineInfoStream::Information, raw)
             }
             PSRP_MSG_PIPELINE_HOST_CALL => Err(WinRmError::Psrp(
@@ -1530,26 +1597,87 @@ fn extract_top_level_clixml_member<'a>(
     found.ok_or(WinRmError::Psrp("CLIXML control payload missing member"))
 }
 
-fn extract_clixml_property<'a>(doc: &'a XmlDocument, prop_name: &str) -> Option<&'a str> {
-    find_clixml_property_in_element(&doc.root, prop_name)
-}
-
-fn find_clixml_property_in_element<'a>(
-    elem: &'a crate::xml::XmlElement,
-    prop_name: &str,
-) -> Option<&'a str> {
-    if elem.attr("N") == Some(prop_name)
-        && let Ok(text) = elem.simple_text()
-        && !text.is_empty()
-    {
-        return Some(text);
-    }
-    for child in &elem.children {
-        if let Some(found) = find_clixml_property_in_element(child, prop_name) {
-            return Some(found);
+fn find_container_s_prop<'a>(obj: &'a crate::xml::XmlElement, prop_name: &str) -> Option<&'a str> {
+    for container in &obj.children {
+        if container.local_name != "MS" && container.local_name != "Props" {
+            continue;
+        }
+        for child in &container.children {
+            if child.local_name == "S"
+                && child.attr("N") == Some(prop_name)
+                && let Ok(text) = child.simple_text()
+                && !text.is_empty()
+            {
+                return Some(text);
+            }
         }
     }
     None
+}
+
+fn find_container_obj<'a>(
+    obj: &'a crate::xml::XmlElement,
+    prop_name: &str,
+) -> Option<&'a crate::xml::XmlElement> {
+    for container in &obj.children {
+        if container.local_name != "MS" && container.local_name != "Props" {
+            continue;
+        }
+        for child in &container.children {
+            if child.local_name == "Obj" && child.attr("N") == Some(prop_name) {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
+fn extract_error_record_message(doc: &XmlDocument) -> Option<&str> {
+    if doc.root.local_name == "Obj" {
+        if let Some(exc) = find_container_obj(&doc.root, "Exception")
+            && let Some(msg) = find_container_s_prop(exc, "Message")
+        {
+            return Some(msg);
+        }
+        if let Some(msg) = find_container_s_prop(&doc.root, "ErrorDetails_Message") {
+            return Some(msg);
+        }
+        if let Some(msg) = find_container_s_prop(&doc.root, "Message") {
+            return Some(msg);
+        }
+    }
+    extract_clixml_string(doc)
+}
+
+fn extract_progress_record_message(doc: &XmlDocument) -> Option<&str> {
+    if doc.root.local_name == "Obj" {
+        if let Some(act) = find_container_s_prop(&doc.root, "Activity") {
+            return Some(act);
+        }
+        if let Some(status) = find_container_s_prop(&doc.root, "StatusDescription") {
+            return Some(status);
+        }
+    }
+    extract_clixml_string(doc)
+}
+
+fn extract_stream_record_message(doc: &XmlDocument) -> Option<&str> {
+    extract_clixml_string(doc).or_else(|| {
+        if doc.root.local_name == "Obj" {
+            find_container_s_prop(&doc.root, "Message")
+        } else {
+            None
+        }
+    })
+}
+
+fn extract_information_record_message(doc: &XmlDocument) -> Option<&str> {
+    if doc.root.local_name == "Obj"
+        && let Some(data) = find_container_s_prop(&doc.root, "MessageData")
+    {
+        return Some(data);
+    }
+    extract_clixml_string(doc)
 }
 
 fn extract_clixml_string(doc: &XmlDocument) -> Option<&str> {
@@ -2600,15 +2728,32 @@ mod tests {
             decode_psrp_string("_x005F_x005F_x005F_x0041_")?,
             "_x005F_x0041_"
         );
-        // Non-escape underscore patterns stay literal.
+        // Every `_x` / `_X` sequence is defensively escaped so 4-hex and 8-hex peer decoders
+        // preserve literals verbatim, while non-`_x`/`_X` underscores stay untouched.
         assert_eq!(
             encode_psrp_string("plain_x123_text_xGGGG_")?,
-            "plain_x123_text_xGGGG_"
+            "plain_x005F_x123_text_x005F_xGGGG_"
         );
         assert_eq!(
-            decode_psrp_string("plain_x123_text_xGGGG_")?,
+            decode_psrp_string("plain_x005F_x123_text_x005F_xGGGG_")?,
             "plain_x123_text_xGGGG_"
         );
+        assert_eq!(encode_psrp_string("plain_y123_text")?, "plain_y123_text");
+        // 8-hex `_xHHHHHHHH_` and uppercase `_X` sequences are protected on encode and decoded.
+        assert_eq!(
+            encode_psrp_string("node_x00000022_prod")?,
+            "node_x005F_x00000022_prod"
+        );
+        assert_eq!(
+            decode_psrp_string("node_x005F_x00000022_prod")?,
+            "node_x00000022_prod"
+        );
+        assert_eq!(decode_psrp_string("node_x00000022_prod")?, "node\"prod");
+        assert_eq!(decode_psrp_string("_X0001F600_")?, "😀");
+        assert_eq!(encode_psrp_string("_X0041_")?, "_x005F_X0041_");
+        assert_eq!(decode_psrp_string("_X0041_")?, "A");
+        assert!(decode_psrp_string("_x0000D800_").is_err());
+        assert!(decode_psrp_string("_x00110000_").is_err());
         // Lowercase hex decoded and protected on encode.
         assert_eq!(encode_psrp_string("_x004a_")?, "_x005F_x004a_");
         assert_eq!(decode_psrp_string("_x004a_")?, "J");
@@ -2620,15 +2765,22 @@ mod tests {
             "line1_x000D__x000A__x0009__x0000__x005F_x0041__xD83D__xDE00__x005F_x005F_end"
         );
         assert_eq!(decode_psrp_string(&enc)?, sample);
-        // Unpaired surrogates rejected.
+        // Unpaired surrogates rejected in strict decode, replaced with U+FFFD in lossy decode.
         assert!(decode_psrp_string("_xD83D_").is_err());
         assert!(decode_psrp_string("_xD83D_abc").is_err());
         assert!(decode_psrp_string("_xD83D__x0041_").is_err());
         assert!(decode_psrp_string("_xDE00_").is_err());
+        assert_eq!(decode_psrp_string_lossy("_xD83D_abc")?, "\u{FFFD}abc");
+        assert_eq!(decode_psrp_string_lossy("_xD83D__x0041_")?, "\u{FFFD}A");
+        assert_eq!(decode_psrp_string_lossy("_xDE00_")?, "\u{FFFD}");
+        assert_eq!(decode_psrp_string_lossy("_x00110000_")?, "\u{FFFD}");
+        assert_eq!(decode_psrp_string_lossy("_xD83D__xDE00_")?, "😀");
+        assert_eq!(decode_psrp_string_lossy("_X0001F600_")?, "😀");
         // Size ceiling enforced.
         let over = "a".repeat(crate::xml::MAX_XML_TEXT_BYTES + 1);
         assert!(encode_psrp_string(&over).is_err());
         assert!(decode_psrp_string(&over).is_err());
+        assert!(decode_psrp_string_lossy(&over).is_err());
         Ok(())
     }
 
@@ -2785,12 +2937,29 @@ mod tests {
         over_raw.push(b' ');
         assert!(PsrpMessage::decode(&over_raw).is_err());
 
-        // find_clixml_property_in_element ignores prefixed attributes, non-matching elements, and
-        // empty matching elements.
-        let clixml = parse_document(
-            b"<Obj xmlns:p=\"urn:p\"><MS><S p:N=\"Target\">spoof</S><S N=\"Other\">noise</S><S N=\"Target\"/><I32 N=\"Target\">42</I32></MS></Obj>",
+        // Non-recursive schema-specific CLIXML extractors ignore prefixed attributes, non-<S>
+        // elements, empty values, and deeply nested spoofed nodes.
+        let clixml_err = parse_document(
+            b"<Obj xmlns:p=\"urn:p\"><MS><S p:N=\"Message\">spoof</S><Obj N=\"Nested\"><MS><S N=\"Message\">deep-spoof</S></MS></Obj><Obj N=\"Exception\"><Props><S N=\"Message\">real-exc</S></Props></Obj><S N=\"Message\">outer</S></MS></Obj>",
         )?;
-        assert_eq!(extract_clixml_property(&clixml, "Target"), Some("42"));
+        assert_eq!(extract_error_record_message(&clixml_err), Some("real-exc"));
+        let clixml_err_details = parse_document(
+            b"<Obj><Props><S N=\"ErrorDetails_Message\">details-msg</S><S N=\"Message\">fallback</S></Props></Obj>",
+        )?;
+        assert_eq!(
+            extract_error_record_message(&clixml_err_details),
+            Some("details-msg")
+        );
+        let clixml_info = parse_document(
+            b"<Obj><MS><S N=\"Message\">not-info-data</S><Obj N=\"Nested\"><MS><S N=\"MessageData\">deep-spoof</S></MS></Obj></MS></Obj>",
+        )?;
+        assert_eq!(extract_information_record_message(&clixml_info), None);
+        let clixml_info_ok =
+            parse_document(b"<Obj><MS><I32 N=\"MessageData\">42</I32><S N=\"MessageData\">real-info</S></MS></Obj>")?;
+        assert_eq!(
+            extract_information_record_message(&clixml_info_ok),
+            Some("real-info")
+        );
         Ok(())
     }
 
@@ -3180,6 +3349,45 @@ mod tests {
         }
         assert_eq!(r.retired_through, 3);
         assert!(r.completed_above_frontier.is_empty());
+
+        // 8-hex PSRP escape boundary checks: non-underscore delimiters stay literal; out-of-range
+        // high nibbles (h0, h1) reject in strict decode and substitute U+FFFD in lossy decode.
+        assert_eq!(decode_psrp_string("Ax0001F600_")?, "Ax0001F600_");
+        assert_eq!(decode_psrp_string("_x0001F600A")?, "_x0001F600A");
+        assert!(decode_psrp_string("_x10000041_").is_err());
+        assert!(decode_psrp_string("_x01000041_").is_err());
+        assert_eq!(decode_psrp_string_lossy("Ax0001F600_")?, "Ax0001F600_");
+        assert_eq!(decode_psrp_string_lossy("_x0001F600A")?, "_x0001F600A");
+        assert_eq!(decode_psrp_string_lossy("_x10000041_")?, "\u{FFFD}");
+        assert_eq!(decode_psrp_string_lossy("_x01000041_")?, "\u{FFFD}");
+
+        // Exact MAX_XML_TEXT_BYTES boundary on decode_psrp_string_lossy.
+        let exact_lossy = "a".repeat(crate::xml::MAX_XML_TEXT_BYTES);
+        assert_eq!(
+            decode_psrp_string_lossy(&exact_lossy)?.len(),
+            crate::xml::MAX_XML_TEXT_BYTES
+        );
+        assert!(decode_psrp_string_lossy(&format!("{exact_lossy}a")).is_err());
+
+        // CLIXML <Props> Exception object container and root <Obj> vs non-<Obj> stream extraction.
+        let props_err_doc = crate::xml::parse_document(
+            b"<Obj><Props><Obj N=\"Exception\"><MS><S N=\"Message\">props-boom</S></MS></Obj></Props></Obj>",
+        )?;
+        assert_eq!(
+            extract_error_record_message(&props_err_doc),
+            Some("props-boom")
+        );
+        let obj_stream_doc =
+            crate::xml::parse_document(b"<Obj><MS><S N=\"Message\">warn-obj</S></MS></Obj>")?;
+        assert_eq!(
+            extract_stream_record_message(&obj_stream_doc),
+            Some("warn-obj")
+        );
+        let non_obj_stream_doc = crate::xml::parse_document(
+            b"<Other><MS><S N=\"Message\">warn-non-obj</S></MS></Other>",
+        )?;
+        assert_eq!(extract_stream_record_message(&non_obj_stream_doc), None);
+
         Ok(())
     }
 }

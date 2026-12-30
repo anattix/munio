@@ -182,10 +182,31 @@ fn validate_kerberos_field(raw: &str, err: &'static str) -> Result<(), WinRmErro
     Ok(())
 }
 
+/// Decoded RFC 4178 SPNEGO `NegTokenResp.negState` enumeration value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpnegoNegState {
+    /// `accept-completed (0)`.
+    AcceptCompleted,
+    /// `accept-incomplete (1)`.
+    AcceptIncomplete,
+    /// `reject (2)`.
+    Reject,
+    /// `request-mic (3)`.
+    RequestMic,
+}
+
 /// Optional JEA (Just Enough Administration) constrained PowerShell endpoint policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JeaEndpointPolicy {
     configuration_name: Option<String>,
+}
+
+fn is_reserved_unconstrained_jea_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "microsoft"
+        || lower.starts_with("microsoft.")
+        || lower == "powershell"
+        || lower.starts_with("powershell.")
 }
 
 impl JeaEndpointPolicy {
@@ -200,23 +221,34 @@ impl JeaEndpointPolicy {
     /// Construct a validated constrained JEA endpoint configuration name (for example
     /// `"Munio.EndpointObserver"`).
     ///
+    /// Rejects empty or overlong names, characters outside `[A-Za-z0-9._-]`, `..`, leading or
+    /// trailing `.`, and built-in unconstrained endpoint namespaces (`Microsoft`, `Microsoft.*`,
+    /// `PowerShell`, `PowerShell.*`, case-insensitively).
+    ///
     /// # Errors
     ///
-    /// Returns [`WinRmError::Validation`] if `configuration_name` is empty, overlong, or contains
-    /// characters outside `[A-Za-z0-9._-]` (preventing URI or XML injection).
+    /// Returns [`WinRmError::Validation`] if `configuration_name` violates syntax or constrained
+    /// namespace rules.
     pub fn constrained(configuration_name: String) -> Result<Self, WinRmError> {
         if configuration_name.is_empty() || configuration_name.len() > MAX_JEA_CONFIG_NAME_LEN {
             return Err(WinRmError::Validation(
                 "JEA configuration name must be 1..=128 ASCII bytes",
             ));
         }
-        if configuration_name.contains("..")
+        if configuration_name.starts_with('.')
+            || configuration_name.ends_with('.')
+            || configuration_name.contains("..")
             || !configuration_name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         {
             return Err(WinRmError::Validation(
                 "JEA configuration name contains disallowed characters",
+            ));
+        }
+        if is_reserved_unconstrained_jea_name(&configuration_name) {
+            return Err(WinRmError::Validation(
+                "JEA constrained configuration name must not target built-in unconstrained Microsoft/PowerShell endpoints",
             ));
         }
         Ok(Self {
@@ -245,13 +277,15 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Validate DER tag + definite length framing for a top-level ASN.1 element, returning the body
-/// slice after the outer tag and length bytes.
-fn parse_der_outer_element(token: &[u8]) -> Result<(u8, &[u8]), WinRmError> {
-    let Some(&tag) = token.first() else {
+/// Maximum number of mechanism OIDs permitted in a SPNEGO `NegTokenInit.mechTypes` list.
+const MAX_SPNEGO_MECH_TYPES: usize = 16;
+
+/// Parse one canonical DER TLV from the start of `input`, returning `(tag, value, remaining)`.
+fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), WinRmError> {
+    let Some(&tag) = input.first() else {
         return Err(WinRmError::AuthFailed("empty Negotiate token"));
     };
-    let Some(&len_byte) = token.get(1) else {
+    let Some(&len_byte) = input.get(1) else {
         return Err(WinRmError::AuthFailed(
             "truncated DER length in Negotiate token",
         ));
@@ -265,7 +299,7 @@ fn parse_der_outer_element(token: &[u8]) -> Result<(u8, &[u8]), WinRmError> {
                 "invalid indefinite or oversized DER length in Negotiate token",
             ));
         }
-        let Some(octets) = token.get(2..2 + len_octets) else {
+        let Some(octets) = input.get(2..2 + len_octets) else {
             return Err(WinRmError::AuthFailed(
                 "truncated multi-byte DER length in Negotiate token",
             ));
@@ -286,20 +320,240 @@ fn parse_der_outer_element(token: &[u8]) -> Result<(u8, &[u8]), WinRmError> {
         }
         (2 + len_octets, parsed)
     };
-    if header_len.checked_add(body_len) != Some(token.len()) {
+    let Some(end) = header_len.checked_add(body_len) else {
+        return Err(WinRmError::AuthFailed(
+            "DER length mismatch in Negotiate token",
+        ));
+    };
+    if end > input.len() {
         return Err(WinRmError::AuthFailed(
             "DER length mismatch in Negotiate token",
         ));
     }
-    Ok((tag, &token[header_len..]))
+    Ok((tag, &input[header_len..end], &input[end..]))
 }
 
-/// Validate decoded binary bytes of an HTTP `Negotiate` token (client or server):
+/// Parse one canonical DER TLV that must consume the entirety of `input`.
+fn parse_der_exact_tlv(input: &[u8]) -> Result<(u8, &[u8]), WinRmError> {
+    let (tag, body, rest) = parse_der_tlv(input)?;
+    if !rest.is_empty() {
+        return Err(WinRmError::AuthFailed(
+            "DER length mismatch in Negotiate token",
+        ));
+    }
+    Ok((tag, body))
+}
+
+fn validate_kerberos_mech_oid(oid_tlv: &[u8]) -> Result<(), WinRmError> {
+    if oid_tlv == NTLMSSP_OID_DER {
+        return Err(WinRmError::LegacyMechanismRefused(
+            "NTLM SPNEGO OID is prohibited inside Negotiate",
+        ));
+    }
+    if oid_tlv == KRB5_OID_DER || oid_tlv == MS_KRB5_OID_DER {
+        return Ok(());
+    }
+    Err(WinRmError::AuthFailed(
+        "SPNEGO mechanism OID is not an admitted Kerberos v5 OID",
+    ))
+}
+
+fn validate_spnego_neg_token_init(after_oid: &[u8]) -> Result<(), WinRmError> {
+    let (init_tag, init_body) = parse_der_exact_tlv(after_oid)?;
+    if init_tag != 0xA0 {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenInit must carry [0] wrapper tag",
+        ));
+    }
+    let (seq_tag, mut seq_rest) = parse_der_exact_tlv(init_body)?;
+    if seq_tag != 0x30 || seq_rest.is_empty() {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenInit must carry a non-empty ASN.1 SEQUENCE",
+        ));
+    }
+    let mut saw_mech_types = false;
+    let mut last_tag: Option<u8> = None;
+    while !seq_rest.is_empty() {
+        let (field_tag, field_val, next) = parse_der_tlv(seq_rest)?;
+        if let Some(prev) = last_tag
+            && field_tag <= prev
+        {
+            return Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenInit fields must appear in strictly increasing tag order",
+            ));
+        }
+        last_tag = Some(field_tag);
+        match field_tag {
+            0xA0 => {
+                // mechTypes [0] MechTypeList (SEQUENCE OF OBJECT IDENTIFIER)
+                let (list_tag, mut list_rest) = parse_der_exact_tlv(field_val)?;
+                if list_tag != 0x30 || list_rest.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenInit mechTypes must be a non-empty SEQUENCE",
+                    ));
+                }
+                let mut count = 0usize;
+                while !list_rest.is_empty() {
+                    count += 1;
+                    if count > MAX_SPNEGO_MECH_TYPES {
+                        return Err(WinRmError::AuthFailed(
+                            "SPNEGO NegTokenInit mechTypes exceeds maximum mechanism count",
+                        ));
+                    }
+                    let before_len = list_rest.len();
+                    let (oid_tag, _oid_body, after) = parse_der_tlv(list_rest)?;
+                    if oid_tag != 0x06 {
+                        return Err(WinRmError::AuthFailed(
+                            "SPNEGO NegTokenInit mechTypes entry must be an OBJECT IDENTIFIER",
+                        ));
+                    }
+                    let consumed = before_len - after.len();
+                    validate_kerberos_mech_oid(&list_rest[..consumed])?;
+                    list_rest = after;
+                }
+                saw_mech_types = true;
+            }
+            0xA1 => {
+                // reqFlags [1] ContextFlags (BIT STRING)
+                let (bs_tag, bs_body) = parse_der_exact_tlv(field_val)?;
+                if bs_tag != 0x03 || bs_body.is_empty() || bs_body[0] > 7 {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenInit reqFlags must be a valid BIT STRING",
+                    ));
+                }
+            }
+            0xA2 => {
+                // mechToken [2] OCTET STRING
+                let (os_tag, os_body) = parse_der_exact_tlv(field_val)?;
+                if os_tag != 0x04 || os_body.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenInit mechToken must be a non-empty OCTET STRING",
+                    ));
+                }
+            }
+            0xA3 => {
+                // mechListMIC [3] OCTET STRING
+                let (os_tag, os_body) = parse_der_exact_tlv(field_val)?;
+                if os_tag != 0x04 || os_body.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenInit mechListMIC must be a non-empty OCTET STRING",
+                    ));
+                }
+            }
+            _ => {
+                return Err(WinRmError::AuthFailed(
+                    "SPNEGO NegTokenInit contains unsupported field tag",
+                ));
+            }
+        }
+        seq_rest = next;
+    }
+    if !saw_mech_types {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenInit missing required mechTypes field",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<Option<SpnegoNegState>, WinRmError> {
+    if body.is_empty() {
+        return Err(WinRmError::AuthFailed(
+            "empty SPNEGO NegTokenResp body in Negotiate token",
+        ));
+    }
+    let (seq_tag, mut seq_rest) = parse_der_exact_tlv(body)?;
+    if seq_tag != 0x30 || seq_rest.is_empty() {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenResp must carry a non-empty ASN.1 SEQUENCE",
+        ));
+    }
+    let mut neg_state: Option<SpnegoNegState> = None;
+    let mut last_tag: Option<u8> = None;
+    while !seq_rest.is_empty() {
+        let (field_tag, field_val, next) = parse_der_tlv(seq_rest)?;
+        if let Some(prev) = last_tag
+            && field_tag <= prev
+        {
+            return Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp fields must appear in strictly increasing tag order",
+            ));
+        }
+        last_tag = Some(field_tag);
+        match field_tag {
+            0xA0 => {
+                // negState [0] ENUMERATED (0..=3)
+                let (enum_tag, enum_body) = parse_der_exact_tlv(field_val)?;
+                if enum_tag != 0x0A || enum_body.len() != 1 {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenResp negState must be a 1-byte ENUMERATED value",
+                    ));
+                }
+                let state = match enum_body[0] {
+                    0 => SpnegoNegState::AcceptCompleted,
+                    1 => SpnegoNegState::AcceptIncomplete,
+                    2 => SpnegoNegState::Reject,
+                    3 => SpnegoNegState::RequestMic,
+                    _ => {
+                        return Err(WinRmError::AuthFailed(
+                            "SPNEGO NegTokenResp contains unsupported negState value",
+                        ));
+                    }
+                };
+                neg_state = Some(state);
+            }
+            0xA1 => {
+                // supportedMech [1] MechType (OBJECT IDENTIFIER)
+                let (oid_tag, _oid_body) = parse_der_exact_tlv(field_val)?;
+                if oid_tag != 0x06 {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenResp supportedMech must be an OBJECT IDENTIFIER",
+                    ));
+                }
+                validate_kerberos_mech_oid(field_val)?;
+            }
+            0xA2 => {
+                // responseToken [2] OCTET STRING
+                let (os_tag, os_body) = parse_der_exact_tlv(field_val)?;
+                if os_tag != 0x04 || os_body.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenResp responseToken must be a non-empty OCTET STRING",
+                    ));
+                }
+            }
+            0xA3 => {
+                // mechListMIC [3] OCTET STRING
+                let (os_tag, os_body) = parse_der_exact_tlv(field_val)?;
+                if os_tag != 0x04 || os_body.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "SPNEGO NegTokenResp mechListMIC must be a non-empty OCTET STRING",
+                    ));
+                }
+            }
+            _ => {
+                return Err(WinRmError::AuthFailed(
+                    "SPNEGO NegTokenResp contains unsupported field tag",
+                ));
+            }
+        }
+        seq_rest = next;
+    }
+    Ok(neg_state)
+}
+
+/// Validate decoded binary bytes of an HTTP `Negotiate` token (client or server) and return the
+/// parsed [`SpnegoNegState`] if the token is a SPNEGO `NegTokenResp`:
 /// - rejects raw `NTLMSSP\0` payloads and NTLM SPNEGO OIDs (`LIM-WINRM-LEGACY-MECH`);
-/// - requires valid DER outer framing starting with `0x60` (`APPLICATION [0]` GSS-API token
-///   carrying the SPNEGO, Kerberos v5, or Microsoft Kerberos v5 OID) or `0xA1` (SPNEGO
-///   `NegTokenResp` continuation token).
-fn validate_negotiate_token_bytes(token: &[u8]) -> Result<(), WinRmError> {
+/// - requires canonical DER outer framing starting with `0x60` (`APPLICATION [0]` GSS-API token
+///   carrying a valid Kerberos-only SPNEGO `NegTokenInit`, Kerberos v5, or Microsoft Kerberos v5
+///   OID) or `0xA1` (canonical SPNEGO `NegTokenResp` with Kerberos-only `supportedMech` and valid
+///   `negState`).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
+/// [`WinRmError::AuthFailed`] if the DER structure or OID is invalid.
+pub fn inspect_spnego_neg_state(token: &[u8]) -> Result<Option<SpnegoNegState>, WinRmError> {
     if token.is_empty() {
         return Err(WinRmError::AuthFailed("empty Negotiate token"));
     }
@@ -313,31 +567,43 @@ fn validate_negotiate_token_bytes(token: &[u8]) -> Result<(), WinRmError> {
             "NTLM SPNEGO OID is prohibited inside Negotiate",
         ));
     }
-    let (tag, body) = parse_der_outer_element(token)?;
+    let (tag, body) = parse_der_exact_tlv(token)?;
     match tag {
         0x60 => {
-            if !(body.starts_with(&SPNEGO_OID_DER)
-                || body.starts_with(&KRB5_OID_DER)
-                || body.starts_with(&MS_KRB5_OID_DER))
-            {
+            let (oid_tag, _oid_val, after_oid) = parse_der_tlv(body)?;
+            if oid_tag != 0x06 {
                 return Err(WinRmError::AuthFailed(
                     "Negotiate GSS-API token must carry SPNEGO or Kerberos v5 OID",
                 ));
             }
-            Ok(())
-        }
-        0xA1 => {
-            if body.is_empty() {
-                return Err(WinRmError::AuthFailed(
-                    "empty SPNEGO NegTokenResp body in Negotiate token",
-                ));
+            let oid_len = body.len() - after_oid.len();
+            let oid_tlv = &body[..oid_len];
+            if oid_tlv == SPNEGO_OID_DER {
+                validate_spnego_neg_token_init(after_oid)?;
+                Ok(None)
+            } else if oid_tlv == KRB5_OID_DER || oid_tlv == MS_KRB5_OID_DER {
+                if after_oid.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "Kerberos v5 GSS-API token has empty inner payload",
+                    ));
+                }
+                Ok(None)
+            } else {
+                Err(WinRmError::AuthFailed(
+                    "Negotiate GSS-API token must carry SPNEGO or Kerberos v5 OID",
+                ))
             }
-            Ok(())
         }
+        0xA1 => validate_spnego_neg_token_resp(body),
         _ => Err(WinRmError::AuthFailed(
             "Negotiate token must be a DER GSS-API (0x60) or SPNEGO NegTokenResp (0xA1) element",
         )),
     }
+}
+
+fn validate_negotiate_token_bytes(token: &[u8]) -> Result<(), WinRmError> {
+    let _ = inspect_spnego_neg_state(token)?;
+    Ok(())
 }
 
 /// Validate a server `WWW-Authenticate` header from an HTTP `401` challenge or `200`
@@ -589,12 +855,43 @@ mod tests {
     use crate::wsman::encode_base64_strict;
     use munio_contracts::ids::TenantId;
 
-    fn sample_spnego_init_token() -> Vec<u8> {
-        // APPLICATION [0] (0x60), len 11: SPNEGO OID (8 bytes) + 3 bytes inner payload
-        let mut out = vec![0x60, 11];
-        out.extend_from_slice(&SPNEGO_OID_DER);
-        out.extend_from_slice(&[0xA0, 0x01, 0x00]);
+    fn encode_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(body);
         out
+    }
+
+    fn build_spnego_init_with_token(mechs: &[&[u8]], mech_token: Option<&[u8]>) -> Vec<u8> {
+        let mut mech_list_body = Vec::new();
+        for m in mechs {
+            mech_list_body.extend_from_slice(m);
+        }
+        let mech_types_seq = encode_der_tlv(0x30, &mech_list_body);
+        let mut init_seq_body = encode_der_tlv(0xA0, &mech_types_seq);
+        if let Some(tok) = mech_token {
+            let os = encode_der_tlv(0x04, tok);
+            init_seq_body.extend_from_slice(&encode_der_tlv(0xA2, &os));
+        }
+        let init_seq = encode_der_tlv(0x30, &init_seq_body);
+        let neg_init = encode_der_tlv(0xA0, &init_seq);
+        let mut app_body = SPNEGO_OID_DER.to_vec();
+        app_body.extend_from_slice(&neg_init);
+        encode_der_tlv(0x60, &app_body)
+    }
+
+    fn sample_spnego_init_token() -> Vec<u8> {
+        build_spnego_init_with_token(&[&KRB5_OID_DER], Some(b"krb5-ap-req"))
     }
 
     fn sample_krb5_init_token() -> Vec<u8> {
@@ -612,16 +909,15 @@ mod tests {
     }
 
     fn sample_spnego_resp_token() -> Vec<u8> {
-        // CONTEXT [1] (0xA1), len 5: minimal NegTokenResp body
-        vec![0xA1, 0x05, 0x30, 0x03, 0xA0, 0x01, 0x00]
+        // CONTEXT [1] (0xA1): SEQUENCE { [0] negState = accept-completed (0) }
+        let neg_state = encode_der_tlv(0xA0, &[0x0A, 0x01, 0x00]);
+        let seq = encode_der_tlv(0x30, &neg_state);
+        encode_der_tlv(0xA1, &seq)
     }
 
     fn sample_long_der_spnego_token() -> Vec<u8> {
-        // Multi-byte DER length (>= 128 bytes): 0x60 0x81 0x80 <SPNEGO OID + padding>
-        let mut out = vec![0x60, 0x81, 0x80];
-        out.extend_from_slice(&SPNEGO_OID_DER);
-        out.resize(3 + 128, 0x00);
-        out
+        // Multi-byte DER length (>= 128 bytes) carrying a valid Kerberos SPNEGO NegTokenInit.
+        build_spnego_init_with_token(&[&KRB5_OID_DER], Some(&[0x5Au8; 140]))
     }
 
     #[test]
@@ -725,6 +1021,20 @@ mod tests {
         assert!(JeaEndpointPolicy::constrained(String::new()).is_err());
         assert!(JeaEndpointPolicy::constrained(String::from("bad/path")).is_err());
         assert!(JeaEndpointPolicy::constrained(String::from("a..b")).is_err());
+        assert!(JeaEndpointPolicy::constrained(String::from(".leading")).is_err());
+        assert!(JeaEndpointPolicy::constrained(String::from("trailing.")).is_err());
+        for builtin in [
+            "Microsoft",
+            "microsoft.powershell",
+            "Microsoft.PowerShell32",
+            "PowerShell",
+            "powershell.7",
+        ] {
+            assert!(
+                JeaEndpointPolicy::constrained(String::from(builtin)).is_err(),
+                "expected built-in unconstrained JEA name {builtin:?} to fail closed"
+            );
+        }
 
         // Bare and argument-bearing legacy schemes fail closed with LegacyMechanismRefused.
         for legacy in [
@@ -849,13 +1159,42 @@ mod tests {
             ))
         );
 
-        // Valid 1-octet long-form (exact 128 bytes) and 2-octet long-form (258 bytes) DER tokens.
-        let mut der_128 = vec![0x60u8, 0x81, 0x80];
-        der_128.extend_from_slice(&SPNEGO_OID_DER);
-        der_128.resize(3 + 128, 0x00);
-        let mut der_258 = vec![0x60u8, 0x82, 0x01, 0x02];
-        der_258.extend_from_slice(&SPNEGO_OID_DER);
-        der_258.resize(4 + 258, 0x00);
+        // Valid 1-octet long-form (exact 128-byte outer body) and 2-octet long-form (>255 bytes)
+        // DER tokens carrying canonical Kerberos SPNEGO NegTokenInit structures.
+        let der_128 = build_spnego_init_with_token(&[&KRB5_OID_DER], Some(&[0x41u8; 97]));
+        assert_eq!(der_128[1], 0x81);
+        assert_eq!(der_128[2], 0x80);
+        let der_258 =
+            build_spnego_init_with_token(&[&KRB5_OID_DER, &MS_KRB5_OID_DER], Some(&[0x42u8; 220]));
+        assert_eq!(der_258[1], 0x82);
+
+        // Non-Kerberos OID in NegTokenInit mechTypes or NegTokenResp supportedMech fails closed.
+        let unknown_oid = [0x06u8, 0x03, 0x2A, 0x03, 0x04];
+        let bad_init = build_spnego_init_with_token(&[&KRB5_OID_DER, &unknown_oid], None);
+        assert!(matches!(
+            AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&bad_init))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let bad_resp_seq = encode_der_tlv(0x30, &encode_der_tlv(0xA1, &unknown_oid));
+        let bad_resp = encode_der_tlv(0xA1, &bad_resp_seq);
+        assert!(matches!(
+            AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&bad_resp))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        // Inspect SPNEGO negState enumeration values.
+        for (byte, expected) in [
+            (0u8, SpnegoNegState::AcceptCompleted),
+            (1u8, SpnegoNegState::AcceptIncomplete),
+            (2u8, SpnegoNegState::Reject),
+            (3u8, SpnegoNegState::RequestMic),
+        ] {
+            let ns = encode_der_tlv(0xA0, &[0x0A, 0x01, byte]);
+            let tok = encode_der_tlv(0xA1, &encode_der_tlv(0x30, &ns));
+            assert_eq!(inspect_spnego_neg_state(&tok)?, Some(expected));
+        }
+        let invalid_ns = encode_der_tlv(0xA0, &[0x0A, 0x01, 0x04]);
+        let invalid_ns_tok = encode_der_tlv(0xA1, &encode_der_tlv(0x30, &invalid_ns));
+        assert!(inspect_spnego_neg_state(&invalid_ns_tok).is_err());
 
         // Valid SPNEGO, KRB5, MS-KRB5, NegTokenResp, and long-form DER tokens succeed.
         for good_tok in [
@@ -1010,10 +1349,13 @@ mod tests {
             Sha512Digest::from_bytes([1u8; 64]),
         )
         .map_err(|_| WinRmError::AuthFailed("bind failed"))?;
-        let cb = TlsChannelBinding::from_server_cert_der(
+        let cert_der = crate::transport::tests::build_test_x509_der(
+            &crate::transport::tests::alg_rsa_with_null(&[
+                0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B,
+            ]),
             b"minimal-cert",
-            crate::transport::ServerCertSignatureHash::Sha256,
-        )?;
+        );
+        let cb = TlsChannelBinding::from_server_cert_der(&cert_der)?;
         let mut p = MinimalProvider;
         assert!(matches!(
             p.step_challenge(&mech, &ep, &cred, &cb, None),
@@ -1023,6 +1365,279 @@ mod tests {
             p.subsequent_request_header(&mech, &ep, &cred, &cb)?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn spnego_der_neg_token_init_and_resp_comprehensive_validation() -> Result<(), WinRmError> {
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if body.len() < 128 {
+                out.push(u8::try_from(body.len()).unwrap_or(0));
+            } else if body.len() <= 0xFF {
+                out.push(0x81);
+                out.push(u8::try_from(body.len()).unwrap_or(0));
+            } else {
+                out.push(0x82);
+                out.push(u8::try_from(body.len() >> 8).unwrap_or(0));
+                out.push(u8::try_from(body.len() & 0xFF).unwrap_or(0));
+            }
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn gss_spnego_init(init_seq_fields: &[u8]) -> Vec<u8> {
+            let init_seq = tlv(0x30, init_seq_fields);
+            let init_ctx = tlv(0xA0, &init_seq);
+            let mut body = SPNEGO_OID_DER.to_vec();
+            body.extend_from_slice(&init_ctx);
+            tlv(0x60, &body)
+        }
+
+        fn spnego_resp(resp_seq_fields: &[u8]) -> Vec<u8> {
+            tlv(0xA1, &tlv(0x30, resp_seq_fields))
+        }
+
+        // 1. Valid NegTokenInit carrying mechTypes (KRB5 + MS_KRB5), reqFlags, mechToken, mechListMIC.
+        let mut mechs_inner = KRB5_OID_DER.to_vec();
+        mechs_inner.extend_from_slice(&MS_KRB5_OID_DER);
+        let mech_types = tlv(0xA0, &tlv(0x30, &mechs_inner));
+        let req_flags = tlv(0xA1, &tlv(0x03, &[0x00, 0x80]));
+        let mech_token = tlv(0xA2, &tlv(0x04, &[0x01, 0x02, 0x03]));
+        let mech_mic = tlv(0xA3, &tlv(0x04, &[0xAA, 0xBB]));
+        let mut full_init_fields = Vec::new();
+        full_init_fields.extend_from_slice(&mech_types);
+        full_init_fields.extend_from_slice(&req_flags);
+        full_init_fields.extend_from_slice(&mech_token);
+        full_init_fields.extend_from_slice(&mech_mic);
+        assert_eq!(
+            inspect_spnego_neg_state(&gss_spnego_init(&full_init_fields))?,
+            None
+        );
+
+        // 2. Direct Kerberos v5 & MS Kerberos v5 GSS-API 0x60 tokens (valid non-empty, invalid empty).
+        for krb_oid in [KRB5_OID_DER, MS_KRB5_OID_DER] {
+            let mut ok_tok = krb_oid.to_vec();
+            ok_tok.extend_from_slice(&[0x01, 0x00, 0x6E, 0x01, 0x00]);
+            assert_eq!(inspect_spnego_neg_state(&tlv(0x60, &ok_tok))?, None);
+            assert!(matches!(
+                inspect_spnego_neg_state(&tlv(0x60, &krb_oid)),
+                Err(WinRmError::AuthFailed(_))
+            ));
+        }
+
+        // 3. Outer framing rejections: empty, non-0x60/0xA1 tag, trailing bytes, non-minimal length,
+        //    truncated length, 0x60 non-OID first element, 0x60 unknown OID.
+        assert!(matches!(
+            inspect_spnego_neg_state(&[]),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(0x30, &[0x05, 0x00])),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let mut with_trailing = gss_spnego_init(&full_init_fields);
+        with_trailing.push(0x00);
+        assert!(matches!(
+            inspect_spnego_neg_state(&with_trailing),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&[0x60, 0x81, 0x02, 0x05, 0x00]),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&[0x60, 0x05, 0x01]),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(0x60, &tlv(0x04, &[0x01]))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(
+                0x60,
+                &tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x7F])
+            )),
+            Err(WinRmError::AuthFailed(_))
+        ));
+
+        // 4. NegTokenInit malformed cases.
+        let mut bad_wrapper = SPNEGO_OID_DER.to_vec();
+        bad_wrapper.extend_from_slice(&tlv(0xA1, &[0x30, 0x00]));
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(0x60, &bad_wrapper)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let mut empty_seq = SPNEGO_OID_DER.to_vec();
+        empty_seq.extend_from_slice(&tlv(0xA0, &tlv(0x30, &[])));
+        assert_eq!(
+            inspect_spnego_neg_state(&tlv(0x60, &empty_seq)),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenInit must carry a non-empty ASN.1 SEQUENCE"
+            ))
+        );
+        let mut non_seq = SPNEGO_OID_DER.to_vec();
+        non_seq.extend_from_slice(&tlv(0xA0, &tlv(0x04, &[0x01])));
+        assert_eq!(
+            inspect_spnego_neg_state(&tlv(0x60, &non_seq)),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenInit must carry a non-empty ASN.1 SEQUENCE"
+            ))
+        );
+        // Out-of-order fields (0xA2 before 0xA0) and missing mechTypes.
+        let mut out_of_order = Vec::new();
+        out_of_order.extend_from_slice(&mech_token);
+        out_of_order.extend_from_slice(&mech_types);
+        assert!(matches!(
+            inspect_spnego_neg_state(&gss_spnego_init(&out_of_order)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&gss_spnego_init(&mech_token)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        // Empty mechTypes, non-SEQUENCE mechTypes, > MAX_SPNEGO_MECH_TYPES, non-OID entry, unknown OID.
+        assert!(matches!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(0xA0, &tlv(0x30, &[])))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(0xA0, &tlv(0x04, &[0x01])))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let mut exact_mechs = Vec::new();
+        for _ in 0..MAX_SPNEGO_MECH_TYPES {
+            exact_mechs.extend_from_slice(&KRB5_OID_DER);
+        }
+        assert_eq!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(0xA0, &tlv(0x30, &exact_mechs))))?,
+            None
+        );
+        let mut too_many_mechs = exact_mechs.clone();
+        too_many_mechs.extend_from_slice(&KRB5_OID_DER);
+        assert_eq!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(0xA0, &tlv(0x30, &too_many_mechs)))),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenInit mechTypes exceeds maximum mechanism count"
+            ))
+        );
+        too_many_mechs.extend_from_slice(&KRB5_OID_DER);
+        assert_eq!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(0xA0, &tlv(0x30, &too_many_mechs)))),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenInit mechTypes exceeds maximum mechanism count"
+            ))
+        );
+        // Valid reqFlags BIT STRING with exact maximum unused_bits = 7.
+        let mut max_unused_bits_fields = mech_types.clone();
+        max_unused_bits_fields.extend_from_slice(&tlv(0xA1, &tlv(0x03, &[0x07, 0x80])));
+        assert_eq!(
+            inspect_spnego_neg_state(&gss_spnego_init(&max_unused_bits_fields))?,
+            None
+        );
+        assert!(matches!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(
+                0xA0,
+                &tlv(0x30, &tlv(0x04, &[0x01]))
+            ))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&gss_spnego_init(&tlv(
+                0xA0,
+                &tlv(0x30, &tlv(0x06, &[0x2B, 0x06, 0x01, 0x7F]))
+            ))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        // Bad reqFlags (non-bit-string, empty, unused bits > 7), bad mechToken, bad mechListMIC, unsupported tag.
+        for bad_tail in [
+            tlv(0xA1, &tlv(0x04, &[0x00])),
+            tlv(0xA1, &tlv(0x03, &[])),
+            tlv(0xA1, &tlv(0x03, &[0x08, 0x00])),
+            tlv(0xA2, &tlv(0x03, &[0x00])),
+            tlv(0xA2, &tlv(0x04, &[])),
+            tlv(0xA3, &tlv(0x03, &[0x00])),
+            tlv(0xA3, &tlv(0x04, &[])),
+            tlv(0xA4, &tlv(0x04, &[0x01])),
+        ] {
+            let mut fields = mech_types.clone();
+            fields.extend_from_slice(&bad_tail);
+            assert!(matches!(
+                inspect_spnego_neg_state(&gss_spnego_init(&fields)),
+                Err(WinRmError::AuthFailed(_))
+            ));
+        }
+
+        // 5. NegTokenResp valid cases (all 4 negState values + supportedMech + responseToken + mechListMIC).
+        for (code, expected) in [
+            (0u8, SpnegoNegState::AcceptCompleted),
+            (1u8, SpnegoNegState::AcceptIncomplete),
+            (2u8, SpnegoNegState::Reject),
+            (3u8, SpnegoNegState::RequestMic),
+        ] {
+            let mut fields = Vec::new();
+            fields.extend_from_slice(&tlv(0xA0, &tlv(0x0A, &[code])));
+            fields.extend_from_slice(&tlv(0xA1, &KRB5_OID_DER));
+            fields.extend_from_slice(&tlv(0xA2, &tlv(0x04, &[0xDE, 0xAD])));
+            fields.extend_from_slice(&tlv(0xA3, &tlv(0x04, &[0xBE, 0xEF])));
+            assert_eq!(
+                inspect_spnego_neg_state(&spnego_resp(&fields))?,
+                Some(expected)
+            );
+        }
+        // NegTokenResp without negState (only supportedMech = MS_KRB5) returns Ok(None).
+        assert_eq!(
+            inspect_spnego_neg_state(&spnego_resp(&tlv(0xA1, &MS_KRB5_OID_DER)))?,
+            None
+        );
+
+        // 6. NegTokenResp malformed cases.
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(0xA1, &[])),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(0xA1, &tlv(0x30, &[]))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            inspect_spnego_neg_state(&tlv(0xA1, &tlv(0x04, &[0x01]))),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let mut resp_ooo = tlv(0xA2, &tlv(0x04, &[0x01]));
+        resp_ooo.extend_from_slice(&tlv(0xA0, &tlv(0x0A, &[0x00])));
+        assert!(matches!(
+            inspect_spnego_neg_state(&spnego_resp(&resp_ooo)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        for bad_resp_fields in [
+            tlv(0xA0, &tlv(0x02, &[0x00])),
+            tlv(0xA0, &tlv(0x0A, &[0x00, 0x01])),
+            tlv(0xA0, &tlv(0x0A, &[0x04])),
+            tlv(0xA1, &tlv(0x04, &[0x01])),
+            tlv(0xA1, &tlv(0x06, &[0x2B, 0x06, 0x01, 0x7F])),
+            tlv(0xA2, &tlv(0x03, &[0x00])),
+            tlv(0xA2, &tlv(0x04, &[])),
+            tlv(0xA3, &tlv(0x03, &[0x00])),
+            tlv(0xA3, &tlv(0x04, &[])),
+            tlv(0xA4, &tlv(0x04, &[0x01])),
+        ] {
+            assert!(matches!(
+                inspect_spnego_neg_state(&spnego_resp(&bad_resp_fields)),
+                Err(WinRmError::AuthFailed(_))
+            ));
+        }
+        // NTLM OID inside supportedMech fails closed with LegacyMechanismRefused.
+        assert!(matches!(
+            inspect_spnego_neg_state(&spnego_resp(&tlv(0xA1, &NTLMSSP_OID_DER))),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        // Direct validate_kerberos_mech_oid NTLM check.
+        assert!(matches!(
+            validate_kerberos_mech_oid(&NTLMSSP_OID_DER),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
         Ok(())
     }
 }

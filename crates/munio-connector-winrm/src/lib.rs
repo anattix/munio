@@ -60,9 +60,9 @@ pub mod xml;
 
 pub use auth::{
     AuthHeader, ClientCertBinding, JeaEndpointPolicy, KerberosSpnegoConfig, MAX_AUTH_HEADER_BYTES,
-    MAX_JEA_CONFIG_NAME_LEN, MAX_KERBEROS_FIELD_LEN, MAX_NEGOTIATE_ROUNDS, WinRmAuthMechanism,
-    WinRmAuthProvider, validate_auth_mechanism, validate_server_negotiate_token,
-    validate_www_authenticate_challenge,
+    MAX_JEA_CONFIG_NAME_LEN, MAX_KERBEROS_FIELD_LEN, MAX_NEGOTIATE_ROUNDS, SpnegoNegState,
+    WinRmAuthMechanism, WinRmAuthProvider, inspect_spnego_neg_state, validate_auth_mechanism,
+    validate_server_negotiate_token, validate_www_authenticate_challenge,
 };
 pub use connector::{
     DEFAULT_MAX_RECEIVE_ROUNDS, DEFAULT_RECEIVE_WALL_BUDGET_SECS, MAX_RECEIVE_ROUNDS_CEILING,
@@ -85,7 +85,7 @@ pub use psrp::{
     PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_VERBOSE_RECORD, PSRP_MSG_WARNING_RECORD, PipelineFsm,
     PipelineInfoRecord, PipelineInfoStream, PipelineState, PsrpFragment, PsrpFragmenter,
     PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState, decode_fragment_stream,
-    decode_psrp_string, encode_psrp_string,
+    decode_psrp_string, decode_psrp_string_lossy, encode_psrp_string,
 };
 pub use transport::{
     DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
