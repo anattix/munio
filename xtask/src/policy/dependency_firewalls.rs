@@ -26,7 +26,7 @@ use super::rust_lexer::{RustToken, next_rust_token, strip_rust_bom_and_shebang};
 
 const CONTRACTS_CRATE: &str = "munio-contracts";
 const KERNEL_CRATE: &str = "munio-kernel";
-const LEGACY_KERNEL_ANCHOR_TYPES: [&str; 3] =
+const CONTRACTS_OWNED_ANCHOR_TYPES: [&str; 3] =
     ["AnchorAckRecord", "AnchorAckState", "PendingAdvance"];
 const ANCHOR_WITNESS_CONSTRUCTOR_IDENT: &str = "asserted_verified";
 
@@ -983,11 +983,11 @@ fn tokenize_firewall_rust_source(source: &str) -> Result<Vec<RustToken<'_>>, Str
     Ok(tokens)
 }
 
-fn is_legacy_kernel_anchor_type(ident: &str) -> bool {
-    LEGACY_KERNEL_ANCHOR_TYPES.contains(&ident)
+fn is_contracts_owned_anchor_type(ident: &str) -> bool {
+    CONTRACTS_OWNED_ANCHOR_TYPES.contains(&ident)
 }
 
-fn validate_no_legacy_kernel_anchor_source(
+fn validate_contracts_anchor_type_ownership_source(
     source: &str,
     is_kernel_crate: bool,
 ) -> Result<(), String> {
@@ -1032,8 +1032,8 @@ fn validate_no_legacy_kernel_anchor_source(
                         after_as = true;
                     }
                     RustToken::Ident { text, .. } => {
-                        if !after_as && is_legacy_kernel_anchor_type(text) {
-                            return Err("legacy-kernel-anchor-type-import".to_owned());
+                        if !after_as && is_contracts_owned_anchor_type(text) {
+                            return Err("contracts-owned-anchor-type-import".to_owned());
                         }
                         after_as = false;
                     }
@@ -1090,9 +1090,9 @@ fn validate_no_legacy_kernel_anchor_source(
                                 break;
                             }
                             if let RustToken::Ident { text, .. } = cur
-                                && is_legacy_kernel_anchor_type(text)
+                                && is_contracts_owned_anchor_type(text)
                             {
-                                return Err("legacy-kernel-anchor-type-reexport".to_owned());
+                                return Err("contracts-owned-anchor-type-reexport".to_owned());
                             }
                         }
                     }
@@ -1101,9 +1101,9 @@ fn validate_no_legacy_kernel_anchor_source(
                         raw: false,
                     } => {
                         if let Some(RustToken::Ident { text, .. }) = after_kw.first()
-                            && is_legacy_kernel_anchor_type(text)
+                            && is_contracts_owned_anchor_type(text)
                         {
-                            return Err("legacy-kernel-anchor-type-reexport".to_owned());
+                            return Err("contracts-owned-anchor-type-reexport".to_owned());
                         }
                     }
                     _ => {}
@@ -1115,22 +1115,24 @@ fn validate_no_legacy_kernel_anchor_source(
     Ok(())
 }
 
-fn scan_dir_for_legacy_kernel_anchor_imports(
+fn scan_dir_for_contracts_anchor_type_ownership(
     dir: &Path,
     cargo_target_dir: Option<&Path>,
     is_kernel_crate: bool,
     budget: &mut CustodySealSourceBudget,
+    scanned_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|_| "unreadable-legacy-anchor-import-source-dir".to_owned())?;
+    let entries = fs::read_dir(dir)
+        .map_err(|_| "unreadable-contracts-anchor-ownership-source-dir".to_owned())?;
     for entry in entries {
-        let entry = entry.map_err(|_| "unreadable-legacy-anchor-import-source-dir".to_owned())?;
+        let entry =
+            entry.map_err(|_| "unreadable-contracts-anchor-ownership-source-dir".to_owned())?;
         let file_type = entry
             .file_type()
-            .map_err(|_| "unreadable-legacy-anchor-import-source-dir".to_owned())?;
+            .map_err(|_| "unreadable-contracts-anchor-ownership-source-dir".to_owned())?;
         let path = entry.path();
         if file_type.is_symlink() {
-            return Err("symlink-in-legacy-anchor-import-scan".to_owned());
+            return Err("symlink-in-contracts-anchor-ownership-scan".to_owned());
         }
         if file_type.is_dir() {
             if entry.file_name() == ".git" {
@@ -1141,15 +1143,17 @@ fn scan_dir_for_legacy_kernel_anchor_imports(
             {
                 continue;
             }
-            scan_dir_for_legacy_kernel_anchor_imports(
+            scan_dir_for_contracts_anchor_type_ownership(
                 &path,
                 cargo_target_dir,
                 is_kernel_crate,
                 budget,
+                scanned_paths,
             )?;
         } else if file_type.is_file() && classify_rust_source_extension(&path)? {
             let content = read_custody_seal_source_bounded(&path, budget)?;
-            validate_no_legacy_kernel_anchor_source(&content, is_kernel_crate)?;
+            validate_contracts_anchor_type_ownership_source(&content, is_kernel_crate)?;
+            scanned_paths.insert(canonical_or_raw_path(&path));
         }
     }
     Ok(())
@@ -1158,7 +1162,7 @@ fn scan_dir_for_legacy_kernel_anchor_imports(
 /// Enforce that canonical anchor-port DTOs (`AnchorAckRecord`, `AnchorAckState`, `PendingAdvance`)
 /// are owned exclusively by `munio-contracts::ports` and never re-exported from `munio-kernel` or
 /// imported/referenced via `munio_kernel::...` paths anywhere in the workspace.
-pub(crate) fn validate_no_legacy_kernel_anchor_imports(
+pub(crate) fn validate_contracts_anchor_type_ownership(
     cargo_metadata_json: &str,
 ) -> Result<(), String> {
     let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
@@ -1179,12 +1183,34 @@ pub(crate) fn validate_no_legacy_kernel_anchor_imports(
         let Some(pkg_dir) = Path::new(manifest_path).parent() else {
             return Err("invalid-cargo-metadata-json".to_owned());
         };
-        scan_dir_for_legacy_kernel_anchor_imports(
+        let Some(targets) = pkg.targets.as_deref() else {
+            return Err("missing-package-targets".to_owned());
+        };
+        if targets.is_empty() {
+            return Err("missing-package-targets".to_owned());
+        }
+        let mut scanned_paths = BTreeSet::new();
+        scan_dir_for_contracts_anchor_type_ownership(
             pkg_dir,
             cargo_target_dir.as_deref(),
             pkg.name == KERNEL_CRATE,
             &mut budget,
+            &mut scanned_paths,
         )?;
+        for target in targets {
+            let src_path = Path::new(target.src_path);
+            let meta = fs::symlink_metadata(src_path)
+                .map_err(|_| "unreadable-contracts-anchor-ownership-source-dir".to_owned())?;
+            if meta.file_type().is_symlink() {
+                return Err("symlink-in-contracts-anchor-ownership-scan".to_owned());
+            }
+            if !meta.file_type().is_file() || !classify_rust_source_extension(src_path)? {
+                return Err("unreadable-contracts-anchor-ownership-source-dir".to_owned());
+            }
+            if !scanned_paths.contains(&canonical_or_raw_path(src_path)) {
+                return Err("firewall-target-outside-scanned-set".to_owned());
+            }
+        }
     }
 
     Ok(())
@@ -1351,13 +1377,21 @@ fn parse_leading_outer_attrs(
     (attr_cursor > start_idx).then_some((attr_cursor, has_cfg_test_or_kani, has_path_attr))
 }
 
-fn external_module_candidate_paths(declaring_file: &Path, mod_name: &str) -> [PathBuf; 2] {
+fn is_test_or_bench_only_target(kind: &[&str]) -> bool {
+    !kind.is_empty() && kind.iter().all(|k| matches!(*k, "test" | "bench"))
+}
+
+fn external_module_candidate_paths(
+    declaring_file: &Path,
+    is_crate_root: bool,
+    mod_name: &str,
+) -> [PathBuf; 2] {
     let file_name = declaring_file
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
     let parent = declaring_file.parent().unwrap_or_else(|| Path::new(""));
-    let child_dir = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+    let child_dir = if is_crate_root || matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
         parent.to_path_buf()
     } else if let Some(stem) = declaring_file.file_stem() {
         parent.join(stem)
@@ -1372,9 +1406,11 @@ fn external_module_candidate_paths(declaring_file: &Path, mod_name: &str) -> [Pa
 
 fn collect_external_mod_declarations(
     declaring_file: &Path,
+    is_crate_root: bool,
     tokens: &[RustToken<'_>],
     cfg_test_targets: &mut BTreeSet<PathBuf>,
     non_test_targets: &mut BTreeSet<PathBuf>,
+    has_prod_path_attr: &mut bool,
 ) {
     let mut idx: usize = 0;
     for _ in 0..tokens.len() {
@@ -1387,7 +1423,9 @@ fn collect_external_mod_declarations(
             if has_cfg_test_or_kani {
                 if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, attr_cursor) {
                     if !has_path_attr {
-                        for candidate in external_module_candidate_paths(declaring_file, mod_name) {
+                        for candidate in
+                            external_module_candidate_paths(declaring_file, is_crate_root, mod_name)
+                        {
                             cfg_test_targets.insert(candidate);
                         }
                     }
@@ -1398,19 +1436,27 @@ fn collect_external_mod_declarations(
                     idx = next_idx;
                     continue;
                 }
-            } else if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, attr_cursor)
-            {
-                for candidate in external_module_candidate_paths(declaring_file, mod_name) {
-                    non_test_targets.insert(candidate);
+            } else {
+                if has_path_attr {
+                    *has_prod_path_attr = true;
                 }
-                idx = next_idx;
-                continue;
+                if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, attr_cursor) {
+                    for candidate in
+                        external_module_candidate_paths(declaring_file, is_crate_root, mod_name)
+                    {
+                        non_test_targets.insert(candidate);
+                    }
+                    idx = next_idx;
+                    continue;
+                }
             }
             idx = attr_cursor;
             continue;
         }
         if let Some((mod_name, next_idx)) = match_external_mod_decl(tokens, idx) {
-            for candidate in external_module_candidate_paths(declaring_file, mod_name) {
+            for candidate in
+                external_module_candidate_paths(declaring_file, is_crate_root, mod_name)
+            {
                 non_test_targets.insert(candidate);
             }
             idx = next_idx;
@@ -1418,6 +1464,72 @@ fn collect_external_mod_declarations(
         }
         idx += 1;
     }
+}
+
+fn collect_test_bench_reachable_files(
+    pure_test_bench_roots: &BTreeSet<PathBuf>,
+    prod_target_roots: &BTreeSet<PathBuf>,
+    all_target_roots: &BTreeSet<PathBuf>,
+    loaded_files: &BTreeMap<PathBuf, (PathBuf, String)>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let mut reachable = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for root in pure_test_bench_roots {
+        if loaded_files.contains_key(root) && reachable.insert(root.clone()) {
+            queue.push_back(root.clone());
+        }
+    }
+    for _ in 0..loaded_files.len() {
+        let Some(cur_canon) = queue.pop_front() else {
+            break;
+        };
+        let Some((raw_path, content)) = loaded_files.get(&cur_canon) else {
+            continue;
+        };
+        let tokens = tokenize_firewall_rust_source(content)?;
+        let is_crate_root = all_target_roots.contains(&cur_canon);
+        let mut idx: usize = 0;
+        for _ in 0..tokens.len() {
+            if tokens.get(idx).is_none() {
+                break;
+            }
+            if let Some((attr_cursor, _, has_path_attr)) = parse_leading_outer_attrs(&tokens, idx) {
+                if let Some((mod_name, next_idx)) = match_external_mod_decl(&tokens, attr_cursor) {
+                    if !has_path_attr {
+                        for candidate in
+                            external_module_candidate_paths(raw_path, is_crate_root, mod_name)
+                        {
+                            if loaded_files.contains_key(&candidate)
+                                && !prod_target_roots.contains(&candidate)
+                                && reachable.insert(candidate.clone())
+                            {
+                                queue.push_back(candidate);
+                            }
+                        }
+                    }
+                    idx = next_idx;
+                    continue;
+                }
+                idx = attr_cursor;
+                continue;
+            }
+            if let Some((mod_name, next_idx)) = match_external_mod_decl(&tokens, idx) {
+                for candidate in external_module_candidate_paths(raw_path, is_crate_root, mod_name)
+                {
+                    if loaded_files.contains_key(&candidate)
+                        && !prod_target_roots.contains(&candidate)
+                        && reachable.insert(candidate.clone())
+                    {
+                        queue.push_back(candidate);
+                    }
+                }
+                idx = next_idx;
+                continue;
+            }
+            idx += 1;
+        }
+    }
+    Ok(reachable)
 }
 
 fn validate_anchor_witness_tokens_outside_test_items(
@@ -1473,6 +1585,9 @@ fn collect_rust_source_files_in_dir(
     paths.sort_by(|(a, _), (b, _)| a.cmp(b));
     for (path, file_type) in paths {
         if file_type.is_dir() {
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
             if let Some(target_dir) = cargo_target_dir
                 && canonical_or_raw_path(&path) == target_dir
             {
@@ -1487,13 +1602,17 @@ fn collect_rust_source_files_in_dir(
 }
 
 /// Enforce that no workspace crate outside `munio-contracts` and `munio-trust-anchor` invokes
-/// `asserted_verified` anchor-witness constructors in production source code (`src/` or
-/// `build.rs`), even when Cargo workspace feature unification enables
-/// `munio-contracts/anchor-witness-gate` across the workspace build graph.
+/// `asserted_verified` anchor-witness constructors in production source code across every
+/// non-test/non-bench Cargo target (`lib`, `proc-macro`, `bin`, `example`, `custom-build`, and any
+/// custom target paths, including targets placed under `tests/` or `benches/`), even when Cargo
+/// workspace feature unification enables `munio-contracts/anchor-witness-gate` across the build
+/// graph.
 ///
-/// Exact `#[cfg(test)]` and `#[cfg(kani)]` inline items and external `#[cfg(test)]`/`#[cfg(kani)]`
-/// `mod <name>;` files (unless also declared unconditionally without `#[cfg(test)]`/`#[cfg(kani)]`)
-/// remain permitted for unit tests and Kani proofs.
+/// Fails closed if `targets` metadata is missing/empty or if any production target's `src_path`
+/// falls outside the inspected package directory set. Exact `#[cfg(test)]` and `#[cfg(kani)]`
+/// inline items, external `#[cfg(test)]`/`#[cfg(kani)]` `mod <name>;` files (unless also declared
+/// unconditionally or paired with `#[path = ...]`), and pure Cargo `test`/`bench` target trees
+/// remain permitted when no production `#[path = ...]` redirection is present in the package.
 pub(crate) fn validate_anchor_witness_gate_source_usage(
     cargo_metadata_json: &str,
 ) -> Result<(), String> {
@@ -1518,58 +1637,88 @@ pub(crate) fn validate_anchor_witness_gate_source_usage(
         let Some(pkg_dir) = Path::new(manifest_path).parent() else {
             return Err("invalid-cargo-metadata-json".to_owned());
         };
-
-        let build_rs = pkg_dir.join("build.rs");
-        match fs::symlink_metadata(&build_rs) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err("symlink-in-anchor-witness-source-scan".to_owned());
-                }
-                if meta.file_type().is_file() {
-                    let content = read_custody_seal_source_bounded(&build_rs, &mut budget)?;
-                    let tokens = tokenize_firewall_rust_source(&content)?;
-                    validate_anchor_witness_tokens_outside_test_items(&tokens)?;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("unreadable-anchor-witness-source-dir".to_owned()),
+        let Some(targets) = pkg.targets.as_deref() else {
+            return Err("missing-package-targets".to_owned());
+        };
+        if targets.is_empty() {
+            return Err("missing-package-targets".to_owned());
         }
 
-        let src_dir = pkg_dir.join("src");
-        match fs::symlink_metadata(&src_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err("symlink-in-anchor-witness-source-scan".to_owned());
-                }
-                if !meta.file_type().is_dir() {
-                    return Err("unreadable-anchor-witness-source-dir".to_owned());
-                }
+        let mut prod_target_roots = BTreeSet::new();
+        let mut test_bench_target_roots = BTreeSet::new();
+        for target in targets {
+            let src_path = Path::new(target.src_path);
+            let meta = fs::symlink_metadata(src_path)
+                .map_err(|_| "unreadable-anchor-witness-source-dir".to_owned())?;
+            if meta.file_type().is_symlink() {
+                return Err("symlink-in-anchor-witness-source-scan".to_owned());
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err("unreadable-anchor-witness-source-dir".to_owned()),
+            if !meta.file_type().is_file() || !classify_rust_source_extension(src_path)? {
+                return Err("unreadable-anchor-witness-source-dir".to_owned());
+            }
+            let canon = canonical_or_raw_path(src_path);
+            if is_test_or_bench_only_target(&target.kind) {
+                test_bench_target_roots.insert(canon);
+            } else {
+                prod_target_roots.insert(canon);
+            }
         }
 
         let mut files = Vec::new();
-        collect_rust_source_files_in_dir(&src_dir, cargo_target_dir.as_deref(), &mut files)?;
+        collect_rust_source_files_in_dir(pkg_dir, cargo_target_dir.as_deref(), &mut files)?;
 
-        let mut loaded_files: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
-        let mut cfg_test_targets = BTreeSet::new();
-        let mut non_test_targets = BTreeSet::new();
-
+        let mut loaded_files: BTreeMap<PathBuf, (PathBuf, String)> = BTreeMap::new();
         for file in files {
             let content = read_custody_seal_source_bounded(&file, &mut budget)?;
-            let tokens = tokenize_firewall_rust_source(&content)?;
+            loaded_files.insert(canonical_or_raw_path(&file), (file, content));
+        }
+
+        for prod_root in &prod_target_roots {
+            if !loaded_files.contains_key(prod_root) {
+                return Err("firewall-production-target-outside-scanned-set".to_owned());
+            }
+        }
+
+        let pure_test_bench_roots: BTreeSet<PathBuf> = test_bench_target_roots
+            .difference(&prod_target_roots)
+            .cloned()
+            .collect();
+        let all_target_roots: BTreeSet<PathBuf> = prod_target_roots
+            .union(&test_bench_target_roots)
+            .cloned()
+            .collect();
+        let test_bench_reachable = collect_test_bench_reachable_files(
+            &pure_test_bench_roots,
+            &prod_target_roots,
+            &all_target_roots,
+            &loaded_files,
+        )?;
+
+        let mut cfg_test_targets = BTreeSet::new();
+        let mut non_test_targets = BTreeSet::new();
+        let mut has_prod_path_attr = false;
+        for (canon_path, (raw_path, content)) in &loaded_files {
+            if test_bench_reachable.contains(canon_path) {
+                continue;
+            }
+            let tokens = tokenize_firewall_rust_source(content)?;
             collect_external_mod_declarations(
-                &file,
+                raw_path,
+                all_target_roots.contains(canon_path),
                 &tokens,
                 &mut cfg_test_targets,
                 &mut non_test_targets,
+                &mut has_prod_path_attr,
             );
-            loaded_files.push((canonical_or_raw_path(&file), content));
         }
 
-        for (canon_path, content) in &loaded_files {
-            if cfg_test_targets.contains(canon_path) && !non_test_targets.contains(canon_path) {
+        for (canon_path, (_, content)) in &loaded_files {
+            let is_exempt_test_file = !has_prod_path_attr
+                && !prod_target_roots.contains(canon_path)
+                && !non_test_targets.contains(canon_path)
+                && (test_bench_reachable.contains(canon_path)
+                    || cfg_test_targets.contains(canon_path));
+            if is_exempt_test_file {
                 continue;
             }
             let tokens = tokenize_firewall_rust_source(content)?;
@@ -3915,7 +4064,7 @@ mod tests {
     }
 
     #[test]
-    fn no_legacy_kernel_anchor_source_enforces_canonical_contracts_ports_ownership()
+    fn contracts_anchor_type_ownership_source_enforces_canonical_contracts_ports_ownership()
     -> Result<(), String> {
         let allowed_consumer = r#"
             // munio_kernel::trust::AnchorAckRecord
@@ -3934,7 +4083,7 @@ mod tests {
                 "munio_kernel::trust::AnchorAckRecord"
             }
         "#;
-        validate_no_legacy_kernel_anchor_source(allowed_consumer, false)?;
+        validate_contracts_anchor_type_ownership_source(allowed_consumer, false)?;
 
         let allowed_kernel = r#"
             use munio_contracts::ports::{AnchorAckRecord, AnchorAckState, PendingAdvance};
@@ -3944,7 +4093,7 @@ mod tests {
                 None
             }
         "#;
-        validate_no_legacy_kernel_anchor_source(allowed_kernel, true)?;
+        validate_contracts_anchor_type_ownership_source(allowed_kernel, true)?;
 
         for forbidden_import in [
             "use munio_kernel::trust::AnchorAckRecord;",
@@ -3956,13 +4105,13 @@ mod tests {
             "use munio_kernel::AnchorAckRecord;",
         ] {
             assert_eq!(
-                validate_no_legacy_kernel_anchor_source(forbidden_import, false),
-                Err("legacy-kernel-anchor-type-import".to_owned()),
+                validate_contracts_anchor_type_ownership_source(forbidden_import, false),
+                Err("contracts-owned-anchor-type-import".to_owned()),
                 "expected rejection for: {forbidden_import}"
             );
             assert_eq!(
-                validate_no_legacy_kernel_anchor_source(forbidden_import, true),
-                Err("legacy-kernel-anchor-type-import".to_owned()),
+                validate_contracts_anchor_type_ownership_source(forbidden_import, true),
+                Err("contracts-owned-anchor-type-import".to_owned()),
                 "expected kernel rejection for: {forbidden_import}"
             );
         }
@@ -3976,91 +4125,93 @@ mod tests {
             "pub type PendingAdvance = ();",
         ] {
             assert_eq!(
-                validate_no_legacy_kernel_anchor_source(forbidden_reexport, true),
-                Err("legacy-kernel-anchor-type-reexport".to_owned()),
+                validate_contracts_anchor_type_ownership_source(forbidden_reexport, true),
+                Err("contracts-owned-anchor-type-reexport".to_owned()),
                 "expected kernel re-export rejection for: {forbidden_reexport}"
             );
-            validate_no_legacy_kernel_anchor_source(forbidden_reexport, false)?;
+            validate_contracts_anchor_type_ownership_source(forbidden_reexport, false)?;
         }
 
         // Unclosed paren in malformed `pub(` does not panic or loop infinitely.
-        validate_no_legacy_kernel_anchor_source("pub(crate", true)?;
-        // Nested parens inside visibility path still detect a following legacy re-export.
+        validate_contracts_anchor_type_ownership_source("pub(crate", true)?;
+        // Nested parens inside visibility path still detect a following ownership violation.
         assert_eq!(
-            validate_no_legacy_kernel_anchor_source(
+            validate_contracts_anchor_type_ownership_source(
                 "pub(in (crate::trust)) use munio_contracts::ports::AnchorAckRecord;",
                 true
             ),
-            Err("legacy-kernel-anchor-type-reexport".to_owned())
+            Err("contracts-owned-anchor-type-reexport".to_owned())
         );
         // Unbalanced closing brace at top-level after `munio_kernel::` terminates cleanly
         // and does not scan past the closing brace into unrelated symbols.
-        validate_no_legacy_kernel_anchor_source(
+        validate_contracts_anchor_type_ownership_source(
             "fn f() { let _ = munio_kernel::trust } struct AnchorAckRecord;",
             false,
         )?;
         // Top-level comma terminates a non-braced `munio_kernel::` expression.
-        validate_no_legacy_kernel_anchor_source(
+        validate_contracts_anchor_type_ownership_source(
             "fn f() { call(munio_kernel::trust::TrustFloor, AnchorAckRecord); }",
             false,
         )?;
         // Top-level `as` terminates a non-braced `munio_kernel::` path; alias targets inside
         // braces are ignored while subsequent sibling imports are still checked.
-        validate_no_legacy_kernel_anchor_source(
+        validate_contracts_anchor_type_ownership_source(
             "use munio_kernel::trust::TrustFloor as AnchorAckRecord;",
             false,
         )?;
-        validate_no_legacy_kernel_anchor_source(
+        validate_contracts_anchor_type_ownership_source(
             "use munio_kernel::trust::{TrustFloor as AnchorAckRecord, Other};",
             false,
         )?;
         assert_eq!(
-            validate_no_legacy_kernel_anchor_source(
+            validate_contracts_anchor_type_ownership_source(
                 "use munio_kernel::trust::{TrustFloor as LocalAlias, AnchorAckRecord};",
                 false
             ),
-            Err("legacy-kernel-anchor-type-import".to_owned())
+            Err("contracts-owned-anchor-type-import".to_owned())
         );
         // Closing an inner brace continues scanning outer siblings, while closing the outer
         // brace terminates the braced `munio_kernel::` import cleanly.
         assert_eq!(
-            validate_no_legacy_kernel_anchor_source(
+            validate_contracts_anchor_type_ownership_source(
                 "use munio_kernel::{trust::{TrustFloor}, AnchorAckRecord};",
                 false
             ),
-            Err("legacy-kernel-anchor-type-import".to_owned())
+            Err("contracts-owned-anchor-type-import".to_owned())
         );
-        validate_no_legacy_kernel_anchor_source(
+        validate_contracts_anchor_type_ownership_source(
             "use munio_kernel::{TrustFloor} struct AnchorAckRecord;",
             false,
         )?;
-        // Non-path punctuation inside nested braced tree still catches later legacy symbol.
+        // Non-path punctuation inside nested braced tree still catches later owned symbol.
         assert_eq!(
-            validate_no_legacy_kernel_anchor_source(
+            validate_contracts_anchor_type_ownership_source(
                 "use munio_kernel::{trust::{self; PendingAdvance}};",
                 false
             ),
-            Err("legacy-kernel-anchor-type-import".to_owned())
+            Err("contracts-owned-anchor-type-import".to_owned())
         );
 
         Ok(())
     }
 
     #[test]
-    fn no_legacy_kernel_anchor_imports_scans_workspace_and_rejects_violations() -> Result<(), String>
+    fn contracts_anchor_type_ownership_scans_workspace_and_rejects_violations() -> Result<(), String>
     {
         use crate::policy::test_support::create_private_temp_dir;
 
-        let tmp = create_private_temp_dir("legacy-kernel-anchor-imports")?;
+        let tmp = create_private_temp_dir("contracts-anchor-ownership")?;
         let root = tmp.path();
         let contracts_dir = root.join("crates/munio-contracts");
         let kernel_dir = root.join("crates/munio-kernel");
         let app_dir = root.join("crates/munio-app");
+        let outside_dir = root.join("outside");
         let target_dir = app_dir.join("target_skip");
         let git_dir = app_dir.join(".git");
         fs::create_dir_all(contracts_dir.join("src")).map_err(|e| e.to_string())?;
         fs::create_dir_all(kernel_dir.join("src")).map_err(|e| e.to_string())?;
         fs::create_dir_all(app_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&outside_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&git_dir).map_err(|e| e.to_string())?;
 
@@ -4079,6 +4230,8 @@ mod tests {
             "use munio_contracts::ports::PendingAdvance;\n",
         )
         .map_err(|e| e.to_string())?;
+        fs::write(outside_dir.join("ext_lib.rs"), "pub fn external() {}\n")
+            .map_err(|e| e.to_string())?;
         fs::write(
             app_dir.join("README.md"),
             "use munio_kernel::trust::AnchorAckRecord;\n",
@@ -4101,9 +4254,9 @@ mod tests {
                 "{{\"workspace_root\":\"{root}\",\"target_directory\":\"{target}\",",
                 "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-kernel#0.1.0\",\"munio-app#0.1.0\"],",
                 "\"packages\":[",
-                "{{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"manifest_path\":\"{contracts}\",\"features\":{{}},\"dependencies\":[]}},",
-                "{{\"id\":\"munio-kernel#0.1.0\",\"name\":\"munio-kernel\",\"source\":null,\"manifest_path\":\"{kernel}\",\"features\":{{}},\"dependencies\":[]}},",
-                "{{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"manifest_path\":\"{app}\",\"features\":{{}},\"dependencies\":[]}},",
+                "{{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"manifest_path\":\"{contracts}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{contracts_src}\"}}]}},",
+                "{{\"id\":\"munio-kernel#0.1.0\",\"name\":\"munio-kernel\",\"source\":null,\"manifest_path\":\"{kernel}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{kernel_src}\"}}]}},",
+                "{{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"manifest_path\":\"{app}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{app_src}\"}}]}},",
                 "{{\"id\":\"ext#1.0.0\",\"name\":\"ext\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{{}},\"dependencies\":[]}}",
                 "],\"resolve\":{{\"nodes\":[",
                 "{{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[]}},",
@@ -4115,21 +4268,24 @@ mod tests {
             root = esc(root),
             target = esc(&target_dir),
             contracts = esc(&contracts_dir.join("Cargo.toml")),
+            contracts_src = esc(&contracts_dir.join("src/lib.rs")),
             kernel = esc(&kernel_dir.join("Cargo.toml")),
+            kernel_src = esc(&kernel_dir.join("src/lib.rs")),
             app = esc(&app_dir.join("Cargo.toml")),
+            app_src = esc(&app_dir.join("src/lib.rs")),
         );
 
-        validate_no_legacy_kernel_anchor_imports(&metadata)?;
+        validate_contracts_anchor_type_ownership(&metadata)?;
 
-        // Consumer importing legacy kernel path fails closed.
+        // Consumer importing kernel path fails closed.
         fs::write(
             app_dir.join("src/lib.rs"),
             "use munio_kernel::trust::AnchorAckRecord;\n",
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(
-            validate_no_legacy_kernel_anchor_imports(&metadata),
-            Err("legacy-kernel-anchor-type-import".to_owned())
+            validate_contracts_anchor_type_ownership(&metadata),
+            Err("contracts-owned-anchor-type-import".to_owned())
         );
         fs::write(
             app_dir.join("src/lib.rs"),
@@ -4144,8 +4300,8 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(
-            validate_no_legacy_kernel_anchor_imports(&metadata),
-            Err("legacy-kernel-anchor-type-reexport".to_owned())
+            validate_contracts_anchor_type_ownership(&metadata),
+            Err("contracts-owned-anchor-type-reexport".to_owned())
         );
         fs::write(
             kernel_dir.join("src/lib.rs"),
@@ -4153,13 +4309,52 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
 
-        // Missing `manifest_path` or invalid JSON fails closed.
+        // Target root outside the scanned package directory fails closed.
+        let outside_meta = metadata.replace(
+            &esc(&app_dir.join("src/lib.rs")),
+            &esc(&outside_dir.join("ext_lib.rs")),
+        );
         assert_eq!(
-            validate_no_legacy_kernel_anchor_imports("{bad"),
+            validate_contracts_anchor_type_ownership(&outside_meta),
+            Err("firewall-target-outside-scanned-set".to_owned())
+        );
+
+        // Missing/empty `targets` and missing `manifest_path` or invalid JSON fail closed.
+        let empty_targets_meta = metadata.replace(
+            &format!(
+                "\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{}\"}}]",
+                esc(&app_dir.join("src/lib.rs"))
+            ),
+            "\"targets\":[]",
+        );
+        // Non-Rust file and directory target `src_path` values fail closed.
+        let non_rs_file = app_dir.join("README.txt");
+        fs::write(&non_rs_file, "not rust\n").map_err(|e| e.to_string())?;
+        let non_rs_target_meta =
+            metadata.replace(&esc(&app_dir.join("src/lib.rs")), &esc(&non_rs_file));
+        assert_eq!(
+            validate_contracts_anchor_type_ownership(&non_rs_target_meta),
+            Err("unreadable-contracts-anchor-ownership-source-dir".to_owned())
+        );
+        let dir_target_meta = metadata.replace(
+            &esc(&app_dir.join("src/lib.rs")),
+            &esc(&app_dir.join("src")),
+        );
+        assert_eq!(
+            validate_contracts_anchor_type_ownership(&dir_target_meta),
+            Err("unreadable-contracts-anchor-ownership-source-dir".to_owned())
+        );
+
+        assert_eq!(
+            validate_contracts_anchor_type_ownership(&empty_targets_meta),
+            Err("missing-package-targets".to_owned())
+        );
+        assert_eq!(
+            validate_contracts_anchor_type_ownership("{bad"),
             Err("invalid-cargo-metadata-json".to_owned())
         );
         assert_eq!(
-            validate_no_legacy_kernel_anchor_imports(&clean_workspace_metadata()),
+            validate_contracts_anchor_type_ownership(&clean_workspace_metadata()),
             Err("invalid-cargo-metadata-json".to_owned())
         );
 
@@ -4171,8 +4366,8 @@ mod tests {
             )
             .map_err(|e| e.to_string())?;
             assert_eq!(
-                validate_no_legacy_kernel_anchor_imports(&metadata),
-                Err("symlink-in-legacy-anchor-import-scan".to_owned())
+                validate_contracts_anchor_type_ownership(&metadata),
+                Err("symlink-in-contracts-anchor-ownership-scan".to_owned())
             );
         }
 
@@ -4261,21 +4456,41 @@ mod tests {
         );
 
         // 2. Source-usage scanner: exempts `munio-contracts`, `munio-trust-anchor`, exact
-        //    `#[cfg(test)]`/`#[cfg(kani)]` inline items, and external `#[cfg(test)] mod tests;`
-        //    files, while rejecting production calls, raw idents, `#[cfg(any(test, unix))]`,
-        //    dual-declared modules, `#[path = ...]` bypasses, `build.rs`, and symlinks.
+        //    `#[cfg(test)]`/`#[cfg(kani)]` inline items, external `#[cfg(test)] mod tests;`
+        //    files, and pure Cargo `test`/`bench` target trees, while covering every production
+        //    target `src_path` (including out-of-`src/` `[lib]`, custom `package.build`, and
+        //    production targets placed under `tests/`), failing closed on missing targets,
+        //    production targets outside the scanned package set, `#[path = ...]` bypasses, and
+        //    symlinks.
+        assert!(is_test_or_bench_only_target(&["test"]));
+        assert!(is_test_or_bench_only_target(&["bench"]));
+        assert!(is_test_or_bench_only_target(&["test", "bench"]));
+        assert!(!is_test_or_bench_only_target(&[]));
+        assert!(!is_test_or_bench_only_target(&["lib"]));
+        assert!(!is_test_or_bench_only_target(&["proc-macro"]));
+        assert!(!is_test_or_bench_only_target(&["bin"]));
+        assert!(!is_test_or_bench_only_target(&["example"]));
+        assert!(!is_test_or_bench_only_target(&["custom-build"]));
+        assert!(!is_test_or_bench_only_target(&["lib", "test"]));
+
         let tmp = create_private_temp_dir("anchor-witness-source-usage")?;
         let root = tmp.path();
         let contracts_dir = root.join("crates/munio-contracts");
         let anchor_dir = root.join("crates/munio-trust-anchor");
         let store_dir = root.join("crates/munio-store-local");
         let app_dir = root.join("crates/munio-app");
-        let empty_dir = root.join("crates/munio-empty");
+        let custom_dir = root.join("crates/munio-custom");
+        let outside_dir = root.join("outside");
         fs::create_dir_all(contracts_dir.join("src")).map_err(|e| e.to_string())?;
         fs::create_dir_all(anchor_dir.join("src")).map_err(|e| e.to_string())?;
         fs::create_dir_all(store_dir.join("src/floor_store")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(store_dir.join("tests")).map_err(|e| e.to_string())?;
         fs::create_dir_all(app_dir.join("src/sub")).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&empty_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(app_dir.join(".git")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(custom_dir.join("alt")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(custom_dir.join("scripts")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(custom_dir.join("tests")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&outside_dir).map_err(|e| e.to_string())?;
 
         fs::write(
             contracts_dir.join("src/lib.rs"),
@@ -4296,6 +4511,16 @@ mod tests {
         fs::write(
             store_dir.join("src/floor_store/tests.rs"),
             "fn ok_in_external_test_mod() { AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            store_dir.join("tests/app_integration.rs"),
+            "#[allow(dead_code)]\nmod common;\nfn integ() { AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            store_dir.join("tests/common.rs"),
+            "pub fn helper() { AnchorAckState::asserted_verified(); }\n",
         )
         .map_err(|e| e.to_string())?;
         fs::write(
@@ -4326,37 +4551,64 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         fs::write(app_dir.join("build.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+        fs::write(
+            app_dir.join(".git/ignored.rs"),
+            "fn ignored() { AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            custom_dir.join("alt/custom_lib.rs"),
+            "mod helper;\npub fn ok() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(custom_dir.join("alt/helper.rs"), "pub fn helper_ok() {}\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(custom_dir.join("scripts/custom_build.rs"), "fn main() {}\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(custom_dir.join("tests/prod_example.rs"), "fn main() {}\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(outside_dir.join("escaped.rs"), "pub fn escaped() {}\n")
+            .map_err(|e| e.to_string())?;
 
         let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
         let metadata = format!(
             concat!(
                 "{{\"workspace_root\":\"{root}\",",
-                "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-trust-anchor#0.1.0\",\"munio-store-local#0.1.0\",\"munio-app#0.1.0\",\"munio-empty#0.1.0\"],",
+                "\"workspace_members\":[\"munio-contracts#0.1.0\",\"munio-trust-anchor#0.1.0\",\"munio-store-local#0.1.0\",\"munio-app#0.1.0\",\"munio-custom#0.1.0\"],",
                 "\"packages\":[",
-                "{{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"manifest_path\":\"{contracts}\",\"features\":{{}},\"dependencies\":[]}},",
-                "{{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"manifest_path\":\"{anchor}\",\"features\":{{}},\"dependencies\":[]}},",
-                "{{\"id\":\"munio-store-local#0.1.0\",\"name\":\"munio-store-local\",\"source\":null,\"manifest_path\":\"{store}\",\"features\":{{}},\"dependencies\":[]}},",
-                "{{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"manifest_path\":\"{app}\",\"features\":{{}},\"dependencies\":[]}},",
-                "{{\"id\":\"munio-empty#0.1.0\",\"name\":\"munio-empty\",\"source\":null,\"manifest_path\":\"{empty}\",\"features\":{{}},\"dependencies\":[]}}",
+                "{{\"id\":\"munio-contracts#0.1.0\",\"name\":\"munio-contracts\",\"source\":null,\"manifest_path\":\"{contracts}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{contracts_src}\"}}]}},",
+                "{{\"id\":\"munio-trust-anchor#0.1.0\",\"name\":\"munio-trust-anchor\",\"source\":null,\"manifest_path\":\"{anchor}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{anchor_src}\"}}]}},",
+                "{{\"id\":\"munio-store-local#0.1.0\",\"name\":\"munio-store-local\",\"source\":null,\"manifest_path\":\"{store}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{store_src}\"}},{{\"kind\":[\"test\"],\"src_path\":\"{store_test}\"}}]}},",
+                "{{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"manifest_path\":\"{app}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{app_src}\"}},{{\"kind\":[\"custom-build\"],\"src_path\":\"{app_build}\"}}]}},",
+                "{{\"id\":\"munio-custom#0.1.0\",\"name\":\"munio-custom\",\"source\":null,\"manifest_path\":\"{custom}\",\"features\":{{}},\"dependencies\":[],\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{custom_lib}\"}},{{\"kind\":[\"custom-build\"],\"src_path\":\"{custom_build}\"}},{{\"kind\":[\"example\"],\"src_path\":\"{custom_example}\"}}]}}",
                 "],\"resolve\":{{\"nodes\":[",
                 "{{\"id\":\"munio-contracts#0.1.0\",\"dependencies\":[],\"features\":[]}},",
                 "{{\"id\":\"munio-trust-anchor#0.1.0\",\"dependencies\":[],\"features\":[]}},",
                 "{{\"id\":\"munio-store-local#0.1.0\",\"dependencies\":[],\"features\":[]}},",
                 "{{\"id\":\"munio-app#0.1.0\",\"dependencies\":[],\"features\":[]}},",
-                "{{\"id\":\"munio-empty#0.1.0\",\"dependencies\":[],\"features\":[]}}",
+                "{{\"id\":\"munio-custom#0.1.0\",\"dependencies\":[],\"features\":[]}}",
                 "]}}}}"
             ),
             root = esc(root),
             contracts = esc(&contracts_dir.join("Cargo.toml")),
+            contracts_src = esc(&contracts_dir.join("src/lib.rs")),
             anchor = esc(&anchor_dir.join("Cargo.toml")),
+            anchor_src = esc(&anchor_dir.join("src/lib.rs")),
             store = esc(&store_dir.join("Cargo.toml")),
+            store_src = esc(&store_dir.join("src/lib.rs")),
+            store_test = esc(&store_dir.join("tests/app_integration.rs")),
             app = esc(&app_dir.join("Cargo.toml")),
-            empty = esc(&empty_dir.join("Cargo.toml")),
+            app_src = esc(&app_dir.join("src/lib.rs")),
+            app_build = esc(&app_dir.join("build.rs")),
+            custom = esc(&custom_dir.join("Cargo.toml")),
+            custom_lib = esc(&custom_dir.join("alt/custom_lib.rs")),
+            custom_build = esc(&custom_dir.join("scripts/custom_build.rs")),
+            custom_example = esc(&custom_dir.join("tests/prod_example.rs")),
         );
 
         validate_anchor_witness_gate_source_usage(&metadata)?;
 
-        // Production call in `munio-app` fails closed.
+        // Production call in `munio-app` (`src/lib.rs` control) fails closed.
         let clean_app_lib =
             fs::read_to_string(app_dir.join("src/lib.rs")).map_err(|e| e.to_string())?;
         for bad_snippet in [
@@ -4373,7 +4625,47 @@ mod tests {
         }
         fs::write(app_dir.join("src/lib.rs"), &clean_app_lib).map_err(|e| e.to_string())?;
 
-        // `build.rs` calling `asserted_verified` fails closed.
+        // Out-of-`src/` library root (`alt/custom_lib.rs`) and its submodule (`alt/helper.rs`)
+        // fail closed.
+        fs::write(
+            custom_dir.join("alt/custom_lib.rs"),
+            "mod helper;\npub fn forge() { AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(
+            custom_dir.join("alt/custom_lib.rs"),
+            "mod helper;\npub fn ok() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            custom_dir.join("alt/helper.rs"),
+            "pub fn forge() { AnchorAckState::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(custom_dir.join("alt/helper.rs"), "pub fn helper_ok() {}\n")
+            .map_err(|e| e.to_string())?;
+
+        // Custom `package.build` path (`scripts/custom_build.rs`) and `build.rs` fail closed.
+        fs::write(
+            custom_dir.join("scripts/custom_build.rs"),
+            "fn main() { let _ = AnchorAckRecord::asserted_verified; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(custom_dir.join("scripts/custom_build.rs"), "fn main() {}\n")
+            .map_err(|e| e.to_string())?;
+
         fs::write(
             app_dir.join("build.rs"),
             "fn main() { let _ = asserted_verified; }\n",
@@ -4384,6 +4676,31 @@ mod tests {
             Err("firewall-unauthorized-anchor-witness-construction".to_owned())
         );
         fs::write(app_dir.join("build.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+
+        // Production target placed beneath `tests/` (`tests/prod_example.rs`) remains covered.
+        fs::write(
+            custom_dir.join("tests/prod_example.rs"),
+            "fn main() { AnchorAckRecord::asserted_verified(); }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(custom_dir.join("tests/prod_example.rs"), "fn main() {}\n")
+            .map_err(|e| e.to_string())?;
+
+        // Production `#[path = ...]` invalidates test-target exemptions in the package.
+        fs::write(
+            store_dir.join("src/lib.rs"),
+            "mod floor_store;\n#[path = \"../tests/app_integration.rs\"]\nmod sneaky;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&metadata),
+            Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+        );
+        fs::write(store_dir.join("src/lib.rs"), "mod floor_store;\n").map_err(|e| e.to_string())?;
 
         // Dual declaration (`mod tests;` + `#[cfg(test)] mod tests;`) fails closed.
         fs::write(
@@ -4412,7 +4729,77 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
 
-        // Invalid JSON and missing manifest_path fail closed.
+        // Production target falling outside the scanned package directory fails closed.
+        let outside_prod_meta = metadata.replace(
+            &esc(&custom_dir.join("alt/custom_lib.rs")),
+            &esc(&outside_dir.join("escaped.rs")),
+        );
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&outside_prod_meta),
+            Err("firewall-production-target-outside-scanned-set".to_owned())
+        );
+
+        // Non-Rust file and directory target `src_path` values fail closed.
+        let non_rs_target = app_dir.join("README.txt");
+        fs::write(&non_rs_target, "not rust\n").map_err(|e| e.to_string())?;
+        let non_rs_target_meta =
+            metadata.replace(&esc(&app_dir.join("src/lib.rs")), &esc(&non_rs_target));
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&non_rs_target_meta),
+            Err("unreadable-anchor-witness-source-dir".to_owned())
+        );
+        let dir_target_meta = metadata.replace(
+            &esc(&app_dir.join("src/lib.rs")),
+            &esc(&app_dir.join("src")),
+        );
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&dir_target_meta),
+            Err("unreadable-anchor-witness-source-dir".to_owned())
+        );
+
+        // Direct unit coverage of `collect_test_bench_reachable_files`: skips leading tokens,
+        // includes existing non-production external submodules, ignores missing files, and never
+        // pulls production target roots into the test-only reachable set.
+        let reach_tmp = create_private_temp_dir("anchor-witness-test-reach")?;
+        let reach_root = reach_tmp.path().join("tests");
+        fs::create_dir_all(&reach_root).map_err(|e| e.to_string())?;
+        let suite_raw = reach_root.join("suite.rs");
+        let helper_raw = reach_root.join("helper.rs");
+        let prod_raw = reach_root.join("prod_root.rs");
+        let suite_src = "const LEAD: usize = 1;\nmod helper;\nmod missing;\nmod prod_root;\n";
+        let helper_src = "pub fn ok() {}\n";
+        let prod_src = "pub fn prod() {}\n";
+        fs::write(&suite_raw, suite_src).map_err(|e| e.to_string())?;
+        fs::write(&helper_raw, helper_src).map_err(|e| e.to_string())?;
+        fs::write(&prod_raw, prod_src).map_err(|e| e.to_string())?;
+        let suite_canon = canonical_or_raw_path(&suite_raw);
+        let helper_canon = canonical_or_raw_path(&helper_raw);
+        let prod_canon = canonical_or_raw_path(&prod_raw);
+        let pure_roots = BTreeSet::from([suite_canon.clone()]);
+        let prod_roots = BTreeSet::from([prod_canon.clone()]);
+        let all_roots = BTreeSet::from([suite_canon.clone(), prod_canon.clone()]);
+        let loaded = BTreeMap::from([
+            (suite_canon.clone(), (suite_raw, suite_src.to_owned())),
+            (helper_canon.clone(), (helper_raw, helper_src.to_owned())),
+            (prod_canon, (prod_raw, prod_src.to_owned())),
+        ]);
+        let reachable =
+            collect_test_bench_reachable_files(&pure_roots, &prod_roots, &all_roots, &loaded)?;
+        assert_eq!(reachable, BTreeSet::from([suite_canon, helper_canon]));
+
+        // Missing or empty `targets`, invalid JSON, and missing `manifest_path` fail closed.
+        let empty_targets_meta = metadata.replace(
+            &format!(
+                "\"targets\":[{{\"kind\":[\"lib\"],\"src_path\":\"{}\"}},{{\"kind\":[\"custom-build\"],\"src_path\":\"{}\"}}]",
+                esc(&app_dir.join("src/lib.rs")),
+                esc(&app_dir.join("build.rs"))
+            ),
+            "\"targets\":[]",
+        );
+        assert_eq!(
+            validate_anchor_witness_gate_source_usage(&empty_targets_meta),
+            Err("missing-package-targets".to_owned())
+        );
         assert_eq!(
             validate_anchor_witness_gate_source_usage("{bad"),
             Err("invalid-cargo-metadata-json".to_owned())

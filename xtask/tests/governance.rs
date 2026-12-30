@@ -12537,3 +12537,111 @@ id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
 
     Ok(())
 }
+
+#[test]
+fn policy_check_enforces_anchor_witness_gate_across_custom_cargo_target_roots() -> Result<(), String>
+{
+    let seed = make_temp_seed("anchor-witness-custom-targets")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Baseline seed passes `policy-check`.
+    run_policy_check_clean_env(seed_str)?;
+
+    let pkg_dir = seed.join("crates/munio-execution");
+    let manifest_path = pkg_dir.join("Cargo.toml");
+    let lib_path = pkg_dir.join("src/lib.rs");
+    let orig_manifest = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let orig_lib = fs::read_to_string(&lib_path).map_err(|e| e.to_string())?;
+
+    // 1. Control: unauthorized `asserted_verified` inside `src/lib.rs` fails closed.
+    fs::write(
+        &lib_path,
+        format!("{orig_lib}\nfn forged_in_src() {{ let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&lib_path, &orig_lib).map_err(|e| e.to_string())?;
+
+    // 2. Out-of-`src/` `[lib] path = "alt/lib.rs"` containing `asserted_verified` fails closed.
+    let alt_dir = pkg_dir.join("alt");
+    fs::create_dir_all(&alt_dir).map_err(|e| e.to_string())?;
+    let alt_lib = alt_dir.join("lib.rs");
+    fs::write(
+        &alt_lib,
+        "pub fn forged_alt_lib() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        &manifest_path,
+        format!("{orig_manifest}\n[lib]\npath = \"alt/lib.rs\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&manifest_path, &orig_manifest).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&alt_dir).map_err(|e| e.to_string())?;
+
+    // 3. Custom `package.build = "scripts/custom_build.rs"` containing `asserted_verified` fails closed.
+    let scripts_dir = pkg_dir.join("scripts");
+    fs::create_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
+    let custom_build = scripts_dir.join("custom_build.rs");
+    fs::write(
+        &custom_build,
+        "fn main() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let with_custom_build = orig_manifest.replacen(
+        "[package]\n",
+        "[package]\nbuild = \"scripts/custom_build.rs\"\n",
+        1,
+    );
+    assert_ne!(with_custom_build, orig_manifest);
+    fs::write(&manifest_path, &with_custom_build).map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&manifest_path, &orig_manifest).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
+
+    // 4. Pure Cargo `tests/` integration test target using `asserted_verified` is allowed, while a
+    //    production `[[example]]` target placed inside `tests/` fails closed.
+    let tests_dir = pkg_dir.join("tests");
+    fs::create_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+    let integ_test = tests_dir.join("integration_ok.rs");
+    fs::write(
+        &integ_test,
+        "fn test_helper() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let prod_example = tests_dir.join("prod_example.rs");
+    fs::write(
+        &prod_example,
+        "fn main() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        &manifest_path,
+        format!("{orig_manifest}\n[[example]]\nname = \"prod-example\"\npath = \"tests/prod_example.rs\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&manifest_path, &orig_manifest).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+
+    run_policy_check_clean_env(seed_str)?;
+    Ok(())
+}
