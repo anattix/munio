@@ -30,7 +30,7 @@ const MAX_CERT_TEXT_BYTES: usize = 256;
 /// This parser table intentionally covers a broader set of algorithms than the default host-key
 /// offer ([`crate::wire::ADMITTED_SSH_HOST_KEY_ALGORITHMS`]): it also serves authorized legacy
 /// host-key exceptions ([`crate::wire::PERMITTED_LEGACY_SSH_HOST_KEY_ALGORITHMS`]) and
-/// short-lived OpenSSH user certificates ([`crate::auth::ADMITTED_SSH_USER_CERT_ALGORITHMS`]).
+/// short-lived OpenSSH user certificates governed by [`crate::wire::SSH_HOST_KEY_BINDINGS`].
 ///
 /// Per OpenSSH `PROTOCOL.certkeys`, RSA certificates carry wire key type
 /// `"ssh-rsa-cert-v01@openssh.com"` even when RSA SHA-2 (`rsa-sha2-512` / `rsa-sha2-256`)
@@ -233,15 +233,16 @@ impl OpenSshCertificate {
             "ecdsa-sha2-nistp256-cert-v01@openssh.com"
             | "ecdsa-sha2-nistp384-cert-v01@openssh.com"
             | "ecdsa-sha2-nistp521-cert-v01@openssh.com" => {
-                let (expected_curve, plain_type): (&str, &[u8]) = match cert_algorithm.as_str() {
-                    "ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
-                        ("nistp256", b"ecdsa-sha2-nistp256")
-                    }
-                    "ecdsa-sha2-nistp384-cert-v01@openssh.com" => {
-                        ("nistp384", b"ecdsa-sha2-nistp384")
-                    }
-                    _ => ("nistp521", b"ecdsa-sha2-nistp521"),
-                };
+                let (expected_curve, plain_type, expected_point_len): (&str, &[u8], usize) =
+                    match cert_algorithm.as_str() {
+                        "ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
+                            ("nistp256", b"ecdsa-sha2-nistp256", 65)
+                        }
+                        "ecdsa-sha2-nistp384-cert-v01@openssh.com" => {
+                            ("nistp384", b"ecdsa-sha2-nistp384", 97)
+                        }
+                        _ => ("nistp521", b"ecdsa-sha2-nistp521", 133),
+                    };
                 let curve = r
                     .read_utf8_bounded(32)
                     .map_err(|_| SshError::HostCertificateInvalid("malformed ecdsa curve"))?;
@@ -253,9 +254,12 @@ impl OpenSshCertificate {
                 let point = r
                     .read_bytes_bounded(256)
                     .map_err(|_| SshError::HostCertificateInvalid("malformed ecdsa point"))?;
-                if point.is_empty() {
+                // Enforce uncompressed SEC1 point encoding (`0x04 || X || Y`) matching the exact
+                // curve byte length; compressed SEC1 points (RFC 5656 §3.1) are rejected by
+                // structural policy.
+                if point.len() != expected_point_len || point[0] != 0x04 {
                     return Err(SshError::HostCertificateInvalid(
-                        "ecdsa certificate public point must not be empty",
+                        "ecdsa certificate public point must be an uncompressed SEC1 point matching the curve size",
                     ));
                 }
                 subj.write_bytes(plain_type)
@@ -277,9 +281,10 @@ impl OpenSshCertificate {
                 let point = r
                     .read_bytes_bounded(256)
                     .map_err(|_| SshError::HostCertificateInvalid("malformed sk-ecdsa point"))?;
-                if point.is_empty() {
+                // Enforce uncompressed SEC1 nistp256 point encoding (`0x04 || X || Y`, 65 bytes).
+                if point.len() != 65 || point[0] != 0x04 {
                     return Err(SshError::HostCertificateInvalid(
-                        "sk-ecdsa certificate public point must not be empty",
+                        "sk-ecdsa certificate public point must be an uncompressed 65-byte SEC1 nistp256 point",
                     ));
                 }
                 let app = r
@@ -315,6 +320,11 @@ impl OpenSshCertificate {
                 if n_bits < MIN_RSA_MODULUS_BITS {
                     return Err(SshError::HostCertificateInvalid(
                         "rsa certificate modulus is below 2048-bit minimum strength",
+                    ));
+                }
+                if n.last().is_none_or(|&last| last & 1 == 0) {
+                    return Err(SshError::HostCertificateInvalid(
+                        "rsa certificate modulus must be odd",
                     ));
                 }
                 subj.write_bytes(b"ssh-rsa")
@@ -548,6 +558,47 @@ pub trait SshHostCaVerifier {
     ) -> Result<(), SshError>;
 }
 
+/// Authorization policy binding an OpenSSH Host CA [`SshHostCaPolicy::expected_principal`] to
+/// the concrete [`crate::transport::SshEndpoint::host`] being dialed.
+///
+/// Certificate `valid_principals` matching itself remains exact byte-for-byte equality against
+/// `expected_principal`; this binding prevents silently pairing an endpoint with an unrelated
+/// host-certificate principal unless an explicit alias authorization binds the two.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum SshHostPrincipalBinding {
+    /// Default fail-closed binding: `expected_principal` must match `endpoint.host()` under
+    /// [`host_matches_principal`].
+    #[default]
+    MatchEndpoint,
+    /// Explicit alias binding permitting a distinct `expected_principal` only when
+    /// `authorized_endpoint_host` matches `endpoint.host()` under [`host_matches_principal`].
+    ExplicitAlias {
+        /// Authorized target endpoint host (hostname or IP literal without brackets) permitted to
+        /// present a host certificate for `expected_principal`.
+        authorized_endpoint_host: String,
+    },
+}
+
+/// Compare an SSH endpoint host (`endpoint.host()`) against a configured host principal or
+/// explicit alias host.
+///
+/// When both inputs parse as [`std::net::IpAddr`], compares canonical parsed addresses so
+/// equivalent IPv6 representations (for example `2001:0db8::1` and `2001:db8::1`) match.
+/// Otherwise compares non-empty strings using ASCII case-insensitive equality.
+#[must_use]
+pub fn host_matches_principal(endpoint_host: &str, principal: &str) -> bool {
+    if endpoint_host.is_empty() {
+        return false;
+    }
+    if let (Ok(a), Ok(b)) = (
+        endpoint_host.parse::<std::net::IpAddr>(),
+        principal.parse::<std::net::IpAddr>(),
+    ) {
+        return a == b;
+    }
+    endpoint_host.eq_ignore_ascii_case(principal)
+}
+
 /// Pinned OpenSSH Host CA policy for host-certificate verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshHostCaPolicy {
@@ -555,6 +606,9 @@ pub struct SshHostCaPolicy {
     pub ca_key_sha512: Sha512Digest,
     /// Exact canonical target hostname principal required inside `valid_principals`.
     pub expected_principal: String,
+    /// Binding policy enforcing consistency between `expected_principal` and the dialed
+    /// [`crate::transport::SshEndpoint::host`].
+    pub principal_binding: SshHostPrincipalBinding,
     /// Maximum permitted certificate validity duration (`<= MAX_HOST_CERT_VALIDITY_SECS`).
     pub max_cert_validity_secs: u64,
     /// Conservative clock uncertainty margin in seconds applied at both window boundaries.
@@ -566,8 +620,8 @@ impl SshHostCaPolicy {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::Validation`] if the CA digest is all-zero, the principal is invalid,
-    /// or validity duration exceeds [`MAX_HOST_CERT_VALIDITY_SECS`].
+    /// Returns [`SshError::Validation`] if the CA digest is all-zero, the principal or explicit
+    /// alias host is invalid, or validity duration exceeds [`MAX_HOST_CERT_VALIDITY_SECS`].
     pub fn validate(&self) -> Result<(), SshError> {
         if self.ca_key_sha512.as_bytes().iter().all(|&b| b == 0) {
             return Err(SshError::Validation(
@@ -586,12 +640,58 @@ impl SshHostCaPolicy {
                 "SSH Host CA expected_principal must be non-empty non-wildcard printable ASCII",
             ));
         }
+        if let SshHostPrincipalBinding::ExplicitAlias {
+            authorized_endpoint_host,
+        } = &self.principal_binding
+            && (authorized_endpoint_host.is_empty()
+                || authorized_endpoint_host.len() > MAX_CERT_TEXT_BYTES
+                || authorized_endpoint_host.contains('*')
+                || authorized_endpoint_host.contains('[')
+                || authorized_endpoint_host.contains(']')
+                || !authorized_endpoint_host
+                    .bytes()
+                    .all(|b| (0x21..=0x7E).contains(&b)))
+        {
+            return Err(SshError::Validation(
+                "SSH Host CA explicit alias host must be non-empty non-wildcard printable ASCII without brackets",
+            ));
+        }
         if self.max_cert_validity_secs == 0
             || self.max_cert_validity_secs > MAX_HOST_CERT_VALIDITY_SECS
         {
             return Err(SshError::Validation(
                 "SSH Host CA max_cert_validity_secs must be within 1..=MAX_HOST_CERT_VALIDITY_SECS",
             ));
+        }
+        Ok(())
+    }
+
+    /// Validate this Host CA policy and verify that `endpoint_host` is authorized by
+    /// `self.principal_binding`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if policy validation fails or `endpoint_host` does not
+    /// satisfy `self.principal_binding`.
+    pub fn validate_for_endpoint_host(&self, endpoint_host: &str) -> Result<(), SshError> {
+        self.validate()?;
+        match &self.principal_binding {
+            SshHostPrincipalBinding::MatchEndpoint => {
+                if !host_matches_principal(endpoint_host, &self.expected_principal) {
+                    return Err(SshError::Validation(
+                        "SSH Host CA expected_principal does not match target endpoint host",
+                    ));
+                }
+            }
+            SshHostPrincipalBinding::ExplicitAlias {
+                authorized_endpoint_host,
+            } => {
+                if !host_matches_principal(endpoint_host, authorized_endpoint_host) {
+                    return Err(SshError::Validation(
+                        "SSH Host CA explicit alias does not authorize target endpoint host",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -628,6 +728,19 @@ impl SshHostIdentityPolicy {
                 Ok(())
             }
             Self::PinnedHostCa(ca) => ca.validate(),
+        }
+    }
+
+    /// Validate policy invariants and verify endpoint-host binding for [`Self::PinnedHostCa`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] on invalid policy parameters or endpoint/principal
+    /// mismatch.
+    pub fn validate_for_endpoint_host(&self, endpoint_host: &str) -> Result<(), SshError> {
+        match self {
+            Self::PinnedHostKey { .. } => self.validate(),
+            Self::PinnedHostCa(ca) => ca.validate_for_endpoint_host(endpoint_host),
         }
     }
 
@@ -1013,13 +1126,86 @@ mod tests {
         let ca_policy = SshHostCaPolicy {
             ca_key_sha512: ca_sha512,
             expected_principal: "node01.example".to_owned(),
+            principal_binding: SshHostPrincipalBinding::MatchEndpoint,
             max_cert_validity_secs: 3_600,
             clock_uncertainty_secs: 30,
         };
         assert_eq!(ca_policy.validate(), Ok(()));
+        assert_eq!(
+            ca_policy.validate_for_endpoint_host("node01.example"),
+            Ok(())
+        );
+        assert_eq!(
+            ca_policy.validate_for_endpoint_host("NODE01.EXAMPLE"),
+            Ok(())
+        );
+        assert!(
+            ca_policy
+                .validate_for_endpoint_host("node02.example")
+                .is_err()
+        );
         let policy = SshHostIdentityPolicy::PinnedHostCa(ca_policy.clone());
         assert_eq!(policy.validate(), Ok(()));
+        assert_eq!(policy.validate_for_endpoint_host("node01.example"), Ok(()));
+        assert!(policy.validate_for_endpoint_host("node02.example").is_err());
         assert_eq!(policy.appraisal_identity_digest(), ca_sha512);
+
+        // Endpoint-principal binding helper and ExplicitAlias validation.
+        assert!(host_matches_principal("node01.example", "node01.example"));
+        assert!(host_matches_principal("NODE01.example", "node01.EXAMPLE"));
+        assert!(!host_matches_principal("node01.example", "node02.example"));
+        assert!(host_matches_principal("2001:0db8::1", "2001:db8::1"));
+        assert!(!host_matches_principal("2001:0db8::1", "2001:db8::2"));
+        assert!(host_matches_principal("192.0.2.10", "192.0.2.10"));
+        assert!(!host_matches_principal("192.0.2.10", "node01.example"));
+        assert!(!host_matches_principal("", ""));
+        assert!(!host_matches_principal("", "node01.example"));
+        assert!(!host_matches_principal("node01.example", ""));
+
+        let alias_policy = SshHostCaPolicy {
+            ca_key_sha512: ca_sha512,
+            expected_principal: "node01.internal.example".to_owned(),
+            principal_binding: SshHostPrincipalBinding::ExplicitAlias {
+                authorized_endpoint_host: "2001:db8::1".to_owned(),
+            },
+            max_cert_validity_secs: 3_600,
+            clock_uncertainty_secs: 30,
+        };
+        assert_eq!(
+            alias_policy.validate_for_endpoint_host("2001:0db8::1"),
+            Ok(())
+        );
+        assert!(
+            alias_policy
+                .validate_for_endpoint_host("2001:db8::2")
+                .is_err()
+        );
+        assert!(
+            alias_policy
+                .validate_for_endpoint_host("node01.internal.example")
+                .is_err()
+        );
+        for bad_alias in [
+            String::new(),
+            "a".repeat(MAX_CERT_TEXT_BYTES + 1),
+            "*.example".to_owned(),
+            "[2001:db8::1]".to_owned(),
+            "[2001:db8::1".to_owned(),
+            "2001:db8::1]".to_owned(),
+            "bad host".to_owned(),
+            "bad\nhost".to_owned(),
+        ] {
+            let mut invalid_alias = alias_policy.clone();
+            invalid_alias.principal_binding = SshHostPrincipalBinding::ExplicitAlias {
+                authorized_endpoint_host: bad_alias,
+            };
+            assert!(invalid_alias.validate().is_err());
+        }
+        let mut exact_alias = alias_policy;
+        exact_alias.principal_binding = SshHostPrincipalBinding::ExplicitAlias {
+            authorized_endpoint_host: "a".repeat(MAX_CERT_TEXT_BYTES),
+        };
+        assert_eq!(exact_alias.validate(), Ok(()));
 
         let ok_verifier = TestCaVerifier { accept: true };
         let bad_verifier = TestCaVerifier { accept: false };
@@ -1559,6 +1745,105 @@ mod tests {
                 bad.as_ref()
                     .is_ok_and(|b| OpenSshCertificate::parse(b).is_err()),
                 "exponent {bad_e:02x?} must be rejected"
+            );
+        }
+
+        // Even 2048-bit RSA modulus rejected.
+        let mut rsa_2048_even_n = rsa_2048_n.clone();
+        rsa_2048_even_n[256] = 0x00;
+        let bad_rsa_even = build_raw_cert(
+            "ssh-rsa-cert-v01@openssh.com",
+            &|w| {
+                w.write_bytes(&[0x01, 0x00, 0x01])?;
+                w.write_bytes(&rsa_2048_even_n)
+            },
+            &["h"],
+            &[],
+            &[],
+            &[],
+            b"ca",
+            b"sig",
+            &[],
+        );
+        assert!(
+            bad_rsa_even
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // Compressed or wrong-length SEC1 ECDSA public points rejected across all curves.
+        for (alg, curve, good_len) in [
+            (
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                b"nistp256".as_slice(),
+                65usize,
+            ),
+            (
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                b"nistp384".as_slice(),
+                97usize,
+            ),
+            (
+                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                b"nistp521".as_slice(),
+                133usize,
+            ),
+        ] {
+            let mut compressed_02 = vec![0x00u8; good_len];
+            compressed_02[0] = 0x02;
+            let mut compressed_03 = vec![0x00u8; good_len];
+            compressed_03[0] = 0x03;
+            for bad_pt in [
+                vec![0x04u8; good_len - 1],
+                vec![0x04u8; good_len + 1],
+                compressed_02,
+                compressed_03,
+            ] {
+                let bad = build_raw_cert(
+                    alg,
+                    &|w| {
+                        w.write_bytes(curve)?;
+                        w.write_bytes(&bad_pt)
+                    },
+                    &["h"],
+                    &[],
+                    &[],
+                    &[],
+                    b"ca",
+                    b"sig",
+                    &[],
+                );
+                assert!(
+                    bad.as_ref()
+                        .is_ok_and(|b| OpenSshCertificate::parse(b).is_err()),
+                    "must reject invalid SEC1 point for {alg} (len={})",
+                    bad_pt.len()
+                );
+            }
+        }
+        for bad_sk_pt in [vec![0x04u8; 64], vec![0x04u8; 66], {
+            let mut v = vec![0x00u8; 65];
+            v[0] = 0x02;
+            v
+        }] {
+            let bad = build_raw_cert(
+                "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                &|w| {
+                    w.write_bytes(b"nistp256")?;
+                    w.write_bytes(&bad_sk_pt)?;
+                    w.write_bytes(b"ssh:munio")
+                },
+                &["h"],
+                &[],
+                &[],
+                &[],
+                b"ca",
+                b"sig",
+                &[],
+            );
+            assert!(
+                bad.as_ref()
+                    .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
             );
         }
 

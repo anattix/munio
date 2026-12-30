@@ -379,9 +379,66 @@ fn reject_unknown_fields(
     Ok(())
 }
 
-/// Parse and verify structured JSON stdout emitted by `adapter` for `(operation, input)`.
+/// Authenticated session and request context bound into the domain-separated evidence digest
+/// computed by [`parse_adapter_response`].
+///
+/// Binding `request_sha512`, `session_id_sha512`, `host_identity_kind`, and
+/// `host_identity_sha512` into the canonical MCJ-1 evidence envelope establishes provenance to
+/// the exact SSH session, pinned host identity, and structured request payload; protocol-level
+/// freshness still relies on the trusted-host execution model unless independent remote
+/// attestation is layered above SSH stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterEvidenceContext {
+    /// SHA-512 digest of the exact canonical MCJ-1 stdin payload sent to the adapter.
+    pub request_sha512: Sha512Digest,
+    /// SHA-512 digest of the negotiated SSH exchange hash (`session_id`).
+    pub session_id_sha512: Sha512Digest,
+    /// Verified host identity policy kind (`"pinned_host_key"` or `"pinned_host_ca"`).
+    pub host_identity_kind: &'static str,
+    /// Verified host identity SHA-512 digest matching the active handshake.
+    pub host_identity_sha512: Sha512Digest,
+}
+
+impl AdapterEvidenceContext {
+    /// Validate that all bound digests are non-zero and `host_identity_kind` is canonical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if any digest is all-zero or `host_identity_kind` is
+    /// unrecognized.
+    pub fn validate(&self) -> Result<(), SshError> {
+        if self.request_sha512.as_bytes().iter().all(|&b| b == 0) {
+            return Err(SshError::Validation(
+                "adapter evidence request_sha512 must not be all-zero",
+            ));
+        }
+        if self.session_id_sha512.as_bytes().iter().all(|&b| b == 0) {
+            return Err(SshError::Validation(
+                "adapter evidence session_id_sha512 must not be all-zero",
+            ));
+        }
+        if self.host_identity_sha512.as_bytes().iter().all(|&b| b == 0) {
+            return Err(SshError::Validation(
+                "adapter evidence host_identity_sha512 must not be all-zero",
+            ));
+        }
+        if !matches!(
+            self.host_identity_kind,
+            "pinned_host_key" | "pinned_host_ca"
+        ) {
+            return Err(SshError::Validation(
+                "adapter evidence host_identity_kind must be `pinned_host_key` or `pinned_host_ca`",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parse and verify structured JSON stdout emitted by `adapter` for `(operation, input)` and bind
+/// the resulting evidence digest to `evidence_ctx`.
 ///
 /// Enforces:
+/// - Valid [`AdapterEvidenceContext`] (non-zero request, session, and host identity digests);
 /// - Valid UTF-8 whose bytes (after stripping at most a single trailing `\n` or `\r\n` line
 ///   terminator) equal `val.to_canonical_string()` byte-for-byte (strict canonical MCJ-1 JSON);
 /// - Exact per-`(operation, status)` object key set with fail-closed rejection of unknown keys;
@@ -390,20 +447,24 @@ fn reject_unknown_fields(
 /// - `operation == operation.subcommand()`, `target_id == input.target_id`,
 ///   `step_id == input.step_id`, `plan_digest == input.plan_digest`;
 /// - Domain-separated evidence SHA-512 digest computed with
-///   [`DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG`];
+///   [`DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG`] over a canonical MCJ-1 envelope containing
+///   `host_identity_kind`, `host_identity_sha512`, `request_sha512`, `response`, and
+///   `session_id_sha512`;
 /// - Exact status variant for `operation` with non-zero digests.
 ///
 /// # Errors
 ///
-/// Returns [`SshError::Adapter`] on malformed, non-canonical, or unexpected-field JSON/schema,
-/// or [`SshError::Integrity`] on mismatched adapter digest, target/step/plan binding, or invalid
-/// evidence/boot digests.
+/// Returns [`SshError::Validation`] on invalid `evidence_ctx`, [`SshError::Adapter`] on
+/// malformed, non-canonical, or unexpected-field JSON/schema, or [`SshError::Integrity`] on
+/// mismatched adapter digest, target/step/plan binding, or invalid evidence/boot digests.
 pub fn parse_adapter_response(
     adapter: &FixedSignedAdapter,
     operation: TypedSshOperation,
     input: &AgentlessStepInput,
     stdout: &[u8],
+    evidence_ctx: &AdapterEvidenceContext,
 ) -> Result<AdapterResponse, SshError> {
+    evidence_ctx.validate()?;
     let text = std::str::from_utf8(stdout)
         .map_err(|_| SshError::Adapter("ssh adapter stdout is not valid UTF-8"))?;
     let raw_json = text
@@ -454,9 +515,32 @@ pub fn parse_adapter_response(
         ));
     }
 
-    let evidence_digest =
-        try_sha512_domain(DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG, canonical.as_bytes())
-            .map_err(|_| SshError::Integrity("failed to hash ssh adapter evidence"))?;
+    let mut envelope = BTreeMap::new();
+    envelope.insert(
+        String::from("host_identity_kind"),
+        JsonValue::String(evidence_ctx.host_identity_kind.to_owned()),
+    );
+    envelope.insert(
+        String::from("host_identity_sha512"),
+        JsonValue::String(evidence_ctx.host_identity_sha512.to_hex()),
+    );
+    envelope.insert(
+        String::from("request_sha512"),
+        JsonValue::String(evidence_ctx.request_sha512.to_hex()),
+    );
+    envelope.insert(String::from("response"), val.clone());
+    envelope.insert(
+        String::from("session_id_sha512"),
+        JsonValue::String(evidence_ctx.session_id_sha512.to_hex()),
+    );
+    let canonical_envelope = JsonValue::Object(envelope)
+        .to_canonical_string()
+        .map_err(|_| SshError::Integrity("failed to canonicalize ssh adapter evidence envelope"))?;
+    let evidence_digest = try_sha512_domain(
+        DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
+        canonical_envelope.as_bytes(),
+    )
+    .map_err(|_| SshError::Integrity("failed to hash ssh adapter evidence"))?;
 
     let status = require_string_field(map, "status")?;
     match operation {
@@ -761,13 +845,27 @@ mod tests {
                 .unwrap_or_default()
         };
 
+        let evidence_ctx = AdapterEvidenceContext {
+            request_sha512: sample_digest(0xA1),
+            session_id_sha512: sample_digest(0xB2),
+            host_identity_kind: "pinned_host_key",
+            host_identity_sha512: sample_digest(0xC3),
+        };
+        let expected_envelope_digest = |canonical_resp: &str, ctx: &AdapterEvidenceContext| {
+            let envelope = format!(
+                r#"{{"host_identity_kind":"{}","host_identity_sha512":"{}","request_sha512":"{}","response":{canonical_resp},"session_id_sha512":"{}"}}"#,
+                ctx.host_identity_kind,
+                ctx.host_identity_sha512.to_hex(),
+                ctx.request_sha512.to_hex(),
+                ctx.session_id_sha512.to_hex(),
+            );
+            try_sha512_domain(DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG, envelope.as_bytes())
+        };
+
         // Applied (bare, single trailing LF, and single trailing CRLF all accepted) with
-        // domain-separated evidence digest verified against known-answer digest.
+        // domain-separated contextualized evidence digest verified against known-answer digest.
         let applied_canonical = make_resp_with_extra("invoke-step", "applied", &[]);
-        let expected_applied_digest = try_sha512_domain(
-            DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
-            applied_canonical.as_bytes(),
-        );
+        let expected_applied_digest = expected_envelope_digest(&applied_canonical, &evidence_ctx);
         let raw_unseparated_digest = munio_crypto::digest::try_sha512(applied_canonical.as_bytes());
         assert!(expected_applied_digest.is_ok());
         assert!(raw_unseparated_digest.is_ok());
@@ -777,6 +875,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 format!("{applied_canonical}{suffix}").as_bytes(),
+                &evidence_ctx,
             );
             assert!(matches!(
                 r1,
@@ -784,6 +883,71 @@ mod tests {
                     evidence_digest
                 })) if Ok(evidence_digest) == expected_applied_digest
                     && Ok(evidence_digest) != raw_unseparated_digest
+            ));
+        }
+
+        // Changing any bound context field alters the evidence digest; invalid contexts fail closed.
+        let alt_ctxs = [
+            AdapterEvidenceContext {
+                request_sha512: sample_digest(0xAA),
+                ..evidence_ctx
+            },
+            AdapterEvidenceContext {
+                session_id_sha512: sample_digest(0xBB),
+                ..evidence_ctx
+            },
+            AdapterEvidenceContext {
+                host_identity_kind: "pinned_host_ca",
+                ..evidence_ctx
+            },
+            AdapterEvidenceContext {
+                host_identity_sha512: sample_digest(0xCC),
+                ..evidence_ctx
+            },
+        ];
+        for alt in alt_ctxs {
+            let r_alt = parse_adapter_response(
+                &adapter,
+                TypedSshOperation::InvokeStep,
+                &input,
+                applied_canonical.as_bytes(),
+                &alt,
+            );
+            assert!(matches!(
+                r_alt,
+                Ok(AdapterResponse::Step(ConnectorStepResult::Applied {
+                    evidence_digest
+                })) if Ok(evidence_digest) != expected_applied_digest
+            ));
+        }
+        let zero_d = Sha512Digest::from_bytes([0u8; 64]);
+        for bad_ctx in [
+            AdapterEvidenceContext {
+                request_sha512: zero_d,
+                ..evidence_ctx
+            },
+            AdapterEvidenceContext {
+                session_id_sha512: zero_d,
+                ..evidence_ctx
+            },
+            AdapterEvidenceContext {
+                host_identity_sha512: zero_d,
+                ..evidence_ctx
+            },
+            AdapterEvidenceContext {
+                host_identity_kind: "tofu",
+                ..evidence_ctx
+            },
+        ] {
+            assert!(matches!(
+                parse_adapter_response(
+                    &adapter,
+                    TypedSshOperation::InvokeStep,
+                    &input,
+                    applied_canonical.as_bytes(),
+                    &bad_ctx,
+                ),
+                Err(SshError::Validation(_))
             ));
         }
 
@@ -809,6 +973,7 @@ mod tests {
                         TypedSshOperation::InvokeStep,
                         &input,
                         non_canonical.as_bytes(),
+                        &evidence_ctx,
                     ),
                     Err(SshError::Adapter(_))
                 ),
@@ -863,7 +1028,7 @@ mod tests {
             let payload = make_resp_with_extra(op.subcommand(), status, &extra);
             assert!(
                 matches!(
-                    parse_adapter_response(&adapter, op, &input, payload.as_bytes()),
+                    parse_adapter_response(&adapter, op, &input, payload.as_bytes(), &evidence_ctx),
                     Err(SshError::Adapter(_))
                 ),
                 "must reject unknown fields for {:?}/{status}",
@@ -885,6 +1050,7 @@ mod tests {
                 )],
             )
             .as_bytes(),
+            &evidence_ctx,
         );
         assert!(matches!(
             r2,
@@ -908,6 +1074,7 @@ mod tests {
                     )],
                 )
                 .as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -918,20 +1085,20 @@ mod tests {
             TypedSshOperation::InvokeStep,
             &input,
             make_resp_with_extra("invoke-step", "failed", &[]).as_bytes(),
+            &evidence_ctx,
         );
         assert_eq!(r3, Ok(AdapterResponse::Step(ConnectorStepResult::Failed)));
 
         // Postcondition verified / failed / unknown (also verify domain-separated evidence digest).
         let post_verified_canonical = make_resp_with_extra("verify-postcondition", "verified", &[]);
-        let expected_post_digest = try_sha512_domain(
-            DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
-            post_verified_canonical.as_bytes(),
-        );
+        let expected_post_digest =
+            expected_envelope_digest(&post_verified_canonical, &evidence_ctx);
         let post_verified = parse_adapter_response(
             &adapter,
             TypedSshOperation::VerifyPostcondition,
             &input,
             post_verified_canonical.as_bytes(),
+            &evidence_ctx,
         );
         assert!(matches!(
             post_verified,
@@ -944,6 +1111,7 @@ mod tests {
             TypedSshOperation::VerifyPostcondition,
             &input,
             make_resp_with_extra("verify-postcondition", "failed", &[]).as_bytes(),
+            &evidence_ctx,
         );
         assert_eq!(
             post_failed,
@@ -955,6 +1123,7 @@ mod tests {
                 TypedSshOperation::VerifyPostcondition,
                 &input,
                 make_resp_with_extra("verify-postcondition", "unknown", &[]).as_bytes(),
+                &evidence_ctx,
             )
             .is_err()
         );
@@ -973,6 +1142,7 @@ mod tests {
                 ],
             )
             .as_bytes(),
+            &evidence_ctx,
         );
         assert_eq!(
             b1,
@@ -995,6 +1165,7 @@ mod tests {
                     ],
                 )
                 .as_bytes(),
+                &evidence_ctx,
             )
             .is_err()
         );
@@ -1004,6 +1175,7 @@ mod tests {
                 TypedSshOperation::ProbeBootIdentity,
                 &input,
                 make_resp_with_extra("probe-boot-identity", "error", &[]).as_bytes(),
+                &evidence_ctx,
             )
             .is_err()
         );
@@ -1018,6 +1190,7 @@ mod tests {
                     &[("boot_digest", JsonValue::String(boot_hex))],
                 )
                 .as_bytes(),
+                &evidence_ctx,
             )
             .is_err()
         );
@@ -1036,6 +1209,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 wrong_bin.as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -1047,6 +1221,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 make_resp_with_extra("verify-postcondition", "applied", &[]).as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -1062,6 +1237,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 wrong_target.as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -1077,6 +1253,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 wrong_step.as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -1093,6 +1270,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 wrong_plan.as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -1108,6 +1286,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 bad_hex_plan.as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Integrity(_))
         ));
@@ -1124,6 +1303,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 missing_status.as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Adapter(_))
         ));
@@ -1133,6 +1313,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 make_resp_with_extra("invoke-step", "unexpected", &[]).as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Adapter(_))
         ));
@@ -1142,12 +1323,19 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 make_resp_with_extra("invoke-step", "reboot_required", &[]).as_bytes(),
+                &evidence_ctx,
             ),
             Err(SshError::Adapter(_))
         ));
         assert!(
-            parse_adapter_response(&adapter, TypedSshOperation::InvokeStep, &input, b"[1,2]")
-                .is_err()
+            parse_adapter_response(
+                &adapter,
+                TypedSshOperation::InvokeStep,
+                &input,
+                b"[1,2]",
+                &evidence_ctx,
+            )
+            .is_err()
         );
         assert!(
             parse_adapter_response(
@@ -1155,6 +1343,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 b"{not-json",
+                &evidence_ctx,
             )
             .is_err()
         );
@@ -1164,6 +1353,7 @@ mod tests {
                 TypedSshOperation::InvokeStep,
                 &input,
                 &[0xFF, 0xFE],
+                &evidence_ctx,
             )
             .is_err()
         );

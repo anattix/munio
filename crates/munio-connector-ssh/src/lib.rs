@@ -1,11 +1,12 @@
 //! SSH-2.0 agentless connector policy layer, wire/host-identity/adapter contract, and pluggable
-//! transport/auth/Host-CA seam for Munio.
+//! transport/auth/Host-CA/signature-verifier seam for Munio.
 //!
 //! This crate implements [`munio_execution::AgentlessConnector`] over pluggable SSH-2.0 backend
 //! traits (`#![forbid(unsafe_code)]`, zero native C `-sys` dependencies). It enforces policy,
-//! framing, certificate verification rules, credential binding, and adapter response verification;
-//! concrete network/cryptographic backends are supplied separately through the traits below:
-//! - [`SshTransport`]: executes live TCP/SSH-2.0 transport handshakes, non-secret
+//! framing, certificate verification rules, credential binding, bounded operation deadlines, and
+//! contextualized adapter response verification; concrete network/cryptographic backends are
+//! supplied separately through the traits below:
+//! - [`SshTransport`]: executes bounded TCP/SSH-2.0 transport handshakes, non-secret
 //!   `SSH_MSG_KEXINIT` probes, client authentication exchanges, bounded RFC 4254 exec channels,
 //!   and session teardown, returning raw wire observations for re-verification.
 //! - [`SshAuthProvider`]: produces ephemeral session-bound public-key or short-lived user
@@ -13,8 +14,11 @@
 //!   and the live SSH session hash.
 //! - [`SshHostCaVerifier`]: verifies the cryptographic OpenSSH Host CA signature over the parsed
 //!   certificate's signed prefix bytes against the pinned CA public-key wire blob.
-//! - [`SshClock`]: supplies a fresh trusted Unix timestamp on every session acquisition (default
-//!   [`SystemSshClock`]).
+//! - [`SshHostSignatureVerifier`]: cryptographically verifies the server's exchange-hash (`H`)
+//!   signature over the raw exchange hash using the verified pinned host key or OpenSSH host
+//!   certificate subject key, producing a sealed [`VerifiedExchangeHashSignature`].
+//! - [`SshClock`]: supplies a fresh trusted Unix timestamp on every probe, connect, auth, and
+//!   exec boundary (default [`SystemSshClock`]).
 //!
 //! Enforced security invariants:
 //! - Bounded RFC 4251 / RFC 4253 binary wire encoding/decoding, `SSH-2.0` identification banner
@@ -26,27 +30,33 @@
 //!   default ([`wire`]).
 //! - Zero-TOFU host identity verification requiring either a pre-enrolled host public-key
 //!   SHA-512 pin or a pinned OpenSSH Host CA root with clean-room OpenSSH certificate v01
-//!   wire parsing, exact principal checking, conservative clock-uncertainty validity windows,
-//!   fail-closed critical option handling, delegated cryptographic CA signature verification,
-//!   and exchange-hash (`H`) host signature binding to the verified host or certificate subject
-//!   key ([`host_identity`], [`transport`]).
-//! - Client authentication policy permitting only public-key and short-lived OpenSSH user
-//!   certificate blobs (parsed directly from wire bytes for type, CA pin, principals, critical
-//!   options, and lifetime) bound to [`munio_execution::BoundCredential`] and session hash, with
-//!   zeroized ephemeral token custody dropped immediately after `authenticate` completes and
-//!   unconditional refusal of password, keyboard-interactive, and `none` authentication ([`auth`]).
+//!   wire parsing (including strict uncompressed SEC1 ECDSA point length and odd RSA modulus
+//!   checks), exact principal checking, endpoint-host binding (`MatchEndpoint` default or
+//!   `ExplicitAlias`), conservative clock-uncertainty validity windows, fail-closed critical
+//!   option handling, delegated cryptographic CA signature verification, and cryptographically
+//!   verified exchange-hash (`H`) host signature binding via [`SshHostSignatureVerifier`]
+//!   ([`host_identity`], [`transport`]).
+//! - Client authentication policy governed uniformly by [`SSH_HOST_KEY_BINDINGS`] permitting only
+//!   public-key (with wire blob digest verification) and short-lived OpenSSH user certificate
+//!   blobs (parsed directly from wire bytes for type, CA pin, principals, critical options, and
+//!   lifetime) bound to [`munio_execution::BoundCredential`] and session hash, with zeroized
+//!   ephemeral token custody dropped immediately after `authenticate` completes and unconditional
+//!   refusal of password, keyboard-interactive, and `none` authentication ([`auth`]).
 //! - Fixed signed adapter path validation and exact canonical MCJ-1 structured stdin/stdout
 //!   framing with unknown-field rejection, self-reported adapter binary SHA-512 matching under
 //!   the trusted-host model (independent remote binary attestation is outside the SSH stdout
-//!   protocol boundary), domain-separated evidence digesting, and zero shell interpolation
-//!   ([`adapter`]).
+//!   protocol boundary), contextualized domain-separated evidence digesting over
+//!   [`AdapterEvidenceContext`] (`request_sha512`, `session_id_sha512`, `host_identity_kind`,
+//!   `host_identity_sha512`), and zero shell interpolation ([`adapter`]).
 //! - Bounded RFC 4254 exec channel state machine and post-transport output validation preserving
 //!   distinct exit status, exit signal (rejecting control and Unicode bidi characters), stdout
 //!   truncation, and stderr truncation accounting ([`channel`]).
-//! - Transport policy bound to [`munio_execution::VerifiedTransportAppraisal`], non-secret
-//!   KEXINIT capability probing, exact client `SSH_MSG_KEXINIT` verification, fresh post-connect
-//!   and pre-auth clock revalidation, independent postcondition verification, post-reboot
-//!   boot-identity probing, and fail-closed `ConnectionLost` reporting ([`transport`],
+//! - Transport policy bound to [`munio_execution::VerifiedTransportAppraisal`], strict IPv6
+//!   endpoint parsing, bounded per-phase operation deadlines ([`SshOperationTimeouts`] /
+//!   [`SshOperationDeadline`]) capped by active host/user certificate expiry, fail-closed session
+//!   poisoning on connection loss or deadline expiry, non-secret KEXINIT capability probing, exact
+//!   client `SSH_MSG_KEXINIT` verification, fresh pre/post-phase clock revalidation, independent
+//!   postcondition verification, and post-reboot boot-identity probing ([`transport`],
 //!   [`connector`]).
 
 #![forbid(unsafe_code)]
@@ -61,12 +71,14 @@ pub mod transport;
 pub mod wire;
 
 pub use adapter::{
-    AdapterPlatform, AdapterResponse, FixedSignedAdapter, MAX_ADAPTER_PATH_BYTES,
-    MAX_SSH_STDIN_BYTES, MIN_WINDOWS_OPENSSH_VERSION, TypedSshOperation, parse_adapter_response,
+    AdapterEvidenceContext, AdapterPlatform, AdapterResponse, FixedSignedAdapter,
+    MAX_ADAPTER_PATH_BYTES, MAX_SSH_STDIN_BYTES, MIN_WINDOWS_OPENSSH_VERSION, TypedSshOperation,
+    parse_adapter_response,
 };
 pub use auth::{
     MAX_SSH_USERNAME_LEN, SshAuthMechanism, SshAuthProvider, SshAuthToken, SshPublicKeyAuth,
-    SshUserCertificateAuth, validate_auth_mechanism, validate_username,
+    SshUserCertificateAuth, validate_auth_mechanism, validate_auth_mechanism_with_legacy,
+    validate_username,
 };
 pub use channel::{
     ChannelLimits, ChannelOutput, ChannelState, ExitOutcome, MAX_EXIT_SIGNAL_BYTES,
@@ -77,12 +89,17 @@ pub use error::SshError;
 pub use host_identity::{
     MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS, MAX_HOST_CERT_VALIDITY_SECS,
     OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
-    SshHostCaVerifier, SshHostIdentityPolicy, VerifiedHostIdentity, encode_ed25519_public_key_blob,
-    extract_ssh_key_type, verify_host_identity,
+    SshHostCaVerifier, SshHostIdentityPolicy, SshHostPrincipalBinding, VerifiedHostIdentity,
+    encode_ed25519_public_key_blob, extract_ssh_key_type, host_matches_principal,
+    verify_host_identity,
 };
 pub use transport::{
-    DEFAULT_SSH_PORT, SshEndpoint, SshKexProbeResult, SshTransport, SshTransportObservation,
-    SshTransportPolicy, VerifiedExchangeHashSignature, VerifiedSshHandshake,
+    DEFAULT_SSH_AUTH_TIMEOUT_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_EXEC_TIMEOUT_SECS,
+    DEFAULT_SSH_PORT, DEFAULT_SSH_PROBE_TIMEOUT_SECS, MAX_SSH_AUTH_TIMEOUT_SECS,
+    MAX_SSH_CONNECT_TIMEOUT_SECS, MAX_SSH_EXEC_TIMEOUT_SECS, MAX_SSH_PROBE_TIMEOUT_SECS,
+    SshEndpoint, SshHostSignatureVerifier, SshKexProbeResult, SshOperationDeadline,
+    SshOperationTimeouts, SshTransport, SshTransportObservation, SshTransportPolicy,
+    UnverifiedExchangeHashSignature, VerifiedExchangeHashSignature, VerifiedSshHandshake,
 };
 pub use wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,

@@ -3,6 +3,7 @@
 //! [`SshTransport`] boundary.
 
 use munio_contracts::digest::Sha512Digest;
+use munio_crypto::digest::try_sha512;
 use munio_execution::{
     ConnectorTransport, NegotiatedTransportProperties, SSH_PQ_KEX_LATTICE_ONLY,
     SSH_PQ_KEX_PREFERRED, TransportAppraisalInput, VerifiedTransportAppraisal,
@@ -19,11 +20,168 @@ use crate::wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,
     ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, LegacyNonKexCategory,
     SSH_STRICT_KEX_CLIENT_EXT, SshBanner, SshKexInit, classify_legacy_non_kex_algorithm,
-    find_host_key_binding, is_kex_signaling_marker, negotiate_kexinit,
+    find_host_key_binding, is_kex_signaling_marker, negotiate_kexinit, validate_algorithm_name,
 };
 
 /// Standard SSH listener port (`22`).
 pub const DEFAULT_SSH_PORT: u16 = 22;
+
+/// Default non-secret `SSH_MSG_KEXINIT` capability probe timeout (`15` seconds).
+pub const DEFAULT_SSH_PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// Hard ceiling on non-secret `SSH_MSG_KEXINIT` capability probe timeout (`30` seconds).
+pub const MAX_SSH_PROBE_TIMEOUT_SECS: u64 = 30;
+
+/// Default TCP + SSH-2.0 handshake connect timeout (`30` seconds).
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 30;
+
+/// Hard ceiling on TCP + SSH-2.0 handshake connect timeout (`60` seconds).
+pub const MAX_SSH_CONNECT_TIMEOUT_SECS: u64 = 60;
+
+/// Default SSH client authentication exchange timeout (`15` seconds).
+pub const DEFAULT_SSH_AUTH_TIMEOUT_SECS: u64 = 15;
+
+/// Hard ceiling on SSH client authentication exchange timeout (`30` seconds).
+pub const MAX_SSH_AUTH_TIMEOUT_SECS: u64 = 30;
+
+/// Default RFC 4254 fixed adapter execution timeout (`300` seconds).
+pub const DEFAULT_SSH_EXEC_TIMEOUT_SECS: u64 = 300;
+
+/// Hard ceiling on RFC 4254 fixed adapter execution timeout (`3600` seconds).
+pub const MAX_SSH_EXEC_TIMEOUT_SECS: u64 = 3_600;
+
+/// Maximum admitted raw SSH exchange-hash (`H`) byte length (`256` bytes).
+const MAX_EXCHANGE_HASH_BYTES: usize = 256;
+
+/// Maximum admitted raw SSH exchange-hash signature wire blob size (`4 KiB`).
+const MAX_EXCHANGE_HASH_SIGNATURE_BYTES: usize = 4 * 1024;
+
+/// Bounded per-phase timeout budgets enforced across all [`SshTransport`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshOperationTimeouts {
+    /// Timeout budget for non-secret `SSH_MSG_KEXINIT` probing (`1..=30` seconds).
+    pub probe_secs: u64,
+    /// Timeout budget for TCP + SSH-2.0 KEX handshake (`1..=60` seconds).
+    pub connect_secs: u64,
+    /// Timeout budget for client authentication (`1..=30` seconds).
+    pub auth_secs: u64,
+    /// Timeout budget for a single fixed adapter exec channel (`1..=3600` seconds).
+    pub exec_secs: u64,
+}
+
+impl Default for SshOperationTimeouts {
+    fn default() -> Self {
+        Self {
+            probe_secs: DEFAULT_SSH_PROBE_TIMEOUT_SECS,
+            connect_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            auth_secs: DEFAULT_SSH_AUTH_TIMEOUT_SECS,
+            exec_secs: DEFAULT_SSH_EXEC_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl SshOperationTimeouts {
+    /// Validate that every timeout budget is non-zero and within its hard ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if any timeout is `0` or exceeds its hard ceiling.
+    pub fn validate(&self) -> Result<(), SshError> {
+        if self.probe_secs == 0 || self.probe_secs > MAX_SSH_PROBE_TIMEOUT_SECS {
+            return Err(SshError::Validation(
+                "ssh probe timeout must be within 1..=MAX_SSH_PROBE_TIMEOUT_SECS",
+            ));
+        }
+        if self.connect_secs == 0 || self.connect_secs > MAX_SSH_CONNECT_TIMEOUT_SECS {
+            return Err(SshError::Validation(
+                "ssh connect timeout must be within 1..=MAX_SSH_CONNECT_TIMEOUT_SECS",
+            ));
+        }
+        if self.auth_secs == 0 || self.auth_secs > MAX_SSH_AUTH_TIMEOUT_SECS {
+            return Err(SshError::Validation(
+                "ssh auth timeout must be within 1..=MAX_SSH_AUTH_TIMEOUT_SECS",
+            ));
+        }
+        if self.exec_secs == 0 || self.exec_secs > MAX_SSH_EXEC_TIMEOUT_SECS {
+            return Err(SshError::Validation(
+                "ssh exec timeout must be within 1..=MAX_SSH_EXEC_TIMEOUT_SECS",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Absolute Unix-second deadline passed into every [`SshTransport`] call and checked after
+/// transport return against the fresh [`crate::connector::SshClock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SshOperationDeadline {
+    deadline_unix_secs: u64,
+}
+
+impl SshOperationDeadline {
+    /// Construct a deadline from a non-zero Unix timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if `deadline_unix_secs == 0`.
+    pub fn from_unix_secs(deadline_unix_secs: u64) -> Result<Self, SshError> {
+        if deadline_unix_secs == 0 {
+            return Err(SshError::Validation(
+                "ssh operation deadline must be a positive Unix timestamp",
+            ));
+        }
+        Ok(Self { deadline_unix_secs })
+    }
+
+    /// Derive a bounded deadline from `now_unix + budget_secs`, optionally capped by an active
+    /// certificate expiry ceiling `cap_unix_secs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if `budget_secs == 0`, timestamp addition overflows, or
+    /// the capped deadline is already at or before `now_unix`.
+    pub fn bounded(
+        now_unix: u64,
+        budget_secs: u64,
+        cap_unix_secs: Option<u64>,
+    ) -> Result<Self, SshError> {
+        if budget_secs == 0 {
+            return Err(SshError::Validation(
+                "ssh operation timeout budget must be >= 1 second",
+            ));
+        }
+        let raw_deadline = now_unix
+            .checked_add(budget_secs)
+            .ok_or(SshError::Validation("ssh operation deadline overflow"))?;
+        let effective = cap_unix_secs.map_or(raw_deadline, |cap| raw_deadline.min(cap));
+        if effective <= now_unix {
+            return Err(SshError::Validation(
+                "ssh operation deadline already expired under active certificate cap",
+            ));
+        }
+        Ok(Self {
+            deadline_unix_secs: effective,
+        })
+    }
+
+    /// Absolute Unix timestamp in seconds at which the operation expires.
+    #[must_use]
+    pub const fn deadline_unix_secs(self) -> u64 {
+        self.deadline_unix_secs
+    }
+
+    /// Whole seconds remaining before expiration at `now_unix` (`0` once expired).
+    #[must_use]
+    pub const fn remaining_secs(self, now_unix: u64) -> u64 {
+        self.deadline_unix_secs.saturating_sub(now_unix)
+    }
+
+    /// Returns `true` when `now_unix` has reached or passed this deadline.
+    #[must_use]
+    pub const fn is_expired_at(self, now_unix: u64) -> bool {
+        now_unix >= self.deadline_unix_secs
+    }
+}
 
 /// Validated SSH target authority (`host` or `host:port` or `[ipv6]:port`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -61,9 +219,8 @@ impl SshEndpoint {
             let (ipv6, tail) = rest.split_once(']').ok_or(SshError::Validation(
                 "unclosed IPv6 bracket in ssh endpoint",
             ))?;
-            if ipv6.is_empty() || !ipv6.contains(':') {
-                return Err(SshError::Validation("invalid IPv6 literal in ssh endpoint"));
-            }
+            ipv6.parse::<std::net::Ipv6Addr>()
+                .map_err(|_| SshError::Validation("invalid IPv6 literal in ssh endpoint"))?;
             let port = if tail.is_empty() {
                 DEFAULT_SSH_PORT
             } else {
@@ -244,6 +401,7 @@ impl SshTransportPolicy {
                 "ssh VerifiedTransportAppraisal endpoint does not match connector endpoint",
             ));
         }
+        host_identity_policy.validate_for_endpoint_host(endpoint.host())?;
         let Some(appraisal_pin) = appraisal.pinned_host_identity() else {
             return Err(SshError::UnknownHostIdentity);
         };
@@ -432,19 +590,126 @@ fn build_kexinit_for_policy(
     }
 }
 
-/// Cryptographically verified SSH exchange-hash (`H`) host signature reported by an
-/// [`SshTransport`] backend.
+/// Cryptographic verifier hook for the server's SSH exchange-hash (`H`) host signature.
 ///
-/// Binds the server's live proof of possession over exchange hash `H` to the verified pinned host
-/// key (under `PinnedHostKey`) or verified OpenSSH host certificate subject key (under
-/// `PinnedHostCa`).
+/// Implementations must verify `signature_bytes` over `exchange_hash` using
+/// `expected_host_key_blob` under `signature_algorithm`, failing closed on any algorithm
+/// mismatch, malformed key/signature encoding, or invalid cryptographic signature.
+pub trait SshHostSignatureVerifier {
+    /// Verify `signature_bytes` over `exchange_hash` using `expected_host_key_blob` and
+    /// `signature_algorithm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::HostKeyMismatch`] or [`SshError::Wire`] if signature verification
+    /// fails.
+    fn verify_exchange_hash_signature(
+        &self,
+        expected_host_key_blob: &[u8],
+        signature_algorithm: &str,
+        exchange_hash: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<(), SshError>;
+}
+
+/// Unverified raw SSH exchange-hash (`H`) host signature reported by an [`SshTransport`] backend.
+///
+/// Passed into [`VerifiedSshHandshake::verify`], which enforces host-key / algorithm binding and
+/// invokes [`SshHostSignatureVerifier::verify_exchange_hash_signature`] to produce a
+/// [`VerifiedExchangeHashSignature`] before any credential acquisition occurs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedExchangeHashSignature {
+    /// SSH signature algorithm identifier asserted for `signature_bytes` (for example
+    /// `"ssh-ed25519"` or `"rsa-sha2-512"`).
+    pub signature_algorithm: String,
+    /// Raw negotiated SSH exchange hash (`H`) bytes covered by `signature_bytes`.
+    pub exchange_hash: Vec<u8>,
+    /// Raw SSH signature wire blob produced by the server's host private key over
+    /// `exchange_hash`.
+    pub signature_bytes: Vec<u8>,
+}
+
+/// Cryptographically verified SSH exchange-hash (`H`) host signature.
+///
+/// Constructible only via [`VerifiedExchangeHashSignature::verify`] using an
+/// [`SshHostSignatureVerifier`], ensuring callers outside this crate cannot forge a verified
+/// proof via struct literals:
+///
+/// ```compile_fail
+/// use munio_connector_ssh::VerifiedExchangeHashSignature;
+///
+/// let _forged = VerifiedExchangeHashSignature {
+///     signature_algorithm: String::from("ssh-ed25519"),
+///     signer_public_key_blob: vec![1, 2, 3],
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedExchangeHashSignature {
-    /// SSH signature algorithm verified over exchange hash `H` (for example `"ssh-ed25519"` or
-    /// `"rsa-sha2-512"`).
-    pub signature_algorithm: String,
-    /// Public-key wire blob that verified the exchange-hash signature.
-    pub signer_public_key_blob: Vec<u8>,
+    signature_algorithm: String,
+    signer_public_key_blob: Vec<u8>,
+    exchange_hash_sha512: Sha512Digest,
+}
+
+impl VerifiedExchangeHashSignature {
+    /// Cryptographically verify `raw` against `expected_signer_blob` using `verifier` and return
+    /// a sealed [`VerifiedExchangeHashSignature`] bound to `SHA-512(raw.exchange_hash)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::HostKeyMismatch`] if `expected_signer_blob` is empty or cryptographic
+    /// verification rejects the signature, or [`SshError::Wire`] if `raw` fields are malformed.
+    pub fn verify<S: SshHostSignatureVerifier>(
+        expected_signer_blob: &[u8],
+        raw: &UnverifiedExchangeHashSignature,
+        verifier: &S,
+    ) -> Result<Self, SshError> {
+        if expected_signer_blob.is_empty() {
+            return Err(SshError::HostKeyMismatch);
+        }
+        validate_algorithm_name(&raw.signature_algorithm)?;
+        if raw.exchange_hash.is_empty() || raw.exchange_hash.len() > MAX_EXCHANGE_HASH_BYTES {
+            return Err(SshError::Wire("ssh exchange hash must be 1..=256 bytes"));
+        }
+        if raw.signature_bytes.is_empty()
+            || raw.signature_bytes.len() > MAX_EXCHANGE_HASH_SIGNATURE_BYTES
+        {
+            return Err(SshError::Wire(
+                "ssh exchange-hash signature blob must be 1..=4096 bytes",
+            ));
+        }
+        verifier.verify_exchange_hash_signature(
+            expected_signer_blob,
+            &raw.signature_algorithm,
+            &raw.exchange_hash,
+            &raw.signature_bytes,
+        )?;
+        let exchange_hash_sha512 = try_sha512(&raw.exchange_hash)
+            .map_err(|_| SshError::Wire("failed to hash SSH exchange hash"))?;
+        Ok(Self {
+            signature_algorithm: raw.signature_algorithm.clone(),
+            signer_public_key_blob: expected_signer_blob.to_vec(),
+            exchange_hash_sha512,
+        })
+    }
+
+    /// Verified SSH signature algorithm identifier.
+    #[must_use]
+    pub fn signature_algorithm(&self) -> &str {
+        &self.signature_algorithm
+    }
+
+    /// Verified host public-key wire blob (or OpenSSH host certificate subject key blob) that
+    /// signed the exchange hash.
+    #[must_use]
+    pub fn signer_public_key_blob(&self) -> &[u8] {
+        &self.signer_public_key_blob
+    }
+
+    /// SHA-512 digest of the verified SSH exchange hash (`H`).
+    #[must_use]
+    pub const fn exchange_hash_sha512(&self) -> Sha512Digest {
+        self.exchange_hash_sha512
+    }
 }
 
 /// Concrete live SSH handshake properties reported by an [`SshTransport`] immediately after key
@@ -466,11 +731,11 @@ pub struct SshTransportObservation {
     pub observed_ssh_kex: String,
     /// Raw SSH host public-key or OpenSSH host-certificate wire blob presented by the peer.
     pub presented_host_key_blob: Option<Vec<u8>>,
-    /// Verified host signature over the SSH exchange hash (`H`), binding the peer's live key
-    /// possession to `presented_host_key_blob`.
-    pub exchange_hash_signature: Option<VerifiedExchangeHashSignature>,
-    /// SHA-512 hash of the negotiated SSH exchange hash (`session_id`), used to bind client
-    /// authentication tokens to the live session.
+    /// Unverified raw host signature over the SSH exchange hash (`H`), cryptographically verified
+    /// by [`VerifiedSshHandshake::verify`] via [`SshHostSignatureVerifier`].
+    pub exchange_hash_signature: Option<UnverifiedExchangeHashSignature>,
+    /// SHA-512 hash of the negotiated SSH exchange hash (`session_id`), verified against
+    /// `SHA-512(exchange_hash)` and used to bind client authentication tokens to the live session.
     pub session_id_sha512: Sha512Digest,
 }
 
@@ -512,14 +777,23 @@ pub struct VerifiedSshHandshake {
     pub verified_host_identity: Sha512Digest,
     /// Any non-KEX legacy algorithms negotiated under `legacy_non_kex_allowlist`.
     pub negotiated_legacy_algorithms: Vec<String>,
-    /// Verified session identifier digest.
+    /// Verified session identifier digest (`SHA-512(H)`).
     pub session_id_sha512: Sha512Digest,
+    exchange_hash_signature: VerifiedExchangeHashSignature,
     cert_validity_window: Option<(u64, u64, u64, u64)>,
 }
 
 impl VerifiedSshHandshake {
     /// Validate a live [`SshTransportObservation`] against `policy`, `host_identity_policy`,
-    /// `platform`, and `ca_verifier` **before** any credential acquisition or transmission.
+    /// `platform`, `ca_verifier`, and `host_sig_verifier` **before** any credential acquisition or
+    /// transmission.
+    ///
+    /// **Residual transport trust boundary:** This policy verifier cryptographically verifies the
+    /// Host CA certificate signature (via `ca_verifier`) and the server's exchange-hash (`H`)
+    /// signature (via `host_sig_verifier`), checks exact client/server `SSH_MSG_KEXINIT`
+    /// negotiation, and binds `session_id_sha512 == SHA-512(H)`. The concrete [`SshTransport`]
+    /// backend remains responsible for faithfully reporting the wire packets observed on the
+    /// network socket and enforcing strict-KEX sequence resets prior to `NEWKEYS`.
     ///
     /// # Errors
     ///
@@ -527,13 +801,14 @@ impl VerifiedSshHandshake {
     /// [`SshError::LegacyMechanismRefused`], [`SshError::UnknownHostIdentity`],
     /// [`SshError::HostKeyMismatch`], [`SshError::HostCertificateInvalid`], or
     /// [`SshError::Validation`].
-    pub fn verify<V: SshHostCaVerifier>(
+    pub fn verify<V: SshHostCaVerifier, S: SshHostSignatureVerifier>(
         obs: &SshTransportObservation,
         policy: &SshTransportPolicy,
         host_identity_policy: &SshHostIdentityPolicy,
         platform: AdapterPlatform,
         now_unix: u64,
         ca_verifier: &V,
+        host_sig_verifier: &S,
     ) -> Result<Self, SshError> {
         if !obs.strict_kex_enforced {
             return Err(SshError::Wire(
@@ -596,22 +871,27 @@ impl VerifiedSshHandshake {
             return Err(SshError::HostKeyMismatch);
         }
 
-        let Some(sig) = obs.exchange_hash_signature.as_ref() else {
+        let Some(raw_sig) = obs.exchange_hash_signature.as_ref() else {
             return Err(SshError::Wire(
-                "ssh handshake missing verified exchange-hash host signature",
+                "ssh handshake missing exchange-hash host signature",
             ));
         };
-        if sig.signer_public_key_blob.is_empty()
-            || sig.signer_public_key_blob != verified_host.exchange_hash_signer_blob
-        {
-            return Err(SshError::HostKeyMismatch);
-        }
         verify_host_key_and_signature_binding(
             policy.expects_host_certificate(),
             &negotiated.server_host_key,
             &verified_host.wire_key_type,
-            &sig.signature_algorithm,
+            &raw_sig.signature_algorithm,
         )?;
+        let exchange_hash_signature = VerifiedExchangeHashSignature::verify(
+            &verified_host.exchange_hash_signer_blob,
+            raw_sig,
+            host_sig_verifier,
+        )?;
+        if exchange_hash_signature.exchange_hash_sha512() != obs.session_id_sha512 {
+            return Err(SshError::Wire(
+                "ssh handshake session_id_sha512 does not match verified exchange hash",
+            ));
+        }
 
         Ok(Self {
             banner,
@@ -620,8 +900,27 @@ impl VerifiedSshHandshake {
             verified_host_identity: verified_host.appraisal_digest,
             negotiated_legacy_algorithms: negotiated.legacy_algorithms_used,
             session_id_sha512: obs.session_id_sha512,
+            exchange_hash_signature,
             cert_validity_window: verified_host.cert_validity_window,
         })
+    }
+
+    /// Cryptographically verified exchange-hash (`H`) host signature proof.
+    #[must_use]
+    pub const fn exchange_hash_signature(&self) -> &VerifiedExchangeHashSignature {
+        &self.exchange_hash_signature
+    }
+
+    /// Effective conservative host-certificate expiry ceiling in Unix seconds
+    /// (`valid_before - clock_uncertainty_secs`), or `None` when using a direct pinned host key.
+    #[must_use]
+    pub const fn host_cert_expiry_cap_unix(&self) -> Option<u64> {
+        match self.cert_validity_window {
+            Some((_, valid_before, _, clock_uncertainty_secs)) => {
+                Some(valid_before.saturating_sub(clock_uncertainty_secs))
+            }
+            None => None,
+        }
     }
 
     /// Re-verify the OpenSSH Host CA certificate validity window at a fresh `now_unix` timestamp
@@ -672,16 +971,24 @@ pub trait SshTransport {
     /// Active authenticated or pre-auth SSH connection handle.
     type Connection;
 
-    /// Perform a non-secret `SSH_MSG_KEXINIT` capability probe against `endpoint` (zero
-    /// credentials transmitted).
+    /// Perform a non-secret `SSH_MSG_KEXINIT` capability probe against `endpoint` bounded by
+    /// `deadline` (zero credentials transmitted).
     ///
     /// # Errors
     ///
     /// Returns [`SshError::Transport`] or [`SshError::Wire`].
-    fn probe_kexinit(&mut self, endpoint: &SshEndpoint) -> Result<SshKexProbeResult, SshError>;
+    fn probe_kexinit(
+        &mut self,
+        endpoint: &SshEndpoint,
+        deadline: SshOperationDeadline,
+    ) -> Result<SshKexProbeResult, SshError>;
 
-    /// Establish TCP + SSH-2.0 banner + KEX handshake using `policy` and return the unauthenticated
-    /// connection alongside its live [`SshTransportObservation`].
+    /// Establish TCP + SSH-2.0 banner + KEX handshake using `policy` bounded by `deadline` and
+    /// return the unauthenticated connection alongside its live [`SshTransportObservation`].
+    ///
+    /// **Residual transport trust boundary:** Concrete implementations must truthfully report the
+    /// raw server banner, client/server `SSH_MSG_KEXINIT` payloads, raw exchange hash `H`, server
+    /// signature bytes, and strict-KEX packet framing state actually enforced on the socket.
     ///
     /// # Errors
     ///
@@ -689,10 +996,11 @@ pub trait SshTransport {
     fn connect(
         &mut self,
         policy: &SshTransportPolicy,
+        deadline: SshOperationDeadline,
     ) -> Result<(Self::Connection, SshTransportObservation), SshError>;
 
-    /// Authenticate `conn` using validated `mechanism` and session-bound `token` (called strictly
-    /// AFTER [`VerifiedSshHandshake::verify`] succeeds).
+    /// Authenticate `conn` using validated `mechanism` and session-bound `token` bounded by
+    /// `deadline` (called strictly AFTER [`VerifiedSshHandshake::verify`] succeeds).
     ///
     /// # Errors
     ///
@@ -702,12 +1010,14 @@ pub trait SshTransport {
         conn: &mut Self::Connection,
         mechanism: &SshAuthMechanism,
         token: &SshAuthToken,
+        deadline: SshOperationDeadline,
     ) -> Result<(), SshError>;
 
     /// Execute the fixed non-interpolated command string `exec_command` on an RFC 4254 exec
-    /// channel, transmitting `stdin_bytes` followed by EOF and collecting bounded output.
+    /// channel bounded by `deadline`, transmitting `stdin_bytes` followed by EOF and collecting
+    /// bounded output.
     ///
-    /// Mid-flight transport drop MUST return [`SshError::ConnectionLost`].
+    /// Mid-flight transport drop or deadline expiration MUST return [`SshError::ConnectionLost`].
     ///
     /// # Errors
     ///
@@ -718,6 +1028,7 @@ pub trait SshTransport {
         exec_command: &str,
         stdin_bytes: &[u8],
         limits: ChannelLimits,
+        deadline: SshOperationDeadline,
     ) -> Result<ChannelOutput, SshError>;
 
     /// Close `conn` cleanly and release transport resources.
@@ -769,6 +1080,11 @@ mod tests {
             "2001:db8::1",
             "[2001:db8::1",
             "[notipv6]:22",
+            "[::::]:22",
+            "[2001:db8:::1]:22",
+            "[gggg::1]:22",
+            "[:]:22",
+            "[]:22",
             "[2001:db8::1]bad",
             ".leading",
             "trailing.",
@@ -784,6 +1100,116 @@ mod tests {
         let exact = "a".repeat(256);
         assert!(SshEndpoint::parse(&exact).is_ok());
         assert!(SshEndpoint::parse(&format!("{exact}b")).is_err());
+    }
+
+    #[test]
+    fn operation_timeouts_and_deadlines_enforce_strict_bounds() {
+        let def = SshOperationTimeouts::default();
+        assert_eq!(def.probe_secs, DEFAULT_SSH_PROBE_TIMEOUT_SECS);
+        assert_eq!(def.connect_secs, DEFAULT_SSH_CONNECT_TIMEOUT_SECS);
+        assert_eq!(def.auth_secs, DEFAULT_SSH_AUTH_TIMEOUT_SECS);
+        assert_eq!(def.exec_secs, DEFAULT_SSH_EXEC_TIMEOUT_SECS);
+        assert_eq!(def.validate(), Ok(()));
+
+        let min_valid = SshOperationTimeouts {
+            probe_secs: 1,
+            connect_secs: 1,
+            auth_secs: 1,
+            exec_secs: 1,
+        };
+        assert_eq!(min_valid.validate(), Ok(()));
+        let max_valid = SshOperationTimeouts {
+            probe_secs: MAX_SSH_PROBE_TIMEOUT_SECS,
+            connect_secs: MAX_SSH_CONNECT_TIMEOUT_SECS,
+            auth_secs: MAX_SSH_AUTH_TIMEOUT_SECS,
+            exec_secs: MAX_SSH_EXEC_TIMEOUT_SECS,
+        };
+        assert_eq!(max_valid.validate(), Ok(()));
+
+        for bad in [
+            SshOperationTimeouts {
+                probe_secs: 0,
+                ..def
+            },
+            SshOperationTimeouts {
+                probe_secs: MAX_SSH_PROBE_TIMEOUT_SECS + 1,
+                ..def
+            },
+            SshOperationTimeouts {
+                connect_secs: 0,
+                ..def
+            },
+            SshOperationTimeouts {
+                connect_secs: MAX_SSH_CONNECT_TIMEOUT_SECS + 1,
+                ..def
+            },
+            SshOperationTimeouts {
+                auth_secs: 0,
+                ..def
+            },
+            SshOperationTimeouts {
+                auth_secs: MAX_SSH_AUTH_TIMEOUT_SECS + 1,
+                ..def
+            },
+            SshOperationTimeouts {
+                exec_secs: 0,
+                ..def
+            },
+            SshOperationTimeouts {
+                exec_secs: MAX_SSH_EXEC_TIMEOUT_SECS + 1,
+                ..def
+            },
+        ] {
+            assert!(matches!(bad.validate(), Err(SshError::Validation(_))));
+        }
+
+        assert!(matches!(
+            SshOperationDeadline::from_unix_secs(0),
+            Err(SshError::Validation(_))
+        ));
+        let d = SshOperationDeadline::from_unix_secs(100);
+        assert!(d.is_ok());
+        if let Ok(dl) = d {
+            assert_eq!(dl.deadline_unix_secs(), 100);
+            assert_eq!(dl.remaining_secs(90), 10);
+            assert_eq!(dl.remaining_secs(100), 0);
+            assert_eq!(dl.remaining_secs(120), 0);
+            assert!(!dl.is_expired_at(99));
+            assert!(dl.is_expired_at(100));
+            assert!(dl.is_expired_at(101));
+        }
+
+        assert!(matches!(
+            SshOperationDeadline::bounded(1_000, 0, None),
+            Err(SshError::Validation(_))
+        ));
+        assert!(matches!(
+            SshOperationDeadline::bounded(u64::MAX, 1, None),
+            Err(SshError::Validation(_))
+        ));
+        assert!(matches!(
+            SshOperationDeadline::bounded(1_000, 30, Some(1_000)),
+            Err(SshError::Validation(_))
+        ));
+        assert!(matches!(
+            SshOperationDeadline::bounded(1_000, 30, Some(999)),
+            Err(SshError::Validation(_))
+        ));
+        assert_eq!(
+            SshOperationDeadline::bounded(1_000, 30, None)
+                .map(SshOperationDeadline::deadline_unix_secs),
+            Ok(1_030)
+        );
+        assert_eq!(
+            SshOperationDeadline::bounded(1_000, 30, Some(1_010))
+                .map(SshOperationDeadline::deadline_unix_secs),
+            Ok(1_010)
+        );
+        assert_eq!(
+            SshOperationDeadline::bounded(1_000, 30, Some(2_000))
+                .map(SshOperationDeadline::deadline_unix_secs),
+            Ok(1_030)
+        );
     }
 
     #[test]
@@ -1069,7 +1495,9 @@ mod tests {
             appraise_transport_floor,
         };
 
-        use crate::host_identity::encode_ed25519_public_key_blob;
+        use crate::host_identity::{
+            SshHostCaPolicy, SshHostPrincipalBinding, encode_ed25519_public_key_blob,
+        };
         use crate::wire::SSH_STRICT_KEX_SERVER_EXT;
 
         struct NoopCaVerifier;
@@ -1081,6 +1509,31 @@ mod tests {
                 _: &[u8],
             ) -> Result<(), SshError> {
                 Ok(())
+            }
+        }
+
+        struct MatchingHostSigVerifier {
+            expected_key: Vec<u8>,
+            expected_alg: &'static str,
+            expected_sig: Vec<u8>,
+        }
+        impl SshHostSignatureVerifier for MatchingHostSigVerifier {
+            fn verify_exchange_hash_signature(
+                &self,
+                expected_host_key_blob: &[u8],
+                signature_algorithm: &str,
+                exchange_hash: &[u8],
+                signature_bytes: &[u8],
+            ) -> Result<(), SshError> {
+                if expected_host_key_blob == self.expected_key.as_slice()
+                    && signature_algorithm == self.expected_alg
+                    && !exchange_hash.is_empty()
+                    && signature_bytes == self.expected_sig.as_slice()
+                {
+                    Ok(())
+                } else {
+                    Err(SshError::HostKeyMismatch)
+                }
             }
         }
 
@@ -1178,6 +1631,19 @@ mod tests {
             SshTransportPolicy::from_appraisal(&endpoint, &ssh_appraisal, &wrong_pin_policy),
             Err(SshError::HostKeyMismatch)
         );
+        // Host CA expected_principal mismatched against endpoint.host() fails closed in
+        // `from_appraisal` even when the CA pin digest matches.
+        let mismatched_principal_ca = SshHostIdentityPolicy::PinnedHostCa(SshHostCaPolicy {
+            ca_key_sha512: host_pin,
+            expected_principal: "different.example".to_owned(),
+            principal_binding: SshHostPrincipalBinding::MatchEndpoint,
+            max_cert_validity_secs: 3_600,
+            clock_uncertainty_secs: 30,
+        });
+        assert!(matches!(
+            SshTransportPolicy::from_appraisal(&endpoint, &ssh_appraisal, &mismatched_principal_ca),
+            Err(SshError::Validation(_))
+        ));
 
         let policy = SshTransportPolicy::from_appraisal(&endpoint, &ssh_appraisal, &host_policy)?;
         assert_eq!(policy.endpoint(), &endpoint);
@@ -1559,6 +2025,67 @@ mod tests {
             SSH_PQ_KEX_PREFERRED.to_owned(),
             SSH_STRICT_KEX_SERVER_EXT.to_owned(),
         ];
+        let exchange_hash = b"test-exchange-hash-H-bytes-32len".to_vec();
+        let exchange_hash_digest = try_sha512(&exchange_hash)?;
+        let valid_host_sig = b"valid-exchange-hash-sig".to_vec();
+        let host_sig_verifier = MatchingHostSigVerifier {
+            expected_key: host_blob.clone(),
+            expected_alg: "ssh-ed25519",
+            expected_sig: valid_host_sig.clone(),
+        };
+
+        // Direct unit checks on VerifiedExchangeHashSignature::verify boundary validation.
+        let sample_raw_sig = UnverifiedExchangeHashSignature {
+            signature_algorithm: "ssh-ed25519".to_owned(),
+            exchange_hash: exchange_hash.clone(),
+            signature_bytes: valid_host_sig.clone(),
+        };
+        assert_eq!(
+            VerifiedExchangeHashSignature::verify(&[], &sample_raw_sig, &host_sig_verifier),
+            Err(SshError::HostKeyMismatch)
+        );
+        let mut empty_h = sample_raw_sig.clone();
+        empty_h.exchange_hash = Vec::new();
+        assert!(matches!(
+            VerifiedExchangeHashSignature::verify(&host_blob, &empty_h, &host_sig_verifier),
+            Err(SshError::Wire(_))
+        ));
+        let mut huge_h = sample_raw_sig.clone();
+        huge_h.exchange_hash = vec![0x11; MAX_EXCHANGE_HASH_BYTES + 1];
+        assert!(matches!(
+            VerifiedExchangeHashSignature::verify(&host_blob, &huge_h, &host_sig_verifier),
+            Err(SshError::Wire(_))
+        ));
+        let mut max_h = sample_raw_sig.clone();
+        max_h.exchange_hash = vec![0x11; MAX_EXCHANGE_HASH_BYTES];
+        assert!(
+            VerifiedExchangeHashSignature::verify(&host_blob, &max_h, &host_sig_verifier).is_ok()
+        );
+        let mut empty_sig = sample_raw_sig.clone();
+        empty_sig.signature_bytes = Vec::new();
+        assert!(matches!(
+            VerifiedExchangeHashSignature::verify(&host_blob, &empty_sig, &host_sig_verifier),
+            Err(SshError::Wire(_))
+        ));
+        let mut huge_sig = sample_raw_sig.clone();
+        huge_sig.signature_bytes = vec![0x22; MAX_EXCHANGE_HASH_SIGNATURE_BYTES + 1];
+        assert!(matches!(
+            VerifiedExchangeHashSignature::verify(&host_blob, &huge_sig, &host_sig_verifier),
+            Err(SshError::Wire(_))
+        ));
+        assert_eq!(MAX_EXCHANGE_HASH_SIGNATURE_BYTES, 4_096);
+        let max_sig_bytes = vec![0x22; MAX_EXCHANGE_HASH_SIGNATURE_BYTES];
+        let max_sig_verifier = MatchingHostSigVerifier {
+            expected_key: host_blob.clone(),
+            expected_alg: "ssh-ed25519",
+            expected_sig: max_sig_bytes.clone(),
+        };
+        let mut max_sig = sample_raw_sig.clone();
+        max_sig.signature_bytes = max_sig_bytes;
+        assert!(
+            VerifiedExchangeHashSignature::verify(&host_blob, &max_sig, &max_sig_verifier).is_ok()
+        );
+
         let base_obs = SshTransportObservation {
             server_banner: "SSH-2.0-OpenSSH_for_Windows_7.9".to_owned(),
             client_kexinit: client_kex,
@@ -1566,11 +2093,8 @@ mod tests {
             strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
             presented_host_key_blob: Some(host_blob.clone()),
-            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
-                signature_algorithm: "ssh-ed25519".to_owned(),
-                signer_public_key_blob: host_blob,
-            }),
-            session_id_sha512: Sha512Digest::from_bytes([0x44; 64]),
+            exchange_hash_signature: Some(sample_raw_sig),
+            session_id_sha512: exchange_hash_digest,
         };
         let verified_win = VerifiedSshHandshake::verify(
             &base_obs,
@@ -1579,8 +2103,26 @@ mod tests {
             AdapterPlatform::WindowsOpenSsh,
             1_700_000_100,
             &NoopCaVerifier,
+            &host_sig_verifier,
         )?;
         assert_eq!(verified_win.observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
+        assert_eq!(
+            verified_win.exchange_hash_signature().signature_algorithm(),
+            "ssh-ed25519"
+        );
+        assert_eq!(
+            verified_win
+                .exchange_hash_signature()
+                .signer_public_key_blob(),
+            host_blob.as_slice()
+        );
+        assert_eq!(
+            verified_win
+                .exchange_hash_signature()
+                .exchange_hash_sha512(),
+            exchange_hash_digest
+        );
+        assert_eq!(verified_win.host_cert_expiry_cap_unix(), None);
         assert_eq!(verified_win.revalidate_host_cert_at(1_700_000_100), Ok(()));
         let props = verified_win.to_negotiated_properties(&endpoint);
         assert_eq!(props.host_endpoint, "linux01.example:22");
@@ -1596,6 +2138,7 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::Wire(_))
         ));
@@ -1614,6 +2157,7 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::TransportFloorRefused(_))
         ));
@@ -1629,31 +2173,35 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::Wire(_))
         ));
 
-        let mut wrong_signer = base_obs.clone();
-        wrong_signer.exchange_hash_signature = Some(VerifiedExchangeHashSignature {
+        let mut bad_sig_bytes = base_obs.clone();
+        bad_sig_bytes.exchange_hash_signature = Some(UnverifiedExchangeHashSignature {
             signature_algorithm: "ssh-ed25519".to_owned(),
-            signer_public_key_blob: encode_ed25519_public_key_blob(&[0xBB; 32])?,
+            exchange_hash: exchange_hash.clone(),
+            signature_bytes: b"forged-signature".to_vec(),
         });
         assert_eq!(
             VerifiedSshHandshake::verify(
-                &wrong_signer,
+                &bad_sig_bytes,
                 &policy,
                 &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::HostKeyMismatch)
         );
 
         let mut wrong_sig_alg = base_obs.clone();
-        wrong_sig_alg.exchange_hash_signature = Some(VerifiedExchangeHashSignature {
+        wrong_sig_alg.exchange_hash_signature = Some(UnverifiedExchangeHashSignature {
             signature_algorithm: "rsa-sha2-512".to_owned(),
-            signer_public_key_blob: base_obs.presented_host_key_blob.clone().unwrap_or_default(),
+            exchange_hash: exchange_hash.clone(),
+            signature_bytes: valid_host_sig.clone(),
         });
         assert_eq!(
             VerifiedSshHandshake::verify(
@@ -1663,9 +2211,26 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::HostKeyMismatch)
         );
+
+        // session_id_sha512 mismatch against SHA-512(exchange_hash) rejected.
+        let mut mismatched_session_id = base_obs.clone();
+        mismatched_session_id.session_id_sha512 = Sha512Digest::from_bytes([0x44; 64]);
+        assert!(matches!(
+            VerifiedSshHandshake::verify(
+                &mismatched_session_id,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+                &host_sig_verifier,
+            ),
+            Err(SshError::Wire(_))
+        ));
 
         // Verify host key & signature binding matrix covers every SSH_HOST_KEY_BINDINGS entry
         // (including RSA SHA-2 mapping) and rejects SHA-1 / mode mismatches with distinct errors.
@@ -1705,6 +2270,7 @@ mod tests {
                 AdapterPlatform::WindowsOpenSsh,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::Validation(_))
         ));
@@ -1720,6 +2286,7 @@ mod tests {
                 AdapterPlatform::WindowsOpenSsh,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::Validation(_))
         ));
@@ -1735,6 +2302,7 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::Wire(_))
         ));
@@ -1750,6 +2318,7 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &host_sig_verifier,
             ),
             Err(SshError::TransportFloorRefused(_))
         ));
@@ -1760,12 +2329,13 @@ mod tests {
         let alt_host_policy = SshHostIdentityPolicy::PinnedHostKey {
             expected_sha512: alt_pin,
         };
+        let alt_sig_verifier = MatchingHostSigVerifier {
+            expected_key: alt_blob.clone(),
+            expected_alg: "ssh-ed25519",
+            expected_sig: valid_host_sig,
+        };
         let mut alt_obs = base_obs;
-        alt_obs.presented_host_key_blob = Some(alt_blob.clone());
-        alt_obs.exchange_hash_signature = Some(VerifiedExchangeHashSignature {
-            signature_algorithm: "ssh-ed25519".to_owned(),
-            signer_public_key_blob: alt_blob,
-        });
+        alt_obs.presented_host_key_blob = Some(alt_blob);
         assert_eq!(
             VerifiedSshHandshake::verify(
                 &alt_obs,
@@ -1774,9 +2344,114 @@ mod tests {
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
+                &alt_sig_verifier,
             ),
             Err(SshError::HostKeyMismatch)
         );
+
+        // Host CA handshake reports exact conservative expiry ceiling (`valid_before - uncertainty`)
+        // and enforces `revalidate_host_cert_at` across the boundary.
+        let ca_key_blob = encode_ed25519_public_key_blob(&[0x55; 32])?;
+        let ca_pin = try_sha512(&ca_key_blob)?;
+        let subject_pk = [0x44u8; 32];
+        let subject_blob = encode_ed25519_public_key_blob(&subject_pk)?;
+        let host_cert_blob = crate::host_identity::OpenSshCertificate::encode_ed25519_cert_v01(
+            &[0x19u8; 32],
+            &subject_pk,
+            7,
+            crate::host_identity::OPENSSH_CERT_TYPE_HOST,
+            "linux01-cert",
+            &["linux01.example"],
+            1_700_000_000,
+            1_700_003_600,
+            &[],
+            &[],
+            &ca_key_blob,
+            b"valid-ca-sig",
+        )?;
+        let ca_host_policy = SshHostIdentityPolicy::PinnedHostCa(SshHostCaPolicy {
+            ca_key_sha512: ca_pin,
+            expected_principal: "linux01.example".to_owned(),
+            principal_binding: SshHostPrincipalBinding::MatchEndpoint,
+            max_cert_validity_secs: 3_600,
+            clock_uncertainty_secs: 30,
+        });
+        let ca_profile = ConnectorProfile::new(
+            tenant.clone(),
+            "prof-ssh-ca-01".to_owned(),
+            "host-linux-01".to_owned(),
+            ConnectorTransport::Ssh,
+            ConnectorCryptoFloor::SshHybridPqKexOrAuthorizedException,
+            "linux01.example:22".to_owned(),
+            Some(ca_pin),
+            None,
+            None,
+            2,
+            1,
+        )?;
+        let ca_appraisal = appraise_transport_floor(
+            &ca_profile,
+            &TransportAppraisalInput {
+                tls_version: None,
+                tls_named_group: None,
+                ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+                presented_host_identity: Some(ca_pin),
+            },
+            &ctx,
+        )?;
+        let ca_transport_policy =
+            SshTransportPolicy::from_appraisal(&endpoint, &ca_appraisal, &ca_host_policy)?;
+        let ca_client_kex = ca_transport_policy.build_client_kexinit([0x21; 16]);
+        let ca_server_kex = SshKexInit {
+            cookie: [0x22; 16],
+            kex_algorithms: vec![
+                SSH_PQ_KEX_PREFERRED.to_owned(),
+                SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+            ],
+            server_host_key_algorithms: vec!["ssh-ed25519-cert-v01@openssh.com".to_owned()],
+            encryption_c2s: vec!["chacha20-poly1305@openssh.com".to_owned()],
+            encryption_s2c: vec!["chacha20-poly1305@openssh.com".to_owned()],
+            mac_c2s: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
+            mac_s2c: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
+            compression_c2s: vec!["none".to_owned()],
+            compression_s2c: vec!["none".to_owned()],
+            languages_c2s: Vec::new(),
+            languages_s2c: Vec::new(),
+            first_kex_packet_follows: false,
+        };
+        let ca_exchange_hash = b"exchange-hash-bytes".to_vec();
+        let ca_exchange_hash_digest = try_sha512(&ca_exchange_hash)?;
+        let ca_sig_verifier = MatchingHostSigVerifier {
+            expected_key: subject_blob,
+            expected_alg: "ssh-ed25519",
+            expected_sig: b"valid-host-sig".to_vec(),
+        };
+        let ca_obs = SshTransportObservation {
+            server_banner: "SSH-2.0-OpenSSH_10.0".to_owned(),
+            client_kexinit: ca_client_kex,
+            server_kexinit: ca_server_kex,
+            strict_kex_enforced: true,
+            observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
+            presented_host_key_blob: Some(host_cert_blob),
+            exchange_hash_signature: Some(UnverifiedExchangeHashSignature {
+                signature_algorithm: "ssh-ed25519".to_owned(),
+                exchange_hash: ca_exchange_hash,
+                signature_bytes: b"valid-host-sig".to_vec(),
+            }),
+            session_id_sha512: ca_exchange_hash_digest,
+        };
+        let verified_ca = VerifiedSshHandshake::verify(
+            &ca_obs,
+            &ca_transport_policy,
+            &ca_host_policy,
+            AdapterPlatform::Unix,
+            1_700_000_100,
+            &NoopCaVerifier,
+            &ca_sig_verifier,
+        )?;
+        assert_eq!(verified_ca.host_cert_expiry_cap_unix(), Some(1_700_003_570));
+        assert_eq!(verified_ca.revalidate_host_cert_at(1_700_003_569), Ok(()));
+        assert!(verified_ca.revalidate_host_cert_at(1_700_003_570).is_err());
 
         Ok(())
     }

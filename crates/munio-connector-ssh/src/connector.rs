@@ -5,6 +5,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use munio_crypto::digest::try_sha512;
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
     ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
@@ -12,16 +13,20 @@ use munio_execution::{
 };
 
 use crate::adapter::{
-    AdapterResponse, FixedSignedAdapter, TypedSshOperation, parse_adapter_response,
+    AdapterEvidenceContext, AdapterResponse, FixedSignedAdapter, TypedSshOperation,
+    parse_adapter_response,
 };
 use crate::auth::{
-    SshAuthMechanism, SshAuthProvider, validate_auth_mechanism, verify_credential_binding,
+    MAX_USER_CERT_LIFETIME_SECS, SshAuthMechanism, SshAuthProvider, validate_auth_mechanism,
+    validate_auth_mechanism_structural, validate_auth_mechanism_with_legacy,
+    verify_credential_binding,
 };
 use crate::channel::{ChannelLimits, ChannelOutput, ExitOutcome};
 use crate::error::SshError;
-use crate::host_identity::{SshHostCaVerifier, SshHostIdentityPolicy};
+use crate::host_identity::{SshHostCaVerifier, SshHostIdentityPolicy, check_cert_validity_window};
 use crate::transport::{
-    SshEndpoint, SshKexProbeResult, SshTransport, SshTransportPolicy, VerifiedSshHandshake,
+    SshEndpoint, SshHostSignatureVerifier, SshKexProbeResult, SshOperationDeadline,
+    SshOperationTimeouts, SshTransport, SshTransportPolicy, VerifiedSshHandshake,
 };
 
 /// Trusted Unix time source queried freshly on every [`SshConnector::acquire`] call.
@@ -63,16 +68,20 @@ pub struct SshConnectorConfig {
     auth_mechanism: SshAuthMechanism,
     adapter: FixedSignedAdapter,
     channel_limits: ChannelLimits,
+    operation_timeouts: SshOperationTimeouts,
     clock_uncertainty_secs: u64,
 }
 
 impl SshConnectorConfig {
-    /// Construct a validated SSH connector configuration.
+    /// Construct a validated SSH connector configuration under default modern-only client
+    /// authentication policy.
     ///
     /// Enforces:
-    /// - Zero-TOFU host identity policy invariants (`PinnedHostKey` or `PinnedHostCa`);
-    /// - Unconditional refusal of password, keyboard-interactive, and `none` auth;
-    /// - Bounded RFC 4254 channel stdout/stderr ceilings.
+    /// - Zero-TOFU host identity policy invariants (`PinnedHostKey` or `PinnedHostCa`), including
+    ///   endpoint-host binding for `PinnedHostCa`;
+    /// - Unconditional refusal of password, keyboard-interactive, `none`, and non-default legacy
+    ///   client auth algorithms;
+    /// - Bounded RFC 4254 channel stdout/stderr ceilings and default per-phase operation timeouts.
     ///
     /// Initializes the conservative credential clock-uncertainty margin from
     /// [`SshHostIdentityPolicy::clock_uncertainty_secs`]. Call
@@ -81,7 +90,8 @@ impl SshConnectorConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::LegacyMechanismRefused`] or [`SshError::Validation`].
+    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
+    /// [`SshError::Wire`], or [`SshError::Validation`].
     pub fn new(
         endpoint: SshEndpoint,
         host_identity_policy: SshHostIdentityPolicy,
@@ -89,7 +99,7 @@ impl SshConnectorConfig {
         adapter: FixedSignedAdapter,
         channel_limits: ChannelLimits,
     ) -> Result<Self, SshError> {
-        host_identity_policy.validate()?;
+        host_identity_policy.validate_for_endpoint_host(endpoint.host())?;
         validate_auth_mechanism(&auth_mechanism)?;
         channel_limits.validate()?;
         let clock_uncertainty_secs = host_identity_policy.clock_uncertainty_secs();
@@ -99,6 +109,42 @@ impl SshConnectorConfig {
             auth_mechanism,
             adapter,
             channel_limits,
+            operation_timeouts: SshOperationTimeouts::default(),
+            clock_uncertainty_secs,
+        })
+    }
+
+    /// Construct a validated SSH connector configuration permitting a structurally valid legacy
+    /// client authentication algorithm from [`crate::wire::SSH_HOST_KEY_BINDINGS`] (such as
+    /// `rsa-sha2-512` or `ecdsa-sha2-nistp256-cert-v01@openssh.com`).
+    ///
+    /// Prohibited mechanisms (`Password`, `KeyboardInteractive`, `None`) remain unconditionally
+    /// refused here, and [`SshConnector::acquire`] still fails closed before dialing unless the
+    /// active [`VerifiedTransportAppraisal::legacy_algorithm_allowlist`] explicitly authorizes
+    /// the configured legacy client algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
+    /// [`SshError::Wire`], or [`SshError::Validation`].
+    pub fn new_with_legacy_client_auth(
+        endpoint: SshEndpoint,
+        host_identity_policy: SshHostIdentityPolicy,
+        auth_mechanism: SshAuthMechanism,
+        adapter: FixedSignedAdapter,
+        channel_limits: ChannelLimits,
+    ) -> Result<Self, SshError> {
+        host_identity_policy.validate_for_endpoint_host(endpoint.host())?;
+        validate_auth_mechanism_structural(&auth_mechanism)?;
+        channel_limits.validate()?;
+        let clock_uncertainty_secs = host_identity_policy.clock_uncertainty_secs();
+        Ok(Self {
+            endpoint,
+            host_identity_policy,
+            auth_mechanism,
+            adapter,
+            channel_limits,
+            operation_timeouts: SshOperationTimeouts::default(),
             clock_uncertainty_secs,
         })
     }
@@ -131,6 +177,27 @@ impl SshConnectorConfig {
     #[must_use]
     pub const fn channel_limits(&self) -> &ChannelLimits {
         &self.channel_limits
+    }
+
+    /// Configured bounded per-phase operation timeouts.
+    #[must_use]
+    pub const fn operation_timeouts(&self) -> SshOperationTimeouts {
+        self.operation_timeouts
+    }
+
+    /// Override per-phase operation timeouts after verifying every phase is non-zero and within
+    /// its hard ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if any configured timeout violates its bounds.
+    pub fn with_operation_timeouts(
+        mut self,
+        operation_timeouts: SshOperationTimeouts,
+    ) -> Result<Self, SshError> {
+        operation_timeouts.validate()?;
+        self.operation_timeouts = operation_timeouts;
+        Ok(self)
     }
 
     /// Configured conservative clock-uncertainty margin in seconds applied when verifying
@@ -173,6 +240,10 @@ pub struct SshSession<C> {
     conn: C,
     endpoint: SshEndpoint,
     handshake: VerifiedSshHandshake,
+    host_identity_kind: &'static str,
+    user_cert_validity_window: Option<(u64, u64, u64)>,
+    cert_expiry_cap_unix: Option<u64>,
+    poisoned: bool,
     last_channel_output: Option<ChannelOutput>,
 }
 
@@ -191,6 +262,13 @@ impl<C> SshSession<C> {
         self.last_channel_output.as_ref()
     }
 
+    /// Returns `true` after mid-flight connection loss or operation deadline expiration has
+    /// permanently poisoned this session against further reuse.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Returns `false` unconditionally: SSH targets (including Windows in-box OpenSSH) never claim
     /// PowerShell JEA equivalence.
     #[must_use]
@@ -200,24 +278,27 @@ impl<C> SshSession<C> {
 }
 
 /// SSH-2.0 [`AgentlessConnector`] policy layer parameterized by pluggable transport,
-/// session-bound auth provider, Host CA signature verifier, and trusted fresh clock source.
-pub struct SshConnector<T, A, V, C = SystemSshClock> {
+/// session-bound auth provider, Host CA signature verifier, host exchange-hash signature
+/// verifier, and trusted fresh clock source.
+pub struct SshConnector<T, A, V, S, C = SystemSshClock> {
     config: SshConnectorConfig,
     transport: T,
     auth_provider: A,
     ca_verifier: V,
+    host_sig_verifier: S,
     clock: C,
 }
 
-impl<T, A, V, C> SshConnector<T, A, V, C> {
-    /// Construct a new [`SshConnector`] with a validated [`SshConnectorConfig`] and fresh
-    /// [`SshClock`] time source.
+impl<T, A, V, S, C> SshConnector<T, A, V, S, C> {
+    /// Construct a new [`SshConnector`] with a validated [`SshConnectorConfig`], cryptographic
+    /// host/CA signature verifiers, and fresh [`SshClock`] time source.
     #[must_use]
     pub const fn new(
         config: SshConnectorConfig,
         transport: T,
         auth_provider: A,
         ca_verifier: V,
+        host_sig_verifier: S,
         clock: C,
     ) -> Self {
         Self {
@@ -225,6 +306,7 @@ impl<T, A, V, C> SshConnector<T, A, V, C> {
             transport,
             auth_provider,
             ca_verifier,
+            host_sig_verifier,
             clock,
         }
     }
@@ -264,21 +346,42 @@ impl<T, A, V, C> SshConnector<T, A, V, C> {
     pub const fn auth_provider_ref(&self) -> &A {
         &self.auth_provider
     }
+
+    /// Borrow the host exchange-hash signature verifier.
+    #[must_use]
+    pub const fn host_sig_verifier_ref(&self) -> &S {
+        &self.host_sig_verifier
+    }
 }
 
-impl<T, A, V, C> SshConnector<T, A, V, C>
+impl<T, A, V, S, C> SshConnector<T, A, V, S, C>
 where
     T: SshTransport,
+    C: SshClock,
 {
-    /// Execute a non-secret `SSH_MSG_KEXINIT` capability probe against the configured endpoint.
+    /// Execute a bounded, non-secret `SSH_MSG_KEXINIT` capability probe against the configured
+    /// endpoint.
     ///
     /// Transmits zero credentials and never starts step execution.
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::Transport`] or [`SshError::Wire`].
+    /// Returns [`SshError::Transport`], [`SshError::Wire`], or [`SshError::Validation`].
     pub fn probe_kexinit(&mut self) -> Result<SshKexProbeResult, SshError> {
-        self.transport.probe_kexinit(self.config.endpoint())
+        let now_before = self.clock.now_unix()?;
+        let deadline = SshOperationDeadline::bounded(
+            now_before,
+            self.config.operation_timeouts().probe_secs,
+            None,
+        )?;
+        let res = self
+            .transport
+            .probe_kexinit(self.config.endpoint(), deadline)?;
+        let now_after = self.clock.now_unix()?;
+        if deadline.is_expired_at(now_after) {
+            return Err(SshError::Transport("ssh kexinit probe exceeded deadline"));
+        }
+        Ok(res)
     }
 
     fn run_typed_operation(
@@ -287,14 +390,60 @@ where
         operation: TypedSshOperation,
         input: &AgentlessStepInput,
     ) -> Result<AdapterResponse, SshError> {
+        if session.poisoned {
+            return Err(SshError::ConnectionLost(
+                "ssh session is poisoned after prior connection loss or deadline expiry",
+            ));
+        }
+
+        let now_before = self.clock.now_unix()?;
+        session.handshake.revalidate_host_cert_at(now_before)?;
+        if let Some((valid_after, valid_before, clock_uncertainty_secs)) =
+            session.user_cert_validity_window
+        {
+            check_cert_validity_window(
+                valid_after,
+                valid_before,
+                MAX_USER_CERT_LIFETIME_SECS,
+                now_before,
+                clock_uncertainty_secs,
+            )
+            .map_err(|_| {
+                SshError::AuthFailed("ssh user certificate expired during active session")
+            })?;
+        }
+        let exec_deadline = SshOperationDeadline::bounded(
+            now_before,
+            self.config.operation_timeouts().exec_secs,
+            session.cert_expiry_cap_unix,
+        )?;
+
         let stdin_bytes = operation.encode_structured_stdin(input)?;
+        let request_sha512 = try_sha512(&stdin_bytes)
+            .map_err(|_| SshError::Validation("failed to hash structured adapter stdin"))?;
         let exec_cmd = self.config.adapter().exec_command(operation);
-        let output = self.transport.exec_fixed_adapter(
+        let output = match self.transport.exec_fixed_adapter(
             &mut session.conn,
             &exec_cmd,
             &stdin_bytes,
             *self.config.channel_limits(),
-        )?;
+            exec_deadline,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                if err.is_connection_lost() {
+                    session.poisoned = true;
+                }
+                return Err(err);
+            }
+        };
+        let now_after = self.clock.now_unix()?;
+        if exec_deadline.is_expired_at(now_after) {
+            session.poisoned = true;
+            return Err(SshError::ConnectionLost(
+                "ssh fixed adapter execution exceeded operation deadline",
+            ));
+        }
         output.validate(*self.config.channel_limits())?;
         session.last_channel_output = Some(output.clone());
 
@@ -304,10 +453,21 @@ where
             ));
         }
 
+        let evidence_ctx = AdapterEvidenceContext {
+            request_sha512,
+            session_id_sha512: session.handshake.session_id_sha512,
+            host_identity_kind: session.host_identity_kind,
+            host_identity_sha512: session.handshake.verified_host_identity,
+        };
+
         match &output.exit {
-            ExitOutcome::ExitStatus(0) => {
-                parse_adapter_response(self.config.adapter(), operation, input, &output.stdout)
-            }
+            ExitOutcome::ExitStatus(0) => parse_adapter_response(
+                self.config.adapter(),
+                operation,
+                input,
+                &output.stdout,
+                &evidence_ctx,
+            ),
             ExitOutcome::ExitStatus(_) => Err(SshError::Channel(
                 "ssh fixed adapter exited with non-zero exit status",
             )),
@@ -321,11 +481,12 @@ where
     }
 }
 
-impl<T, A, V, C> AgentlessConnector for SshConnector<T, A, V, C>
+impl<T, A, V, S, C> AgentlessConnector for SshConnector<T, A, V, S, C>
 where
     T: SshTransport,
     A: SshAuthProvider,
     V: SshHostCaVerifier,
+    S: SshHostSignatureVerifier,
     C: SshClock,
 {
     type Session = SshSession<T::Connection>;
@@ -346,9 +507,26 @@ where
         )
         .map_err(SshError::into_execution_error)?;
 
+        validate_auth_mechanism_with_legacy(
+            self.config.auth_mechanism(),
+            policy.legacy_non_kex_allowlist(),
+        )
+        .map_err(SshError::into_execution_error)?;
+
+        let now_before_connect = self
+            .clock
+            .now_unix()
+            .map_err(SshError::into_execution_error)?;
+        let connect_deadline = SshOperationDeadline::bounded(
+            now_before_connect,
+            self.config.operation_timeouts().connect_secs,
+            None,
+        )
+        .map_err(SshError::into_execution_error)?;
+
         let (mut conn, obs) = self
             .transport
-            .connect(&policy)
+            .connect(&policy, connect_deadline)
             .map_err(SshError::into_execution_error)?;
 
         let now_after_connect = match self.clock.now_unix() {
@@ -358,6 +536,13 @@ where
                 return Err(err.into_execution_error());
             }
         };
+        if connect_deadline.is_expired_at(now_after_connect) {
+            self.transport.close(conn);
+            return Err(
+                SshError::Transport("ssh connect exceeded operation deadline")
+                    .into_execution_error(),
+            );
+        }
 
         let handshake = match VerifiedSshHandshake::verify(
             &obs,
@@ -366,6 +551,7 @@ where
             self.config.adapter().platform(),
             now_after_connect,
             &self.ca_verifier,
+            &self.host_sig_verifier,
         ) {
             Ok(h) => h,
             Err(err) => {
@@ -374,15 +560,19 @@ where
             }
         };
 
-        if let Err(err) = verify_credential_binding(
+        let user_cert_bounds = match verify_credential_binding(
             self.config.auth_mechanism(),
             credential,
             now_after_connect,
             self.config.clock_uncertainty_secs(),
+            policy.legacy_non_kex_allowlist(),
         ) {
-            self.transport.close(conn);
-            return Err(err.into_execution_error());
-        }
+            Ok(bounds) => bounds,
+            Err(err) => {
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
 
         let auth_token = match self.auth_provider.acquire_auth_token(
             self.config.auth_mechanism(),
@@ -416,25 +606,92 @@ where
             credential,
             now_before_auth,
             self.config.clock_uncertainty_secs(),
+            policy.legacy_non_kex_allowlist(),
         ) {
             drop(auth_token);
             self.transport.close(conn);
             return Err(err.into_execution_error());
         }
 
-        let auth_res =
-            self.transport
-                .authenticate(&mut conn, self.config.auth_mechanism(), &auth_token);
+        let host_cap = handshake.host_cert_expiry_cap_unix();
+        let user_cap =
+            user_cert_bounds.map(|(_, vb)| vb.saturating_sub(self.config.clock_uncertainty_secs()));
+        let cert_expiry_cap_unix = match (host_cap, user_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let auth_deadline = match SshOperationDeadline::bounded(
+            now_before_auth,
+            self.config.operation_timeouts().auth_secs,
+            cert_expiry_cap_unix,
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                drop(auth_token);
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
+
+        let auth_res = self.transport.authenticate(
+            &mut conn,
+            self.config.auth_mechanism(),
+            &auth_token,
+            auth_deadline,
+        );
         drop(auth_token);
         if let Err(err) = auth_res {
             self.transport.close(conn);
             return Err(err.into_execution_error());
         }
 
+        let now_after_auth = match self.clock.now_unix() {
+            Ok(ts) => ts,
+            Err(err) => {
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
+        if auth_deadline.is_expired_at(now_after_auth) {
+            self.transport.close(conn);
+            return Err(
+                SshError::Transport("ssh authentication exceeded operation deadline")
+                    .into_execution_error(),
+            );
+        }
+        if let Err(err) = handshake.revalidate_host_cert_at(now_after_auth) {
+            self.transport.close(conn);
+            return Err(err.into_execution_error());
+        }
+        if let Err(err) = verify_credential_binding(
+            self.config.auth_mechanism(),
+            credential,
+            now_after_auth,
+            self.config.clock_uncertainty_secs(),
+            policy.legacy_non_kex_allowlist(),
+        ) {
+            self.transport.close(conn);
+            return Err(err.into_execution_error());
+        }
+
+        let host_identity_kind = if policy.expects_host_certificate() {
+            "pinned_host_ca"
+        } else {
+            "pinned_host_key"
+        };
+        let user_cert_validity_window =
+            user_cert_bounds.map(|(va, vb)| (va, vb, self.config.clock_uncertainty_secs()));
+
         Ok(SshSession {
             conn,
             endpoint: self.config.endpoint().clone(),
             handshake,
+            host_identity_kind,
+            user_cert_validity_window,
+            cert_expiry_cap_unix,
+            poisoned: false,
             last_channel_output: None,
         })
     }
@@ -517,14 +774,14 @@ mod tests {
     use crate::auth::{SshAuthToken, SshPublicKeyAuth, SshUserCertificateAuth};
     use crate::host_identity::{
         OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
-        encode_ed25519_public_key_blob,
+        SshHostPrincipalBinding, encode_ed25519_public_key_blob,
     };
-    use crate::transport::{SshTransportObservation, VerifiedExchangeHashSignature};
+    use crate::transport::{SshTransportObservation, UnverifiedExchangeHashSignature};
     use crate::wire::{SSH_STRICT_KEX_SERVER_EXT, SshKexInit};
 
     struct StubClock {
         now: Cell<u64>,
-        advance_secs: u64,
+        sequence: Vec<u64>,
         fail_after: Option<usize>,
         calls: Cell<usize>,
     }
@@ -533,16 +790,17 @@ mod tests {
         const fn fixed(now: u64) -> Self {
             Self {
                 now: Cell::new(now),
-                advance_secs: 0,
+                sequence: Vec::new(),
                 fail_after: None,
                 calls: Cell::new(0),
             }
         }
 
-        const fn advancing(start: u64, advance_secs: u64) -> Self {
+        fn sequence(points: &[u64]) -> Self {
+            let start = points.first().copied().unwrap_or(0);
             Self {
                 now: Cell::new(start),
-                advance_secs,
+                sequence: points.to_vec(),
                 fail_after: None,
                 calls: Cell::new(0),
             }
@@ -551,7 +809,7 @@ mod tests {
         const fn failing_at(call_index: usize, start: u64) -> Self {
             Self {
                 now: Cell::new(start),
-                advance_secs: 0,
+                sequence: Vec::new(),
                 fail_after: Some(call_index),
                 calls: Cell::new(0),
             }
@@ -565,9 +823,15 @@ mod tests {
             if self.fail_after == Some(idx) {
                 return Err(SshError::Validation("clock unavailable"));
             }
-            let current = self.now.get();
-            self.now.set(current.saturating_add(self.advance_secs));
-            Ok(current)
+            if !self.sequence.is_empty() {
+                let ts = self
+                    .sequence
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| self.sequence.last().copied().unwrap_or(0));
+                return Ok(ts);
+            }
+            Ok(self.now.get())
         }
     }
 
@@ -578,6 +842,33 @@ mod tests {
     struct StubCaVerifier;
     impl SshHostCaVerifier for StubCaVerifier {
         fn verify_host_cert_signature(&self, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), SshError> {
+            Ok(())
+        }
+    }
+
+    struct StubHostSigVerifier {
+        fail: bool,
+    }
+    impl StubHostSigVerifier {
+        const fn ok() -> Self {
+            Self { fail: false }
+        }
+    }
+    impl SshHostSignatureVerifier for StubHostSigVerifier {
+        fn verify_exchange_hash_signature(
+            &self,
+            expected_host_key_blob: &[u8],
+            _: &str,
+            exchange_hash: &[u8],
+            signature_bytes: &[u8],
+        ) -> Result<(), SshError> {
+            if self.fail
+                || expected_host_key_blob.is_empty()
+                || exchange_hash.is_empty()
+                || signature_bytes.is_empty()
+            {
+                return Err(SshError::HostKeyMismatch);
+            }
             Ok(())
         }
     }
@@ -607,12 +898,31 @@ mod tests {
         auth_fail: bool,
         auth_calls: usize,
         closed: usize,
+        last_deadline: Option<SshOperationDeadline>,
+    }
+
+    impl StubTransport {
+        fn new(obs: SshTransportObservation, next_output: Result<ChannelOutput, SshError>) -> Self {
+            Self {
+                obs,
+                next_output,
+                auth_fail: false,
+                auth_calls: 0,
+                closed: 0,
+                last_deadline: None,
+            }
+        }
     }
 
     impl SshTransport for StubTransport {
         type Connection = u64;
 
-        fn probe_kexinit(&mut self, _: &SshEndpoint) -> Result<SshKexProbeResult, SshError> {
+        fn probe_kexinit(
+            &mut self,
+            _: &SshEndpoint,
+            deadline: SshOperationDeadline,
+        ) -> Result<SshKexProbeResult, SshError> {
+            self.last_deadline = Some(deadline);
             let enc = self.obs.server_kexinit.encode()?;
             SshKexProbeResult::from_wire_probe(&self.obs.server_banner, &enc, None)
         }
@@ -620,7 +930,9 @@ mod tests {
         fn connect(
             &mut self,
             policy: &SshTransportPolicy,
+            deadline: SshOperationDeadline,
         ) -> Result<(Self::Connection, SshTransportObservation), SshError> {
+            self.last_deadline = Some(deadline);
             let mut obs = self.obs.clone();
             obs.client_kexinit = policy.build_client_kexinit(obs.client_kexinit.cookie);
             Ok((1, obs))
@@ -631,7 +943,9 @@ mod tests {
             _: &mut Self::Connection,
             _: &SshAuthMechanism,
             _: &SshAuthToken,
+            deadline: SshOperationDeadline,
         ) -> Result<(), SshError> {
+            self.last_deadline = Some(deadline);
             self.auth_calls += 1;
             if self.auth_fail {
                 return Err(SshError::AuthFailed("peer rejected publickey"));
@@ -645,7 +959,9 @@ mod tests {
             _: &str,
             _: &[u8],
             _: ChannelLimits,
+            deadline: SshOperationDeadline,
         ) -> Result<ChannelOutput, SshError> {
+            self.last_deadline = Some(deadline);
             self.next_output.clone()
         }
 
@@ -739,6 +1055,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let host_blob = encode_ed25519_public_key_blob(&[0x42; 32])?;
         let host_pin = try_sha512(&host_blob)?;
+        let client_pk_blob = encode_ed25519_public_key_blob(&[0x55; 32])?;
+        let client_pk_pin = try_sha512(&client_pk_blob)?;
         let endpoint = SshEndpoint::parse("linux01.example:22")?;
         let adapter = FixedSignedAdapter::new(
             AdapterPlatform::Unix,
@@ -753,7 +1071,8 @@ mod tests {
             SshAuthMechanism::PublicKey(SshPublicKeyAuth {
                 username: "munio_svc".to_owned(),
                 key_algorithm: "ssh-ed25519".to_owned(),
-                public_key_sha512: digest(0x55),
+                public_key_blob: client_pk_blob.clone(),
+                public_key_sha512: client_pk_pin,
             }),
             adapter,
             ChannelLimits::default(),
@@ -764,9 +1083,24 @@ mod tests {
             cfg.channel_limits().max_stdout_bytes,
             ChannelLimits::default().max_stdout_bytes
         );
+        assert_eq!(cfg.operation_timeouts(), SshOperationTimeouts::default());
+        assert!(matches!(
+            cfg.clone().with_operation_timeouts(SshOperationTimeouts {
+                probe_secs: 0,
+                ..SshOperationTimeouts::default()
+            }),
+            Err(SshError::Validation(_))
+        ));
 
         let appraisal = make_appraisal(host_pin)?;
-        let cred = make_credential(digest(0x55))?;
+        let cred = make_credential(client_pk_pin)?;
+        let exchange_hash = b"connector-unit-exchange-hash-H32".to_vec();
+        let session_id_sha512 = try_sha512(&exchange_hash)?;
+        let raw_host_sig = UnverifiedExchangeHashSignature {
+            signature_algorithm: "ssh-ed25519".to_owned(),
+            exchange_hash: exchange_hash.clone(),
+            signature_bytes: b"valid-exchange-hash-signature".to_vec(),
+        };
 
         // 1. Wrong host key closes connection and NEVER invokes auth provider.
         let wrong_host_blob = encode_ed25519_public_key_blob(&[0x99; 32])?;
@@ -776,30 +1110,23 @@ mod tests {
             server_kexinit: base_server_kex(&[SSH_PQ_KEX_PREFERRED], &["ssh-ed25519"]),
             strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
-            presented_host_key_blob: Some(wrong_host_blob.clone()),
-            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
-                signature_algorithm: "ssh-ed25519".to_owned(),
-                signer_public_key_blob: wrong_host_blob,
-            }),
-            session_id_sha512: digest(0x77),
+            presented_host_key_blob: Some(wrong_host_blob),
+            exchange_hash_signature: Some(raw_host_sig.clone()),
+            session_id_sha512,
         };
         let mut conn_bad = SshConnector::new(
             cfg.clone(),
-            StubTransport {
-                obs: bad_obs,
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(bad_obs, Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
+            StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_000_100),
         );
         assert_eq!(conn_bad.transport(), ConnectorTransport::Ssh);
+        assert!(!conn_bad.host_sig_verifier_ref().fail);
         assert!(conn_bad.probe_kexinit().is_ok());
         assert_eq!(conn_bad.auth_provider_ref().calls, 0);
         assert!(matches!(
@@ -816,28 +1143,20 @@ mod tests {
             server_kexinit: base_server_kex(&[SSH_PQ_KEX_PREFERRED], &["ssh-ed25519"]),
             strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
-            presented_host_key_blob: Some(host_blob.clone()),
-            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
-                signature_algorithm: "ssh-ed25519".to_owned(),
-                signer_public_key_blob: host_blob,
-            }),
-            session_id_sha512: digest(0x77),
+            presented_host_key_blob: Some(host_blob),
+            exchange_hash_signature: Some(raw_host_sig.clone()),
+            session_id_sha512,
         };
         if let Ok(wrong_cred) = make_credential(digest(0xEE)) {
             let mut c = SshConnector::new(
                 cfg.clone(),
-                StubTransport {
-                    obs: good_obs.clone(),
-                    next_output: Err(SshError::Transport("unused")),
-                    auth_fail: false,
-                    auth_calls: 0,
-                    closed: 0,
-                },
+                StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
                 StubAuthProvider {
                     calls: 0,
                     fail: false,
                 },
                 StubCaVerifier,
+                StubHostSigVerifier::ok(),
                 StubClock::fixed(1_700_000_100),
             );
             assert!(matches!(
@@ -851,18 +1170,13 @@ mod tests {
         {
             let mut c = SshConnector::new(
                 cfg.clone(),
-                StubTransport {
-                    obs: good_obs.clone(),
-                    next_output: Err(SshError::Transport("unused")),
-                    auth_fail: false,
-                    auth_calls: 0,
-                    closed: 0,
-                },
+                StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
                 StubAuthProvider {
                     calls: 0,
                     fail: true,
                 },
                 StubCaVerifier,
+                StubHostSigVerifier::ok(),
                 StubClock::fixed(1_700_000_100),
             );
             assert!(matches!(
@@ -873,20 +1187,17 @@ mod tests {
         }
 
         {
+            let mut tr = StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused")));
+            tr.auth_fail = true;
             let mut c = SshConnector::new(
                 cfg.clone(),
-                StubTransport {
-                    obs: good_obs.clone(),
-                    next_output: Err(SshError::Transport("unused")),
-                    auth_fail: true,
-                    auth_calls: 0,
-                    closed: 0,
-                },
+                tr,
                 StubAuthProvider {
                     calls: 0,
                     fail: false,
                 },
                 StubCaVerifier,
+                StubHostSigVerifier::ok(),
                 StubClock::fixed(1_700_000_100),
             );
             assert!(matches!(
@@ -896,7 +1207,7 @@ mod tests {
             assert_eq!(c.transport_ref().closed, 1);
         }
 
-        // 3. Valid session exercises exit status, exit signal, truncation, missing exit, and release.
+        // 3. Valid session exercises exit status, exit signal, truncation, missing exit, poisoning, and release.
         let input = AgentlessStepInput {
             target_id: "host-linux-01".to_owned(),
             step_id: "action-ssh-unit".to_owned(),
@@ -906,24 +1217,22 @@ mod tests {
         };
         let mut c = SshConnector::new(
             cfg.clone(),
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Ok(ChannelOutput {
+            StubTransport::new(
+                good_obs.clone(),
+                Ok(ChannelOutput {
                     stdout: b"{}".to_vec(),
                     stderr: Vec::new(),
                     stdout_truncated: true,
                     stderr_truncated: false,
                     exit: ExitOutcome::ExitStatus(0),
                 }),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            ),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
+            StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_000_100),
         );
         c.clock_mut().now.set(1_700_000_200);
@@ -931,6 +1240,7 @@ mod tests {
         assert_eq!(c.config().endpoint().port(), 22);
         let mut sess = c.acquire(&appraisal, &cred)?;
         assert!(!sess.is_jea_equivalent());
+        assert!(!sess.is_poisoned());
         assert_eq!(sess.handshake().observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
         assert!(c.negotiated_properties(&sess).is_ok());
 
@@ -1037,13 +1347,24 @@ mod tests {
             Err(ExecutionError::Connector(_))
         ));
         assert_eq!(sess.last_channel_output(), prev_output.as_ref());
+        assert!(!sess.is_poisoned());
 
-        // Mid-flight connection lost maps to ConnectionLost for step & postcondition, Err for boot probe.
+        // Mid-flight connection lost maps to ConnectionLost for step & postcondition, poisons
+        // the session against subsequent reuse, and returns Err for boot probe.
         c.transport_mut().next_output = Err(SshError::ConnectionLost("tcp reset"));
         assert_eq!(
             c.execute_step(&mut sess, &input),
             Ok(ConnectorStepResult::ConnectionLost)
         );
+        assert!(sess.is_poisoned());
+        // Even if the transport were to yield Ok afterwards, the poisoned session refuses reuse.
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: b"{}".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitStatus(0),
+        });
         assert_eq!(
             c.verify_postcondition(&mut sess, &input),
             Ok(PostconditionResult::ConnectionLost)
@@ -1056,8 +1377,8 @@ mod tests {
         c.release(sess);
         assert_eq!(c.transport_ref().closed, 1);
 
-        // 4. Fresh post-connect & pre-auth clock sampling rejects user cert that expires during
-        // acquire_auth_token (between post-connect check and pre-auth revalidation).
+        // 4. Fresh post-connect, pre-auth, and post-auth clock sampling rejects certs/creds that
+        // expire during acquire_auth_token or authenticate.
         let user_ca_key = b"ssh-ed25519-user-ca-key";
         let user_ca_pin = try_sha512(user_ca_key)?;
         let derive_test_nonce = |seed: u64| -> Vec<u8> {
@@ -1101,23 +1422,18 @@ mod tests {
             cfg.adapter().clone(),
             *cfg.channel_limits(),
         )?;
-        // First clock read (post-connect) = 1_700_000_100 (valid); second read (pre-auth) =
-        // 1_700_003_600 (expired) -> must reject BEFORE transport.authenticate and close conn.
+        // Call 0 (before connect) = 100, call 1 (after connect) = 101 (valid), call 2 (pre-auth)
+        // = 3_600 (expired) -> must reject BEFORE transport.authenticate and close conn.
         let mut mid_acquire_expiring = SshConnector::new(
             advancing_cfg.clone(),
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
-            StubClock::advancing(1_700_000_100, 3_500),
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_000_100, 1_700_000_101, 1_700_003_600]),
         );
         assert!(matches!(
             mid_acquire_expiring.acquire(&appraisal, &user_cred),
@@ -1153,6 +1469,7 @@ mod tests {
             SshHostIdentityPolicy::PinnedHostCa(SshHostCaPolicy {
                 ca_key_sha512: host_ca_pin,
                 expected_principal: "linux01.example".to_owned(),
+                principal_binding: SshHostPrincipalBinding::MatchEndpoint,
                 max_cert_validity_secs: 3_600,
                 clock_uncertainty_secs: 30,
             }),
@@ -1173,27 +1490,19 @@ mod tests {
             strict_kex_enforced: true,
             observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
             presented_host_key_blob: Some(host_cert_blob),
-            exchange_hash_signature: Some(VerifiedExchangeHashSignature {
-                signature_algorithm: "ssh-ed25519".to_owned(),
-                signer_public_key_blob: encode_ed25519_public_key_blob(&host_subj_pk)?,
-            }),
-            session_id_sha512: digest(0x77),
+            exchange_hash_signature: Some(raw_host_sig),
+            session_id_sha512,
         };
         let mut expiring_host_cert_conn = SshConnector::new(
             host_ca_cfg.clone(),
-            StubTransport {
-                obs: host_ca_obs,
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(host_ca_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
-            StubClock::advancing(1_700_000_100, 3_500),
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_000_100, 1_700_000_101, 1_700_003_600]),
         );
         assert!(matches!(
             expiring_host_cert_conn.acquire(&host_ca_appraisal, &cred),
@@ -1203,23 +1512,37 @@ mod tests {
         assert_eq!(expiring_host_cert_conn.transport_ref().auth_calls, 0);
         assert_eq!(expiring_host_cert_conn.transport_ref().closed, 1);
 
-        // 4b. PublicKey BoundCredential expiry is enforced both post-connect and pre-auth,
-        // including when clock_uncertainty_secs is non-zero or when a user certificate outlives
-        // its step-bound credential.
-        let mut pk_expired_during_connect = SshConnector::new(
+        // Post-auth expiry: credential expires during `transport.authenticate` -> rejected and closed.
+        let mut post_auth_cred_expired = SshConnector::new(
             cfg.clone(),
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_002_990, 1_700_002_991, 1_700_002_992, 1_700_003_000]),
+        );
+        assert!(matches!(
+            post_auth_cred_expired.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(post_auth_cred_expired.transport_ref().auth_calls, 1);
+        assert_eq!(post_auth_cred_expired.transport_ref().closed, 1);
+
+        // 4b. PublicKey BoundCredential expiry is enforced both post-connect and pre-auth,
+        // including when clock_uncertainty_secs is non-zero or when a user certificate outlives
+        // its step-bound credential.
+        let mut pk_expired_during_connect = SshConnector::new(
+            cfg.clone(),
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_003_000),
         );
         assert!(matches!(
@@ -1232,19 +1555,14 @@ mod tests {
 
         let mut pk_expired_during_signing = SshConnector::new(
             cfg.clone(),
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
-            StubClock::advancing(1_700_002_999, 1),
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_002_998, 1_700_002_999, 1_700_003_000]),
         );
         assert!(matches!(
             pk_expired_during_signing.acquire(&appraisal, &cred),
@@ -1286,19 +1604,14 @@ mod tests {
         )?;
         let mut uc_cred_expired_during_signing = SshConnector::new(
             long_lived_cfg,
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
-            StubClock::advancing(1_700_002_999, 1),
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_002_998, 1_700_002_999, 1_700_003_000]),
         );
         assert!(matches!(
             uc_cred_expired_during_signing.acquire(&appraisal, &long_lived_cred),
@@ -1328,18 +1641,13 @@ mod tests {
         // At 1_700_002_970 with uncertainty=30, latest=1_700_003_000 == expires_at -> refused.
         let mut skewed_refused = SshConnector::new(
             skewed_cfg.clone(),
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
+            StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_002_970),
         );
         assert!(matches!(
@@ -1353,18 +1661,13 @@ mod tests {
         // At 1_700_002_969 with uncertainty=30, latest=1_700_002_999 < expires_at -> admitted.
         let mut skewed_admitted = SshConnector::new(
             skewed_cfg,
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
+            StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_002_969),
         );
         let skewed_sess = skewed_admitted.acquire(&appraisal, &cred)?;
@@ -1372,50 +1675,254 @@ mod tests {
         skewed_admitted.release(skewed_sess);
         assert_eq!(skewed_admitted.transport_ref().closed, 1);
 
-        // 5. Failing clock (both post-connect and pre-auth) fails closed and closes connection.
-        let mut broken_clock_post = SshConnector::new(
-            cfg.clone(),
-            StubTransport {
-                obs: good_obs.clone(),
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
-            StubAuthProvider {
-                calls: 0,
-                fail: false,
-            },
-            StubCaVerifier,
-            StubClock::failing_at(0, 1_700_000_100),
-        );
-        assert!(matches!(
-            broken_clock_post.acquire(&appraisal, &cred),
-            Err(ExecutionError::Validation(_))
-        ));
-        assert_eq!(broken_clock_post.transport_ref().closed, 1);
+        // 4c. Deadline enforcement across probe, connect, auth, and exec + user-cert session
+        // revalidation + cert-expiry deadline capping.
+        let short_timeouts = SshOperationTimeouts {
+            probe_secs: 5,
+            connect_secs: 10,
+            auth_secs: 10,
+            exec_secs: 20,
+        };
+        let timed_cfg = cfg.clone().with_operation_timeouts(short_timeouts)?;
+        assert_eq!(timed_cfg.operation_timeouts(), short_timeouts);
 
-        let mut broken_clock_pre_auth = SshConnector::new(
-            cfg,
-            StubTransport {
-                obs: good_obs,
-                next_output: Err(SshError::Transport("unused")),
-                auth_fail: false,
-                auth_calls: 0,
-                closed: 0,
-            },
+        // Probe exceeding deadline fails closed.
+        let mut probe_slow = SshConnector::new(
+            timed_cfg.clone(),
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
             StubAuthProvider {
                 calls: 0,
                 fail: false,
             },
             StubCaVerifier,
-            StubClock::failing_at(1, 1_700_000_100),
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_000_100, 1_700_000_105]),
         );
         assert!(matches!(
-            broken_clock_pre_auth.acquire(&appraisal, &cred),
-            Err(ExecutionError::Validation(_))
+            probe_slow.probe_kexinit(),
+            Err(SshError::Transport(_))
         ));
-        assert_eq!(broken_clock_pre_auth.transport_ref().closed, 1);
+
+        // Connect exceeding deadline closes conn and fails closed.
+        let mut connect_slow = SshConnector::new(
+            timed_cfg.clone(),
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_000_100, 1_700_000_110]),
+        );
+        assert!(matches!(
+            connect_slow.acquire(&appraisal, &cred),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert_eq!(connect_slow.transport_ref().closed, 1);
+
+        // Auth exceeding deadline closes conn and fails closed.
+        let mut auth_slow = SshConnector::new(
+            timed_cfg.clone(),
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[1_700_000_100, 1_700_000_101, 1_700_000_102, 1_700_000_112]),
+        );
+        assert!(matches!(
+            auth_slow.acquire(&appraisal, &cred),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert_eq!(auth_slow.transport_ref().closed, 1);
+
+        // Exec exceeding deadline poisons session and returns ConnectionLost.
+        let mut exec_slow = SshConnector::new(
+            timed_cfg,
+            StubTransport::new(
+                good_obs.clone(),
+                Ok(ChannelOutput {
+                    stdout: b"{}".to_vec(),
+                    stderr: Vec::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    exit: ExitOutcome::ExitStatus(0),
+                }),
+            ),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[
+                1_700_000_100,
+                1_700_000_100,
+                1_700_000_100,
+                1_700_000_100,
+                1_700_000_100, // exec now_before (deadline = 120)
+                1_700_000_120, // exec now_after (expired)
+            ]),
+        );
+        let mut slow_sess = exec_slow.acquire(&appraisal, &cred)?;
+        assert_eq!(
+            exec_slow.execute_step(&mut slow_sess, &input),
+            Ok(ConnectorStepResult::ConnectionLost)
+        );
+        assert!(slow_sess.is_poisoned());
+        exec_slow.release(slow_sess);
+
+        // Host CA + UserCertificate active session caps exec deadline to min(host_cap, user_cap)
+        // and rejects exec once user certificate expires mid-session.
+        let host_and_user_cfg = SshConnectorConfig::new(
+            cfg.endpoint().clone(),
+            host_ca_cfg.host_identity_policy().clone(),
+            advancing_cfg.auth_mechanism().clone(),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+        )?;
+        let mut capped_conn = SshConnector::new(
+            host_and_user_cfg,
+            StubTransport::new(
+                host_ca_obs,
+                Ok(ChannelOutput {
+                    stdout: b"{}".to_vec(),
+                    stderr: Vec::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    exit: ExitOutcome::ExitStatus(0),
+                }),
+            ),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[
+                1_700_002_960,
+                1_700_002_960,
+                1_700_002_960,
+                1_700_002_960,
+                1_700_002_965, // exec before -> deadline capped to 1_700_002_970 (3000 - 30)
+                1_700_002_966, // exec after (still < 2970)
+                1_700_002_970, // next exec before -> user/host cert expired!
+            ]),
+        );
+        let mut capped_sess = capped_conn.acquire(&host_ca_appraisal, &user_cred)?;
+        assert_eq!(
+            capped_conn.transport_ref().last_deadline,
+            Some(SshOperationDeadline::from_unix_secs(1_700_002_970)?)
+        );
+        // First exec passes deadline check (fails adapter JSON parse on `{}`), verifying cap.
+        assert!(capped_conn.execute_step(&mut capped_sess, &input).is_err());
+        assert_eq!(
+            capped_conn.transport_ref().last_deadline,
+            Some(SshOperationDeadline::from_unix_secs(1_700_002_970)?)
+        );
+        // Next exec at 1_700_002_970 fails closed before invoking transport due to cert expiry.
+        assert!(matches!(
+            capped_conn.execute_step(&mut capped_sess, &input),
+            Err(ExecutionError::HostKeyMismatch)
+        ));
+        capped_conn.release(capped_sess);
+
+        // User cert expiry alone on PinnedHostKey session fails with AuthDenied before exec.
+        let mut user_cert_only_conn = SshConnector::new(
+            advancing_cfg,
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::sequence(&[
+                1_700_002_990,
+                1_700_002_990,
+                1_700_002_990,
+                1_700_002_990,
+                1_700_003_000, // exec before -> user cert expired!
+            ]),
+        );
+        let mut uc_sess = user_cert_only_conn.acquire(&appraisal, &user_cred)?;
+        assert!(matches!(
+            user_cert_only_conn.execute_step(&mut uc_sess, &input),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        user_cert_only_conn.release(uc_sess);
+
+        // 4d. Legacy client auth config (`new_with_legacy_client_auth`) rejects prohibited methods
+        // and refuses acquisition when appraisal carries no legacy allowlist.
+        assert!(matches!(
+            SshConnectorConfig::new_with_legacy_client_auth(
+                cfg.endpoint().clone(),
+                cfg.host_identity_policy().clone(),
+                SshAuthMechanism::Password,
+                cfg.adapter().clone(),
+                *cfg.channel_limits(),
+            ),
+            Err(SshError::LegacyMechanismRefused(_))
+        ));
+        let mut rsa_blob_w = crate::wire::SshWireWriter::new();
+        rsa_blob_w.write_bytes(b"ssh-rsa")?;
+        rsa_blob_w.write_bytes(&[0x01, 0x00, 0x01])?;
+        rsa_blob_w.write_bytes(&[0x00, 0x80, 0x01])?;
+        let rsa_blob = rsa_blob_w.into_bytes();
+        let rsa_pin = try_sha512(&rsa_blob)?;
+        let legacy_client_cfg = SshConnectorConfig::new_with_legacy_client_auth(
+            cfg.endpoint().clone(),
+            cfg.host_identity_policy().clone(),
+            SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+                username: "munio_svc".to_owned(),
+                key_algorithm: "rsa-sha2-512".to_owned(),
+                public_key_blob: rsa_blob,
+                public_key_sha512: rsa_pin,
+            }),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+        )?;
+        let rsa_cred = make_credential(rsa_pin)?;
+        let mut legacy_no_exc = SshConnector::new(
+            legacy_client_cfg,
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubHostSigVerifier::ok(),
+            StubClock::fixed(1_700_000_100),
+        );
+        assert!(matches!(
+            legacy_no_exc.acquire(&appraisal, &rsa_cred),
+            Err(ExecutionError::CapabilityUnavailable { limit_id: None, .. })
+        ));
+        assert_eq!(legacy_no_exc.transport_ref().closed, 0);
+
+        // 5. Failing clock (before connect, post-connect, pre-auth, post-auth) fails closed.
+        for fail_idx in 0..=3 {
+            let mut broken_clock = SshConnector::new(
+                cfg.clone(),
+                StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+                StubAuthProvider {
+                    calls: 0,
+                    fail: false,
+                },
+                StubCaVerifier,
+                StubHostSigVerifier::ok(),
+                StubClock::failing_at(fail_idx, 1_700_000_100),
+            );
+            assert!(matches!(
+                broken_clock.acquire(&appraisal, &cred),
+                Err(ExecutionError::Validation(_))
+            ));
+            let expected_closes = usize::from(fail_idx > 0);
+            assert_eq!(broken_clock.transport_ref().closed, expected_closes);
+        }
 
         // 6. SystemSshClock returns post-epoch Unix seconds and helper rejects pre-epoch times.
         let sys_now = SystemSshClock.now_unix()?;
