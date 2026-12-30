@@ -2355,8 +2355,17 @@ mod tests {
         let ca_pin = try_sha512(&ca_key_blob)?;
         let subject_pk = [0x44u8; 32];
         let subject_blob = encode_ed25519_public_key_blob(&subject_pk)?;
+        let mut nonce_state: u64 = 0x484F_5354_4345_5254;
+        let mut host_cert_nonce = Vec::with_capacity(32);
+        while host_cert_nonce.len() < 32 {
+            nonce_state = nonce_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = nonce_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            host_cert_nonce.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
         let host_cert_blob = crate::host_identity::OpenSshCertificate::encode_ed25519_cert_v01(
-            &[0x19u8; 32],
+            &host_cert_nonce,
             &subject_pk,
             7,
             crate::host_identity::OPENSSH_CERT_TYPE_HOST,
