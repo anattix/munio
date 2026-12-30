@@ -129,7 +129,8 @@ pub enum ExportProtocol {
     GrafanaLokiOtlp,
     /// Grafana Mimir native OTLP HTTP metrics endpoint (`/otlp/v1/metrics`).
     GrafanaMimirOtlp,
-    /// Grafana Tempo native OTLP HTTP traces endpoint (`/otlp/v1/traces`).
+    /// Grafana Tempo native OTLP HTTP traces endpoint (`/v1/traces` direct or `/otlp/v1/traces`
+    /// via gateway).
     GrafanaTempoOtlp,
     /// Splunk HTTP Event Collector (`/services/collector/event`), strictly distinct from OTLP.
     SplunkHec,
@@ -187,15 +188,16 @@ impl ExportProtocol {
         }
     }
 
-    /// Mandatory endpoint path suffix enforced by this protocol, if any.
+    /// Accepted mandatory endpoint path suffixes enforced by this protocol (empty when any
+    /// normalized path is accepted).
     #[must_use]
-    pub const fn required_path_suffix(self) -> Option<&'static str> {
+    pub const fn required_path_suffixes(self) -> &'static [&'static str] {
         match self {
-            Self::OtlpGrpc | Self::OtlpHttp => None,
-            Self::GrafanaLokiOtlp => Some("/otlp/v1/logs"),
-            Self::GrafanaMimirOtlp => Some("/otlp/v1/metrics"),
-            Self::GrafanaTempoOtlp => Some("/otlp/v1/traces"),
-            Self::SplunkHec => Some("/services/collector/event"),
+            Self::OtlpGrpc | Self::OtlpHttp => &[],
+            Self::GrafanaLokiOtlp => &["/otlp/v1/logs"],
+            Self::GrafanaMimirOtlp => &["/otlp/v1/metrics"],
+            Self::GrafanaTempoOtlp => &["/v1/traces", "/otlp/v1/traces"],
+            Self::SplunkHec => &["/services/collector/event"],
         }
     }
 }
@@ -334,7 +336,7 @@ impl EndpointUrl {
     /// [`TelemetryError::EndpointContainsQueryOrFragment`] for query strings or fragments,
     /// [`TelemetryError::EndpointContainsCredentials`] for embedded authority credentials,
     /// [`TelemetryError::EndpointPathMismatch`] when the path does not satisfy
-    /// `protocol.required_path_suffix()`, or [`TelemetryError::InvalidEndpointUrl`] for malformed
+    /// [`ExportProtocol::required_path_suffixes`], or [`TelemetryError::InvalidEndpointUrl`] for malformed
     /// RFC 1123 host/IP/port/path syntax or percent-encoded path segments.
     pub fn parse_for_protocol(raw: &str, protocol: ExportProtocol) -> Result<Self, TelemetryError> {
         if raw.is_empty() || raw.len() > MAX_ENDPOINT_URL_BYTES {
@@ -368,11 +370,14 @@ impl EndpointUrl {
         validate_authority(authority)?;
         validate_path(path)?;
 
-        if let Some(required_suffix) = protocol.required_path_suffix()
-            && !path.ends_with(required_suffix)
+        let required_suffixes = protocol.required_path_suffixes();
+        if !required_suffixes.is_empty()
+            && !required_suffixes
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
         {
             return Err(TelemetryError::EndpointPathMismatch {
-                expected_suffix: required_suffix,
+                expected_suffixes: required_suffixes,
             });
         }
         Ok(Self(raw.to_owned()))
@@ -703,6 +708,14 @@ impl DestinationConfig {
 
     /// Override the per-destination bounded queue byte budget (`MIN_QUEUE_MAX_BYTES..=MAX_QUEUE_MAX_BYTES`).
     ///
+    /// # Memory Guarantee Scope
+    ///
+    /// Enforces a conservative ceiling over the destination's live queue footprint: full inline
+    /// queue slot storage (`QueuedItem`) for queued and in-flight items, owned heap capacities
+    /// (`String`, `Vec`, and conservative `BTreeMap` node upper bounds), and `VecDeque` spare slot
+    /// capacity. Allocator metadata/fragmentation, external transport worker buffers, and
+    /// transient per-flush serialization buffers are outside this queue ceiling.
+    ///
     /// # Errors
     ///
     /// Returns [`TelemetryError::InvalidField`] if `queue_max_bytes` falls outside
@@ -797,7 +810,9 @@ impl DestinationConfig {
         self.queue_capacity
     }
 
-    /// Maximum bounded queue memory budget in bytes for this destination.
+    /// Maximum bounded queue memory budget in bytes for this destination (covers inline queue
+    /// slots for queued and in-flight items, owned heap capacities, and queue spare slot
+    /// capacity; excludes allocator metadata and external transport/serialization buffers).
     #[must_use]
     pub const fn queue_max_bytes(&self) -> usize {
         self.queue_max_bytes

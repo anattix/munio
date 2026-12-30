@@ -193,6 +193,14 @@ pub fn encode_otlp_logs_batch(
     config: &DestinationConfig,
     records: &[TelemetryRecord],
 ) -> Result<EncodedPayload, TelemetryError> {
+    let refs: Vec<&TelemetryRecord> = records.iter().collect();
+    encode_otlp_logs_refs(config, &refs)
+}
+
+pub(crate) fn encode_otlp_logs_refs(
+    config: &DestinationConfig,
+    records: &[&TelemetryRecord],
+) -> Result<EncodedPayload, TelemetryError> {
     if !config.protocol().is_otlp() || !config.protocol().supports_signal(SignalKind::Logs) {
         return Err(TelemetryError::IncompatibleProtocol {
             protocol: config.protocol().as_str(),
@@ -205,7 +213,7 @@ pub fn encode_otlp_logs_batch(
             reason: "log batch must be non-empty",
         });
     }
-    for rec in records {
+    for &rec in records {
         if rec.record_class().signal_kind() != SignalKind::Logs {
             return Err(TelemetryError::InvalidField {
                 field: "records",
@@ -230,7 +238,7 @@ pub fn encode_otlp_logs_batch(
     }
 
     let mut log_records = Vec::with_capacity(records.len());
-    for rec in records {
+    for &rec in records {
         let attrs = build_record_otlp_attributes(rec);
         let mut lr = BTreeMap::new();
         lr.insert(
@@ -313,6 +321,14 @@ pub fn encode_otlp_metrics_batch(
     config: &DestinationConfig,
     samples: &[MetricSample],
 ) -> Result<EncodedPayload, TelemetryError> {
+    let refs: Vec<&MetricSample> = samples.iter().collect();
+    encode_otlp_metrics_refs(config, &refs)
+}
+
+pub(crate) fn encode_otlp_metrics_refs(
+    config: &DestinationConfig,
+    samples: &[&MetricSample],
+) -> Result<EncodedPayload, TelemetryError> {
     if !config.protocol().is_otlp() || !config.protocol().supports_signal(SignalKind::Metrics) {
         return Err(TelemetryError::IncompatibleProtocol {
             protocol: config.protocol().as_str(),
@@ -342,7 +358,7 @@ pub fn encode_otlp_metrics_batch(
     }
 
     let mut metrics_arr = Vec::with_capacity(samples.len());
-    for sample in samples {
+    for &sample in samples {
         let dp_attrs: Vec<JsonValue> = sample
             .labels()
             .iter()
@@ -453,6 +469,14 @@ pub fn encode_otlp_traces_batch(
     config: &DestinationConfig,
     records: &[TelemetryRecord],
 ) -> Result<EncodedPayload, TelemetryError> {
+    let refs: Vec<&TelemetryRecord> = records.iter().collect();
+    encode_otlp_traces_refs(config, &refs)
+}
+
+pub(crate) fn encode_otlp_traces_refs(
+    config: &DestinationConfig,
+    records: &[&TelemetryRecord],
+) -> Result<EncodedPayload, TelemetryError> {
     if !config.protocol().is_otlp() || !config.protocol().supports_signal(SignalKind::Traces) {
         return Err(TelemetryError::IncompatibleProtocol {
             protocol: config.protocol().as_str(),
@@ -465,7 +489,7 @@ pub fn encode_otlp_traces_batch(
             reason: "trace batch must be non-empty",
         });
     }
-    for rec in records {
+    for &rec in records {
         if rec.record_class() != RecordClass::OperationalTrace {
             return Err(TelemetryError::InvalidField {
                 field: "records",
@@ -490,7 +514,7 @@ pub fn encode_otlp_traces_batch(
     }
 
     let mut spans = Vec::with_capacity(records.len());
-    for rec in records {
+    for &rec in records {
         let (Some(trace_id), Some(span_id)) = (rec.trace_id(), rec.span_id()) else {
             return Err(TelemetryError::InvalidField {
                 field: "trace_id",
@@ -577,6 +601,14 @@ pub fn encode_splunk_hec_batch(
     config: &DestinationConfig,
     records: &[TelemetryRecord],
 ) -> Result<EncodedPayload, TelemetryError> {
+    let refs: Vec<&TelemetryRecord> = records.iter().collect();
+    encode_splunk_hec_refs(config, &refs)
+}
+
+pub(crate) fn encode_splunk_hec_refs(
+    config: &DestinationConfig,
+    records: &[&TelemetryRecord],
+) -> Result<EncodedPayload, TelemetryError> {
     if !config.protocol().is_splunk_hec() {
         return Err(TelemetryError::IncompatibleProtocol {
             protocol: config.protocol().as_str(),
@@ -614,7 +646,7 @@ pub fn encode_splunk_hec_batch(
     let mut lines = Vec::with_capacity(records.len());
     let mut total_bytes = 0usize;
     let max_request_bytes = config.splunk_hec_max_request_bytes();
-    for rec in records {
+    for &rec in records {
         let line =
             encode_splunk_hec_line(rec, &tenant_str, &sourcetype_json, index_json.as_deref())?;
         let sep = usize::from(!lines.is_empty());
@@ -915,19 +947,33 @@ pub fn project_authenticated_evidence_record(
 }
 
 /// Convert a cryptographically [`AuthenticatedEvidence`] record into a protected
-/// [`RecordClass::SignedEvidence`] [`TelemetryRecord`] carrying the OCSF `1.10.0` projection
-/// and coverage/loss manifest alongside its `source_evidence_record_id`.
+/// [`RecordClass::SignedEvidence`] [`TelemetryRecord`] carrying the OCSF `1.10.0` projection,
+/// coverage/loss manifest, `source_evidence_record_id`, and an enforced tenant routing binding
+/// matching `expected_tenant`.
 ///
 /// # Errors
 ///
-/// Returns [`TelemetryError::OcsfBudgetExceeded`] when the supplied MCJ-1 budget is too small,
-/// or [`TelemetryError::InvalidField`] if evidence identifiers fail telemetry token checks.
+/// Returns [`TelemetryError::EvidenceTenantMismatch`] if the evidence record's tenant identifier
+/// is not a canonical UUID or does not equal `expected_tenant`,
+/// [`TelemetryError::OcsfBudgetExceeded`] when the supplied MCJ-1 budget is too small, or
+/// [`TelemetryError::InvalidField`] if evidence identifiers fail telemetry token checks.
 pub fn telemetry_record_from_authenticated_evidence(
     evidence: &AuthenticatedEvidence,
+    expected_tenant: &TenantId,
     timestamp_unix_nanos: u64,
     max_nodes: usize,
     max_string_bytes: usize,
 ) -> Result<(TelemetryRecord, OcsfProjection), TelemetryError> {
+    let evidence_tenant = TenantId::parse(evidence.evidence().tenant_id()).map_err(|_| {
+        TelemetryError::EvidenceTenantMismatch {
+            reason: "authenticated evidence tenant_id is not a canonical UUID",
+        }
+    })?;
+    if &evidence_tenant != expected_tenant {
+        return Err(TelemetryError::EvidenceTenantMismatch {
+            reason: "authenticated evidence tenant_id does not match expected tenant",
+        });
+    }
     let projection = project_authenticated_evidence_record(evidence, max_nodes, max_string_bytes)?;
     let mut attrs = BTreeMap::new();
     attrs.insert(
@@ -956,6 +1002,7 @@ pub fn telemetry_record_from_authenticated_evidence(
         None,
         None,
         Some(record_id),
+        Some(evidence_tenant),
     )?;
     Ok((record, projection))
 }
@@ -1163,6 +1210,7 @@ pub fn encode_api_activity_native_record(
         "INFO",
         JsonValue::Object(body),
         attrs,
+        None,
         None,
         None,
         None,
@@ -1424,6 +1472,36 @@ mod tests {
         assert_eq!(
             estimate_otlp_trace_record_mcj1_cost(&trace_rec),
             (24 + 3 * 4, expected_trace_str)
+        );
+
+        // Borrowed-slice encoders match owned-slice public encoders byte-for-byte across all signals.
+        let otlp_cfg = DestinationConfig::new(
+            DestinationId::parse("otlp-refs")?,
+            TenantId::parse("11111111-2222-4333-8444-555555555555")?,
+            ExportProtocol::OtlpHttp,
+            "https://otel.example.net/v1/logs",
+            None,
+            64,
+            16,
+            2,
+            1_000,
+            ProtocolOptions::default(),
+        )?;
+        assert_eq!(
+            super::encode_otlp_logs_refs(&otlp_cfg, &[&log_rec])?,
+            super::encode_otlp_logs_batch(&otlp_cfg, std::slice::from_ref(&log_rec))?
+        );
+        assert_eq!(
+            super::encode_otlp_metrics_refs(&otlp_cfg, &[&sample])?,
+            super::encode_otlp_metrics_batch(&otlp_cfg, std::slice::from_ref(&sample))?
+        );
+        assert_eq!(
+            super::encode_otlp_traces_refs(&otlp_cfg, &[&trace_rec])?,
+            super::encode_otlp_traces_batch(&otlp_cfg, std::slice::from_ref(&trace_rec))?
+        );
+        assert_eq!(
+            super::encode_splunk_hec_refs(&hec_cfg, &[&log_rec])?,
+            encoded_hec
         );
         Ok(())
     }

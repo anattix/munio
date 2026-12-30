@@ -120,6 +120,8 @@ pub enum DashboardMetric {
     ExportRetriesTotal,
     /// Cumulative telemetry export drop count per destination.
     ExportDropsTotal,
+    /// Cumulative telemetry export drop count for protected classes per destination.
+    ExportProtectedDropsTotal,
     /// Cumulative telemetry export partial-rejection count per destination.
     ExportPartialRejectsTotal,
     /// Cumulative OCSF or payload projection error count.
@@ -149,6 +151,7 @@ impl DashboardMetric {
             Self::ExportOldestAgeSeconds => "munio.telemetry.export_oldest_age_seconds",
             Self::ExportRetriesTotal => "munio.telemetry.export_retries_total",
             Self::ExportDropsTotal => "munio.telemetry.export_drops_total",
+            Self::ExportProtectedDropsTotal => "munio.telemetry.export_protected_drops_total",
             Self::ExportPartialRejectsTotal => "munio.telemetry.export_partial_rejects_total",
             Self::ProjectionErrorsTotal => "munio.telemetry.projection_errors_total",
             Self::TrustRotationFreshnessSeconds => "munio.trust.rotation_freshness_seconds",
@@ -175,6 +178,7 @@ impl DashboardMetric {
             | Self::ExportBacklogItems
             | Self::ExportRetriesTotal
             | Self::ExportDropsTotal
+            | Self::ExportProtectedDropsTotal
             | Self::ExportPartialRejectsTotal
             | Self::ProjectionErrorsTotal => "{item}",
         }
@@ -189,6 +193,7 @@ impl DashboardMetric {
             | Self::FidelityMixTotal
             | Self::ExportRetriesTotal
             | Self::ExportDropsTotal
+            | Self::ExportProtectedDropsTotal
             | Self::ExportPartialRejectsTotal
             | Self::ProjectionErrorsTotal => MetricKind::Counter,
             Self::AgentContactAgeSeconds
@@ -428,17 +433,49 @@ impl MetricSample {
         &self.labels
     }
 
-    /// Deterministic upper-bound queue memory footprint estimate in bytes for this metric sample.
+    /// Conservative upper bound on heap bytes owned by this metric sample's labels.
+    #[must_use]
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        crate::model::estimate_btree_map_heap_bytes(&self.labels, |k, v| {
+            k.capacity().saturating_add(v.capacity())
+        })
+    }
+
+    /// Conservative upper-bound queue memory footprint in bytes for this metric sample when held
+    /// in a destination export queue.
+    ///
+    /// Accounts for the full inline queue slot (`QueuedItem<QueuedPayload>`, regardless of variant)
+    /// plus owned label heap capacities and conservative `BTreeMap` node bounds.
     #[must_use]
     pub fn estimated_queue_bytes(&self) -> usize {
-        let mut bytes = 96usize.saturating_add(self.metric.metric_name().len());
-        for (k, v) in &self.labels {
-            bytes = bytes
-                .saturating_add(24)
-                .saturating_add(k.len())
-                .saturating_add(v.len());
+        crate::pipeline::queued_item_inline_bytes().saturating_add(self.owned_heap_bytes())
+    }
+}
+
+/// Exclusive cardinality reservation produced by [`MetricCardinalityTracker::prepare_admit`].
+///
+/// Holds `&mut MetricCardinalityTracker` so no intervening mutation can consume series capacity
+/// between admission check and commit. Calling [`Self::commit`] registers the series infallibly;
+/// dropping the reservation without calling [`Self::commit`] leaves tracker state unchanged.
+#[derive(Debug)]
+#[must_use = "commit the cardinality reservation after enqueueing, or drop it on queue rejection"]
+pub struct CardinalityReservation<'a> {
+    tracker: &'a mut MetricCardinalityTracker,
+    metric: DashboardMetric,
+    labels: BTreeMap<String, String>,
+    already_tracked: bool,
+}
+
+impl CardinalityReservation<'_> {
+    /// Infallibly commit the reserved series into the owning [`MetricCardinalityTracker`].
+    pub fn commit(self) {
+        if !self.already_tracked {
+            self.tracker
+                .series_by_metric
+                .entry(self.metric)
+                .or_default()
+                .insert(self.labels);
         }
-        bytes
     }
 }
 
@@ -493,6 +530,37 @@ impl MetricCardinalityTracker {
         Ok(())
     }
 
+    /// Check and reserve cardinality capacity for `sample`, returning an exclusive
+    /// [`CardinalityReservation`] whose [`CardinalityReservation::commit`] cannot fail.
+    ///
+    /// Dropping the returned reservation without committing leaves the tracker unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::MetricCardinalityLimitExceeded`] when admitting a new label set
+    /// would exceed `max_series_per_metric`.
+    pub fn prepare_admit(
+        &mut self,
+        sample: &MetricSample,
+    ) -> Result<CardinalityReservation<'_>, TelemetryError> {
+        self.check_admit(sample)?;
+        let already_tracked = self
+            .series_by_metric
+            .get(&sample.metric)
+            .is_some_and(|entry| entry.contains(&sample.labels));
+        let labels = if already_tracked {
+            BTreeMap::new()
+        } else {
+            sample.labels.clone()
+        };
+        Ok(CardinalityReservation {
+            tracker: self,
+            metric: sample.metric,
+            labels,
+            already_tracked,
+        })
+    }
+
     /// Admit a [`MetricSample`] into the bounded cardinality table.
     ///
     /// Existing label sets are always admitted without consuming additional capacity; new label
@@ -503,11 +571,7 @@ impl MetricCardinalityTracker {
     /// Returns [`TelemetryError::MetricCardinalityLimitExceeded`] when admitting a new label set
     /// would exceed `max_series_per_metric`.
     pub fn admit(&mut self, sample: &MetricSample) -> Result<(), TelemetryError> {
-        self.check_admit(sample)?;
-        self.series_by_metric
-            .entry(sample.metric)
-            .or_default()
-            .insert(sample.labels.clone());
+        self.prepare_admit(sample)?.commit();
         Ok(())
     }
 
@@ -564,9 +628,10 @@ mod tests {
             5,
             BTreeMap::new(),
         )?;
+        assert_eq!(bare.owned_heap_bytes(), 0);
         assert_eq!(
             bare.estimated_queue_bytes(),
-            96 + DashboardMetric::ExportDropsTotal.metric_name().len()
+            crate::pipeline::queued_item_inline_bytes()
         );
 
         let equal_start = bare.with_start_timestamp(1_700_000_000_000_000_000)?;
@@ -583,11 +648,9 @@ mod tests {
         )?;
         assert_eq!(
             labeled.estimated_queue_bytes(),
-            96 + DashboardMetric::ExportBacklogItems.metric_name().len()
-                + 24
-                + "destination_id".len()
-                + "siem-a".len()
+            crate::pipeline::queued_item_inline_bytes() + labeled.owned_heap_bytes()
         );
+        assert!(labeled.owned_heap_bytes() >= "destination_id".len() + "siem-a".len());
         Ok(())
     }
 }

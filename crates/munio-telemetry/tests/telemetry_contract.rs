@@ -52,8 +52,8 @@ use munio_telemetry::model::{
 use munio_telemetry::pipeline::{
     CancellationToken, DestinationHealth, EnqueueOutcome, ExportTransport,
     LocalEvidenceStorageQuota, LocalEvidenceWorkGate, MAX_COLLECTOR_WARNING_BYTES, SendContext,
-    TelemetryPipeline, TransportAck, TransportError, ValidatedAck,
-    validate_otlp_partial_success_accounting, validate_partial_reject_accounting,
+    TelemetryPipeline, TransportAck, TransportError, UNPRINTABLE_COLLECTOR_WARNING_MARKER,
+    ValidatedAck, validate_otlp_partial_success_accounting, validate_partial_reject_accounting,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -255,9 +255,15 @@ fn error_display_covers_all_variants() -> TestResult {
         (TelemetryError::EndpointContainsQueryOrFragment, "query"),
         (
             TelemetryError::EndpointPathMismatch {
-                expected_suffix: "/otlp/v1/logs",
+                expected_suffixes: &["/otlp/v1/logs"],
             },
             "/otlp/v1/logs",
+        ),
+        (
+            TelemetryError::EndpointPathMismatch {
+                expected_suffixes: &["/v1/traces", "/otlp/v1/traces"],
+            },
+            "/v1/traces, /otlp/v1/traces",
         ),
         (
             TelemetryError::MissingTokenSecretRef,
@@ -356,6 +362,19 @@ fn error_display_covers_all_variants() -> TestResult {
             },
             "100/100",
         ),
+        (
+            TelemetryError::EvidenceTenantMismatch {
+                reason: "tenant mismatch",
+            },
+            "tenant mismatch",
+        ),
+        (
+            TelemetryError::NoRoutableDestination {
+                record_class: "audit",
+                signal: "logs",
+            },
+            "audit",
+        ),
     ];
 
     for (err, expected_substr) in errors {
@@ -404,7 +423,17 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
     assert_eq!(SignalKind::Metrics.as_str(), "metrics");
     assert_eq!(SignalKind::Traces.as_str(), "traces");
 
-    let cases = [
+    type ProtocolCase<'a> = (
+        ExportProtocol,
+        &'a str,
+        bool,
+        bool,
+        bool,
+        bool,
+        (bool, bool, bool),
+        &'a [&'a str],
+    );
+    let cases: &[ProtocolCase<'_>] = &[
         (
             ExportProtocol::OtlpGrpc,
             "otlp_grpc",
@@ -413,7 +442,7 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
             false,
             false,
             (true, true, true),
-            None,
+            &[],
         ),
         (
             ExportProtocol::OtlpHttp,
@@ -423,7 +452,7 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
             false,
             false,
             (true, true, true),
-            None,
+            &[],
         ),
         (
             ExportProtocol::GrafanaLokiOtlp,
@@ -433,7 +462,7 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
             false,
             true,
             (true, false, false),
-            Some("/otlp/v1/logs"),
+            &["/otlp/v1/logs"],
         ),
         (
             ExportProtocol::GrafanaMimirOtlp,
@@ -443,7 +472,7 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
             false,
             true,
             (false, true, false),
-            Some("/otlp/v1/metrics"),
+            &["/otlp/v1/metrics"],
         ),
         (
             ExportProtocol::GrafanaTempoOtlp,
@@ -453,7 +482,7 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
             false,
             true,
             (false, false, true),
-            Some("/otlp/v1/traces"),
+            &["/v1/traces", "/otlp/v1/traces"],
         ),
         (
             ExportProtocol::SplunkHec,
@@ -463,11 +492,11 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
             true,
             false,
             (true, false, false),
-            Some("/services/collector/event"),
+            &["/services/collector/event"],
         ),
     ];
 
-    for (proto, name, is_otlp, is_hec, needs_tok, grafana_hdr, (l, m, t), suffix) in cases {
+    for &(proto, name, is_otlp, is_hec, needs_tok, grafana_hdr, (l, m, t), suffixes) in cases {
         assert_eq!(proto.as_str(), name);
         assert_eq!(proto.is_otlp(), is_otlp);
         assert_eq!(proto.is_splunk_hec(), is_hec);
@@ -476,7 +505,7 @@ fn protocol_matrix_and_signal_contracts_are_exact() {
         assert_eq!(proto.supports_signal(SignalKind::Logs), l);
         assert_eq!(proto.supports_signal(SignalKind::Metrics), m);
         assert_eq!(proto.supports_signal(SignalKind::Traces), t);
-        assert_eq!(proto.required_path_suffix(), suffix);
+        assert_eq!(proto.required_path_suffixes(), suffixes);
     }
 }
 
@@ -678,7 +707,7 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
             ExportProtocol::GrafanaLokiOtlp,
         ),
         Err(TelemetryError::EndpointPathMismatch {
-            expected_suffix: "/otlp/v1/logs",
+            expected_suffixes: &["/otlp/v1/logs"],
         })
     );
     assert_eq!(
@@ -687,7 +716,7 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
             ExportProtocol::SplunkHec,
         ),
         Err(TelemetryError::EndpointPathMismatch {
-            expected_suffix: "/services/collector/event",
+            expected_suffixes: &["/services/collector/event"],
         })
     );
     Ok(())
@@ -1977,7 +2006,7 @@ fn metric_catalog_allowlist_denylist_and_cardinality_guard() -> TestResult {
     assert_eq!(MetricKind::Gauge.as_str(), "gauge");
     assert_eq!(MetricKind::Counter.as_str(), "counter");
 
-    // All 18 metrics have unique canonical names, valid units, kinds, and permille flags
+    // All 19 metrics have unique canonical names, valid units, kinds, and permille flags
     let all_metrics = [
         (
             DashboardMetric::AgentContactAgeSeconds,
@@ -2078,6 +2107,13 @@ fn metric_catalog_allowlist_denylist_and_cardinality_guard() -> TestResult {
             false,
         ),
         (
+            DashboardMetric::ExportProtectedDropsTotal,
+            "munio.telemetry.export_protected_drops_total",
+            "{item}",
+            MetricKind::Counter,
+            false,
+        ),
+        (
             DashboardMetric::ExportPartialRejectsTotal,
             "munio.telemetry.export_partial_rejects_total",
             "{item}",
@@ -2114,7 +2150,7 @@ fn metric_catalog_allowlist_denylist_and_cardinality_guard() -> TestResult {
         assert_eq!(metric.is_permille_ratio(), permille);
         assert!(seen_names.insert(name));
     }
-    assert_eq!(seen_names.len(), 18);
+    assert_eq!(seen_names.len(), 19);
 
     // Allowlist vs denylist disjointness & suffix/tenant guards
     for k in ALLOWED_METRIC_LABEL_KEYS {
@@ -2655,9 +2691,10 @@ fn otlp_and_splunk_hec_encoders_enforce_protocol_separation_and_tenant_scoping()
 
 #[test]
 fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() -> TestResult {
+    let t_a = tenant_a()?;
     // 1. Authenticated compliance evidence -> OCSF 2003 + SignedEvidence TelemetryRecord
     let compliance_json = format!(
-        r#"{{"schema_version":"0.2","record_id":"rec-comp-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56.789Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[{{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0","indicative":true}}],"result":{{"status":"fail","status_id":3}}}}"#
+        r#"{{"schema_version":"0.2","record_id":"rec-comp-1","tenant_id":"{TENANT_A}","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56.789Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[{{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0","indicative":true}}],"result":{{"status":"fail","status_id":3}}}}"#
     );
     let comp_auth = verify_evidence_authenticated(compliance_json.as_bytes(), &AcceptAllVerifier)?;
     let proj = project_authenticated_evidence_record(&comp_auth, 10_000, 100_000)?;
@@ -2670,6 +2707,7 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
 
     let (ev_record, ev_proj) = telemetry_record_from_authenticated_evidence(
         &comp_auth,
+        &t_a,
         1_700_000_000_000_000_000,
         10_000,
         100_000,
@@ -2677,6 +2715,7 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
     assert_eq!(ev_record.record_class(), RecordClass::SignedEvidence);
     assert_eq!(ev_record.event_id(), "rec-comp-1");
     assert_eq!(ev_record.source_evidence_record_id(), Some("rec-comp-1"));
+    assert_eq!(ev_record.bound_tenant(), Some(&t_a));
     assert_eq!(
         ev_record.attributes().get("munio.ocsf_class_uid"),
         Some(&AttributeValue::Int(2003))
@@ -2685,11 +2724,12 @@ fn ocsf_bridges_authenticated_evidence_process_1007_and_native_api_activity() ->
 
     // Native-only authenticated execution-receipt has no OCSF class_uid
     let exec_json = format!(
-        r#"{{"schema_version":"0.2","record_id":"rec-exec-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"execution-receipt","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"plan_digest":"{DIG_B}","step_id":"op-1","recovery_class":"idempotent","outcome":"pass","result":{{"status":"pass","status_id":1}}}}"#
+        r#"{{"schema_version":"0.2","record_id":"rec-exec-1","tenant_id":"{TENANT_A}","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"execution-receipt","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"plan_digest":"{DIG_B}","step_id":"op-1","recovery_class":"idempotent","outcome":"pass","result":{{"status":"pass","status_id":1}}}}"#
     );
     let exec_auth = verify_evidence_authenticated(exec_json.as_bytes(), &AcceptAllVerifier)?;
     let (exec_rec, exec_proj) = telemetry_record_from_authenticated_evidence(
         &exec_auth,
+        &t_a,
         1_700_000_000_000_000_000,
         10_000,
         100_000,
@@ -3514,7 +3554,7 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     assert!(loki_health.degraded);
 
     let health_metrics = loki_health.to_dashboard_metrics(20_000_000_000)?;
-    assert_eq!(health_metrics.len(), 6);
+    assert_eq!(health_metrics.len(), 7);
     assert_eq!(
         health_metrics[0].metric(),
         DashboardMetric::ExportBacklogItems
@@ -3543,18 +3583,27 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     );
     assert_eq!(
         health_metrics[4].metric(),
-        DashboardMetric::ExportPartialRejectsTotal
+        DashboardMetric::ExportProtectedDropsTotal
     );
+    assert_eq!(health_metrics[4].value(), 2);
     assert_eq!(
         health_metrics[4].start_timestamp_unix_nanos(),
         Some(1_000_000_000)
     );
     assert_eq!(
         health_metrics[5].metric(),
-        DashboardMetric::ProjectionErrorsTotal
+        DashboardMetric::ExportPartialRejectsTotal
     );
     assert_eq!(
         health_metrics[5].start_timestamp_unix_nanos(),
+        Some(1_000_000_000)
+    );
+    assert_eq!(
+        health_metrics[6].metric(),
+        DashboardMetric::ProjectionErrorsTotal
+    );
+    assert_eq!(
+        health_metrics[6].start_timestamp_unix_nanos(),
         Some(1_000_000_000)
     );
     Ok(())
@@ -3715,6 +3764,10 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
     let mut h_drop = base_health.clone();
     h_drop.drops_total = u64::MAX;
     assert!(h_drop.to_dashboard_metrics(1).is_err());
+
+    let mut h_pdrop = base_health.clone();
+    h_pdrop.protected_drops_total = u64::MAX;
+    assert!(h_pdrop.to_dashboard_metrics(1).is_err());
 
     let mut h_part = base_health.clone();
     h_part.partial_rejects_total = u64::MAX;
@@ -4446,9 +4499,9 @@ fn queue_byte_cap_and_atomic_eviction_protect_audit_records_under_memory_pressur
             None,
         )
     };
-    let op1 = make_sized("op-b1", RecordClass::OperationalLog, 1_400)?;
-    let op2 = make_sized("op-b2", RecordClass::OperationalLog, 1_400)?;
-    let op3 = make_sized("op-b3", RecordClass::OperationalLog, 1_400)?;
+    let op1 = make_sized("op-b1", RecordClass::OperationalLog, 1_100)?;
+    let op2 = make_sized("op-b2", RecordClass::OperationalLog, 1_100)?;
+    let op3 = make_sized("op-b3", RecordClass::OperationalLog, 1_100)?;
     assert_eq!(
         pipeline.enqueue_record(&t_a, &op1, 1)?.get(&dest_id),
         Some(&EnqueueOutcome::Enqueued)
@@ -4473,7 +4526,7 @@ fn queue_byte_cap_and_atomic_eviction_protect_audit_records_under_memory_pressur
     assert!(snap_after_huge[0].queued_bytes <= MIN_QUEUE_MAX_BYTES);
 
     // Protected Audit record requiring both operational items to be evicted succeeds atomically
-    let big_audit = make_sized("aud-big", RecordClass::Audit, 3_000)?;
+    let big_audit = make_sized("aud-big", RecordClass::Audit, 2_600)?;
     assert_eq!(
         pipeline.enqueue_record(&t_a, &big_audit, 6)?.get(&dest_id),
         Some(&EnqueueOutcome::EnqueuedEvictedOperational)
@@ -4481,7 +4534,7 @@ fn queue_byte_cap_and_atomic_eviction_protect_audit_records_under_memory_pressur
     let snap_after_evict = pipeline.snapshot_health(7);
     assert_eq!(snap_after_evict[0].backlog_len, 1);
     assert!(snap_after_evict[0].queued_bytes <= MIN_QUEUE_MAX_BYTES);
-    assert!(snap_after_evict[0].queued_bytes >= 3_000);
+    assert!(snap_after_evict[0].queued_bytes >= 2_600);
     Ok(())
 }
 
@@ -4682,7 +4735,7 @@ fn trace_sampling_bucket_distribution_and_max_destination_id_metrics_are_sound()
         degraded: false,
     };
     let samples = health.to_dashboard_metrics(1_700_000_000_000_000_000)?;
-    assert_eq!(samples.len(), 6);
+    assert_eq!(samples.len(), 7);
 
     // Trace span metadata validation rejections
     let non_trace = make_log("not-a-trace", RecordClass::Audit)?;
@@ -5473,12 +5526,14 @@ fn public_record_rejects_all_munio_prefix_and_loki_reserved_keys_while_bridges_s
         Some(&AttributeValue::String("pending".to_owned()))
     );
 
+    let t_a = tenant_a()?;
     let compliance_json = format!(
-        r#"{{"schema_version":"0.2","record_id":"ev-bridge-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56.789Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[{{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0","indicative":true}}],"result":{{"status":"fail","status_id":3}}}}"#
+        r#"{{"schema_version":"0.2","record_id":"ev-bridge-1","tenant_id":"{TENANT_A}","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56.789Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[{{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0","indicative":true}}],"result":{{"status":"fail","status_id":3}}}}"#
     );
     let auth = verify_evidence_authenticated(compliance_json.as_bytes(), &AcceptAllVerifier)?;
     let (bridge_rec, _proj) = telemetry_record_from_authenticated_evidence(
         &auth,
+        &t_a,
         1_700_000_000_000_000_000,
         10_000,
         100_000,
@@ -6105,5 +6160,572 @@ fn endpoint_url_rejects_malformed_ipv4_and_ipv6_literals_and_accepts_valid_liter
         let parsed = EndpointUrl::parse_for_protocol(raw, ExportProtocol::OtlpHttp)?;
         assert_eq!(parsed.as_str(), raw);
     }
+    Ok(())
+}
+
+#[test]
+fn authenticated_evidence_tenant_binding_prevents_cross_tenant_routing() -> TestResult {
+    let t_a = tenant_a()?;
+    let t_b = tenant_b()?;
+
+    // 1. Non-UUID evidence tenant_id fails closed.
+    let bad_tenant_json = format!(
+        r#"{{"schema_version":"0.2","record_id":"ev-bad-tenant","tenant_id":"tenant-not-a-uuid","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"execution-receipt","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"plan_digest":"{DIG_B}","step_id":"op-1","recovery_class":"idempotent","outcome":"pass","result":{{"status":"pass","status_id":1}}}}"#
+    );
+    let bad_auth = verify_evidence_authenticated(bad_tenant_json.as_bytes(), &AcceptAllVerifier)?;
+    assert_eq!(
+        telemetry_record_from_authenticated_evidence(
+            &bad_auth,
+            &t_a,
+            1_700_000_000_000_000_000,
+            10_000,
+            100_000,
+        ),
+        Err(TelemetryError::EvidenceTenantMismatch {
+            reason: "authenticated evidence tenant_id is not a canonical UUID",
+        })
+    );
+
+    // 2. Valid UUID evidence tenant_id that disagrees with expected_tenant fails closed.
+    let tenant_a_json = format!(
+        r#"{{"schema_version":"0.2","record_id":"ev-tenant-a","tenant_id":"{TENANT_A}","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"execution-receipt","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56Z"}},"plan_digest":"{DIG_B}","step_id":"op-1","recovery_class":"idempotent","outcome":"pass","result":{{"status":"pass","status_id":1}}}}"#
+    );
+    let auth_a = verify_evidence_authenticated(tenant_a_json.as_bytes(), &AcceptAllVerifier)?;
+    assert_eq!(
+        telemetry_record_from_authenticated_evidence(
+            &auth_a,
+            &t_b,
+            1_700_000_000_000_000_000,
+            10_000,
+            100_000,
+        ),
+        Err(TelemetryError::EvidenceTenantMismatch {
+            reason: "authenticated evidence tenant_id does not match expected tenant",
+        })
+    );
+
+    // 3. Matching tenant succeeds and binds the record to TENANT_A; enqueueing under TENANT_B fails closed.
+    let (bound_rec, _proj) = telemetry_record_from_authenticated_evidence(
+        &auth_a,
+        &t_a,
+        1_700_000_000_000_000_000,
+        10_000,
+        100_000,
+    )?;
+    assert_eq!(bound_rec.bound_tenant(), Some(&t_a));
+
+    let dest_a = make_dest(
+        "bind-a",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel-a.example.net/v1/logs",
+        None,
+        16,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let dest_b = make_dest(
+        "bind-b",
+        &t_b,
+        ExportProtocol::OtlpHttp,
+        "https://otel-b.example.net/v1/logs",
+        None,
+        16,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let mut pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![dest_a, dest_b], 1_000_000_000)?;
+    assert_eq!(
+        pipeline.enqueue_record(&t_b, &bound_rec, 1),
+        Err(TelemetryError::EvidenceTenantMismatch {
+            reason: "record authenticated tenant binding does not match enqueue tenant_id",
+        })
+    );
+    let ok_out = pipeline.enqueue_record(&t_a, &bound_rec, 2)?;
+    assert_eq!(
+        ok_out.get(&DestinationId::parse("bind-a")?),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert!(!ok_out.contains_key(&DestinationId::parse("bind-b")?));
+    Ok(())
+}
+
+#[test]
+fn unroutable_protected_records_fail_closed_while_operational_records_return_empty() -> TestResult {
+    let t_a = tenant_a()?;
+    let t_b = tenant_b()?;
+
+    // 1. Empty pipeline rejects all four protected classes and allows operational classes.
+    let mut empty_pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![], 1_000_000_000)?;
+    for (idx, class) in [
+        RecordClass::Audit,
+        RecordClass::Authorization,
+        RecordClass::ClinicalSafety,
+        RecordClass::SignedEvidence,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rec = make_log(&format!("prot-empty-{idx}"), class)?;
+        assert_eq!(
+            empty_pipeline.enqueue_record(&t_a, &rec, 1),
+            Err(TelemetryError::NoRoutableDestination {
+                record_class: class.as_str(),
+                signal: "logs",
+            })
+        );
+    }
+    let op_log = make_log("op-empty", RecordClass::OperationalLog)?;
+    assert!(empty_pipeline.enqueue_record(&t_a, &op_log, 2)?.is_empty());
+    let op_trace = make_trace("tr-empty", TRACE_ID_1, SPAN_ID_1)?;
+    assert!(
+        empty_pipeline
+            .enqueue_record(&t_a, &op_trace, 3)?
+            .is_empty()
+    );
+
+    // 2. Wrong-tenant and incompatible-signal pipelines reject protected records fail-closed.
+    let mimir_a = make_dest(
+        "mimir-only-a",
+        &t_a,
+        ExportProtocol::GrafanaMimirOtlp,
+        "https://mimir.example.net/otlp/v1/metrics",
+        None,
+        16,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let loki_b = make_dest(
+        "loki-only-b",
+        &t_b,
+        ExportProtocol::GrafanaLokiOtlp,
+        "https://loki.example.net/otlp/v1/logs",
+        None,
+        16,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let mut scoped_pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![mimir_a, loki_b], 1_000_000_000)?;
+    let audit_a = make_log("audit-unroutable-a", RecordClass::Audit)?;
+    assert_eq!(
+        scoped_pipeline.enqueue_record(&t_a, &audit_a, 4),
+        Err(TelemetryError::NoRoutableDestination {
+            record_class: "audit",
+            signal: "logs",
+        })
+    );
+    // Operational log for tenant A returns empty Ok without error.
+    assert!(scoped_pipeline.enqueue_record(&t_a, &op_log, 5)?.is_empty());
+    // Tenant B still routes protected records cleanly to its Loki destination.
+    let audit_b = make_log("audit-routable-b", RecordClass::Audit)?;
+    let out_b = scoped_pipeline.enqueue_record(&t_b, &audit_b, 6)?;
+    assert_eq!(
+        out_b.get(&DestinationId::parse("loki-only-b")?),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    Ok(())
+}
+
+#[test]
+fn grafana_tempo_accepts_both_standard_and_prefixed_otlp_trace_paths() -> TestResult {
+    for valid in [
+        "https://tempo.example.net/v1/traces",
+        "https://tempo.example.net/otlp/v1/traces",
+        "https://tempo.example.net:4318/tenant-gw/v1/traces",
+        "https://tempo.example.net:4318/tenant-gw/otlp/v1/traces",
+    ] {
+        let parsed = EndpointUrl::parse_for_protocol(valid, ExportProtocol::GrafanaTempoOtlp)?;
+        assert_eq!(parsed.as_str(), valid);
+    }
+
+    for invalid in [
+        "https://tempo.example.net/",
+        "https://tempo.example.net/v1/logs",
+        "https://tempo.example.net/v1/metrics",
+        "https://tempo.example.net/otlp/v1/logs",
+        "https://tempo.example.net/otlp/v1/metrics",
+        "https://tempo.example.net/services/collector/event",
+        "https://tempo.example.net/v1/trace",
+        "https://tempo.example.net/v1/traces/extra",
+    ] {
+        assert_eq!(
+            EndpointUrl::parse_for_protocol(invalid, ExportProtocol::GrafanaTempoOtlp),
+            Err(TelemetryError::EndpointPathMismatch {
+                expected_suffixes: &["/v1/traces", "/otlp/v1/traces"],
+            }),
+            "expected Tempo path mismatch for `{invalid}`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unprintable_and_non_ascii_otlp_collector_warnings_are_preserved_with_degraded_signal()
+-> TestResult {
+    let bidi_rlo = char::from_u32(0x202E).unwrap_or('?');
+    let zwsp = char::from_u32(0x200B).unwrap_or('?');
+    let c1_csi = char::from_u32(0x009B).unwrap_or('?');
+
+    // Direct helper verification across every warning class with rejected_count == 0.
+    let cases: [(&str, Option<&str>); 7] = [
+        ("", None),
+        ("   \t\r\n  ", None),
+        ("日本語エラー", Some(UNPRINTABLE_COLLECTOR_WARNING_MARKER)),
+        (
+            &format!("{zwsp}{bidi_rlo}"),
+            Some(UNPRINTABLE_COLLECTOR_WARNING_MARKER),
+        ),
+        (
+            &format!("\x00\x1b{c1_csi}"),
+            Some(UNPRINTABLE_COLLECTOR_WARNING_MARKER),
+        ),
+        (&format!("partial {bidi_rlo}ok\n日本語"), Some("partial ok")),
+        ("collector throttled", Some("collector throttled")),
+    ];
+
+    assert_eq!(validate_otlp_partial_success_accounting(2, 0)?, 2);
+
+    // End-to-end pipeline verification across all raw warning cases:
+    // non-ASCII / control / bidi-only warnings preserve degraded=true with zero retry/drop.
+    let t_a = tenant_a()?;
+    let dest = make_dest(
+        "otlp-warn-nonascii",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let dest_id = dest.id().clone();
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
+    let scripted = ScriptedTransport::new();
+    let transport: Arc<dyn ExportTransport> = scripted.clone();
+
+    for (idx, (raw_msg, expected_warning)) in cases.into_iter().enumerate() {
+        let ev_id = format!("nonascii-warn-{idx}");
+        pipeline.enqueue_record(&t_a, &make_log(&ev_id, RecordClass::Audit)?, idx as u64 + 1)?;
+        scripted.push(
+            "otlp-warn-nonascii",
+            Ok(TransportAck::OtlpPartialSuccess {
+                rejected_count: 0,
+                error_message: Some(raw_msg.to_owned()),
+            }),
+        );
+        let rep = pipeline.flush_destination(&dest_id, &transport)?;
+        assert_eq!(rep.dispatched_count, 1);
+        assert_eq!(rep.accepted_count, 1);
+        assert_eq!(rep.retried_count, 0);
+        assert_eq!(rep.dropped_count, 0);
+        assert_eq!(rep.degraded, expected_warning.is_some());
+        assert_eq!(rep.collector_warning.as_deref(), expected_warning);
+    }
+    Ok(())
+}
+
+#[test]
+fn printable_field_validation_rejects_unicode_control_bidi_and_invisible_format_chars() -> TestResult
+{
+    let disallowed_codepoints: &[u32] = &[
+        0x0000, // NUL (C0)
+        0x000A, // LF (C0)
+        0x001B, // ESC (C0)
+        0x007F, // DEL
+        0x0085, // NEL (C1)
+        0x009B, // CSI (C1)
+        0x00AD, // Soft hyphen
+        0x061C, // Arabic Letter Mark
+        0x200B, // Zero-width space
+        0x200C, // ZWNJ
+        0x200D, // ZWJ
+        0x200E, // LRM
+        0x200F, // RLM
+        0x2028, // Line separator
+        0x2029, // Paragraph separator
+        0x202A, // LRE
+        0x202B, // RLE
+        0x202C, // PDF
+        0x202D, // LRO
+        0x202E, // RLO
+        0x2066, // LRI
+        0x2067, // RLI
+        0x2068, // FSI
+        0x2069, // PDI
+        0xFEFF, // BOM / ZWNBSP
+    ];
+
+    for &cp in disallowed_codepoints {
+        let ch = char::from_u32(cp).ok_or("valid unicode scalar")?;
+        let hostile = format!("prefix{ch}suffix");
+        // Severity text
+        assert!(
+            TelemetryRecord::new(
+                "unicode-sev",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                hostile.clone(),
+                JsonValue::Null,
+                BTreeMap::new(),
+                None,
+                None,
+                None,
+            )
+            .is_err(),
+            "severity_text must reject U+{cp:04X}"
+        );
+        // Attribute string value
+        assert!(
+            TelemetryRecord::new(
+                "unicode-attr",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                "INFO",
+                JsonValue::Null,
+                BTreeMap::from([(
+                    "actor_name".to_owned(),
+                    AttributeValue::String(hostile.clone())
+                )]),
+                None,
+                None,
+                None,
+            )
+            .is_err(),
+            "attribute string must reject U+{cp:04X}"
+        );
+        // Metric label value
+        assert!(
+            MetricSample::new(
+                DashboardMetric::ExportBacklogItems,
+                1_700_000_000_000_000_000,
+                1,
+                BTreeMap::from([("destination_id".to_owned(), hostile.clone())]),
+            )
+            .is_err(),
+            "metric label value must reject U+{cp:04X}"
+        );
+        // Process observation field
+        assert!(
+            ProcessObservationRecord::new(
+                "unicode-proc",
+                1_700_000_000_000,
+                ProcessAction::Start,
+                100,
+                Some(1),
+                hostile,
+                "/usr/bin/muniod",
+                "dev-01",
+                make_actor()?,
+                None,
+            )
+            .is_err(),
+            "process_name must reject U+{cp:04X}"
+        );
+    }
+
+    // Ordinary international UTF-8 text remains accepted across printable fields.
+    let intl = "Serveur-Hôpital-東京-Ελλάδα";
+    let ok_rec = TelemetryRecord::new(
+        "unicode-intl-ok",
+        RecordClass::Audit,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::Null,
+        BTreeMap::from([(
+            "site_label".to_owned(),
+            AttributeValue::String(intl.to_owned()),
+        )]),
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(
+        ok_rec.attributes().get("site_label"),
+        Some(&AttributeValue::String(intl.to_owned()))
+    );
+    Ok(())
+}
+
+#[test]
+fn metric_cardinality_prepare_admit_rolls_back_on_drop_and_commits_infallibly() -> TestResult {
+    let mut tracker = MetricCardinalityTracker::new(1)?;
+    let s1 = MetricSample::new(
+        DashboardMetric::ExportBacklogItems,
+        1_700_000_000_000_000_000,
+        1,
+        BTreeMap::from([("destination_id".to_owned(), "d1".to_owned())]),
+    )?;
+    let s2 = MetricSample::new(
+        DashboardMetric::ExportBacklogItems,
+        1_700_000_000_000_000_000,
+        2,
+        BTreeMap::from([("destination_id".to_owned(), "d2".to_owned())]),
+    )?;
+
+    // Dropping a prepared reservation leaves the tracked series count unchanged.
+    {
+        let _uncommitted = tracker.prepare_admit(&s1)?;
+    }
+    assert_eq!(tracker.series_count(DashboardMetric::ExportBacklogItems), 0);
+
+    // Committing registers the series infallibly.
+    let reservation = tracker.prepare_admit(&s1)?;
+    reservation.commit();
+    assert_eq!(tracker.series_count(DashboardMetric::ExportBacklogItems), 1);
+
+    // Re-admitting an already-tracked series succeeds without consuming extra capacity.
+    let existing = tracker.prepare_admit(&s1)?;
+    existing.commit();
+    assert_eq!(tracker.series_count(DashboardMetric::ExportBacklogItems), 1);
+
+    // A second distinct series fails closed at cap == 1.
+    assert_eq!(
+        tracker.prepare_admit(&s2).map(|_| ()),
+        Err(TelemetryError::MetricCardinalityLimitExceeded {
+            metric: DashboardMetric::ExportBacklogItems.metric_name(),
+            max_series: 1,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn full_queue_memory_bounding_and_fifo_preserving_operational_eviction() -> TestResult {
+    let t_a = tenant_a()?;
+
+    // 1. Over-capacity String / Vec and nested JsonValue heap bytes are reflected in estimates.
+    let mut big_cap = String::with_capacity(4_096);
+    big_cap.push_str("hi");
+    let rec_overcap = TelemetryRecord::new(
+        "mem-overcap",
+        RecordClass::OperationalLog,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::String(big_cap),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    assert!(
+        rec_overcap.estimated_queue_bytes() >= 4_096,
+        "over-capacity String buffer must be charged in estimated_queue_bytes"
+    );
+
+    let nested_body = JsonValue::Object(BTreeMap::from([(
+        "outer".to_owned(),
+        JsonValue::Array(vec![
+            JsonValue::String("alpha".to_owned()),
+            JsonValue::Object(BTreeMap::from([(
+                "inner".to_owned(),
+                JsonValue::String("beta".to_owned()),
+            )])),
+        ]),
+    )]));
+    let rec_nested = TelemetryRecord::new(
+        "mem-nested",
+        RecordClass::Audit,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        nested_body,
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    let rec_null = make_log("mem-null", RecordClass::Audit)?;
+    assert!(rec_nested.estimated_queue_bytes() > rec_null.estimated_queue_bytes());
+
+    // 2. FIFO order of surviving protected + operational items is preserved across eviction,
+    //    and reported queued_bytes never exceeds queue_max_bytes and returns to 0 when drained.
+    let dest = make_dest(
+        "fifo-evict",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        3,
+        1,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?
+    .with_queue_max_bytes(MIN_QUEUE_MAX_BYTES)?;
+    let dest_id = dest.id().clone();
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
+
+    // Queue order: [aud-1 (protected), op-1 (operational), aud-2 (protected)]
+    // Enqueueing aud-3 must evict op-1 while preserving [aud-1, aud-2, aud-3] FIFO order.
+    let aud1 = make_log("aud-fifo-1", RecordClass::Audit)?;
+    let op1 = make_log("op-fifo-1", RecordClass::OperationalLog)?;
+    let aud2 = make_log("aud-fifo-2", RecordClass::Audit)?;
+    let aud3 = make_log("aud-fifo-3", RecordClass::Audit)?;
+    assert_eq!(
+        pipeline.enqueue_record(&t_a, &aud1, 1)?.get(&dest_id),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert_eq!(
+        pipeline.enqueue_record(&t_a, &op1, 2)?.get(&dest_id),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert_eq!(
+        pipeline.enqueue_record(&t_a, &aud2, 3)?.get(&dest_id),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert_eq!(
+        pipeline.enqueue_record(&t_a, &aud3, 4)?.get(&dest_id),
+        Some(&EnqueueOutcome::EnqueuedEvictedOperational)
+    );
+
+    let snap_full = pipeline.snapshot_health(5);
+    assert_eq!(snap_full[0].backlog_len, 3);
+    assert!(snap_full[0].queued_bytes <= MIN_QUEUE_MAX_BYTES);
+
+    let scripted = ScriptedTransport::new();
+    let transport: Arc<dyn ExportTransport> = scripted.clone();
+    let mut dispatched_ids = Vec::new();
+    for _ in 0..3 {
+        let rep = pipeline.flush_destination(&dest_id, &transport)?;
+        assert_eq!(rep.dispatched_count, 1);
+        assert_eq!(rep.accepted_count, 1);
+    }
+    let captured = scripted.sent_snapshot();
+    assert_eq!(captured.len(), 3);
+    for (_d, payload) in captured {
+        let Some(text) = payload.body() else {
+            return Err("expected UTF-8 JSON OTLP payload".into());
+        };
+        for candidate in ["aud-fifo-1", "aud-fifo-2", "aud-fifo-3"] {
+            if text.contains(candidate) {
+                dispatched_ids.push(candidate);
+            }
+        }
+    }
+    assert_eq!(
+        dispatched_ids,
+        vec!["aud-fifo-1", "aud-fifo-2", "aud-fifo-3"]
+    );
+
+    let snap_empty = pipeline.snapshot_health(10);
+    assert_eq!(snap_empty[0].backlog_len, 0);
+    assert_eq!(snap_empty[0].queued_bytes, 0);
     Ok(())
 }

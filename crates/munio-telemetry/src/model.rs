@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MIN_SAFE_INT};
+use munio_contracts::tenancy::TenantId;
 use munio_crypto::digest::{DomainTag, try_sha256_domain};
 
 use crate::config::SignalKind;
@@ -506,6 +507,7 @@ pub struct TelemetryRecord {
     trace_id: Option<String>,
     span_id: Option<String>,
     source_evidence_record_id: Option<String>,
+    bound_tenant: Option<TenantId>,
 }
 
 impl TelemetryRecord {
@@ -548,6 +550,7 @@ impl TelemetryRecord {
             trace_id,
             span_id,
             source_evidence_record_id,
+            None,
             false,
         )
     }
@@ -570,6 +573,7 @@ impl TelemetryRecord {
         trace_id: Option<String>,
         span_id: Option<String>,
         source_evidence_record_id: Option<String>,
+        bound_tenant: Option<TenantId>,
     ) -> Result<Self, TelemetryError> {
         Self::new_internal(
             event_id,
@@ -582,6 +586,7 @@ impl TelemetryRecord {
             trace_id,
             span_id,
             source_evidence_record_id,
+            bound_tenant,
             true,
         )
     }
@@ -601,6 +606,7 @@ impl TelemetryRecord {
         trace_id: Option<String>,
         span_id: Option<String>,
         source_evidence_record_id: Option<String>,
+        bound_tenant: Option<TenantId>,
         allow_library_stamped_munio_keys: bool,
     ) -> Result<Self, TelemetryError> {
         let event_id = event_id.into();
@@ -669,10 +675,10 @@ impl TelemetryRecord {
                             reason: "attribute string value exceeds 1024 bytes",
                         });
                     }
-                    if s.bytes().any(|b| b.is_ascii_control()) {
+                    if s.chars().any(is_disallowed_printable_char) {
                         return Err(TelemetryError::InvalidField {
                             field: "attributes",
-                            reason: "attribute string value must not contain ASCII control characters",
+                            reason: "attribute string value must not contain control or invisible/bidi format characters",
                         });
                     }
                 }
@@ -720,6 +726,7 @@ impl TelemetryRecord {
             trace_id,
             span_id,
             source_evidence_record_id,
+            bound_tenant,
         })
     }
 
@@ -791,38 +798,57 @@ impl TelemetryRecord {
         self.body_otlp_budget
     }
 
-    /// Deterministic upper-bound queue memory footprint estimate in bytes for this record.
+    /// Authenticated tenant binding carried from a cryptographically verified evidence record, if
+    /// any. When present, [`crate::pipeline::TelemetryPipeline::enqueue_record`] requires the
+    /// caller-supplied `tenant_id` to match this binding.
     #[must_use]
-    pub fn estimated_queue_bytes(&self) -> usize {
-        let mut bytes = 128usize
-            .saturating_add(self.event_id.len())
-            .saturating_add(self.severity_text.len())
-            .saturating_add(self.body_otlp_budget.string_bytes)
-            .saturating_add(self.body_otlp_budget.nodes.saturating_mul(16));
+    pub const fn bound_tenant(&self) -> Option<&TenantId> {
+        self.bound_tenant.as_ref()
+    }
+
+    /// Conservative upper bound on heap bytes owned by this record (string/vector capacities,
+    /// `BTreeMap` internal node bounds, and optional bound tenant canonical buffer).
+    #[must_use]
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        let mut bytes = self
+            .event_id
+            .capacity()
+            .saturating_add(self.severity_text.capacity())
+            .saturating_add(estimate_json_value_heap_bytes(&self.body));
         if let Some(ref name) = self.span_name {
-            bytes = bytes.saturating_add(name.len());
+            bytes = bytes.saturating_add(name.capacity());
         }
         if let Some(ref tid) = self.trace_id {
-            bytes = bytes.saturating_add(tid.len());
+            bytes = bytes.saturating_add(tid.capacity());
         }
         if let Some(ref sid) = self.span_id {
-            bytes = bytes.saturating_add(sid.len());
+            bytes = bytes.saturating_add(sid.capacity());
         }
         if let Some(ref src) = self.source_evidence_record_id {
-            bytes = bytes.saturating_add(src.len());
+            bytes = bytes.saturating_add(src.capacity());
         }
-        for (k, v) in &self.attributes {
-            let val_len = match v {
-                AttributeValue::String(s) => s.len(),
-                AttributeValue::Int(_) => 20,
-                AttributeValue::Bool(_) => 5,
+        if let Some(ref tenant) = self.bound_tenant {
+            bytes = bytes.saturating_add(tenant.as_str().len());
+        }
+        bytes = bytes.saturating_add(estimate_btree_map_heap_bytes(&self.attributes, |k, v| {
+            let val_bytes = match v {
+                AttributeValue::String(s) => s.capacity(),
+                AttributeValue::Int(_) | AttributeValue::Bool(_) => 0,
             };
-            bytes = bytes
-                .saturating_add(32)
-                .saturating_add(k.len())
-                .saturating_add(val_len);
-        }
+            k.capacity().saturating_add(val_bytes)
+        }));
         bytes
+    }
+
+    /// Conservative upper-bound queue memory footprint in bytes for this record when held in a
+    /// destination export queue.
+    ///
+    /// Accounts for the full inline queue slot (`QueuedItem<QueuedPayload>`) plus owned heap
+    /// capacities (`String`, `Vec`, and conservative `BTreeMap` node bounds). Allocator internal
+    /// fragmentation and external transport/serialization buffers are outside this bound.
+    #[must_use]
+    pub fn estimated_queue_bytes(&self) -> usize {
+        crate::pipeline::queued_item_inline_bytes().saturating_add(self.owned_heap_bytes())
     }
 
     /// OTel severity number (`1..=24`).
@@ -1331,6 +1357,64 @@ fn validate_identifier_token(
     Ok(())
 }
 
+/// Conservative upper bound on heap bytes owned by a `BTreeMap<K, V>` (Rust std `B = 6`
+/// internal-node layout at minimum non-root occupancy `B - 1 = 5`) plus entry-owned heap
+/// allocations computed by `entry_heap_bytes`.
+pub(crate) fn estimate_btree_map_heap_bytes<K, V>(
+    map: &BTreeMap<K, V>,
+    mut entry_heap_bytes: impl FnMut(&K, &V) -> usize,
+) -> usize {
+    if map.is_empty() {
+        return 0;
+    }
+    const MIN_ENTRIES_PER_NODE: usize = 5;
+    const MAX_ENTRIES_PER_NODE: usize = 11;
+    const MAX_EDGES_PER_NODE: usize = 12;
+
+    let node_bytes = std::mem::size_of::<usize>()
+        .saturating_mul(2)
+        .saturating_add(
+            std::mem::size_of::<K>()
+                .saturating_add(std::mem::size_of::<V>())
+                .saturating_mul(MAX_ENTRIES_PER_NODE),
+        )
+        .saturating_add(std::mem::size_of::<usize>().saturating_mul(MAX_EDGES_PER_NODE));
+    let node_count = map.len().div_ceil(MIN_ENTRIES_PER_NODE);
+    let mut total = node_count.saturating_mul(node_bytes);
+    for (k, v) in map {
+        total = total.saturating_add(entry_heap_bytes(k, v));
+    }
+    total
+}
+
+fn estimate_json_value_heap_bytes(value: &JsonValue) -> usize {
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => 0,
+        JsonValue::String(s) => s.capacity(),
+        JsonValue::Array(items) => {
+            let mut total = items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<JsonValue>());
+            for item in items {
+                total = total.saturating_add(estimate_json_value_heap_bytes(item));
+            }
+            total
+        }
+        JsonValue::Object(entries) => estimate_btree_map_heap_bytes(entries, |k, v| {
+            k.capacity()
+                .saturating_add(estimate_json_value_heap_bytes(v))
+        }),
+    }
+}
+
+fn is_disallowed_printable_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch as u32,
+            0x00AD | 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF
+        )
+}
+
 fn validate_printable_field(
     raw: &str,
     field: &'static str,
@@ -1342,10 +1426,10 @@ fn validate_printable_field(
             reason: "field length out of bounds",
         });
     }
-    if raw.bytes().any(|b| b.is_ascii_control()) {
+    if raw.chars().any(is_disallowed_printable_char) {
         return Err(TelemetryError::InvalidField {
             field,
-            reason: "field must not contain ASCII control characters",
+            reason: "field must not contain control or invisible/bidi format characters",
         });
     }
     Ok(())
@@ -1634,10 +1718,46 @@ mod tests {
             None,
             None,
             None,
+            None,
         )?;
         assert_eq!(
             ok.attributes().get("munio.ocsf_class_uid"),
             Some(&AttributeValue::Int(1007))
+        );
+        assert!(ok.bound_tenant().is_none());
+
+        let tenant =
+            munio_contracts::tenancy::TenantId::parse("11111111-1111-4111-8111-111111111111")?;
+        let unbound = TelemetryRecord::new_with_library_attributes(
+            "lib-bound-tenant",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let bound = TelemetryRecord::new_with_library_attributes(
+            "lib-bound-tenant",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+            Some(tenant.clone()),
+        )?;
+        assert_eq!(bound.bound_tenant(), Some(&tenant));
+        assert_eq!(
+            bound.owned_heap_bytes(),
+            unbound.owned_heap_bytes() + tenant.as_str().len()
         );
 
         // Non-allowlisted `munio.*` keys MUST still be rejected even via the internal constructor.
@@ -1654,6 +1774,7 @@ mod tests {
                 "INFO",
                 JsonValue::Null,
                 BTreeMap::from([(forbidden.to_owned(), AttributeValue::String("x".to_owned()))]),
+                None,
                 None,
                 None,
                 None,

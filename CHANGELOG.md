@@ -31,27 +31,32 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Telemetry export pipeline, cardinality-guarded metrics, and OCSF bridges (`munio-telemetry`):**
   - Added `crates/munio-telemetry` providing pinned OTLP `1.12.0` (`OtlpGrpc` binary Protobuf
     with gRPC framing, `OtlpHttp`, `GrafanaLokiOtlp` relying on native OTLP log attributes for
-    structured metadata, `GrafanaMimirOtlp`, `GrafanaTempoOtlp`) and strictly separated Splunk
-    HEC (`/services/collector/event`, `application/json`, fractional epoch seconds, configurable
-    request byte ceiling) encoders with opaque `TokenSecretRef` handles outside plans,
-    configuration-bound tenant routing (`munio.tenant_id` / Grafana `X-Scope-OrgID`, requiring
-    caller-authenticated `TenantId` inputs) that rejects normalized tenant-alias and reserved
-    system attributes, and explicit non-retention markers
+    structured metadata, `GrafanaMimirOtlp`, `GrafanaTempoOtlp` accepting both `/v1/traces` and
+    `/otlp/v1/traces`) and strictly separated Splunk HEC (`/services/collector/event`,
+    `application/json`, fractional epoch seconds, configurable request byte ceiling) encoders
+    with opaque `TokenSecretRef` handles outside plans, configuration-bound tenant routing
+    (`munio.tenant_id` / Grafana `X-Scope-OrgID`, requiring caller-authenticated `TenantId`
+    inputs and binding authenticated evidence records to their verified tenant), Unicode
+    control/bidi/invisible-format input validation, rejection of normalized tenant-alias and
+    reserved system attributes, and explicit non-retention markers
     (`munio.retention_proof = "not_durable_compliance_retention"`).
-  - Enforced zero sampling of protected classes (`Audit`, `Authorization`, `ClinicalSafety`,
-    `SignedEvidence`), unbiased 64-bit deterministic permille sampling for `OperationalTrace`,
-    post-OTLP-wrapping record body budgets, bounded per-destination item-count and byte queues
-    with atomic in-flight capacity reservations across timeout/refill/late-recovery transitions,
-    non-blocking FIFO backoff-aware batch packing with MCJ-1, protobuf, and Splunk HEC byte
-    ceilings plus per-item encoding isolation, isolated concurrent per-destination transport
-    dispatch with bounded send timeouts and cooperative cancellation, spec-conformant OTLP
-    `1.12.0` empty and count-only partial-success handling distinct from bounded indexed partial
-    rejections, a fail-closed `LocalEvidenceStorageQuota` work gate, a closed 18-metric
-    low-cardinality dashboard catalog with aligned 64-byte destination IDs, label
-    allowlist/denylist, and per-metric series ceilings, OCSF `1.10.0` bridges for
-    `AuthenticatedEvidence` (`munio-evidence`) and host process observations (`1007` with
-    required initiating `actor`), and native-only public API activity audit (`class_uid = None`,
-    proposed `6003` pending ratification), backed by six bounded Kani proof harnesses.
+  - Enforced zero sampling and fail-closed unroutable rejection (`NoRoutableDestination`) for
+    protected classes (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`), unbiased
+    64-bit deterministic permille sampling for `OperationalTrace`, post-OTLP-wrapping record
+    body budgets, bounded per-destination item-count and full inline+heap+`VecDeque`-spare byte
+    queues with atomic in-flight capacity reservations across timeout/refill/late-recovery
+    transitions and FIFO-preserving operational eviction, non-blocking borrowed-slice batch
+    packing with MCJ-1, protobuf, and Splunk HEC byte ceilings plus per-item encoding isolation,
+    isolated concurrent per-destination transport dispatch with bounded send timeouts and
+    cooperative cancellation, spec-conformant OTLP `1.12.0` empty, non-ASCII/unprintable
+    warning-preserving, and count-only partial-success handling distinct from bounded indexed
+    partial rejections, a fail-closed `LocalEvidenceStorageQuota` work gate, a closed 19-metric
+    low-cardinality dashboard catalog (including `munio.telemetry.export_protected_drops_total`)
+    with aligned 64-byte destination IDs, label allowlist/denylist, and rollback-safe exclusive
+    per-metric series admission, OCSF `1.10.0` bridges for `AuthenticatedEvidence`
+    (`munio-evidence`) and host process observations (`1007` with required initiating `actor`),
+    and native-only public API activity audit (`class_uid = None`, proposed `6003` pending
+    ratification), backed by eight bounded Kani proof harnesses.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,

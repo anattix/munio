@@ -107,14 +107,14 @@ const WIRE_VARINT: u32 = 0;
 const WIRE_FIXED64: u32 = 1;
 const WIRE_LEN: u32 = 2;
 
-/// Encode a batch of log records as a gRPC-framed OTLP `ExportLogsServiceRequest`.
+/// Encode a batch of borrowed log records as a gRPC-framed OTLP `ExportLogsServiceRequest`.
 pub(crate) fn encode_logs_grpc_frame(
     config: &DestinationConfig,
-    records: &[TelemetryRecord],
+    records: &[&TelemetryRecord],
 ) -> Result<Vec<u8>, TelemetryError> {
     let mut scope_logs = Vec::new();
     encode_message_field(&mut scope_logs, 1, &encode_instrumentation_scope());
-    for rec in records {
+    for &rec in records {
         let lr = encode_log_record(rec)?;
         encode_message_field(&mut scope_logs, 2, &lr);
     }
@@ -128,14 +128,14 @@ pub(crate) fn encode_logs_grpc_frame(
     frame_grpc_uncompressed(&req)
 }
 
-/// Encode a batch of metric samples as a gRPC-framed OTLP `ExportMetricsServiceRequest`.
+/// Encode a batch of borrowed metric samples as a gRPC-framed OTLP `ExportMetricsServiceRequest`.
 pub(crate) fn encode_metrics_grpc_frame(
     config: &DestinationConfig,
-    samples: &[MetricSample],
+    samples: &[&MetricSample],
 ) -> Result<Vec<u8>, TelemetryError> {
     let mut scope_metrics = Vec::new();
     encode_message_field(&mut scope_metrics, 1, &encode_instrumentation_scope());
-    for sample in samples {
+    for &sample in samples {
         let metric = encode_metric(sample);
         encode_message_field(&mut scope_metrics, 2, &metric);
     }
@@ -149,14 +149,14 @@ pub(crate) fn encode_metrics_grpc_frame(
     frame_grpc_uncompressed(&req)
 }
 
-/// Encode a batch of trace spans as a gRPC-framed OTLP `ExportTraceServiceRequest`.
+/// Encode a batch of borrowed trace spans as a gRPC-framed OTLP `ExportTraceServiceRequest`.
 pub(crate) fn encode_traces_grpc_frame(
     config: &DestinationConfig,
-    records: &[TelemetryRecord],
+    records: &[&TelemetryRecord],
 ) -> Result<Vec<u8>, TelemetryError> {
     let mut scope_spans = Vec::new();
     encode_message_field(&mut scope_spans, 1, &encode_instrumentation_scope());
-    for rec in records {
+    for &rec in records {
         let span = encode_span(rec)?;
         encode_message_field(&mut scope_spans, 2, &span);
     }
@@ -602,7 +602,7 @@ mod tests {
             + log.body_otlp_budget().nodes * 16
             + expected_attrs_bytes;
         assert_eq!(estimate_grpc_log_record_bytes(&log), expected_log_est);
-        let actual_log_proto = encode_logs_grpc_frame(&dest, std::slice::from_ref(&log))?.len() - 5;
+        let actual_log_proto = encode_logs_grpc_frame(&dest, &[&log])?.len() - 5;
         assert!(OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + expected_log_est >= actual_log_proto);
 
         let sample = MetricSample::new(
@@ -624,8 +624,7 @@ mod tests {
             estimate_grpc_metric_sample_bytes(&sample),
             expected_metric_est
         );
-        let actual_metric_proto =
-            encode_metrics_grpc_frame(&dest, std::slice::from_ref(&sample))?.len() - 5;
+        let actual_metric_proto = encode_metrics_grpc_frame(&dest, &[&sample])?.len() - 5;
         assert!(OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + expected_metric_est >= actual_metric_proto);
 
         let trace = TelemetryRecord::new(
@@ -648,8 +647,7 @@ mod tests {
             + (24 + "k_bool".len() + 1);
         let expected_trace_est = 80 + "plan.apply".len() + expected_trace_attrs;
         assert_eq!(estimate_grpc_trace_record_bytes(&trace), expected_trace_est);
-        let actual_trace_proto =
-            encode_traces_grpc_frame(&dest, std::slice::from_ref(&trace))?.len() - 5;
+        let actual_trace_proto = encode_traces_grpc_frame(&dest, &[&trace])?.len() - 5;
         assert!(OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES + expected_trace_est >= actual_trace_proto);
         Ok(())
     }

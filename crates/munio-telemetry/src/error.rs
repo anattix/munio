@@ -32,8 +32,8 @@ pub enum TelemetryError {
     EndpointContainsQueryOrFragment,
     /// Telemetry endpoint path does not match the selected protocol contract.
     EndpointPathMismatch {
-        /// Expected required path suffix for the configured protocol.
-        expected_suffix: &'static str,
+        /// Accepted required path suffixes for the configured protocol.
+        expected_suffixes: &'static [&'static str],
     },
     /// Selected protocol requires an opaque `TokenSecretRef` outside plans.
     MissingTokenSecretRef,
@@ -76,6 +76,18 @@ pub enum TelemetryError {
     UntrustedTenantOverrideAttribute {
         /// Rejected attribute key name.
         key: String,
+    },
+    /// Authenticated evidence tenant binding is invalid or does not match the expected tenant.
+    EvidenceTenantMismatch {
+        /// Static diagnostic reason describing the tenant mismatch.
+        reason: &'static str,
+    },
+    /// Protected telemetry record had no configured destination matching its tenant and signal.
+    NoRoutableDestination {
+        /// Protected record class that could not be routed.
+        record_class: &'static str,
+        /// Signal family required by the record.
+        signal: &'static str,
     },
     /// Record or payload field is empty, exceeds bounds, or contains disallowed characters.
     InvalidField {
@@ -185,8 +197,12 @@ impl fmt::Display for TelemetryError {
                     "telemetry endpoint URL must not contain query parameters or fragments"
                 )
             }
-            Self::EndpointPathMismatch { expected_suffix } => {
-                write!(f, "telemetry endpoint path must end with {expected_suffix}")
+            Self::EndpointPathMismatch { expected_suffixes } => {
+                write!(
+                    f,
+                    "telemetry endpoint path must end with one of {}",
+                    expected_suffixes.join(", ")
+                )
             }
             Self::MissingTokenSecretRef => {
                 write!(
@@ -225,6 +241,18 @@ impl fmt::Display for TelemetryError {
                 write!(
                     f,
                     "untrusted tenant-routing attribute key rejected: {key:?}"
+                )
+            }
+            Self::EvidenceTenantMismatch { reason } => {
+                write!(f, "authenticated evidence tenant mismatch: {reason}")
+            }
+            Self::NoRoutableDestination {
+                record_class,
+                signal,
+            } => {
+                write!(
+                    f,
+                    "no configured telemetry destination matches protected {record_class} ({signal}) record"
                 )
             }
             Self::InvalidField { field, reason } => {

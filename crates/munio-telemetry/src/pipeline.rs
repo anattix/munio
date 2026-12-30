@@ -46,8 +46,8 @@ use crate::config::{
 use crate::encode::{
     EncodedPayload, OTLP_JSON_BATCH_MAX_NODES, OTLP_JSON_BATCH_MAX_STRING_BYTES,
     OTLP_JSON_ENVELOPE_OVERHEAD_NODES, OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES,
-    encode_otlp_logs_batch, encode_otlp_metrics_batch, encode_otlp_traces_batch,
-    encode_splunk_hec_batch, estimate_otlp_log_record_mcj1_cost,
+    encode_otlp_logs_refs, encode_otlp_metrics_refs, encode_otlp_traces_refs,
+    encode_splunk_hec_refs, estimate_otlp_log_record_mcj1_cost,
     estimate_otlp_metric_sample_mcj1_cost, estimate_otlp_trace_record_mcj1_cost,
     estimate_splunk_hec_record_bytes,
 };
@@ -65,6 +65,10 @@ use crate::otlp_proto::{
 /// Maximum length in bytes of a sanitized collector warning message surfaced in
 /// [`FlushReport::collector_warning`].
 pub const MAX_COLLECTOR_WARNING_BYTES: usize = 256;
+
+/// Fixed value-free marker emitted in [`FlushReport::collector_warning`] when a collector returns
+/// a non-empty warning message whose content contains no printable ASCII characters.
+pub const UNPRINTABLE_COLLECTOR_WARNING_MARKER: &str = "[collector-warning-unprintable]";
 
 /// Cooperative cancellation signal passed to [`ExportTransport::send`] via [`SendContext`].
 ///
@@ -626,7 +630,8 @@ pub struct DestinationHealth {
     pub backlog_len: usize,
     /// Current number of items held in a timed-out in-flight transport worker awaiting completion.
     pub in_doubt_len: usize,
-    /// Current estimated queued payload memory in bytes for this destination.
+    /// Current estimated queued memory in bytes for this destination (queued item slots and owned
+    /// heap capacities plus `VecDeque` spare slot capacity; `0` when empty).
     pub queued_bytes: usize,
     /// Age in seconds of the oldest currently queued item (`0` when backlog is empty).
     pub oldest_queued_age_seconds: u64,
@@ -713,6 +718,15 @@ impl DestinationHealth {
                 i64::try_from(self.drops_total).map_err(|_| TelemetryError::InvalidField {
                     field: "drops_total",
                     reason: "counter exceeds i64 range",
+                })?,
+            ),
+            (
+                DashboardMetric::ExportProtectedDropsTotal,
+                i64::try_from(self.protected_drops_total).map_err(|_| {
+                    TelemetryError::InvalidField {
+                        field: "protected_drops_total",
+                        reason: "counter exceeds i64 range",
+                    }
                 })?,
             ),
             (
@@ -835,6 +849,12 @@ struct QueuedItem<P = QueuedPayload> {
     enqueued_at_unix_nanos: u64,
     attempts: u8,
     next_retry_at: Option<Instant>,
+}
+
+/// Inline byte footprint of one queue slot (`QueuedItem<QueuedPayload>`) in a destination queue.
+#[must_use]
+pub(crate) const fn queued_item_inline_bytes() -> usize {
+    std::mem::size_of::<QueuedItem<QueuedPayload>>()
 }
 
 /// Compute bounded exponential retry backoff (`base * 2^(attempt - 1)`, capped at
@@ -966,10 +986,15 @@ trait QueueStorage<T> {
     fn len(&self) -> usize;
     fn push_back(&mut self, item: T);
     fn push_front(&mut self, item: T);
+    #[cfg(test)]
     fn pop_front(&mut self) -> Option<T>;
     fn remove_at(&mut self, index: usize) -> Option<T>;
     fn get_at(&self, index: usize) -> Option<&T>;
     fn any_item(&self, pred: impl FnMut(&T) -> bool) -> bool;
+    fn retain_items(&mut self, keep: impl FnMut(&T) -> bool);
+    fn spare_capacity_bytes(&self) -> usize;
+    fn trim_to_len(&mut self);
+    fn reserve_additional_bounded(&mut self, additional: usize, max_spare_bytes_after: usize);
 }
 
 impl<T> QueueStorage<T> for VecDeque<T> {
@@ -985,6 +1010,7 @@ impl<T> QueueStorage<T> for VecDeque<T> {
         Self::push_front(self, item);
     }
 
+    #[cfg(test)]
     fn pop_front(&mut self) -> Option<T> {
         Self::pop_front(self)
     }
@@ -999,6 +1025,44 @@ impl<T> QueueStorage<T> for VecDeque<T> {
 
     fn any_item(&self, pred: impl FnMut(&T) -> bool) -> bool {
         self.iter().any(pred)
+    }
+
+    fn retain_items(&mut self, keep: impl FnMut(&T) -> bool) {
+        Self::retain(self, keep);
+    }
+
+    fn spare_capacity_bytes(&self) -> usize {
+        self.capacity()
+            .saturating_sub(Self::len(self))
+            .saturating_mul(std::mem::size_of::<T>())
+    }
+
+    fn trim_to_len(&mut self) {
+        self.shrink_to_fit();
+    }
+
+    fn reserve_additional_bounded(&mut self, additional: usize, max_spare_bytes_after: usize) {
+        let slot_bytes = std::mem::size_of::<T>();
+        if additional == 0 {
+            if self.spare_capacity_bytes() > max_spare_bytes_after {
+                self.shrink_to_fit();
+            }
+            return;
+        }
+        let len = Self::len(self);
+        let current_spare = self.capacity().saturating_sub(len);
+        if current_spare >= additional {
+            let spare_after_bytes = current_spare
+                .saturating_sub(additional)
+                .saturating_mul(slot_bytes);
+            if spare_after_bytes <= max_spare_bytes_after {
+                return;
+            }
+            self.shrink_to_fit();
+        }
+        let max_extra_slots = max_spare_bytes_after.checked_div(slot_bytes).unwrap_or(0);
+        let desired_extra = len.min(max_extra_slots);
+        self.reserve_exact(additional.saturating_add(desired_extra));
     }
 }
 
@@ -1084,88 +1148,31 @@ impl<P: QueuePayload, W, C: QueueConfig, M, Q: QueueStorage<QueuedItem<P>>>
             && !self.queue.any_item(|item| item.attempts > 0)
     }
 
+    #[cfg(any(test, kani))]
     fn reserved_count(&self) -> usize {
         self.queue.len().saturating_add(self.in_flight_count)
     }
 
-    const fn reserved_bytes(&self) -> usize {
-        self.queued_bytes.saturating_add(self.in_flight_bytes)
+    fn reserved_bytes(&self) -> usize {
+        self.queued_bytes
+            .saturating_add(self.in_flight_bytes)
+            .saturating_add(self.queue.spare_capacity_bytes())
     }
 
     fn enqueue_payload(&mut self, payload: P, now_unix_nanos: u64) -> EnqueueOutcome {
-        let cap = self.config.queue_capacity_limit();
-        let max_bytes = self.config.queue_max_bytes_limit();
-        let item_bytes = payload.estimated_bytes();
-
-        let needs_room = self.reserved_count() >= cap
-            || self.reserved_bytes().saturating_add(item_bytes) > max_bytes;
-        let mut evicted_operational = false;
-
-        if needs_room {
-            if !payload.is_protected() {
-                self.drops_total = self.drops_total.saturating_add(1);
-                self.latch_loss();
-                return EnqueueOutcome::DroppedQueueFull;
-            }
-
-            // Atomically plan the minimal oldest queued operational evictions required to satisfy
-            // BOTH count and byte budgets (including active in-flight reservations) before
-            // mutating the queue. In-flight items are never evicted.
-            let mut projected_len = self.reserved_count();
-            let mut projected_bytes = self.reserved_bytes();
-            let mut evict_count = 0usize;
-
-            for idx in 0..self.queue.len() {
-                if projected_len < cap && projected_bytes.saturating_add(item_bytes) <= max_bytes {
-                    break;
-                }
-                if let Some(existing) = self.queue.get_at(idx)
-                    && !existing.payload.is_protected()
-                {
-                    evict_count = evict_count.saturating_add(1);
-                    projected_len = projected_len.saturating_sub(1);
-                    projected_bytes = projected_bytes.saturating_sub(existing.estimated_bytes);
-                }
-            }
-
-            if projected_len >= cap || projected_bytes.saturating_add(item_bytes) > max_bytes {
-                self.drops_total = self.drops_total.saturating_add(1);
-                self.protected_drops_total = self.protected_drops_total.saturating_add(1);
-                self.latch_loss();
-                return EnqueueOutcome::DroppedQueueFull;
-            }
-
-            let mut remaining_to_evict = evict_count;
-            let initial_len = self.queue.len();
-            for _ in 0..initial_len {
-                if let Some(existing) = self.queue.pop_front() {
-                    if remaining_to_evict > 0 && !existing.payload.is_protected() {
-                        remaining_to_evict = remaining_to_evict.saturating_sub(1);
-                        self.queued_bytes =
-                            self.queued_bytes.saturating_sub(existing.estimated_bytes);
-                        self.drops_total = self.drops_total.saturating_add(1);
-                        self.latch_loss();
-                        evicted_operational = true;
-                    } else {
-                        self.queue.push_back(existing);
-                    }
-                }
-            }
-        }
-
-        self.queued_bytes = self.queued_bytes.saturating_add(item_bytes);
-        self.queue.push_back(QueuedItem {
+        enqueue_payload_into(
+            &self.config,
+            &mut self.queue,
+            &mut self.queued_bytes,
+            self.in_flight_count,
+            self.in_flight_bytes,
+            &mut self.drops_total,
+            &mut self.protected_drops_total,
+            &mut self.loss_latch,
+            &mut self.degraded,
             payload,
-            estimated_bytes: item_bytes,
-            enqueued_at_unix_nanos: now_unix_nanos,
-            attempts: 0,
-            next_retry_at: None,
-        });
-        if evicted_operational {
-            EnqueueOutcome::EnqueuedEvictedOperational
-        } else {
-            EnqueueOutcome::Enqueued
-        }
+            now_unix_nanos,
+        )
     }
 
     fn take_index_to_in_flight(&mut self, index: usize) -> Option<QueuedItem<P>> {
@@ -1173,6 +1180,9 @@ impl<P: QueuePayload, W, C: QueueConfig, M, Q: QueueStorage<QueuedItem<P>>>
         self.queued_bytes = self.queued_bytes.saturating_sub(item.estimated_bytes);
         self.in_flight_count = self.in_flight_count.saturating_add(1);
         self.in_flight_bytes = self.in_flight_bytes.saturating_add(item.estimated_bytes);
+        if self.queue.len() == 0 || self.reserved_bytes() > self.config.queue_max_bytes_limit() {
+            self.queue.trim_to_len();
+        }
         Some(item)
     }
 
@@ -1189,6 +1199,15 @@ impl<P: QueuePayload, W, C: QueueConfig, M, Q: QueueStorage<QueuedItem<P>>>
 
     fn return_in_flight_items_to_front_fifo(&mut self, items: Vec<QueuedItem<P>>) -> usize {
         let retried = items.len();
+        if retried == 0 {
+            return 0;
+        }
+        let remaining_budget = self
+            .config
+            .queue_max_bytes_limit()
+            .saturating_sub(self.queued_bytes.saturating_add(self.in_flight_bytes));
+        self.queue
+            .reserve_additional_bounded(retried, remaining_budget);
         for item in items.into_iter().rev() {
             self.release_in_flight_item(&item);
             self.push_front_item(item);
@@ -1208,6 +1227,9 @@ impl<P: QueuePayload, W, C: QueueConfig, M, Q: QueueStorage<QueuedItem<P>>>
     fn pop_front_item(&mut self) -> Option<QueuedItem<P>> {
         let item = self.queue.pop_front()?;
         self.queued_bytes = self.queued_bytes.saturating_sub(item.estimated_bytes);
+        if self.queue.len() == 0 || self.reserved_bytes() > self.config.queue_max_bytes_limit() {
+            self.queue.trim_to_len();
+        }
         Some(item)
     }
 
@@ -1217,7 +1239,140 @@ impl<P: QueuePayload, W, C: QueueConfig, M, Q: QueueStorage<QueuedItem<P>>>
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "disjoint field borrow allows holding an exclusive cardinality reservation across enqueue"
+)]
+fn enqueue_payload_into<P: QueuePayload, C: QueueConfig, Q: QueueStorage<QueuedItem<P>>>(
+    config: &C,
+    queue: &mut Q,
+    queued_bytes: &mut usize,
+    in_flight_count: usize,
+    in_flight_bytes: usize,
+    drops_total: &mut u64,
+    protected_drops_total: &mut u64,
+    loss_latch: &mut bool,
+    degraded: &mut bool,
+    payload: P,
+    now_unix_nanos: u64,
+) -> EnqueueOutcome {
+    let cap = config.queue_capacity_limit();
+    let max_bytes = config.queue_max_bytes_limit();
+    let item_bytes = payload.estimated_bytes();
+
+    let reserved_count = queue.len().saturating_add(in_flight_count);
+    let base_reserved_bytes = (*queued_bytes).saturating_add(in_flight_bytes);
+    let needs_room =
+        reserved_count >= cap || base_reserved_bytes.saturating_add(item_bytes) > max_bytes;
+    let mut evicted_operational = false;
+
+    if needs_room {
+        if !payload.is_protected() {
+            *drops_total = drops_total.saturating_add(1);
+            *loss_latch = true;
+            *degraded = true;
+            return EnqueueOutcome::DroppedQueueFull;
+        }
+
+        // Atomically plan the minimal oldest queued operational evictions required to satisfy
+        // BOTH count and byte budgets (including active in-flight reservations) before mutating
+        // the queue. In-flight items are never evicted.
+        let mut projected_len = reserved_count;
+        let mut projected_bytes = base_reserved_bytes;
+        let mut evict_count = 0usize;
+
+        for idx in 0..queue.len() {
+            if projected_len < cap && projected_bytes.saturating_add(item_bytes) <= max_bytes {
+                break;
+            }
+            if let Some(existing) = queue.get_at(idx)
+                && !existing.payload.is_protected()
+            {
+                evict_count = evict_count.saturating_add(1);
+                projected_len = projected_len.saturating_sub(1);
+                projected_bytes = projected_bytes.saturating_sub(existing.estimated_bytes);
+            }
+        }
+
+        if projected_len >= cap || projected_bytes.saturating_add(item_bytes) > max_bytes {
+            *drops_total = drops_total.saturating_add(1);
+            *protected_drops_total = protected_drops_total.saturating_add(1);
+            *loss_latch = true;
+            *degraded = true;
+            return EnqueueOutcome::DroppedQueueFull;
+        }
+
+        let mut remaining_to_evict = evict_count;
+        let mut evicted_bytes = 0usize;
+        let mut evicted_items = 0u64;
+        queue.retain_items(|existing| {
+            if remaining_to_evict > 0 && !existing.payload.is_protected() {
+                remaining_to_evict = remaining_to_evict.saturating_sub(1);
+                evicted_bytes = evicted_bytes.saturating_add(existing.estimated_bytes);
+                evicted_items = evicted_items.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        *queued_bytes = queued_bytes.saturating_sub(evicted_bytes);
+        *drops_total = drops_total.saturating_add(evicted_items);
+        *loss_latch = true;
+        *degraded = true;
+        evicted_operational = true;
+    }
+
+    let post_push_base = (*queued_bytes)
+        .saturating_add(in_flight_bytes)
+        .saturating_add(item_bytes);
+    let remaining_budget = max_bytes.saturating_sub(post_push_base);
+    queue.reserve_additional_bounded(1, remaining_budget);
+
+    *queued_bytes = queued_bytes.saturating_add(item_bytes);
+    queue.push_back(QueuedItem {
+        payload,
+        estimated_bytes: item_bytes,
+        enqueued_at_unix_nanos: now_unix_nanos,
+        attempts: 0,
+        next_retry_at: None,
+    });
+    if evicted_operational {
+        EnqueueOutcome::EnqueuedEvictedOperational
+    } else {
+        EnqueueOutcome::Enqueued
+    }
+}
+
 impl DestinationState {
+    fn enqueue_metric_with_cardinality(
+        &mut self,
+        sample: &MetricSample,
+        now_unix_nanos: u64,
+    ) -> EnqueueOutcome {
+        let Ok(reservation) = self.cardinality.prepare_admit(sample) else {
+            self.drops_total = self.drops_total.saturating_add(1);
+            self.latch_loss();
+            return EnqueueOutcome::DroppedCardinalityCap;
+        };
+        let outcome = enqueue_payload_into(
+            &self.config,
+            &mut self.queue,
+            &mut self.queued_bytes,
+            self.in_flight_count,
+            self.in_flight_bytes,
+            &mut self.drops_total,
+            &mut self.protected_drops_total,
+            &mut self.loss_latch,
+            &mut self.degraded,
+            QueuedPayload::Metric(sample.clone()),
+            now_unix_nanos,
+        );
+        if outcome.is_enqueued() {
+            reservation.commit();
+        }
+        outcome
+    }
+
     fn oldest_age_seconds(&self, now_unix_nanos: u64) -> u64 {
         let Some(oldest_ts) = self.queue.iter().map(|i| i.enqueued_at_unix_nanos).min() else {
             return 0;
@@ -1232,7 +1387,9 @@ impl DestinationState {
             protocol: self.config.protocol(),
             backlog_len: self.queue.len(),
             in_doubt_len: self.pending_worker.as_ref().map_or(0, |w| w.batch.len()),
-            queued_bytes: self.queued_bytes,
+            queued_bytes: self
+                .queued_bytes
+                .saturating_add(self.queue.spare_capacity_bytes()),
             oldest_queued_age_seconds: self.oldest_age_seconds(now_unix_nanos),
             retries_total: self.retries_total,
             drops_total: self.drops_total,
@@ -1325,13 +1482,25 @@ impl TelemetryPipeline {
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError`] only if deterministic sampling derivation fails unexpectedly.
+    /// Returns [`TelemetryError::EvidenceTenantMismatch`] if `record` carries an authenticated
+    /// evidence tenant binding that does not equal `tenant_id`,
+    /// [`TelemetryError::NoRoutableDestination`] if `record` is a protected class (`Audit`,
+    /// `Authorization`, `ClinicalSafety`, `SignedEvidence`) and no configured destination matches
+    /// `(tenant_id, signal)`, or [`TelemetryError::PayloadEncodingFailed`] if deterministic
+    /// sampling derivation fails unexpectedly.
     pub fn enqueue_record(
         &mut self,
         tenant_id: &TenantId,
         record: &TelemetryRecord,
         now_unix_nanos: u64,
     ) -> Result<BTreeMap<DestinationId, EnqueueOutcome>, TelemetryError> {
+        if let Some(bound_tenant) = record.bound_tenant()
+            && bound_tenant != tenant_id
+        {
+            return Err(TelemetryError::EvidenceTenantMismatch {
+                reason: "record authenticated tenant binding does not match enqueue tenant_id",
+            });
+        }
         let signal = record.record_class().signal_kind();
         let sampling_key = record.trace_id().unwrap_or_else(|| record.event_id());
         let mut outcomes = BTreeMap::new();
@@ -1359,14 +1528,21 @@ impl TelemetryPipeline {
             let outcome = state.enqueue_payload(payload, now_unix_nanos);
             outcomes.insert(id.clone(), outcome);
         }
+        if outcomes.is_empty() && record.record_class().is_protected() {
+            return Err(TelemetryError::NoRoutableDestination {
+                record_class: record.record_class().as_str(),
+                signal: signal.as_str(),
+            });
+        }
         Ok(outcomes)
     }
 
     /// Route a low-cardinality [`MetricSample`] to every metric-capable destination bound to
     /// `tenant_id`, enforcing each destination's independent cardinality tracker and bounded queue.
     ///
-    /// Cardinality slots are committed only after the sample is actually admitted into the queue,
-    /// so queue-full rejections never permanently consume cardinality budget.
+    /// Cardinality slots are reserved via an exclusive [`crate::metrics::CardinalityReservation`]
+    /// and committed infallibly only after the sample is admitted into the queue, so queue-full
+    /// rejections never permanently consume cardinality budget.
     ///
     /// # Caller Precondition
     ///
@@ -1384,17 +1560,7 @@ impl TelemetryPipeline {
             {
                 continue;
             }
-            if state.cardinality.check_admit(sample).is_err() {
-                state.drops_total = state.drops_total.saturating_add(1);
-                state.latch_loss();
-                outcomes.insert(id.clone(), EnqueueOutcome::DroppedCardinalityCap);
-                continue;
-            }
-            let outcome =
-                state.enqueue_payload(QueuedPayload::Metric(sample.clone()), now_unix_nanos);
-            if outcome.is_enqueued() {
-                let _ = state.cardinality.admit(sample);
-            }
+            let outcome = state.enqueue_metric_with_cardinality(sample, now_unix_nanos);
             outcomes.insert(id.clone(), outcome);
         }
         outcomes
@@ -2169,12 +2335,27 @@ where
                     } => {
                         // Per OTLP 1.12.0, PartialSuccess MUST NOT be retried, and an empty
                         // PartialSuccess (rejected_count == 0 with absent or whitespace-only
-                        // error_message) denotes full success.
-                        let warning = sanitize_collector_warning(error_message.as_deref());
+                        // error_message) denotes full success. Warning presence is determined
+                        // from the raw trimmed message before display sanitization so non-ASCII
+                        // or format-only warnings never silently collapse into clean success.
+                        let has_raw_warning = error_message
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        let warning = if has_raw_warning {
+                            Some(
+                                sanitize_collector_warning(error_message.as_deref())
+                                    .unwrap_or_else(|| {
+                                        UNPRINTABLE_COLLECTOR_WARNING_MARKER.to_owned()
+                                    }),
+                            )
+                        } else {
+                            None
+                        };
                         let protected_in_batch =
                             batch.iter().filter(|i| i.payload.is_protected()).count();
                         state.release_in_flight_batch(&batch);
-                        if rejected_count == 0 && warning.is_none() {
+                        if rejected_count == 0 && !has_raw_warning {
                             state.sent_items_total = state
                                 .sent_items_total
                                 .saturating_add(validated.accepted_count as u64);
@@ -2444,32 +2625,32 @@ fn encode_batch_for_destination(
             let mut records = Vec::with_capacity(batch.len());
             for item in batch {
                 if let QueuedPayload::Log(rec) = &item.payload {
-                    records.push(rec.clone());
+                    records.push(rec);
                 }
             }
             if config.protocol().is_splunk_hec() {
-                encode_splunk_hec_batch(config, &records)
+                encode_splunk_hec_refs(config, &records)
             } else {
-                encode_otlp_logs_batch(config, &records)
+                encode_otlp_logs_refs(config, &records)
             }
         }
         SignalKind::Metrics => {
             let mut samples = Vec::with_capacity(batch.len());
             for item in batch {
                 if let QueuedPayload::Metric(sample) = &item.payload {
-                    samples.push(sample.clone());
+                    samples.push(sample);
                 }
             }
-            encode_otlp_metrics_batch(config, &samples)
+            encode_otlp_metrics_refs(config, &samples)
         }
         SignalKind::Traces => {
             let mut records = Vec::with_capacity(batch.len());
             for item in batch {
                 if let QueuedPayload::Trace(rec) = &item.payload {
-                    records.push(rec.clone());
+                    records.push(rec);
                 }
             }
-            encode_otlp_traces_batch(config, &records)
+            encode_otlp_traces_refs(config, &records)
         }
     }
 }
@@ -3031,6 +3212,7 @@ mod kani_proofs {
             self.len += 1;
         }
 
+        #[cfg(test)]
         fn pop_front(&mut self) -> Option<T> {
             self.remove_at(0)
         }
@@ -3068,6 +3250,37 @@ mod kani_proofs {
                 idx += 1;
             }
             false
+        }
+
+        fn retain_items(&mut self, mut keep: impl FnMut(&T) -> bool) {
+            let mut write_idx = 0usize;
+            let mut read_idx = 0usize;
+            while read_idx < self.len {
+                let keep_this = self.slots[read_idx].as_ref().is_some_and(&mut keep);
+                if keep_this {
+                    if write_idx != read_idx {
+                        self.slots[write_idx] = self.slots[read_idx].take();
+                    }
+                    write_idx += 1;
+                } else {
+                    self.slots[read_idx] = None;
+                }
+                read_idx += 1;
+            }
+            self.len = write_idx;
+        }
+
+        fn spare_capacity_bytes(&self) -> usize {
+            0
+        }
+
+        fn trim_to_len(&mut self) {}
+
+        fn reserve_additional_bounded(
+            &mut self,
+            _additional: usize,
+            _max_spare_bytes_after: usize,
+        ) {
         }
     }
 
@@ -4889,6 +5102,147 @@ mod tests {
         assert_eq!(tr_rep.dropped_count, 1);
         assert!(tr_state.loss_latch);
         assert!(!tr_state.can_clear_degraded());
+        Ok(())
+    }
+
+    #[test]
+    fn queue_storage_and_reserved_bytes_trim_boundaries_are_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{QueueConfig, QueuePayload, QueueStorage};
+        use std::collections::VecDeque;
+
+        let slot = std::mem::size_of::<u64>();
+        let mut q: VecDeque<u64> = VecDeque::with_capacity(32);
+        q.push_back(1);
+        q.push_back(2);
+        let initial_cap = q.capacity();
+        assert!(initial_cap >= 32);
+        let spare = (initial_cap - 2) * slot;
+        assert_eq!(QueueStorage::spare_capacity_bytes(&q), spare);
+
+        // additional == 0: spare < max and spare == max must NOT shrink; spare > max MUST shrink.
+        q.reserve_additional_bounded(0, spare + slot);
+        assert_eq!(q.capacity(), initial_cap);
+        q.reserve_additional_bounded(0, spare);
+        assert_eq!(q.capacity(), initial_cap);
+        q.reserve_additional_bounded(0, spare - 1);
+        assert!(q.capacity() < initial_cap);
+
+        // additional > 0 with current_spare == additional and spare_after <= max returns early
+        // without reallocating (catches `current_spare >= additional` -> `<`).
+        let mut q2: VecDeque<u64> = VecDeque::new();
+        q2.reserve_exact(11);
+        let cap2 = q2.capacity();
+        for i in 0..(cap2 - 1) {
+            q2.push_back(i as u64);
+        }
+        q2.reserve_additional_bounded(1, 100 * slot);
+        assert_eq!(q2.capacity(), cap2);
+
+        // additional > 0 with excess spare: exact equality keeps capacity, 0 budget trims.
+        let mut q3: VecDeque<u64> = VecDeque::with_capacity(32);
+        q3.push_back(1);
+        q3.push_back(2);
+        let cap3 = q3.capacity();
+        let spare_after = (cap3 - 3) * slot;
+        q3.reserve_additional_bounded(1, spare_after);
+        assert_eq!(q3.capacity(), cap3);
+        q3.reserve_additional_bounded(1, 0);
+        assert!(q3.capacity() < cap3);
+        assert!(q3.capacity() >= 3);
+
+        // DestinationState::reserved_bytes and take_index_to_in_flight trim boundary (<, ==, >).
+        #[derive(Clone, Copy)]
+        struct FixedPayload(usize);
+        impl QueuePayload for FixedPayload {
+            fn is_protected(&self) -> bool {
+                false
+            }
+            fn estimated_bytes(&self) -> usize {
+                self.0
+            }
+        }
+        struct FixedCfg {
+            max_bytes: usize,
+            dest_id: DestinationId,
+        }
+        impl QueueConfig for FixedCfg {
+            fn queue_capacity_limit(&self) -> usize {
+                64
+            }
+            fn queue_max_bytes_limit(&self) -> usize {
+                self.max_bytes
+            }
+            fn export_protocol(&self) -> ExportProtocol {
+                ExportProtocol::OtlpHttp
+            }
+            fn max_retries_limit(&self) -> u8 {
+                0
+            }
+            fn retry_backoff_base_delay(&self) -> Duration {
+                Duration::from_millis(10)
+            }
+            fn destination_id_for_report(&self) -> DestinationId {
+                self.dest_id.clone()
+            }
+        }
+
+        type FixedState =
+            DestinationState<FixedPayload, (), FixedCfg, (), VecDeque<QueuedItem<FixedPayload>>>;
+        let item_slot = std::mem::size_of::<QueuedItem<FixedPayload>>();
+        let make_state =
+            |max_bytes: usize| -> Result<(FixedState, usize, usize), Box<dyn std::error::Error>> {
+                let mut dq = VecDeque::with_capacity(32);
+                let cap = dq.capacity();
+                assert!(cap >= 32);
+                dq.push_back(QueuedItem {
+                    payload: FixedPayload(100),
+                    estimated_bytes: 100,
+                    enqueued_at_unix_nanos: 1,
+                    attempts: 0,
+                    next_retry_at: None,
+                });
+                dq.push_back(QueuedItem {
+                    payload: FixedPayload(100),
+                    estimated_bytes: 100,
+                    enqueued_at_unix_nanos: 2,
+                    attempts: 0,
+                    next_retry_at: None,
+                });
+                let mut state = DestinationState::from_parts(
+                    FixedCfg {
+                        max_bytes,
+                        dest_id: DestinationId::parse("trim-boundary")?,
+                    },
+                    (),
+                    TEST_STARTED_AT_NANOS,
+                    dq,
+                );
+                state.queued_bytes = 200;
+                let pre_reserved = 200 + (cap - 2) * item_slot;
+                assert_eq!(state.reserved_bytes(), pre_reserved);
+                let post_take_reserved = 200 + (cap - 1) * item_slot;
+                Ok((state, cap, post_take_reserved))
+            };
+
+        let (_, cap_probe, post_take_reserved) = make_state(usize::MAX)?;
+        assert!(cap_probe >= 32);
+
+        // reserved < max_bytes: must NOT trim.
+        let (mut st_lt, cap_lt, _) = make_state(post_take_reserved + 1)?;
+        assert!(st_lt.take_index_to_in_flight(0).is_some());
+        assert_eq!(st_lt.queue.capacity(), cap_lt);
+
+        // reserved == max_bytes: must NOT trim.
+        let (mut st_eq, cap_eq, _) = make_state(post_take_reserved)?;
+        assert!(st_eq.take_index_to_in_flight(0).is_some());
+        assert_eq!(st_eq.queue.capacity(), cap_eq);
+
+        // reserved > max_bytes: MUST trim.
+        let (mut st_gt, cap_gt, _) = make_state(post_take_reserved - 1)?;
+        assert!(st_gt.take_index_to_in_flight(0).is_some());
+        assert!(st_gt.queue.capacity() < cap_gt);
+
         Ok(())
     }
 }
