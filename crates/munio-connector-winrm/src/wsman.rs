@@ -675,10 +675,16 @@ fn truncate_fault_text(raw: &str) -> String {
     out
 }
 
-/// Probe a non-200 HTTP SOAP response body for a structured SOAP 1.2 `<s:Fault>` without
-/// requiring a `RelatesTo` header.
-pub(crate) fn parse_soap_fault(xml_bytes: &[u8]) -> Result<(), WinRmError> {
-    let _ = parse_soap_body_and_check_fault(xml_bytes, None)?;
+/// Probe a non-200 HTTP SOAP response body for a structured SOAP 1.2 `<s:Fault>` whose
+/// `<a:RelatesTo>` matches `expected_relates_to`.
+///
+/// Missing or mismatched `RelatesTo` headers fail closed with [`WinRmError::WsMan`] so an
+/// uncorrelated peer fault cannot spoof an idle `OperationTimeout` response.
+pub(crate) fn parse_soap_fault(
+    xml_bytes: &[u8],
+    expected_relates_to: &str,
+) -> Result<(), WinRmError> {
+    let _ = parse_soap_body_and_check_fault(xml_bytes, Some(expected_relates_to))?;
     Ok(())
 }
 
@@ -1364,7 +1370,7 @@ mod tests {
             <s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\" Machine=\"win01.example.com\"/></s:Detail>\
             </s:Fault></s:Body></s:Envelope>"
         );
-        let timeout_err = parse_soap_fault(timeout_fault_xml.as_bytes())
+        let timeout_err = parse_soap_fault(timeout_fault_xml.as_bytes(), &mid)
             .err()
             .ok_or("expected SOAP fault")?;
         assert!(timeout_err.is_wsman_operation_timeout());
@@ -1377,6 +1383,30 @@ mod tests {
                 ),
                 wsman_fault_code: Some(WSMAN_FAULT_CODE_OPERATION_TIMEDOUT),
             }
+        );
+
+        // Missing or mismatched RelatesTo on a SOAP Fault MUST fail closed with WsMan (never
+        // misclassified as a correlated OperationTimeout fault).
+        let timeout_fault_missing_rel = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:f=\"{WSMAN_FAULT_NS}\">\
+            <s:Header/><s:Body>\
+            <s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code>\
+            <s:Reason><s:Text>Timed out.</s:Text></s:Reason>\
+            <s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\"/></s:Detail>\
+            </s:Fault></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_soap_fault(timeout_fault_missing_rel.as_bytes(), &mid),
+            Err(WinRmError::WsMan("SOAP response missing RelatesTo"))
+        );
+        assert_eq!(
+            parse_soap_fault(
+                timeout_fault_xml.as_bytes(),
+                "uuid:00000000-0000-0000-0000-000000000000"
+            ),
+            Err(WinRmError::WsMan(
+                "SOAP response RelatesTo does not match request MessageID"
+            ))
         );
 
         // SOAP Fault without WSManFault Detail
@@ -1396,7 +1426,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_soap_fault(fault_xml.as_bytes()),
+            parse_soap_fault(fault_xml.as_bytes(), &mid),
             Err(WinRmError::SoapFault {
                 code: String::from("w:AccessDenied"),
                 reason: String::from("Access is denied."),

@@ -562,12 +562,13 @@ pub struct WinRmHttpResponse {
 /// pre-sized [`SecretVec`]-backed [`HttpSoapRequest`] with zero intermediate heap copies of
 /// `auth_header`.
 ///
-/// Rejects CRLF/control-byte header injection in `path` and enforces [`MAX_HTTP_HEADER_BYTES`] and
-/// [`MAX_HTTP_BODY_BYTES`].
+/// Validates `path` strictly as an RFC 9112 §3.2.1 / RFC 3986 `origin-form` request-target
+/// (rejecting whitespace, control bytes, non-ASCII, `#`, and malformed percent-encodings) and
+/// enforces [`MAX_HTTP_HEADER_BYTES`] and [`MAX_HTTP_BODY_BYTES`].
 ///
 /// # Errors
 ///
-/// Returns [`WinRmError::WsMan`] if `path` contains control bytes, headers exceed
+/// Returns [`WinRmError::WsMan`] if `path` is not a valid `origin-form` target, headers exceed
 /// [`MAX_HTTP_HEADER_BYTES`], or the body is empty or oversized.
 pub fn encode_http_soap_request(
     endpoint: &WinRmEndpoint,
@@ -575,7 +576,7 @@ pub fn encode_http_soap_request(
     auth_header: Option<&AuthHeader>,
     soap_xml: &[u8],
 ) -> Result<HttpSoapRequest, WinRmError> {
-    if !path.starts_with('/') || path.len() > 256 || !is_safe_http_header_value(path) {
+    if !is_valid_http_origin_form_path(path) {
         return Err(WinRmError::WsMan("invalid HTTP request path"));
     }
     if soap_xml.is_empty() || soap_xml.len() > MAX_HTTP_BODY_BYTES {
@@ -735,7 +736,8 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
         let ct = content_type.as_deref().ok_or(WinRmError::WsMan(
             "HTTP 200 SOAP response missing Content-Type",
         ))?;
-        if !ct.to_ascii_lowercase().starts_with("application/soap+xml") {
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("application/soap+xml") {
             return Err(WinRmError::WsMan(
                 "HTTP 200 WinRM response Content-Type must be application/soap+xml",
             ));
@@ -798,6 +800,57 @@ fn is_http_token(raw: &str) -> bool {
 fn is_safe_http_header_value(val: &str) -> bool {
     val.bytes()
         .all(|b| (0x20..=0x7E).contains(&b) || b == b'\t')
+}
+
+/// Validate an RFC 9112 §3.2.1 / RFC 3986 `origin-form` request-target (`absolute-path [ "?" query ]`)
+/// bounded to 256 bytes, rejecting whitespace, tabs, control bytes, non-ASCII bytes, fragment
+/// markers (`#`), and malformed percent-encodings.
+fn is_valid_http_origin_form_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') || bytes.len() > 256 {
+        return false;
+    }
+    let mut iter = bytes.iter().copied();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let Some(h1) = iter.next() else {
+                return false;
+            };
+            let Some(h2) = iter.next() else {
+                return false;
+            };
+            if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                return false;
+            }
+            continue;
+        }
+        let allowed = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'?'
+            );
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
 /// Abstract HTTPS WinRM transport seam separating pure protocol/policy logic from concrete OS or
@@ -1418,12 +1471,64 @@ mod tests {
             Err(WinRmError::TransportFloorRefused(_))
         ));
 
-        // encode_http_soap_request exact path (256), body (MAX_HTTP_BODY_BYTES), and header (MAX_HTTP_HEADER_BYTES) boundaries.
+        // encode_http_soap_request exact path (256), RFC 3986 origin-form validation, body (MAX_HTTP_BODY_BYTES), and header (MAX_HTTP_HEADER_BYTES) boundaries.
         let exact_path_256 = format!("/{}", "p".repeat(255));
         let over_path_257 = format!("/{}", "p".repeat(256));
         let _ = encode_http_soap_request(&ep, &exact_path_256, None, b"<s/>")?;
         assert!(encode_http_soap_request(&ep, &over_path_257, None, b"<s/>").is_err());
-        assert!(encode_http_soap_request(&ep, "/bad\rpath", None, b"<s/>").is_err());
+        let all_allowed_origin_form = "/wsman-._~!$&'()*+,;=:@%2F/next?a=1&b=%0a%9F";
+        let _ = encode_http_soap_request(&ep, all_allowed_origin_form, None, b"<s/>")?;
+        for bad_path in [
+            "",
+            "wsman",
+            "/wsman HTTP/1.1",
+            "/wsman\tbad",
+            "/bad\rpath",
+            "/bad\npath",
+            "/wsman#frag",
+            "/wsman%",
+            "/wsman%2",
+            "/wsman%2G",
+            "/wsman%G2",
+            "/wsman<tag>",
+            "/wsman\\bs",
+            "/wsman\u{00E9}",
+        ] {
+            assert_eq!(
+                encode_http_soap_request(&ep, bad_path, None, b"<s/>").err(),
+                Some(WinRmError::WsMan("invalid HTTP request path")),
+                "expected origin-form path rejection for {bad_path:?}"
+            );
+        }
+
+        // decode_http_soap_response exact media-type matching before `;`.
+        for ok_ct in [
+            "application/soap+xml",
+            "APPLICATION/SOAP+XML",
+            "application/soap+xml; charset=UTF-8",
+            "application/soap+xml ; charset=UTF-8",
+        ] {
+            let raw =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {ok_ct}\r\nContent-Length: 0\r\n\r\n");
+            let _ = decode_http_soap_response(raw.as_bytes())?;
+        }
+        for bad_ct in [
+            "application/soap+xml-evil",
+            "application/soap+xml2; charset=UTF-8",
+            "application/soap+xml/extra",
+            "text/xml; charset=UTF-8",
+            "; charset=UTF-8",
+        ] {
+            let raw =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {bad_ct}\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(
+                decode_http_soap_response(raw.as_bytes()),
+                Err(WinRmError::WsMan(
+                    "HTTP 200 WinRM response Content-Type must be application/soap+xml"
+                )),
+                "expected Content-Type rejection for {bad_ct:?}"
+            );
+        }
 
         let exact_body = vec![b'x'; MAX_HTTP_BODY_BYTES];
         let _ = encode_http_soap_request(&ep, "/wsman", None, &exact_body)?;

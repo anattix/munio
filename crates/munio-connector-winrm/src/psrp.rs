@@ -36,7 +36,13 @@ pub const MAX_FRAGMENTS_PER_OBJECT: u64 = 128;
 /// Maximum cumulative buffered bytes across all in-flight objects in [`PsrpReassembler`].
 pub const MAX_REASSEMBLER_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// Maximum completed object IDs remembered to prevent post-completion replay/injection.
+/// Maximum out-of-order completed object IDs remembered above the contiguous retired frontier to
+/// prevent post-completion replay/injection.
+///
+/// Standard `[MS-PSRP]` peers emit contiguous positive object IDs (`1, 2, 3, ...`); out-of-order
+/// completion within this 4,096-object window is supported and advances the contiguous frontier
+/// once gaps fill, while permanently skipped peer object IDs are outside the supported contract
+/// and fail closed once this ceiling is reached.
 pub const MAX_COMPLETED_OBJECT_HISTORY: usize = 4_096;
 
 /// `[MS-PSRP]` message destination: Client (`1`).
@@ -542,6 +548,12 @@ struct InflightObject {
 ///   total buffered bytes across all objects.
 /// - Replay/injection prevention: once an `object_id` completes, any further fragment with that
 ///   `object_id` is rejected.
+/// - Contiguous peer object-ID ordering contract: peers are expected to allocate contiguous
+///   positive `object_id` values without permanently skipped IDs. Out-of-order completion within
+///   [`MAX_COMPLETED_OBJECT_HISTORY`] (`4_096`) objects above the retired frontier is supported
+///   and recovers automatically when the missing ID(s) complete; permanently skipped object IDs
+///   are outside the supported contract and fail closed once the out-of-order tracking window
+///   reaches [`MAX_COMPLETED_OBJECT_HISTORY`].
 #[derive(Debug, Clone)]
 pub struct PsrpReassembler {
     max_inflight_objects: usize,

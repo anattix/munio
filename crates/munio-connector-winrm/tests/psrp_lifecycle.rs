@@ -1,7 +1,7 @@
 //! End-to-end WinRM / WS-Man SOAP 1.2 / `[MS-PSRP]` rev 21.0 integration tests covering
 //! Kerberos SPNEGO + RFC 5929 §4.1 channel binding + HTTP 401 Negotiate continuation, JEA
 //! constrained endpoints, client-certificate mTLS binding, pinned and unpinned server
-//! authentication, TLS 1.3 hybrid-PQ floor enforcement, `APPLICATION_PRIVATE_DATA` and
+//! authentication, TLS 1.3 hybrid-PQ policy verification, `APPLICATION_PRIVATE_DATA` and
 //! informational PSRP streams, idle `OperationTimeout` polling, reboot-spanning boot-identity
 //! probing, authoritative typed-result vs `ConnectionLost` semantics, and hostile peer attacks.
 
@@ -16,11 +16,11 @@ use munio_connector_winrm::{
     PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_ERROR_RECORD, PSRP_MSG_INFORMATION_RECORD,
     PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_RUNSPACEPOOL_STATE,
     PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_WARNING_RECORD, PsrpFragmenter, PsrpMessage,
-    PsrpReassembler, RunspacePoolState, ServerCertBindingMaterial, ServerCertSignatureHash,
-    TlsChannelBinding, WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WinRmAuthMechanism, WinRmAuthProvider,
-    WinRmConnector, WinRmConnectorConfig, WinRmEndpoint, WinRmError, WinRmHttpResponse,
-    WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation, decode_base64_strict,
-    decode_fragment_stream, decode_http_soap_response, encode_base64_strict,
+    PsrpReassembler, RunspacePoolState, SecretBytes, ServerCertBindingMaterial,
+    ServerCertSignatureHash, TlsChannelBinding, WSMAN_FAULT_CODE_OPERATION_TIMEDOUT,
+    WinRmAuthMechanism, WinRmAuthProvider, WinRmConnector, WinRmConnectorConfig, WinRmEndpoint,
+    WinRmError, WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation,
+    decode_base64_strict, decode_fragment_stream, decode_http_soap_response, encode_base64_strict,
     encode_http_soap_request, encode_psrp_string, parse_document,
 };
 use munio_contracts::digest::Sha512Digest;
@@ -1019,7 +1019,14 @@ fn krb_config(
         require_channel_binding: true,
         require_mutual_auth: true,
     });
-    WinRmConnectorConfig::new(ep, krb, jea, 64, max_rounds, [0x77; 32])
+    WinRmConnectorConfig::new(
+        ep,
+        krb,
+        jea,
+        64,
+        max_rounds,
+        SecretBytes::from_array([0x77; 32]),
+    )
 }
 
 #[test]
@@ -1207,7 +1214,7 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
         JeaEndpointPolicy::default_powershell(),
         MAX_PSRP_FRAGMENT_BYTES,
         DEFAULT_MAX_RECEIVE_ROUNDS,
-        [0x22; 32],
+        SecretBytes::from_array([0x22; 32]),
     )?;
     let server = MockWinRmServer::new(default_obs(cert_pin));
     let mut bad_conn = WinRmConnector::new(bad_cfg, server, MockAuthProvider::new())?;
@@ -1229,7 +1236,7 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
             JeaEndpointPolicy::default_powershell(),
             MAX_PSRP_FRAGMENT_BYTES,
             DEFAULT_MAX_RECEIVE_ROUNDS,
-            [0x33; 32],
+            SecretBytes::from_array([0x33; 32]),
         )
     };
     let mut bad_mtls_obs = default_obs(cert_pin);
@@ -1501,11 +1508,26 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
         connector.execute_step(&mut session, &input)?,
         ConnectorStepResult::ConnectionLost
     );
+    assert!(session.is_poisoned());
+    assert_eq!(connector.transport_adapter().close_calls, 1);
+    // Reusing the poisoned/retired session MUST fail closed rather than issuing another Command.
+    assert!(matches!(
+        connector.verify_postcondition(&mut session, &input),
+        Err(ExecutionError::Connector(_))
+    ));
+    connector.release(session);
+    assert_eq!(connector.transport_adapter().close_calls, 1);
+
+    // Fresh session experiencing ConnectionLost during verify_postcondition also poisons & retires.
+    let mut session_verify = connector.acquire(&appraisal, &credential)?;
     assert_eq!(
-        connector.verify_postcondition(&mut session, &input)?,
+        connector.verify_postcondition(&mut session_verify, &input)?,
         PostconditionResult::ConnectionLost
     );
-    connector.release(session);
+    assert!(session_verify.is_poisoned());
+    assert_eq!(connector.transport_adapter().close_calls, 2);
+    connector.release(session_verify);
+    assert_eq!(connector.transport_adapter().close_calls, 2);
 
     // 2. Kerberos provider emits None -> AuthDenied + close.
     let mut auth2 = MockAuthProvider::new();
@@ -1755,7 +1777,7 @@ fn multi_fragment_command_send_continuation_at_64_and_1024_bytes()
             JeaEndpointPolicy::default_powershell(),
             max_frag,
             DEFAULT_MAX_RECEIVE_ROUNDS,
-            [0x88; 32],
+            SecretBytes::from_array([0x88; 32]),
         )?;
         let apply_digest = Sha512Digest::from_bytes([0x9A; 64]);
         let mut server = MockWinRmServer::new(default_obs(cert_pin));

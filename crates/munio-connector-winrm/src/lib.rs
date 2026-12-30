@@ -70,6 +70,7 @@ pub use connector::{
     WinRmConnectorConfig, WinRmSession,
 };
 pub use error::WinRmError;
+pub use munio_custody::secret::SecretBytes;
 pub use psrp::{
     MAX_APPLICATION_PRIVATE_DATA_BYTES, MAX_FRAGMENTS_PER_OBJECT, MAX_INFLIGHT_OBJECTS,
     MAX_PIPELINE_ERROR_BYTES, MAX_PIPELINE_ERROR_RECORDS, MAX_PIPELINE_INFO_BYTES,
