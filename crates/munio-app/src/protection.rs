@@ -14,7 +14,16 @@
 //! values and inspected zero-extension canonical plans may enter [`AdmittedUnprotectedPayload`],
 //! binding classification strictly to the payload bytes actually exported or sealed.
 
-use munio_contracts::digest::{Sha3_512Digest, Sha256Digest, Sha384Digest, Sha512Digest};
+use std::fmt;
+
+use munio_contracts::digest::{
+    DOMAIN_APP_CLEAR_BOOL_TAG, DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG,
+    DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG, DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG,
+    DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG, DOMAIN_APP_CLEAR_SHA3_512_TAG,
+    DOMAIN_APP_CLEAR_SHA256_TAG, DOMAIN_APP_CLEAR_SHA384_TAG, DOMAIN_APP_CLEAR_SHA512_TAG,
+    DOMAIN_APP_CLEAR_TENANT_ID_TAG, DOMAIN_APP_CLEAR_U64_TAG, DomainTag, Sha3_512Digest,
+    Sha256Digest, Sha384Digest, Sha512Digest,
+};
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::protection::{
     Backup, Clear, EvidenceWithPii, PayloadClass, PayloadMode, PlanWithSealedRefs, ProtectedClass,
@@ -58,91 +67,104 @@ pub trait CanonicalUnprotectedValue: Unprotected + sealed::CanonicalUnprotectedS
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8>;
 }
 
+fn encode_tagged_clear_value(tag: DomainTag<'static>, value: &str) -> Vec<u8> {
+    let prefix = tag.as_bytes();
+    let mut out = Vec::with_capacity(prefix.len() + value.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(value.as_bytes());
+    out
+}
+
 impl sealed::CanonicalUnprotectedSealed for TenantId {}
 impl CanonicalUnprotectedValue for TenantId {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:tenant-id:{}", self.as_str()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_TENANT_ID_TAG, self.as_str())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for PrincipalId {}
 impl CanonicalUnprotectedValue for PrincipalId {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:principal-id:{}", self.as_str()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG, self.as_str())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for Sha256Digest {}
 impl CanonicalUnprotectedValue for Sha256Digest {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:sha256:{}", self.to_hex()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_SHA256_TAG, &self.to_hex())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for Sha384Digest {}
 impl CanonicalUnprotectedValue for Sha384Digest {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:sha384:{}", self.to_hex()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_SHA384_TAG, &self.to_hex())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for Sha512Digest {}
 impl CanonicalUnprotectedValue for Sha512Digest {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:sha512:{}", self.to_hex()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_SHA512_TAG, &self.to_hex())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for Sha3_512Digest {}
 impl CanonicalUnprotectedValue for Sha3_512Digest {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:sha3-512:{}", self.to_hex()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_SHA3_512_TAG, &self.to_hex())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for PayloadClass {}
 impl CanonicalUnprotectedValue for PayloadClass {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:payload-class:{}", self.as_str()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG, self.as_str())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for PayloadMode {}
 impl CanonicalUnprotectedValue for PayloadMode {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:payload-mode:{}", self.as_str()).into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG, self.as_str())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for RequiredSuite {}
 impl CanonicalUnprotectedValue for RequiredSuite {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!(
-            "munio:clear:required-suite:{}",
-            self.suite_id().unwrap_or("none")
+        encode_tagged_clear_value(
+            DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG,
+            self.suite_id().unwrap_or("none"),
         )
-        .into_bytes()
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for u64 {}
 impl CanonicalUnprotectedValue for u64 {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:u64:{self}").into_bytes()
+        encode_tagged_clear_value(DOMAIN_APP_CLEAR_U64_TAG, &self.to_string())
     }
 }
 
 impl sealed::CanonicalUnprotectedSealed for bool {}
 impl CanonicalUnprotectedValue for bool {
     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
-        format!("munio:clear:bool:{self}").into_bytes()
+        encode_tagged_clear_value(
+            DOMAIN_APP_CLEAR_BOOL_TAG,
+            if *self { "true" } else { "false" },
+        )
     }
 }
 
 /// Authoritative typed application origin payload whose protection class is derived strictly from
 /// the typed object itself inside `munio-app` rather than from caller-supplied flags paired with
 /// arbitrary bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a handwritten [`fmt::Debug`] that redacts all byte-carrying variants so raw plan,
+/// secret, PII, backup, or bundle bytes are never emitted in debug logs.
+#[derive(Clone, PartialEq, Eq)]
 pub enum OriginPayload<'a> {
     /// Typed unprotected tenant identifier.
     ClearTenantId(Clear<TenantId>),
@@ -182,6 +204,41 @@ pub enum OriginPayload<'a> {
     EvidenceWithPii(&'a [u8]),
     /// Protected plan referencing sealed payloads ([`PayloadClass::PlanWithSealedRefs`]).
     PlanWithSealedRefs(&'a [u8]),
+}
+
+impl fmt::Debug for OriginPayload<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClearTenantId(v) => f.debug_tuple("ClearTenantId").field(v).finish(),
+            Self::ClearPrincipalId(v) => f.debug_tuple("ClearPrincipalId").field(v).finish(),
+            Self::ClearSha256(v) => f.debug_tuple("ClearSha256").field(v).finish(),
+            Self::ClearSha384(v) => f.debug_tuple("ClearSha384").field(v).finish(),
+            Self::ClearSha512(v) => f.debug_tuple("ClearSha512").field(v).finish(),
+            Self::ClearSha3_512(v) => f.debug_tuple("ClearSha3_512").field(v).finish(),
+            Self::ClearPayloadClass(v) => f.debug_tuple("ClearPayloadClass").field(v).finish(),
+            Self::ClearPayloadMode(v) => f.debug_tuple("ClearPayloadMode").field(v).finish(),
+            Self::ClearRequiredSuite(v) => f.debug_tuple("ClearRequiredSuite").field(v).finish(),
+            Self::ClearU64(v) => f.debug_tuple("ClearU64").field(v).finish(),
+            Self::ClearBool(v) => f.debug_tuple("ClearBool").field(v).finish(),
+            Self::PlanBytes(bytes) => write!(f, "PlanBytes(<redacted: {} bytes>)", bytes.len()),
+            Self::EscrowSecret(bytes) => {
+                write!(f, "EscrowSecret(<redacted: {} bytes>)", bytes.len())
+            }
+            Self::SealedResourceValue(bytes) => {
+                write!(f, "SealedResourceValue(<redacted: {} bytes>)", bytes.len())
+            }
+            Self::BundleAtRest(bytes) => {
+                write!(f, "BundleAtRest(<redacted: {} bytes>)", bytes.len())
+            }
+            Self::Backup(bytes) => write!(f, "Backup(<redacted: {} bytes>)", bytes.len()),
+            Self::EvidenceWithPii(bytes) => {
+                write!(f, "EvidenceWithPii(<redacted: {} bytes>)", bytes.len())
+            }
+            Self::PlanWithSealedRefs(bytes) => {
+                write!(f, "PlanWithSealedRefs(<redacted: {} bytes>)", bytes.len())
+            }
+        }
+    }
 }
 
 /// Payload-bound admitted carrier whose inner bytes are strictly produced inside `munio-app` from
@@ -766,64 +823,74 @@ mod tests {
         let d512 = Sha512Digest::from_bytes([0x33; 64]);
         let d3_512 = Sha3_512Digest::from_bytes([0x44; 64]);
 
+        let expected_tagged = |tag: DomainTag<'static>, value: &str| {
+            let mut out = tag.as_bytes().to_vec();
+            out.extend_from_slice(value.as_bytes());
+            out
+        };
+
         let cases = [
             (
                 OriginPayload::ClearTenantId(Clear::new(tenant_id.clone())),
-                format!("munio:clear:tenant-id:{}", tenant_id.as_str()),
+                expected_tagged(DOMAIN_APP_CLEAR_TENANT_ID_TAG, tenant_id.as_str()),
             ),
             (
                 OriginPayload::ClearPrincipalId(Clear::new(principal_id.clone())),
-                format!("munio:clear:principal-id:{}", principal_id.as_str()),
+                expected_tagged(DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG, principal_id.as_str()),
             ),
             (
                 OriginPayload::ClearSha256(Clear::new(d256)),
-                format!("munio:clear:sha256:{}", d256.to_hex()),
+                expected_tagged(DOMAIN_APP_CLEAR_SHA256_TAG, &d256.to_hex()),
             ),
             (
                 OriginPayload::ClearSha384(Clear::new(d384)),
-                format!("munio:clear:sha384:{}", d384.to_hex()),
+                expected_tagged(DOMAIN_APP_CLEAR_SHA384_TAG, &d384.to_hex()),
             ),
             (
                 OriginPayload::ClearSha512(Clear::new(d512)),
-                format!("munio:clear:sha512:{}", d512.to_hex()),
+                expected_tagged(DOMAIN_APP_CLEAR_SHA512_TAG, &d512.to_hex()),
             ),
             (
                 OriginPayload::ClearSha3_512(Clear::new(d3_512)),
-                format!("munio:clear:sha3-512:{}", d3_512.to_hex()),
+                expected_tagged(DOMAIN_APP_CLEAR_SHA3_512_TAG, &d3_512.to_hex()),
             ),
             (
                 OriginPayload::ClearPayloadClass(Clear::new(PayloadClass::Unprotected)),
-                "munio:clear:payload-class:unprotected".to_owned(),
+                expected_tagged(DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG, "unprotected"),
             ),
             (
                 OriginPayload::ClearPayloadMode(Clear::new(PayloadMode::Clear)),
-                "munio:clear:payload-mode:clear".to_owned(),
+                expected_tagged(DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG, "clear"),
             ),
             (
                 OriginPayload::ClearRequiredSuite(Clear::new(RequiredSuite::None)),
-                "munio:clear:required-suite:none".to_owned(),
+                expected_tagged(DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG, "none"),
             ),
             (
                 OriginPayload::ClearRequiredSuite(Clear::new(RequiredSuite::Mne3)),
-                format!(
-                    "munio:clear:required-suite:{}",
-                    munio_contracts::protection::MNE3_SUITE_ID
+                expected_tagged(
+                    DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG,
+                    munio_contracts::protection::MNE3_SUITE_ID,
                 ),
             ),
             (
                 OriginPayload::ClearU64(Clear::new(42)),
-                "munio:clear:u64:42".to_owned(),
+                expected_tagged(DOMAIN_APP_CLEAR_U64_TAG, "42"),
             ),
             (
                 OriginPayload::ClearBool(Clear::new(true)),
-                "munio:clear:bool:true".to_owned(),
+                expected_tagged(DOMAIN_APP_CLEAR_BOOL_TAG, "true"),
+            ),
+            (
+                OriginPayload::ClearBool(Clear::new(false)),
+                expected_tagged(DOMAIN_APP_CLEAR_BOOL_TAG, "false"),
             ),
         ];
 
         for (origin, expected) in &cases {
             let admitted = AdmittedUnprotectedPayload::admit_origin(origin)?;
             assert_eq!(admitted.payload_class(), PayloadClass::Unprotected);
-            assert_eq!(admitted.as_bytes(), expected.as_bytes());
+            assert_eq!(admitted.as_bytes(), expected.as_slice());
         }
 
         // Strict schema-v1 clear plan (zero unknown extension fields) is admitted with exact
@@ -901,6 +968,92 @@ mod tests {
             assert_eq!(err.exit_code(), MunioExitCode::CryptoProfileUnavailable);
             assert_eq!(err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
             assert!(err.to_string().contains(expected_class));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn origin_payload_debug_redacts_all_byte_variants_and_formats_clear_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let secret_marker = b"TOP-SECRET-CANARY-0xDEADBEEF";
+        let expected_len = secret_marker.len();
+
+        let redacted_cases: [(&str, OriginPayload<'_>); 7] = [
+            ("PlanBytes", OriginPayload::PlanBytes(secret_marker)),
+            ("EscrowSecret", OriginPayload::EscrowSecret(secret_marker)),
+            (
+                "SealedResourceValue",
+                OriginPayload::SealedResourceValue(secret_marker),
+            ),
+            ("BundleAtRest", OriginPayload::BundleAtRest(secret_marker)),
+            ("Backup", OriginPayload::Backup(secret_marker)),
+            (
+                "EvidenceWithPii",
+                OriginPayload::EvidenceWithPii(secret_marker),
+            ),
+            (
+                "PlanWithSealedRefs",
+                OriginPayload::PlanWithSealedRefs(secret_marker),
+            ),
+        ];
+
+        for (variant, payload) in redacted_cases {
+            let expected = format!("{variant}(<redacted: {expected_len} bytes>)");
+            let compact = format!("{payload:?}");
+            let pretty = format!("{payload:#?}");
+            assert_eq!(compact, expected);
+            assert_eq!(pretty, expected);
+            assert!(!compact.contains("TOP-SECRET"));
+            assert!(!pretty.contains("TOP-SECRET"));
+            assert!(!compact.contains("84, 79, 80"));
+            assert!(!pretty.contains("84, 79, 80"));
+        }
+
+        let tenant_id = test_tenant()?;
+        let principal_id = PrincipalId::parse("operator-01")?;
+        let d256 = Sha256Digest::from_bytes([0x11; 32]);
+        let d384 = Sha384Digest::from_bytes([0x22; 48]);
+        let d512 = Sha512Digest::from_bytes([0x33; 64]);
+        let d3_512 = Sha3_512Digest::from_bytes([0x44; 64]);
+
+        let clear_cases: [(&str, OriginPayload<'_>); 11] = [
+            (
+                "ClearTenantId",
+                OriginPayload::ClearTenantId(Clear::new(tenant_id)),
+            ),
+            (
+                "ClearPrincipalId",
+                OriginPayload::ClearPrincipalId(Clear::new(principal_id)),
+            ),
+            ("ClearSha256", OriginPayload::ClearSha256(Clear::new(d256))),
+            ("ClearSha384", OriginPayload::ClearSha384(Clear::new(d384))),
+            ("ClearSha512", OriginPayload::ClearSha512(Clear::new(d512))),
+            (
+                "ClearSha3_512",
+                OriginPayload::ClearSha3_512(Clear::new(d3_512)),
+            ),
+            (
+                "ClearPayloadClass",
+                OriginPayload::ClearPayloadClass(Clear::new(PayloadClass::Unprotected)),
+            ),
+            (
+                "ClearPayloadMode",
+                OriginPayload::ClearPayloadMode(Clear::new(PayloadMode::Clear)),
+            ),
+            (
+                "ClearRequiredSuite",
+                OriginPayload::ClearRequiredSuite(Clear::new(RequiredSuite::None)),
+            ),
+            ("ClearU64", OriginPayload::ClearU64(Clear::new(7))),
+            ("ClearBool", OriginPayload::ClearBool(Clear::new(true))),
+        ];
+
+        for (prefix, payload) in clear_cases {
+            let formatted = format!("{payload:?}");
+            assert!(
+                formatted.starts_with(&format!("{prefix}(")),
+                "expected `{formatted}` to start with `{prefix}(`"
+            );
         }
         Ok(())
     }

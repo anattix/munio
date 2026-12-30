@@ -13,7 +13,6 @@ use munio_bundle::{
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::FloorCheckpoint;
-use munio_contracts::protection::PayloadClass;
 use munio_crypto::registry::{CryptoProfile, EnvelopeSuite};
 use munio_crypto::roles::SignatureVerifier;
 use munio_custody::mne::{
@@ -27,13 +26,16 @@ use munio_kernel::protection::PayloadFeatures;
 use crate::error::AppError;
 use crate::protection::{AdmittedUnprotectedPayload, OriginClassification};
 
-/// Authenticated public-header domain prefix bound into every non-protected `mne2` envelope sealed
-/// by [`seal_unprotected_recipient_envelope`] and required by
+/// Sender-asserted, tamper-evident public-header domain prefix bound into every non-protected
+/// `mne2` envelope sealed by [`seal_unprotected_recipient_envelope`] and required by
 /// [`open_unprotected_recipient_envelope`].
 ///
 /// `munio_custody::mne::seal_envelope` commits `public_header` into both the envelope transcript
 /// digest and every chunk's AEAD AAD, preventing protected or untagged `mne2` envelopes from being
-/// accepted as non-protected application envelopes at decryption time.
+/// accepted as non-protected application envelopes at decryption time. Because a sender holding
+/// the recipient's public keys could still forge this prefix over arbitrary plaintext, receivers
+/// must decode and validate the decrypted bytes through typed admission before relying on policy
+/// classification for downstream handling.
 pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] =
     munio_contracts::digest::DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG.as_bytes();
 
@@ -350,16 +352,21 @@ impl ImportedBundleReport {
     }
 }
 
-/// Decrypted non-protected `mne2` recipient envelope authenticated and opened by
+/// Decrypted non-protected `mne2` recipient envelope opened by
 /// [`open_unprotected_recipient_envelope`].
+///
+/// Integrity of [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] and [`Self::public_header`] is
+/// cryptographically bound into the envelope transcript and AEAD AAD, proving tamper-evident
+/// delivery of the sender-asserted non-protected envelope class. Receivers must decode and
+/// validate [`Self::plaintext`] through typed admission before relying on its contents or policy
+/// classification.
 #[derive(Debug)]
 pub struct OpenedUnprotectedEnvelope {
-    /// Authenticated payload class bound into the envelope header (`PayloadClass::Unprotected`).
-    pub payload_class: PayloadClass,
     /// Caller public header bytes with [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] stripped after
     /// authenticated decryption.
     pub public_header: Vec<u8>,
-    /// Decrypted plaintext bytes.
+    /// Decrypted plaintext bytes (must be decoded and validated via typed admission before
+    /// downstream policy decisions).
     pub plaintext: SecretVec,
 }
 
@@ -394,16 +401,43 @@ impl BundleImportSink for NoopVerifySink {
     fn abort_staged(&mut self, _token: Self::StagedToken) {}
 }
 
+const fn derive_export_payload_features(
+    storage_posture: BundleStoragePosture,
+    artifact_class: ArtifactClass,
+) -> PayloadFeatures {
+    let is_bundle_at_rest = match storage_posture {
+        BundleStoragePosture::EphemeralTransit => false,
+        BundleStoragePosture::AtRest => true,
+    };
+    let (is_backup, has_evidence_pii) = match artifact_class {
+        ArtifactClass::PolicyBundle
+        | ArtifactClass::PackageCatalog
+        | ArtifactClass::CompliancePack
+        | ArtifactClass::TrustUpdate => (false, false),
+        ArtifactClass::StateSnapshot => (true, false),
+        ArtifactClass::EvidenceExport => (false, true),
+    };
+    PayloadFeatures {
+        has_escrow_secret: false,
+        has_sealed_resource_value: false,
+        is_bundle_at_rest,
+        is_backup,
+        has_evidence_pii,
+        has_plan_sealed_refs: false,
+    }
+}
+
 /// Export a deterministic `MNB-1` bundle after deriving payload protection classification strictly
 /// from the typed [`UnprotectedExportRequest`] (`storage_posture`, `artifact_class`, and
 /// payload-bound [`UnprotectedExportObject`] carriers).
 ///
-/// Any derived protected [`PayloadClass`] — including [`BundleStoragePosture::AtRest`]
-/// (`BundleAtRest`), [`ArtifactClass::StateSnapshot`] (`Backup`), and
-/// [`ArtifactClass::EvidenceExport`] (`EvidenceWithPii`) — fails closed with
+/// Any derived protected [`PayloadClass`](munio_contracts::protection::PayloadClass) — including
+/// [`BundleStoragePosture::AtRest`] (`BundleAtRest`), [`ArtifactClass::StateSnapshot`] (`Backup`),
+/// and [`ArtifactClass::EvidenceExport`] (`EvidenceWithPii`) — fails closed with
 /// `LIM-PROTECTED-CLASS-HQC` (exit code `8`) before `munio-bundle` is invoked. Every embedded
 /// object is serialized directly from its [`AdmittedUnprotectedPayload`] as
-/// [`EntryContentKind::Object`] with derived `payload_class == PayloadClass::Unprotected`.
+/// [`EntryContentKind::Object`] with derived
+/// `payload_class == PayloadClass::Unprotected`.
 ///
 /// # Errors
 ///
@@ -412,12 +446,8 @@ impl BundleImportSink for NoopVerifySink {
 pub fn export_mnb1_bundle(
     request: &UnprotectedExportRequest<'_>,
 ) -> Result<ExportedBundle, AppError> {
-    let derived_features = PayloadFeatures {
-        is_bundle_at_rest: matches!(request.storage_posture, BundleStoragePosture::AtRest),
-        is_backup: matches!(request.artifact_class, ArtifactClass::StateSnapshot),
-        has_evidence_pii: matches!(request.artifact_class, ArtifactClass::EvidenceExport),
-        ..PayloadFeatures::default()
-    };
+    let derived_features =
+        derive_export_payload_features(request.storage_posture, request.artifact_class);
     let classification = OriginClassification::from_features(&derived_features);
     if classification.is_protected() {
         return Err(AppError::protected_class_stop_gate(format!(
@@ -599,13 +629,18 @@ pub fn seal_unprotected_recipient_envelope(
 
 /// Authenticate and open a non-protected `mne2-x25519-mlkem768-01` recipient envelope.
 ///
-/// Does not accept a caller-asserted [`PayloadClass`]: first requires and strips
-/// [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] from `envelope.public_header` before invoking any
-/// cryptographic decryption provider (avoiding plaintext materialization for wrong-class headers),
-/// then verifies the envelope's full cryptographic transcript, direction binding, and AEAD tags
-/// (which bind the complete `envelope.public_header` including its class prefix) via
-/// [`open_envelope`]. Envelopes lacking that exact authenticated class binding fail closed with
-/// [`AppError::PolicyRefused`] (`envelope_class_header_invalid`).
+/// Does not accept a caller-asserted [`PayloadClass`](munio_contracts::protection::PayloadClass):
+/// first requires and strips [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] from `envelope.public_header`
+/// before invoking any cryptographic decryption provider (avoiding plaintext materialization for
+/// wrong-class headers), then verifies the envelope's full cryptographic transcript, direction
+/// binding, and AEAD tags (which bind the complete `envelope.public_header` including its
+/// sender-asserted class prefix) via [`open_envelope`]. Envelopes lacking that exact
+/// tamper-evident class binding fail closed with [`AppError::PolicyRefused`]
+/// (`envelope_class_header_invalid`).
+///
+/// Because public-key recipient envelopes do not authenticate sender honesty on their own,
+/// callers must decode and validate the returned [`OpenedUnprotectedEnvelope::plaintext`] through
+/// typed admission before relying on policy classification for downstream handling.
 ///
 /// # Errors
 ///
@@ -643,7 +678,6 @@ pub fn open_unprotected_recipient_envelope(
     .map_err(|err| AppError::policy_refused("envelope_open_failed", err.to_string()))?;
 
     Ok(OpenedUnprotectedEnvelope {
-        payload_class: PayloadClass::Unprotected,
         public_header: public_header.to_vec(),
         plaintext,
     })
@@ -659,7 +693,7 @@ mod tests {
     };
     use munio_contracts::digest::Sha512Digest;
     use munio_contracts::ids::{MunioExitCode, TenantId};
-    use munio_contracts::protection::Clear;
+    use munio_contracts::protection::{Clear, PayloadClass};
     use munio_crypto::digest::{try_sha512, try_sha512_parts};
     use munio_crypto::registry::{CryptoProfile, SignatureSuite};
     use munio_crypto::roles::SignatureVerifier;
@@ -1181,7 +1215,6 @@ mod tests {
             &kems,
             &aead,
         )?;
-        assert_eq!(opened.payload_class, PayloadClass::Unprotected);
         assert_eq!(opened.public_header, b"hdr");
         assert_eq!(opened.plaintext.as_slice(), admitted_payload.as_bytes());
 
@@ -1449,6 +1482,107 @@ mod tests {
         assert_eq!(verified.snapshot_version(), 8);
         assert_eq!(verified.targets_version(), 4);
         assert_eq!(verified.verified_evidence_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn export_mnb1_bundle_classifies_every_artifact_class_under_both_storage_postures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant_id = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let sig = DeterministicTestSig;
+        let obj = UnprotectedExportObject::new(
+            ObjectDigestAlgorithm::Sha256,
+            AdmittedUnprotectedPayload::from_clear(&Clear::new(tenant_id.clone())),
+        );
+
+        let all_classes: [(ArtifactClass, Option<PayloadClass>); 6] = [
+            (ArtifactClass::PolicyBundle, None),
+            (ArtifactClass::PackageCatalog, None),
+            (ArtifactClass::CompliancePack, None),
+            (ArtifactClass::TrustUpdate, None),
+            (ArtifactClass::StateSnapshot, Some(PayloadClass::Backup)),
+            (
+                ArtifactClass::EvidenceExport,
+                Some(PayloadClass::EvidenceWithPii),
+            ),
+        ];
+
+        for (artifact_class, ephemeral_protected_class) in all_classes {
+            let (mut root, signers) = build_role_keys(suite);
+            root.artifact_class = artifact_class;
+
+            let ephemeral_features = derive_export_payload_features(
+                BundleStoragePosture::EphemeralTransit,
+                artifact_class,
+            );
+            let ephemeral_cls = OriginClassification::from_features(&ephemeral_features);
+            let expected_ephemeral = ephemeral_protected_class.unwrap_or(PayloadClass::Unprotected);
+            assert_eq!(ephemeral_cls.payload_class, expected_ephemeral);
+
+            let at_rest_features =
+                derive_export_payload_features(BundleStoragePosture::AtRest, artifact_class);
+            let at_rest_cls = OriginClassification::from_features(&at_rest_features);
+            assert!(at_rest_cls.is_protected());
+            assert!(at_rest_features.is_bundle_at_rest);
+
+            let base_req = |storage_posture| UnprotectedExportRequest {
+                bundle_id: format!("bundle-{}", artifact_class.as_str()),
+                artifact_class,
+                storage_posture,
+                tenant_id: tenant_id.clone(),
+                created_at_epoch_secs: 1_750_000_000,
+                crypto_profile: CryptoProfile::HybridDefenseInDepth,
+                crypto_profile_epoch: 0,
+                crypto_selection_ref: None,
+                root_chain: vec![root.clone()],
+                timestamp_version: 1,
+                timestamp_expires_at_epoch_secs: 2_000_000_000,
+                snapshot_version: 1,
+                snapshot_expires_at_epoch_secs: 2_000_000_000,
+                targets_version: 1,
+                targets_expires_at_epoch_secs: 2_000_000_000,
+                objects: vec![obj.clone()],
+                limits: BundleLimits::default(),
+                role_signers: &signers,
+                signer: &sig,
+                verifier: &sig,
+            };
+
+            let ephemeral_res =
+                export_mnb1_bundle(&base_req(BundleStoragePosture::EphemeralTransit));
+            if let Some(protected_class) = ephemeral_protected_class {
+                let Err(err) = ephemeral_res else {
+                    return Err(format!(
+                        "expected {} ephemeral export to fail closed",
+                        artifact_class.as_str()
+                    )
+                    .into());
+                };
+                assert_eq!(err.exit_code(), MunioExitCode::CryptoProfileUnavailable);
+                assert_eq!(err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+                assert!(err.to_string().contains(protected_class.as_str()));
+            } else {
+                let exported = ephemeral_res?;
+                assert!(!exported.archive_bytes.is_empty());
+                let manifest_json = std::str::from_utf8(&exported.manifest_bytes)?;
+                assert!(manifest_json.contains(artifact_class.as_str()));
+            }
+
+            let Err(at_rest_err) = export_mnb1_bundle(&base_req(BundleStoragePosture::AtRest))
+            else {
+                return Err(format!(
+                    "expected {} at-rest export to fail closed",
+                    artifact_class.as_str()
+                )
+                .into());
+            };
+            assert_eq!(
+                at_rest_err.exit_code(),
+                MunioExitCode::CryptoProfileUnavailable
+            );
+            assert_eq!(at_rest_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        }
         Ok(())
     }
 }

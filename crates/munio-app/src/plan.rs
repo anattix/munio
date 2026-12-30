@@ -33,21 +33,28 @@ pub struct PlanInspection {
     pub canonical_json: String,
 }
 
-/// Caller-attested authorization preflight parameters pinned to independently trusted snapshot
-/// digests.
+/// Caller-attested authorization preflight parameters pinned to independently trusted
+/// authorization snapshot digests.
 ///
-/// Callers must populate `expected_policy_digest`, `expected_schema_digest`, and
-/// `expected_entities_digest` from an authoritative trust boundary rather than from untrusted
-/// fields inside `input`.
+/// This structure enforces two distinct trust boundaries:
+/// - **Authorization snapshot digest pinning:** `expected_policy_digest`,
+///   `expected_schema_digest`, and `expected_entities_digest` pin the Cedar policy, schema, and
+///   entities snapshots evaluated by `munio-authz` and must be populated from an authoritative
+///   trust boundary rather than from untrusted fields inside `input`.
+/// - **Plan identity binding (distinct from plan content revision pinning):** during evaluation,
+///   the authorization request is bound to the target plan's `(tenant_id, Plan::<plan_id>,
+///   Action::validate)` identity. To additionally pin the exact canonical MCJ-1 plan content
+///   revision bytes, callers must supply `expected_sha512` to [`evaluate_plan_validation`] or
+///   [`validate_plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanAuthzPreflight {
     /// Parsed authorization input snapshot.
     pub input: AuthzInput,
-    /// Trusted expected policy snapshot SHA-256 digest.
+    /// Trusted expected policy snapshot SHA-256 digest (pins authorization policy snapshot).
     pub expected_policy_digest: Sha256Digest,
-    /// Trusted expected schema snapshot SHA-256 digest.
+    /// Trusted expected schema snapshot SHA-256 digest (pins authorization schema snapshot).
     pub expected_schema_digest: Sha256Digest,
-    /// Trusted expected entities snapshot SHA-256 digest.
+    /// Trusted expected entities snapshot SHA-256 digest (pins authorization entities snapshot).
     pub expected_entities_digest: Sha256Digest,
 }
 
@@ -200,14 +207,22 @@ fn validate_plan_schema_inspection(
     Ok(inspection)
 }
 
-/// Validate raw plan bytes against an optional expected canonical SHA-512 digest and an optional
-/// digest-pinned caller-attested authorization preflight, returning an explicit
-/// [`PlanValidationOutcome`] so callers cannot mistake schema-only validation
-/// ([`PlanValidationOutcome::SchemaValid`]) or an authorization denial
+/// Validate raw plan bytes against an optional expected canonical plan content digest
+/// (`expected_sha512`) and an optional authorization-snapshot-pinned caller-attested preflight
+/// (`authz`), returning an explicit [`PlanValidationOutcome`] so callers cannot mistake
+/// schema-only validation ([`PlanValidationOutcome::SchemaValid`]) or an authorization denial
 /// ([`PlanValidationOutcome::Denied`]) for an evaluated authorization allow
 /// ([`PlanValidationOutcome::Allowed`]).
 ///
-/// Callers that want schema and digest verification without authorization should call
+/// Note the distinction between the two independent pins:
+/// - `expected_sha512` pins the **plan content revision** (domain-separated SHA-512 over canonical
+///   MCJ-1 plan bytes); passing `None` validates plan schema and binds `authz` to the plan's
+///   `(tenant_id, plan_id)` identity without pinning a specific plan content revision.
+/// - `authz` pins the **authorization snapshots** (`policy`, `schema`, `entities`) via
+///   [`PlanAuthzPreflight`] and binds the evaluated request to `Plan::<plan_id>` and
+///   `Action::validate`.
+///
+/// Callers that want schema and content-digest verification without authorization should call
 /// [`validate_plan_schema`]. Callers that require evaluated authorization enforcement without
 /// rendering a structured denial report should call [`validate_plan`].
 ///
@@ -303,8 +318,8 @@ pub fn evaluate_plan_validation(
     Ok(PlanValidationOutcome::Allowed(report))
 }
 
-/// Validate a plan's canonical schema and optional expected SHA-512 digest without evaluating an
-/// authorization preflight.
+/// Validate a plan's canonical schema and optional expected canonical content revision digest
+/// (`expected_sha512`) without evaluating an authorization preflight.
 ///
 /// The returned report always carries `authz == None`.
 ///
@@ -324,8 +339,13 @@ pub fn validate_plan_schema(
     })
 }
 
-/// Validate a plan against a mandatory digest-pinned authorization preflight and fail closed with
+/// Validate a plan against a mandatory authorization-snapshot-pinned preflight (`authz`) and an
+/// optional canonical plan content revision pin (`expected_sha512`), failing closed with
 /// [`AppError::AuthDenied`] whenever authorization is denied or mismatched.
+///
+/// `authz` pins the policy, schema, and entities snapshots and binds the authorization decision to
+/// the plan's `(tenant_id, Plan::<plan_id>, Action::validate)` identity; supply
+/// `Some(expected_sha512)` to additionally pin the canonical MCJ-1 plan content revision bytes.
 ///
 /// # Errors
 ///
