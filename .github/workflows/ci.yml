@@ -87,6 +87,13 @@ jobs:
           cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu
           cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd
           cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd
+      - name: No-std cross-target check
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p munio-agent-proto --locked --target wasm32-unknown-unknown
+          cargo check -p munio-agent-proto --all-features --locked --target wasm32-unknown-unknown
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci

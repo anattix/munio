@@ -266,8 +266,11 @@ pub struct NegotiationPolicy {
     pub min_protocol_train: u32,
     /// Maximum admitted protocol train (inclusive).
     pub max_protocol_train: u32,
-    /// Monotonic signing-key-set epoch floor enforced by policy.
+    /// Monotonic signing-key-set epoch floor enforced by policy (inclusive).
     pub min_key_set_epoch: u64,
+    /// Current authority signing-key-set epoch ceiling enforced by policy (inclusive; must satisfy
+    /// `min_key_set_epoch <= current_key_set_epoch`).
+    pub current_key_set_epoch: u64,
     /// Admitted transport bindings in policy preference order.
     pub admitted_bindings: Vec<TransportBinding>,
     /// Schema versions supported by the authority.
@@ -312,6 +315,11 @@ impl NegotiationPolicy {
         if self.min_protocol_train > self.max_protocol_train {
             return Err(ProtoError::ProtocolIncompatible {
                 reason: "inverted_protocol_train_range",
+            });
+        }
+        if self.min_key_set_epoch > self.current_key_set_epoch {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "inverted_key_set_epoch_range",
             });
         }
         if self.admitted_bindings.is_empty() {
@@ -373,7 +381,9 @@ pub struct AgentNegotiation {
     pub protocol_train: u32,
     /// Selected transport binding.
     pub transport_binding: TransportBinding,
-    /// Intersected schema versions (guaranteed non-empty).
+    /// Intersected schema versions in authority policy preference order (guaranteed non-empty;
+    /// index `0` is the highest-priority schema version when multiple versions are mutually
+    /// supported).
     pub negotiated_schema_versions: Vec<String>,
     /// Intersected capabilities.
     pub negotiated_capabilities: Vec<String>,
@@ -407,15 +417,35 @@ pub struct AgentNegotiation {
 
 impl AgentNegotiation {
     /// Re-verify all cryptographic profile, suite, assurance-label, exception/selection
-    /// reference, and limit invariants on an [`AgentNegotiation`] received over the wire.
+    /// reference, signing-key-set epoch range (`min_key_set_epoch..=current_key_set_epoch`), and
+    /// limit invariants on an [`AgentNegotiation`] received over the wire.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] on any invariant violation.
-    pub fn validate(&self) -> Result<(), ProtoError> {
+    pub fn validate(
+        &self,
+        min_key_set_epoch: u64,
+        current_key_set_epoch: u64,
+    ) -> Result<(), ProtoError> {
         validate_non_empty_id(&self.session_id, "session_id")?;
         validate_non_empty_id(&self.tenant_id, "tenant_id")?;
         validate_non_empty_id(&self.agent_id, "agent_id")?;
+        if min_key_set_epoch > current_key_set_epoch {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "inverted_key_set_epoch_range",
+            });
+        }
+        if self.key_set_epoch < min_key_set_epoch {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_below_floor",
+            });
+        }
+        if self.key_set_epoch > current_key_set_epoch {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_above_current",
+            });
+        }
         if self.negotiated_schema_versions.is_empty() {
             return Err(ProtoError::ProtocolIncompatible {
                 reason: "empty_negotiated_schemas",
@@ -596,6 +626,11 @@ pub fn negotiate_agent_session(
             reason: "key_set_epoch_below_floor",
         });
     }
+    if hello.key_set_epoch > policy.current_key_set_epoch {
+        return Err(ProtoError::ProtocolIncompatible {
+            reason: "key_set_epoch_above_current",
+        });
+    }
 
     let transport_binding =
         select_transport_binding(&hello.transport_bindings, &policy.admitted_bindings)?;
@@ -677,7 +712,7 @@ pub fn negotiate_agent_session(
         key_set_epoch: hello.key_set_epoch,
         effective_limits,
     };
-    negotiation.validate()?;
+    negotiation.validate(policy.min_key_set_epoch, policy.current_key_set_epoch)?;
     Ok(negotiation)
 }
 
@@ -1072,6 +1107,7 @@ mod tests {
             min_protocol_train: 1,
             max_protocol_train: 2,
             min_key_set_epoch: 3,
+            current_key_set_epoch: 10,
             admitted_bindings: vec![TransportBinding::H3MunioGrpcV1, TransportBinding::H2GrpcV1],
             supported_schema_versions: vec!["1.1".to_string(), "1.0".to_string()],
             supported_capabilities: vec!["work.watch".to_string(), "attest.tpm".to_string()],
@@ -1159,7 +1195,10 @@ mod tests {
             assert_eq!(n.negotiated_schema_versions, vec!["1.1", "1.0"]);
             assert_eq!(n.negotiated_capabilities, vec!["work.watch"]);
             assert_eq!(n.profile_exception_ref, None);
-            assert_eq!(n.validate(), Ok(()));
+            assert_eq!(
+                n.validate(policy.min_key_set_epoch, policy.current_key_set_epoch),
+                Ok(())
+            );
         }
 
         // 2. Hybrid full-diversity with unexpected exception ref -> rejected.
@@ -1253,6 +1292,29 @@ mod tests {
                 reason: "key_set_epoch_below_floor"
             })
         );
+
+        let mut future_epoch = hello.clone();
+        future_epoch.key_set_epoch = policy.current_key_set_epoch + 1;
+        assert_eq!(
+            negotiate_agent_session(&future_epoch, &peer, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_above_current"
+            })
+        );
+        let mut max_epoch = hello.clone();
+        max_epoch.key_set_epoch = u64::MAX;
+        assert_eq!(
+            negotiate_agent_session(&max_epoch, &peer, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_above_current"
+            })
+        );
+        let mut floor_epoch = hello.clone();
+        floor_epoch.key_set_epoch = policy.min_key_set_epoch;
+        assert!(negotiate_agent_session(&floor_epoch, &peer, &policy).is_ok());
+        let mut current_epoch = hello.clone();
+        current_epoch.key_set_epoch = policy.current_key_set_epoch;
+        assert!(negotiate_agent_session(&current_epoch, &peer, &policy).is_ok());
 
         let mut bad_schema = hello.clone();
         bad_schema.schema_versions = vec!["9.0".to_string()];
@@ -1599,6 +1661,15 @@ mod tests {
             })
         );
         p = policy.clone();
+        p.min_key_set_epoch = 11;
+        p.current_key_set_epoch = 10;
+        assert_eq!(
+            p.validate_and_derive_assurance(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "inverted_key_set_epoch_range"
+            })
+        );
+        p = policy.clone();
         p.admitted_bindings.clear();
         assert_eq!(
             p.validate_and_derive_assurance(),
@@ -1635,22 +1706,60 @@ mod tests {
 
         // AgentNegotiation::validate error paths.
         if let Ok(base_neg) = negotiate_agent_session(&hello, &peer, &policy) {
+            let floor = policy.min_key_set_epoch;
+            let current = policy.current_key_set_epoch;
             let mut n = base_neg.clone();
             n.tenant_id.clear();
             assert_eq!(
-                n.validate(),
+                n.validate(floor, current),
                 Err(ProtoError::MissingRequiredField { field: "tenant_id" })
             );
             let mut n2 = base_neg.clone();
             n2.agent_id.clear();
             assert_eq!(
-                n2.validate(),
+                n2.validate(floor, current),
                 Err(ProtoError::MissingRequiredField { field: "agent_id" })
             );
+            assert_eq!(
+                base_neg.validate(current + 1, current),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "inverted_key_set_epoch_range"
+                })
+            );
+            let mut n_low_epoch = base_neg.clone();
+            n_low_epoch.key_set_epoch = floor - 1;
+            assert_eq!(
+                n_low_epoch.validate(floor, current),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "key_set_epoch_below_floor"
+                })
+            );
+            let mut n_hi_epoch = base_neg.clone();
+            n_hi_epoch.key_set_epoch = current + 1;
+            assert_eq!(
+                n_hi_epoch.validate(floor, current),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "key_set_epoch_above_current"
+                })
+            );
+            let mut n_max_epoch = base_neg.clone();
+            n_max_epoch.key_set_epoch = u64::MAX;
+            assert_eq!(
+                n_max_epoch.validate(floor, current),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "key_set_epoch_above_current"
+                })
+            );
+            let mut n_exact_floor = base_neg.clone();
+            n_exact_floor.key_set_epoch = floor;
+            assert_eq!(n_exact_floor.validate(floor, floor), Ok(()));
+            let mut n_exact_current = base_neg.clone();
+            n_exact_current.key_set_epoch = current;
+            assert_eq!(n_exact_current.validate(floor, current), Ok(()));
             let mut n3 = base_neg.clone();
             n3.negotiated_schema_versions.clear();
             assert_eq!(
-                n3.validate(),
+                n3.validate(floor, current),
                 Err(ProtoError::ProtocolIncompatible {
                     reason: "empty_negotiated_schemas"
                 })
@@ -1658,7 +1767,7 @@ mod tests {
             let mut bad_label = base_neg;
             bad_label.assurance_label = AssuranceLabel::ReducedDiversity;
             assert_eq!(
-                bad_label.validate(),
+                bad_label.validate(floor, current),
                 Err(ProtoError::CryptoPolicyViolation {
                     reason: "assurance_label_mismatch"
                 })
@@ -1712,7 +1821,7 @@ mod tests {
         if let Ok(mut neg_with_sel) = negotiate_agent_session(&hello, &peer, &policy) {
             neg_with_sel.profile_selection_ref = Some(sample_digest(10));
             assert_eq!(
-                neg_with_sel.validate(),
+                neg_with_sel.validate(policy.min_key_set_epoch, policy.current_key_set_epoch),
                 Err(ProtoError::CryptoPolicyViolation {
                     reason: "unexpected_profile_selection_ref"
                 })
@@ -1818,6 +1927,7 @@ mod tests {
         policy.max_protocol_train = 1;
         hello.protocol_train = 1;
         policy.min_key_set_epoch = 42;
+        policy.current_key_set_epoch = 42;
         hello.key_set_epoch = 42;
         policy.session_id = "s".repeat(MAX_FIELD_STRING_BYTES);
 
@@ -1850,16 +1960,18 @@ mod tests {
         let hello = base_hello();
         let peer = base_peer();
         let policy = base_policy();
+        let floor = policy.min_key_set_epoch;
+        let current = policy.current_key_set_epoch;
         let base_neg = match negotiate_agent_session(&hello, &peer, &policy) {
             Ok(n) => n,
             Err(_) => return,
         };
-        assert_eq!(base_neg.validate(), Ok(()));
+        assert_eq!(base_neg.validate(floor, current), Ok(()));
 
         // Empty negotiated_capabilities remains valid.
         let mut empty_caps = base_neg.clone();
         empty_caps.negotiated_capabilities.clear();
-        assert_eq!(empty_caps.validate(), Ok(()));
+        assert_eq!(empty_caps.validate(floor, current), Ok(()));
 
         let overlong = "x".repeat(MAX_FIELD_STRING_BYTES + 1);
 
@@ -1867,7 +1979,7 @@ mod tests {
         let mut empty_schema_entry = base_neg.clone();
         empty_schema_entry.negotiated_schema_versions = vec![String::new()];
         assert_eq!(
-            empty_schema_entry.validate(),
+            empty_schema_entry.validate(floor, current),
             Err(ProtoError::MissingRequiredField {
                 field: "negotiated_schema_versions"
             })
@@ -1876,7 +1988,7 @@ mod tests {
         let mut dup_schema = base_neg.clone();
         dup_schema.negotiated_schema_versions = vec!["1.0".to_string(), "1.0".to_string()];
         assert_eq!(
-            dup_schema.validate(),
+            dup_schema.validate(floor, current),
             Err(ProtoError::ProtocolIncompatible {
                 reason: "duplicate_negotiated_schema_version"
             })
@@ -1885,7 +1997,7 @@ mod tests {
         let mut long_schema = base_neg.clone();
         long_schema.negotiated_schema_versions = vec![overlong.clone()];
         assert_eq!(
-            long_schema.validate(),
+            long_schema.validate(floor, current),
             Err(ProtoError::LimitExceeded {
                 limit: "negotiated_schema_versions"
             })
@@ -1896,7 +2008,7 @@ mod tests {
             .map(|i| alloc::format!("1.{i}"))
             .collect();
         assert_eq!(
-            too_many_schemas.validate(),
+            too_many_schemas.validate(floor, current),
             Err(ProtoError::LimitExceeded {
                 limit: "negotiated_schema_versions"
             })
@@ -1906,7 +2018,7 @@ mod tests {
         let mut empty_cap_entry = base_neg.clone();
         empty_cap_entry.negotiated_capabilities = vec![String::new()];
         assert_eq!(
-            empty_cap_entry.validate(),
+            empty_cap_entry.validate(floor, current),
             Err(ProtoError::MissingRequiredField {
                 field: "negotiated_capabilities"
             })
@@ -1915,7 +2027,7 @@ mod tests {
         let mut dup_cap = base_neg.clone();
         dup_cap.negotiated_capabilities = vec!["cap.a".to_string(), "cap.a".to_string()];
         assert_eq!(
-            dup_cap.validate(),
+            dup_cap.validate(floor, current),
             Err(ProtoError::ProtocolIncompatible {
                 reason: "duplicate_negotiated_capability"
             })
@@ -1924,7 +2036,7 @@ mod tests {
         let mut long_cap = base_neg.clone();
         long_cap.negotiated_capabilities = vec![overlong];
         assert_eq!(
-            long_cap.validate(),
+            long_cap.validate(floor, current),
             Err(ProtoError::LimitExceeded {
                 limit: "negotiated_capabilities"
             })
@@ -1935,7 +2047,7 @@ mod tests {
             .map(|i| alloc::format!("cap.{i}"))
             .collect();
         assert_eq!(
-            too_many_caps.validate(),
+            too_many_caps.validate(floor, current),
             Err(ProtoError::LimitExceeded {
                 limit: "negotiated_capabilities"
             })

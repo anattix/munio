@@ -51,6 +51,10 @@ pub const MAX_MERKLE_TREE_DEPTH: u16 = 16;
 /// Maximum distinct offending peer entries tracked simultaneously by [`CasPeerQuarantine`].
 pub const MAX_TRACKED_CAS_PEERS: usize = 4096;
 
+/// Maximum distinct overflow offender identities retained for promotion when
+/// [`CasPeerQuarantine`] overflows [`MAX_TRACKED_CAS_PEERS`].
+pub const MAX_OVERFLOW_OFFENDER_EVIDENCE: usize = 64;
+
 /// Maximum distinct healthy admitted peers retained simultaneously by [`CasPeerQuarantine`].
 pub const MAX_ADMITTED_CAS_PEERS: usize = 4096;
 
@@ -957,36 +961,147 @@ fn verify_chunk_bytes_against_manifest(
     Ok(computed)
 }
 
-/// Chunk payload received from a CAS peer for verification against an authenticated manifest.
+/// Chunk bytes cryptographically bound to an authenticated [`VerifiedCasManifest`].
+///
+/// Constructible ONLY through manifest-binding verification
+/// ([`UnboundCasChunkCarrier::bind_to_manifest`], [`UnboundCasChunkPayload::bind_to_manifest`],
+/// or [`CasChunkCarrier::bind_to_manifest`]), making it a compile-time error for downstream
+/// callers to read raw chunk bytes before verifying them against a trusted manifest.
+///
+/// ```compile_fail
+/// use munio_agent_proto::cas::VerifiedCasChunk;
+/// use munio_contracts::digest::Sha256Digest;
+///
+/// let _forged = VerifiedCasChunk {
+///     manifest_digest: Sha256Digest::from_bytes([0u8; 32]),
+///     chunk_index: 0,
+///     chunk_digest: Sha256Digest::from_bytes([0u8; 32]),
+///     data: vec![1, 2, 3],
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CasChunkPayload {
-    /// Expected file manifest digest.
-    pub manifest_digest: Sha256Digest,
-    /// Zero-based chunk index within the manifest.
-    pub chunk_index: u32,
-    /// Raw chunk bytes.
-    pub data: Vec<u8>,
+pub struct VerifiedCasChunk {
+    manifest_digest: Sha256Digest,
+    chunk_index: u32,
+    chunk_digest: Sha256Digest,
+    data: Vec<u8>,
 }
 
-impl CasChunkPayload {
+impl VerifiedCasChunk {
+    /// Domain-separated SHA-256 digest of the owning [`VerifiedCasManifest`].
+    #[must_use]
+    pub const fn manifest_digest(&self) -> &Sha256Digest {
+        &self.manifest_digest
+    }
+
+    /// Zero-based chunk index verified against the owning manifest.
+    #[must_use]
+    pub const fn chunk_index(&self) -> u32 {
+        self.chunk_index
+    }
+
+    /// Domain-separated SHA-256 digest of the verified chunk bytes.
+    #[must_use]
+    pub const fn chunk_digest(&self) -> &Sha256Digest {
+        &self.chunk_digest
+    }
+
+    /// Borrow the manifest-verified raw chunk bytes (`1..=CAS_CHUNK_BYTES`).
+    #[must_use]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Consume this verified chunk and return its manifest-verified raw bytes without copying.
+    #[must_use]
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+}
+
+/// Unverified chunk payload received from a CAS peer that has NOT yet been bound to an
+/// authenticated [`VerifiedCasManifest`].
+///
+/// Raw chunk bytes are intentionally inaccessible until [`Self::bind_to_manifest`] succeeds and
+/// returns a [`VerifiedCasChunk`].
+///
+/// ```compile_fail
+/// use munio_agent_proto::cas::UnboundCasChunkPayload;
+/// use munio_contracts::digest::Sha256Digest;
+///
+/// let unbound = UnboundCasChunkPayload::new(Sha256Digest::from_bytes([0u8; 32]), 0, vec![1, 2, 3]);
+/// let _bytes = &unbound.data;
+/// ```
+///
+/// ```compile_fail
+/// use munio_agent_proto::cas::UnboundCasChunkPayload;
+/// use munio_contracts::digest::Sha256Digest;
+///
+/// let unbound = UnboundCasChunkPayload::new(Sha256Digest::from_bytes([0u8; 32]), 0, vec![1, 2, 3]);
+/// let _bytes = unbound.data();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundCasChunkPayload {
+    manifest_digest: Sha256Digest,
+    chunk_index: u32,
+    data: Vec<u8>,
+}
+
+impl UnboundCasChunkPayload {
+    /// Construct an unbound chunk payload for subsequent verification via
+    /// [`Self::bind_to_manifest`].
+    #[must_use]
+    pub const fn new(manifest_digest: Sha256Digest, chunk_index: u32, data: Vec<u8>) -> Self {
+        Self {
+            manifest_digest,
+            chunk_index,
+            data,
+        }
+    }
+
+    /// Declared file manifest digest (not yet verified against a trusted manifest).
+    #[must_use]
+    pub const fn manifest_digest(&self) -> &Sha256Digest {
+        &self.manifest_digest
+    }
+
+    /// Declared zero-based chunk index (not yet verified against a trusted manifest).
+    #[must_use]
+    pub const fn chunk_index(&self) -> u32 {
+        self.chunk_index
+    }
+
+    /// Declared raw byte length of the unbound chunk payload.
+    #[must_use]
+    pub fn data_len(&self) -> usize {
+        self.data.len()
+    }
+
     /// Verify `self` against an already-authenticated [`VerifiedCasManifest`] in `O(1)` manifest
     /// overhead (constant-time digest match against `verified.file_digest()`), checking chunk
-    /// index, exact declared byte length, and constant-time domain-separated chunk digest.
+    /// index, exact declared byte length, and constant-time domain-separated chunk digest, and
+    /// promoting the payload into a [`VerifiedCasChunk`] without copying chunk bytes.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError::CasIntegrityFailure`] or [`ProtoError::CasLayoutViolation`] on any
     /// mismatch.
-    pub fn verify_against_manifest(
-        &self,
+    pub fn bind_to_manifest(
+        self,
         verified: &VerifiedCasManifest,
-    ) -> Result<Sha256Digest, ProtoError> {
-        verify_chunk_bytes_against_manifest(
+    ) -> Result<VerifiedCasChunk, ProtoError> {
+        let chunk_digest = verify_chunk_bytes_against_manifest(
             &self.manifest_digest,
             self.chunk_index,
             &self.data,
             verified,
-        )
+        )?;
+        Ok(VerifiedCasChunk {
+            manifest_digest: self.manifest_digest,
+            chunk_index: self.chunk_index,
+            chunk_digest,
+            data: self.data,
+        })
     }
 }
 
@@ -1092,15 +1207,115 @@ impl CasChunkMetadata {
     }
 }
 
-/// Verified Proto3 `munio.cas.v1.CasChunkCarrier` (`1=metadata`, `2=chunk_data`) carrying
+fn encode_chunk_carrier_fields(
+    metadata_carrier: &CanonicalCarrier,
+    chunk_data: &[u8],
+    unknown_fields: &[UnknownField],
+) -> Vec<u8> {
+    let inner = metadata_carrier.encode();
+    let mut out = Vec::with_capacity(inner.len() + chunk_data.len() + 32);
+    encode_bytes_field(1, &inner, &mut out);
+    encode_bytes_field(2, chunk_data, &mut out);
+    for unknown in unknown_fields {
+        unknown.encode_into(&mut out);
+    }
+    out
+}
+
+/// Self-consistent Proto3 `munio.cas.v1.CasChunkCarrier` decoded from an untrusted peer that has
+/// NOT yet been authenticated against a trusted [`VerifiedCasManifest`].
+///
+/// Wire decoding verifies only peer-controlled self-consistency (framing, canonical
+/// [`CasChunkMetadata`], and `chunk_data` matching `metadata.chunk_digest`). Raw chunk bytes are
+/// intentionally inaccessible on this type until [`Self::bind_to_manifest`] succeeds and returns
+/// a [`VerifiedCasChunk`].
+///
+/// ```compile_fail
+/// use munio_agent_proto::cas::UnboundCasChunkCarrier;
+///
+/// fn reject_raw_read(carrier: &UnboundCasChunkCarrier) -> &[u8] {
+///     carrier.chunk_data()
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundCasChunkCarrier {
+    metadata_carrier: CanonicalCarrier,
+    metadata: CasChunkMetadata,
+    chunk_data: Vec<u8>,
+    unknown_fields: Vec<UnknownField>,
+}
+
+impl UnboundCasChunkCarrier {
+    /// Encode this unbound carrier back into Proto3 wire bytes (`1=metadata`, `2=chunk_data`, plus
+    /// preserved unknown fields).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        encode_chunk_carrier_fields(
+            &self.metadata_carrier,
+            &self.chunk_data,
+            &self.unknown_fields,
+        )
+    }
+
+    /// Borrow the verified [`CanonicalCarrier`] carrying peer-declared [`CasChunkMetadata`].
+    #[must_use]
+    pub const fn metadata_carrier(&self) -> &CanonicalCarrier {
+        &self.metadata_carrier
+    }
+
+    /// Borrow the parsed peer-declared [`CasChunkMetadata`] (not yet bound to a trusted manifest).
+    #[must_use]
+    pub const fn metadata(&self) -> &CasChunkMetadata {
+        &self.metadata
+    }
+
+    /// Unknown Proto3 fields preserved losslessly across decode/encode.
+    ///
+    /// Preserved unknown fields are outside the chunk and carrier integrity digests and must
+    /// never drive authorization or trusted behavior.
+    #[must_use]
+    pub fn unknown_fields(&self) -> &[UnknownField] {
+        &self.unknown_fields
+    }
+
+    /// Convert this unbound carrier into an [`UnboundCasChunkPayload`] without copying chunk bytes.
+    #[must_use]
+    pub fn into_unbound_payload(self) -> UnboundCasChunkPayload {
+        UnboundCasChunkPayload {
+            manifest_digest: self.metadata.manifest_digest,
+            chunk_index: self.metadata.chunk_index,
+            data: self.chunk_data,
+        }
+    }
+
+    /// Verify this unbound carrier against an already-authenticated [`VerifiedCasManifest`] in
+    /// `O(1)` manifest overhead and promote it into a [`VerifiedCasChunk`] without copying chunk
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasIntegrityFailure`] or [`ProtoError::CasLayoutViolation`] on any
+    /// manifest, index, length, or digest mismatch.
+    pub fn bind_to_manifest(
+        self,
+        verified: &VerifiedCasManifest,
+    ) -> Result<VerifiedCasChunk, ProtoError> {
+        self.into_unbound_payload().bind_to_manifest(verified)
+    }
+}
+
+/// Producer-side Proto3 `munio.cas.v1.CasChunkCarrier` (`1=metadata`, `2=chunk_data`) carrying
 /// canonical [`CasChunkMetadata`] bound cryptographically to raw binary chunk bytes up to
 /// [`CAS_CHUNK_BYTES`] (`1 MiB`).
+///
+/// Decoding untrusted wire bytes via [`Self::decode_unbound`] produces an
+/// [`UnboundCasChunkCarrier`] whose raw bytes remain inaccessible until bound to an authenticated
+/// [`VerifiedCasManifest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl CasChunkCarrier {
@@ -1148,38 +1363,34 @@ impl CasChunkCarrier {
             metadata_carrier,
             metadata,
             chunk_data,
-            unknown_fields: Vec::new(),
         })
     }
 
-    /// Encode this `CasChunkCarrier` into Proto3 wire bytes (`1=metadata`, `2=chunk_data`, plus
-    /// preserved unknown fields).
+    /// Encode this `CasChunkCarrier` into Proto3 wire bytes (`1=metadata`, `2=chunk_data`).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let inner = self.metadata_carrier.encode();
-        let mut out = Vec::with_capacity(inner.len() + self.chunk_data.len() + 32);
-        encode_bytes_field(1, &inner, &mut out);
-        encode_bytes_field(2, &self.chunk_data, &mut out);
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
-        }
-        out
+        encode_chunk_carrier_fields(&self.metadata_carrier, &self.chunk_data, &[])
     }
 
-    /// Decode and verify a Proto3 `CasChunkCarrier`, enforcing `max_bytes`, unique required fields
-    /// `1` (`metadata`) and `2` (`chunk_data`), canonical [`CasChunkMetadata`] under schema
+    /// Decode and self-consistency-check a Proto3 `CasChunkCarrier` into an
+    /// [`UnboundCasChunkCarrier`], enforcing `max_bytes`, unique required fields `1` (`metadata`)
+    /// and `2` (`chunk_data`), canonical [`CasChunkMetadata`] under schema
     /// [`CAS_CHUNK_SCHEMA_ID`], exact `chunk_data.len() == metadata.chunk_length`, and
     /// constant-time [`digest_cas_chunk`] equality against `metadata.chunk_digest`.
+    ///
+    /// Because wire bytes originate from an untrusted peer, callers MUST call
+    /// [`UnboundCasChunkCarrier::bind_to_manifest`] against an authenticated
+    /// [`VerifiedCasManifest`] before reading raw chunk bytes.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, duplicate or missing
     /// fields, metadata/carrier verification failure, or chunk length/digest mismatch.
-    pub fn decode_and_verify(
+    pub fn decode_unbound(
         bytes: &[u8],
         max_bytes: u32,
         supported_critical_extensions: &[&str],
-    ) -> Result<Self, ProtoError> {
+    ) -> Result<UnboundCasChunkCarrier, ProtoError> {
         if bytes.len() > max_bytes as usize {
             return Err(ProtoError::MessageTooLarge {
                 actual: bytes.len(),
@@ -1259,7 +1470,7 @@ impl CasChunkCarrier {
             });
         }
 
-        Ok(Self {
+        Ok(UnboundCasChunkCarrier {
             metadata_carrier,
             metadata,
             chunk_data: chunk_raw.to_vec(),
@@ -1279,48 +1490,31 @@ impl CasChunkCarrier {
         &self.metadata
     }
 
-    /// Borrow the verified raw chunk bytes (`1..=CAS_CHUNK_BYTES`).
+    /// Convert this producer-side carrier into an [`UnboundCasChunkCarrier`] without copying
+    /// chunk bytes.
     #[must_use]
-    pub fn chunk_data(&self) -> &[u8] {
-        &self.chunk_data
-    }
-
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// Preserved unknown fields are outside the chunk and carrier integrity digests and must
-    /// never drive authorization or trusted behavior.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
+    pub fn into_unbound(self) -> UnboundCasChunkCarrier {
+        UnboundCasChunkCarrier {
+            metadata_carrier: self.metadata_carrier,
+            metadata: self.metadata,
+            chunk_data: self.chunk_data,
+            unknown_fields: Vec::new(),
+        }
     }
 
     /// Verify this chunk carrier against an already-authenticated [`VerifiedCasManifest`] in
-    /// `O(1)` manifest overhead.
+    /// `O(1)` manifest overhead and promote it into a [`VerifiedCasChunk`] without copying chunk
+    /// bytes.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError::CasIntegrityFailure`] or [`ProtoError::CasLayoutViolation`] on any
     /// manifest, index, length, or digest mismatch.
-    pub fn verify_against_manifest(
-        &self,
+    pub fn bind_to_manifest(
+        self,
         verified: &VerifiedCasManifest,
-    ) -> Result<Sha256Digest, ProtoError> {
-        verify_chunk_bytes_against_manifest(
-            &self.metadata.manifest_digest,
-            self.metadata.chunk_index,
-            &self.chunk_data,
-            verified,
-        )
-    }
-
-    /// Convert this verified carrier into a [`CasChunkPayload`] without copying chunk bytes.
-    #[must_use]
-    pub fn into_chunk_payload(self) -> CasChunkPayload {
-        CasChunkPayload {
-            manifest_digest: self.metadata.manifest_digest,
-            chunk_index: self.metadata.chunk_index,
-            data: self.chunk_data,
-        }
+    ) -> Result<VerifiedCasChunk, ProtoError> {
+        self.into_unbound().bind_to_manifest(verified)
     }
 }
 
@@ -1328,8 +1522,9 @@ impl CasChunkCarrier {
 /// 2=error }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasChunkResponseOutcome {
-    /// Successful full-size CAS chunk payload (`tag 1`).
-    Success(CasChunkCarrier),
+    /// Successful full-size CAS chunk payload (`tag 1`) awaiting manifest binding via
+    /// [`UnboundCasChunkCarrier::bind_to_manifest`].
+    Success(UnboundCasChunkCarrier),
     /// Structured application error response (`tag 2`).
     Error {
         /// Encoded Proto3 `ErrorCarrier`.
@@ -1348,11 +1543,11 @@ pub struct CasChunkResponseCarrier {
 }
 
 impl CasChunkResponseCarrier {
-    /// Wrap a verified [`CasChunkCarrier`] as a success response.
+    /// Wrap a producer-side [`CasChunkCarrier`] as a success response.
     #[must_use]
-    pub const fn success(carrier: CasChunkCarrier) -> Self {
+    pub fn success(carrier: CasChunkCarrier) -> Self {
         Self {
-            outcome: CasChunkResponseOutcome::Success(carrier),
+            outcome: CasChunkResponseOutcome::Success(carrier.into_unbound()),
             unknown_fields: Vec::new(),
         }
     }
@@ -1390,15 +1585,18 @@ impl CasChunkResponseCarrier {
         out
     }
 
-    /// Decode and verify a Proto3 `CasChunkResponseCarrier`, rejecting empty outcomes, ambiguous
-    /// outcomes carrying both `success` and `error`, duplicate oneof tags, and invalid inner
-    /// chunk/error carriers.
+    /// Decode and self-consistency-check a Proto3 `CasChunkResponseCarrier`, rejecting empty
+    /// outcomes, ambiguous outcomes carrying both `success` and `error`, duplicate oneof tags,
+    /// and invalid inner chunk/error carriers.
+    ///
+    /// A [`CasChunkResponseOutcome::Success`] variant wraps an [`UnboundCasChunkCarrier`] whose
+    /// raw bytes cannot be accessed until bound against an authenticated [`VerifiedCasManifest`].
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, empty/ambiguous oneof,
     /// or inner carrier verification failure.
-    pub fn decode_and_verify(
+    pub fn decode_unbound(
         bytes: &[u8],
         max_bytes: u32,
         supported_critical_extensions: &[&str],
@@ -1406,11 +1604,8 @@ impl CasChunkResponseCarrier {
         let (raw_outcome, unknown_fields) = decode_response_outcome_fields(bytes, max_bytes)?;
         let outcome = match raw_outcome {
             RawResponseOutcome::Success(raw) => {
-                let carrier = CasChunkCarrier::decode_and_verify(
-                    raw,
-                    max_bytes,
-                    supported_critical_extensions,
-                )?;
+                let carrier =
+                    CasChunkCarrier::decode_unbound(raw, max_bytes, supported_critical_extensions)?;
                 CasChunkResponseOutcome::Success(carrier)
             }
             RawResponseOutcome::Error(raw) => {
@@ -1429,6 +1624,12 @@ impl CasChunkResponseCarrier {
     #[must_use]
     pub const fn outcome(&self) -> &CasChunkResponseOutcome {
         &self.outcome
+    }
+
+    /// Consume this response carrier and return its [`CasChunkResponseOutcome`] without copying.
+    #[must_use]
+    pub fn into_outcome(self) -> CasChunkResponseOutcome {
+        self.outcome
     }
 
     /// Unknown Proto3 fields preserved losslessly across decode/encode.
@@ -1797,25 +1998,35 @@ fn format_peer_label(peer: &AuthenticatedPeerIdentity) -> String {
 /// - **Bounded Healthy Admission:** Transport-authenticated peers previously accepted via
 ///   [`Self::admit_peer`] are tracked in a separate bounded set (capped at
 ///   [`MAX_ADMITTED_CAS_PEERS`]).
-/// - **Saturation Overflow Policy:** If distinct offending peers overflow
-///   [`MAX_TRACKED_CAS_PEERS`], the ledger latches into [`Self::is_saturated`] fail-closed mode:
-///   - Known offenders continue returning [`ProtoError::PeerQuarantined`].
+/// - **Saturation Overflow Policy & Offender Accountability:** If distinct offending peers
+///   overflow [`MAX_TRACKED_CAS_PEERS`], the ledger latches into [`Self::is_saturated`]
+///   fail-closed mode:
+///   - Known offenders (and overflow offenders retained in the bounded overflow evidence buffer of
+///     up to [`MAX_OVERFLOW_OFFENDER_EVIDENCE`] distinct peers) continue returning
+///     [`ProtoError::PeerQuarantined`].
 ///   - Previously admitted healthy peers remain usable ([`Self::check_peer`] returns `Ok(())`),
 ///     preventing offender-ledger overflow from causing an availability outage against healthy
 ///     peers.
 ///   - Unadmitted / newly arriving identities fail closed on both [`Self::check_peer`] and
 ///     [`Self::admit_peer`] with `Err(ProtoError::LimitExceeded { limit: "quarantine_ledger_saturated" })`.
-///   - If a previously admitted peer serves corrupt data even while saturated,
-///     [`Self::record_corruption`] revokes its admission immediately so it is never left usable.
+///   - If a previously admitted peer serves corrupt data while saturated,
+///     [`Self::record_corruption`] revokes its admission immediately and records it in the
+///     overflow offender evidence buffer (or increments [`Self::untracked_overflow_events`] if the
+///     buffer is full) so it cannot regain access when saturation clears.
 ///
 /// Operators can recover without discarding unrelated quarantines or admitted peers by reclaiming
-/// offender capacity with [`Self::release_peer`] and calling [`Self::clear_saturation`], or
-/// perform a full reset via [`Self::clear_all`].
+/// enough offender capacity with [`Self::release_peer`] so that retained overflow offenders can
+/// be promoted with at least one slot remaining below [`MAX_TRACKED_CAS_PEERS`], then calling
+/// [`Self::clear_saturation`] (or [`Self::clear_saturation_acknowledging_untracked_overflow`] when
+/// [`Self::untracked_overflow_events`] is non-zero), or perform a full reset via
+/// [`Self::clear_all`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CasPeerQuarantine {
     admitted: BTreeSet<AuthenticatedPeerIdentity>,
     quarantined: BTreeSet<AuthenticatedPeerIdentity>,
     violation_counts: BTreeMap<AuthenticatedPeerIdentity, u32>,
+    overflow_offenders: BTreeSet<AuthenticatedPeerIdentity>,
+    untracked_overflow_events: u64,
     saturated_denial: bool,
 }
 
@@ -1827,6 +2038,8 @@ impl CasPeerQuarantine {
             admitted: BTreeSet::new(),
             quarantined: BTreeSet::new(),
             violation_counts: BTreeMap::new(),
+            overflow_offenders: BTreeSet::new(),
+            untracked_overflow_events: 0,
             saturated_denial: false,
         }
     }
@@ -1840,12 +2053,12 @@ impl CasPeerQuarantine {
     ///
     /// Returns [`ProtoError::MissingRequiredField`] or [`ProtoError::LimitExceeded`] if `peer`
     /// fails identity validation, [`ProtoError::PeerQuarantined`] if `peer` is currently
-    /// quarantined, or [`ProtoError::LimitExceeded`] (`"quarantine_ledger_saturated"` or
-    /// `"max_admitted_cas_peers"`) when rejecting a new identity under saturation or full
-    /// admission capacity.
+    /// quarantined (including retained overflow offenders), or [`ProtoError::LimitExceeded`]
+    /// (`"quarantine_ledger_saturated"` or `"max_admitted_cas_peers"`) when rejecting a new
+    /// identity under saturation or full admission capacity.
     pub fn admit_peer(&mut self, peer: &AuthenticatedPeerIdentity) -> Result<(), ProtoError> {
         peer.validate()?;
-        if self.quarantined.contains(peer) {
+        if self.quarantined.contains(peer) || self.overflow_offenders.contains(peer) {
             return Err(ProtoError::PeerQuarantined(format_peer_label(peer)));
         }
         if self.admitted.contains(peer) {
@@ -1888,7 +2101,9 @@ impl CasPeerQuarantine {
     ///
     /// If `peer` is unseen in the offender ledger and tracking it would exceed
     /// [`MAX_TRACKED_CAS_PEERS`], revokes any prior admission for `peer`, latches
-    /// [`Self::is_saturated`] fail-closed, and returns
+    /// [`Self::is_saturated`] fail-closed, retains `peer` in the bounded overflow evidence buffer
+    /// (up to [`MAX_OVERFLOW_OFFENDER_EVIDENCE`] distinct peers, incrementing
+    /// [`Self::untracked_overflow_events`] if full), and returns
     /// `Err(ProtoError::LimitExceeded { limit: "max_tracked_cas_peers" })`.
     ///
     /// # Errors
@@ -1906,15 +2121,24 @@ impl CasPeerQuarantine {
             && self.violation_counts.len() >= MAX_TRACKED_CAS_PEERS
         {
             self.saturated_denial = true;
+            if !self.overflow_offenders.contains(peer) {
+                if self.overflow_offenders.len() < MAX_OVERFLOW_OFFENDER_EVIDENCE {
+                    self.overflow_offenders.insert(peer.clone());
+                } else {
+                    self.untracked_overflow_events =
+                        self.untracked_overflow_events.saturating_add(1);
+                }
+            }
             return Err(ProtoError::LimitExceeded {
                 limit: "max_tracked_cas_peers",
             });
         }
+        let overflow_prior = u32::from(self.overflow_offenders.remove(peer));
         let next = self
             .violation_counts
             .get(peer)
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(overflow_prior)
             .saturating_add(1);
         self.violation_counts.insert(peer.clone(), next);
         self.quarantined.insert(peer.clone());
@@ -1923,7 +2147,8 @@ impl CasPeerQuarantine {
 
     /// Check whether `peer` is permitted to serve CAS traffic.
     ///
-    /// - Quarantined offenders always fail with [`ProtoError::PeerQuarantined`].
+    /// - Quarantined offenders (including retained overflow offenders) always fail with
+    ///   [`ProtoError::PeerQuarantined`].
     /// - When [`Self::is_saturated`] is set, previously admitted healthy peers succeed while
     ///   unadmitted identities fail closed with
     ///   `Err(ProtoError::LimitExceeded { limit: "quarantine_ledger_saturated" })`.
@@ -1934,7 +2159,7 @@ impl CasPeerQuarantine {
     /// unadmitted identity while the quarantine ledger is saturated.
     pub fn check_peer(&self, peer: &AuthenticatedPeerIdentity) -> Result<(), ProtoError> {
         peer.validate()?;
-        if self.quarantined.contains(peer) {
+        if self.quarantined.contains(peer) || self.overflow_offenders.contains(peer) {
             return Err(ProtoError::PeerQuarantined(format_peer_label(peer)));
         }
         if self.saturated_denial && !self.admitted.contains(peer) {
@@ -1945,34 +2170,85 @@ impl CasPeerQuarantine {
         Ok(())
     }
 
-    /// Release a previously quarantined peer after operator/health remediation and reclaim its
-    /// offender-ledger capacity, returning its recorded violation count if it was tracked.
+    /// Release a previously quarantined peer (or retained overflow offender) after operator/health
+    /// remediation and reclaim its capacity, returning its recorded violation count if tracked.
     ///
     /// Does not automatically re-admit the peer or clear [`Self::is_saturated`]; call
-    /// [`Self::clear_saturation`] once sufficient capacity has been reclaimed to restore service
-    /// for new identities while preserving all remaining quarantines and admitted peers, or
+    /// [`Self::clear_saturation`] once sufficient capacity has been reclaimed to promote any
+    /// remaining overflow offenders and restore service for new identities, or
     /// [`Self::clear_all`] for a full reset.
     pub fn release_peer(&mut self, peer: &AuthenticatedPeerIdentity) -> Option<u32> {
         self.quarantined.remove(peer);
-        self.violation_counts.remove(peer)
+        if let Some(count) = self.violation_counts.remove(peer) {
+            return Some(count);
+        }
+        if self.overflow_offenders.remove(peer) {
+            return Some(1);
+        }
+        None
     }
 
-    /// Clear fail-closed saturation denial for new identities after operator triage **without**
-    /// discarding retained peer quarantines or admitted peers, provided at least one offender
-    /// ledger slot has been reclaimed below [`MAX_TRACKED_CAS_PEERS`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if the offender
-    /// ledger is still at or above [`MAX_TRACKED_CAS_PEERS`].
-    pub fn clear_saturation(&mut self) -> Result<(), ProtoError> {
-        if self.violation_counts.len() >= MAX_TRACKED_CAS_PEERS {
+    fn promote_overflow_and_clear_saturation(&mut self) -> Result<(), ProtoError> {
+        if self
+            .violation_counts
+            .len()
+            .saturating_add(self.overflow_offenders.len())
+            >= MAX_TRACKED_CAS_PEERS
+        {
             return Err(ProtoError::LimitExceeded {
                 limit: "quarantine_ledger_at_capacity",
             });
         }
+        for offender in core::mem::take(&mut self.overflow_offenders) {
+            self.violation_counts.insert(offender.clone(), 1);
+            self.quarantined.insert(offender);
+        }
+        self.untracked_overflow_events = 0;
         self.saturated_denial = false;
         Ok(())
+    }
+
+    /// Clear fail-closed saturation denial for new identities after operator triage **without**
+    /// discarding retained peer quarantines or admitted peers, promoting all retained overflow
+    /// offenders into the main quarantine ledger provided at least one slot remains free below
+    /// [`MAX_TRACKED_CAS_PEERS`] and zero untracked overflow events occurred.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_untracked_overflow_events"`) if
+    /// overflow events exceeded [`MAX_OVERFLOW_OFFENDER_EVIDENCE`] (requiring
+    /// [`Self::clear_saturation_acknowledging_untracked_overflow`] or [`Self::clear_all`]), or
+    /// [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if promoting retained
+    /// overflow offenders would leave the ledger at or above [`MAX_TRACKED_CAS_PEERS`].
+    pub fn clear_saturation(&mut self) -> Result<(), ProtoError> {
+        if self.untracked_overflow_events > 0 {
+            return Err(ProtoError::LimitExceeded {
+                limit: "quarantine_untracked_overflow_events",
+            });
+        }
+        self.promote_overflow_and_clear_saturation()
+    }
+
+    /// Clear fail-closed saturation denial when [`Self::untracked_overflow_events`] is non-zero by
+    /// requiring the operator to acknowledge the exact count of untracked overflow events while
+    /// still promoting all retained overflow offenders into the main quarantine ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::ProtocolIncompatible`] (`"untracked_overflow_count_mismatch"`) if
+    /// `acknowledged_untracked_events != self.untracked_overflow_events()`, or
+    /// [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if promoting retained
+    /// overflow offenders would leave the ledger at or above [`MAX_TRACKED_CAS_PEERS`].
+    pub fn clear_saturation_acknowledging_untracked_overflow(
+        &mut self,
+        acknowledged_untracked_events: u64,
+    ) -> Result<(), ProtoError> {
+        if acknowledged_untracked_events != self.untracked_overflow_events {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "untracked_overflow_count_mismatch",
+            });
+        }
+        self.promote_overflow_and_clear_saturation()
     }
 
     /// Whether the offender quarantine ledger has overflowed [`MAX_TRACKED_CAS_PEERS`] and
@@ -1982,31 +2258,51 @@ impl CasPeerQuarantine {
         self.saturated_denial
     }
 
-    /// Number of distinct offending peers currently tracked in the quarantine ledger.
+    /// Number of distinct offending peers currently tracked in the main quarantine ledger.
     #[must_use]
     pub fn tracked_peer_count(&self) -> usize {
         self.violation_counts.len()
     }
 
-    /// Number of peers currently quarantined.
+    /// Number of peers currently quarantined in the main quarantine ledger.
     #[must_use]
     pub fn quarantined_peer_count(&self) -> usize {
         self.quarantined.len()
     }
 
-    /// Clear all admitted peers, quarantine entries, violation counts, and saturation denial
-    /// after explicit operator recovery.
+    /// Number of distinct overflow offenders currently retained in the bounded overflow buffer
+    /// awaiting promotion into the main quarantine ledger.
+    #[must_use]
+    pub fn overflow_offender_count(&self) -> usize {
+        self.overflow_offenders.len()
+    }
+
+    /// Number of distinct overflow corruption events that arrived after the bounded overflow
+    /// buffer reached [`MAX_OVERFLOW_OFFENDER_EVIDENCE`].
+    #[must_use]
+    pub const fn untracked_overflow_events(&self) -> u64 {
+        self.untracked_overflow_events
+    }
+
+    /// Clear all admitted peers, quarantine entries, overflow offender evidence, violation
+    /// counts, and saturation denial after explicit operator recovery.
     pub fn clear_all(&mut self) {
         self.admitted.clear();
         self.quarantined.clear();
         self.violation_counts.clear();
+        self.overflow_offenders.clear();
+        self.untracked_overflow_events = 0;
         self.saturated_denial = false;
     }
 
-    /// Cumulative corruption count observed for `peer`.
+    /// Cumulative corruption count observed for `peer` (returns `1` for peers retained in the
+    /// overflow offender buffer prior to promotion).
     #[must_use]
     pub fn violation_count(&self, peer: &AuthenticatedPeerIdentity) -> u32 {
-        self.violation_counts.get(peer).copied().unwrap_or(0)
+        self.violation_counts
+            .get(peer)
+            .copied()
+            .unwrap_or_else(|| u32::from(self.overflow_offenders.contains(peer)))
     }
 }
 
@@ -2288,49 +2584,64 @@ mod tests {
                     assert_eq!(vm.file_digest(), &fd);
                     assert_eq!(vm.manifest(), &manifest);
 
-                    // Valid chunk verification.
-                    let payload = CasChunkPayload {
-                        manifest_digest: fd,
-                        chunk_index: 1,
-                        data: chunk1_data.clone(),
-                    };
-                    assert_eq!(payload.verify_against_manifest(&vm), Ok(d1));
+                    // Valid chunk verification promotes UnboundCasChunkPayload into VerifiedCasChunk.
+                    let payload0 = UnboundCasChunkPayload::new(fd, 0, chunk0_data.clone());
+                    assert_eq!(payload0.manifest_digest(), &fd);
+                    assert_eq!(payload0.chunk_index(), 0);
+                    assert_eq!(payload0.data_len(), chunk0_data.len());
+                    let verified_chunk0 = payload0.bind_to_manifest(&vm);
+                    assert!(verified_chunk0.is_ok());
+                    if let Ok(vc0) = verified_chunk0 {
+                        assert_eq!(vc0.chunk_index(), 0);
+                        assert_eq!(vc0.chunk_digest(), &d0);
+                    }
+
+                    let payload = UnboundCasChunkPayload::new(fd, 1, chunk1_data.clone());
+                    assert_eq!(payload.manifest_digest(), &fd);
+                    assert_eq!(payload.chunk_index(), 1);
+                    assert_eq!(payload.data_len(), chunk1_data.len());
+                    let verified_chunk = payload.bind_to_manifest(&vm);
+                    assert!(verified_chunk.is_ok());
+                    if let Ok(vc) = verified_chunk {
+                        assert_eq!(vc.manifest_digest(), &fd);
+                        assert_eq!(vc.chunk_index(), 1);
+                        assert_eq!(vc.chunk_digest(), &d1);
+                        assert_eq!(vc.data(), chunk1_data.as_slice());
+                        assert_eq!(vc.into_data(), chunk1_data);
+                    }
 
                     // Wrong manifest digest rejected in O(1).
-                    let mut wrong_manifest = payload.clone();
-                    wrong_manifest.manifest_digest = wrong_fd;
                     assert_eq!(
-                        wrong_manifest.verify_against_manifest(&vm),
+                        UnboundCasChunkPayload::new(wrong_fd, 1, chunk1_data.clone())
+                            .bind_to_manifest(&vm),
                         Err(ProtoError::CasIntegrityFailure {
                             reason: "manifest_digest_mismatch"
                         })
                     );
 
                     // Tampered chunk byte rejected.
-                    let mut tampered = payload.clone();
-                    tampered.data[0] ^= 0x01;
+                    let mut tampered = chunk1_data.clone();
+                    tampered[0] ^= 0x01;
                     assert_eq!(
-                        tampered.verify_against_manifest(&vm),
+                        UnboundCasChunkPayload::new(fd, 1, tampered).bind_to_manifest(&vm),
                         Err(ProtoError::CasIntegrityFailure {
                             reason: "chunk_digest_mismatch"
                         })
                     );
 
                     // Wrong chunk length rejected.
-                    let mut short = payload.clone();
-                    short.data.pop();
+                    let mut short = chunk1_data.clone();
+                    short.pop();
                     assert_eq!(
-                        short.verify_against_manifest(&vm),
+                        UnboundCasChunkPayload::new(fd, 1, short).bind_to_manifest(&vm),
                         Err(ProtoError::CasIntegrityFailure {
                             reason: "chunk_length_mismatch"
                         })
                     );
 
                     // Out-of-range chunk index rejected.
-                    let mut oob = payload;
-                    oob.chunk_index = 2;
                     assert_eq!(
-                        oob.verify_against_manifest(&vm),
+                        UnboundCasChunkPayload::new(fd, 2, chunk1_data).bind_to_manifest(&vm),
                         Err(ProtoError::CasLayoutViolation {
                             reason: "chunk_index_out_of_range"
                         })
@@ -3011,15 +3322,27 @@ mod tests {
         let peer0 = auth_peer("tenant-offender", "peer-0");
         let peer1 = auth_peer("tenant-offender", "peer-1");
         let peer2 = auth_peer("tenant-offender", "peer-2");
+        let peer3 = auth_peer("tenant-offender", "peer-3");
+        let peer4 = auth_peer("tenant-offender", "peer-4");
         let peer_reclaimed = auth_peer("tenant-offender", "peer-reclaimed");
         let peer_overflow = auth_peer("tenant-offender", "peer-overflow");
         assert_eq!(q.release_peer(&peer0), Some(1));
         assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS - 1);
         assert_eq!(q.record_corruption(&peer_reclaimed), Ok(1));
         assert!(!q.is_saturated());
+        assert_eq!(q.overflow_offender_count(), 0);
+        assert_eq!(q.untracked_overflow_events(), 0);
 
-        // Overflow latches saturation fail-closed for new identities while preserving admitted
-        // healthy peers and keeping known offenders quarantined.
+        // Overflow latches saturation fail-closed for new identities, retains overflow offenders
+        // for promotion, preserves admitted healthy peers, and keeps known offenders quarantined.
+        assert_eq!(
+            q.record_corruption(&peer_overflow),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_tracked_cas_peers"
+            })
+        );
+        // Repeated corruption from an already-buffered overflow offender does not duplicate or
+        // increment untracked_overflow_events.
         assert_eq!(
             q.record_corruption(&peer_overflow),
             Err(ProtoError::LimitExceeded {
@@ -3027,6 +3350,21 @@ mod tests {
             })
         );
         assert!(q.is_saturated());
+        assert_eq!(q.overflow_offender_count(), 1);
+        assert_eq!(q.untracked_overflow_events(), 0);
+        assert_eq!(q.violation_count(&peer_overflow), 1);
+        assert_eq!(
+            q.check_peer(&peer_overflow),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-offender/peer-overflow".to_string()
+            ))
+        );
+        assert_eq!(
+            q.admit_peer(&peer_overflow),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-offender/peer-overflow".to_string()
+            ))
+        );
         // clear_saturation refuses while still at capacity.
         assert_eq!(
             q.clear_saturation(),
@@ -3061,7 +3399,8 @@ mod tests {
             })
         );
         // If a previously admitted peer serves corrupt data while the offender ledger is saturated,
-        // its admission MUST be revoked immediately so it cannot keep serving traffic.
+        // its admission MUST be revoked immediately and it MUST be retained in the overflow
+        // offender buffer so it reports PeerQuarantined and survives clear_saturation!
         assert_eq!(
             q.record_corruption(&healthy_turns_bad),
             Err(ProtoError::LimitExceeded {
@@ -3069,11 +3408,18 @@ mod tests {
             })
         );
         assert!(!q.is_admitted(&healthy_turns_bad));
+        assert_eq!(q.overflow_offender_count(), 2);
         assert_eq!(
             q.check_peer(&healthy_turns_bad),
-            Err(ProtoError::LimitExceeded {
-                limit: "quarantine_ledger_saturated"
-            })
+            Err(ProtoError::PeerQuarantined(
+                "tenant-a/healthy-turns-bad".to_string()
+            ))
+        );
+        assert_eq!(
+            q.admit_peer(&healthy_turns_bad),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-a/healthy-turns-bad".to_string()
+            ))
         );
         assert_eq!(q.check_peer(&healthy_keep), Ok(()));
 
@@ -3088,14 +3434,43 @@ mod tests {
                 limit: "quarantine_ledger_saturated"
             })
         );
-        // Once capacity is reclaimed below MAX_TRACKED_CAS_PEERS, clear_saturation restores
-        // service for clean/new peers while preserving both retained quarantines (peer2) and
-        // retained admitted peers (healthy_keep).
+        // Releasing 1 or 2 peers is still insufficient while 2 overflow offenders await promotion
+        // (4094 + 2 == MAX_TRACKED_CAS_PEERS -> still at capacity).
+        assert_eq!(q.release_peer(&peer3), Some(1));
+        assert_eq!(
+            q.clear_saturation(),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_at_capacity"
+            })
+        );
+        assert!(q.is_saturated());
+        // Releasing a 3rd peer drops tracked + overflow to MAX_TRACKED_CAS_PEERS - 1, so
+        // clear_saturation promotes both overflow offenders into the main ledger while restoring
+        // service for clean/new peers and preserving retained quarantines (peer2) and admitted
+        // peers (healthy_keep).
+        assert_eq!(q.release_peer(&peer4), Some(1));
         assert_eq!(q.clear_saturation(), Ok(()));
         assert!(!q.is_saturated());
+        assert_eq!(q.overflow_offender_count(), 0);
+        assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS - 1);
+        assert_eq!(q.quarantined_peer_count(), MAX_TRACKED_CAS_PEERS - 1);
         assert!(q.is_admitted(&healthy_keep));
         assert_eq!(q.check_peer(&unseen_peer), Ok(()));
         assert_eq!(q.check_peer(&peer1), Ok(()));
+        assert_eq!(
+            q.check_peer(&healthy_turns_bad),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-a/healthy-turns-bad".to_string()
+            ))
+        );
+        assert_eq!(q.violation_count(&healthy_turns_bad), 1);
+        assert_eq!(
+            q.check_peer(&peer_overflow),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-offender/peer-overflow".to_string()
+            ))
+        );
+        assert_eq!(q.violation_count(&peer_overflow), 1);
         assert_eq!(
             q.check_peer(&peer2),
             Err(ProtoError::PeerQuarantined(
@@ -3103,6 +3478,91 @@ mod tests {
             ))
         );
         assert_eq!(q.violation_count(&peer2), 1);
+
+        // Overflow buffer exhaustion (> MAX_OVERFLOW_OFFENDER_EVIDENCE) increments
+        // untracked_overflow_events, blocks plain clear_saturation, and requires exact count
+        // acknowledgement (or clear_all) while still promoting all retained overflow offenders.
+        let fill_slot = auth_peer("tenant-offender", "fill-slot");
+        assert_eq!(q.record_corruption(&fill_slot), Ok(1));
+        assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS);
+        for i in 0..MAX_OVERFLOW_OFFENDER_EVIDENCE {
+            let ov = auth_peer("tenant-overflow", &alloc::format!("ov-{i}"));
+            assert_eq!(
+                q.record_corruption(&ov),
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_tracked_cas_peers"
+                })
+            );
+        }
+        assert_eq!(q.overflow_offender_count(), MAX_OVERFLOW_OFFENDER_EVIDENCE);
+        assert_eq!(q.untracked_overflow_events(), 0);
+        let beyond_buffer = auth_peer("tenant-overflow", "ov-beyond-buffer");
+        assert_eq!(
+            q.record_corruption(&beyond_buffer),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_tracked_cas_peers"
+            })
+        );
+        assert_eq!(q.overflow_offender_count(), MAX_OVERFLOW_OFFENDER_EVIDENCE);
+        assert_eq!(q.untracked_overflow_events(), 1);
+        // Releasing a buffered overflow offender directly works and returns Some(1).
+        let ov0 = auth_peer("tenant-overflow", "ov-0");
+        assert_eq!(q.release_peer(&ov0), Some(1));
+        assert_eq!(q.release_peer(&ov0), None);
+        assert_eq!(
+            q.overflow_offender_count(),
+            MAX_OVERFLOW_OFFENDER_EVIDENCE - 1
+        );
+        // Re-recording corruption for a buffered overflow offender once a main-ledger slot is free
+        // carries forward its prior overflow offense (violation count becomes 2).
+        let ov1 = auth_peer("tenant-overflow", "ov-1");
+        assert_eq!(q.release_peer(&fill_slot), Some(1));
+        assert_eq!(q.record_corruption(&ov1), Ok(2));
+        assert_eq!(
+            q.overflow_offender_count(),
+            MAX_OVERFLOW_OFFENDER_EVIDENCE - 2
+        );
+        // Plain clear_saturation refuses while untracked_overflow_events > 0.
+        assert_eq!(
+            q.clear_saturation(),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_untracked_overflow_events"
+            })
+        );
+        // Mismatched acknowledgement count fails closed.
+        assert_eq!(
+            q.clear_saturation_acknowledging_untracked_overflow(0),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "untracked_overflow_count_mismatch"
+            })
+        );
+        assert_eq!(
+            q.clear_saturation_acknowledging_untracked_overflow(2),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "untracked_overflow_count_mismatch"
+            })
+        );
+        // Reclaim enough main-ledger slots to promote the remaining 62 overflow offenders + 1 free
+        // slot, then acknowledge exact untracked count == 1.
+        for i in 10..(10 + MAX_OVERFLOW_OFFENDER_EVIDENCE) {
+            let p = auth_peer("tenant-offender", &alloc::format!("peer-{i}"));
+            assert_eq!(q.release_peer(&p), Some(1));
+        }
+        assert_eq!(
+            q.clear_saturation_acknowledging_untracked_overflow(1),
+            Ok(())
+        );
+        assert!(!q.is_saturated());
+        assert_eq!(q.overflow_offender_count(), 0);
+        assert_eq!(q.untracked_overflow_events(), 0);
+        let ov2 = auth_peer("tenant-overflow", "ov-2");
+        assert_eq!(
+            q.check_peer(&ov2),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-overflow/ov-2".to_string()
+            ))
+        );
+
         // Revoking an admitted peer frees its slot cleanly.
         assert!(q.revoke_admitted_peer(&healthy_keep));
         assert!(!q.revoke_admitted_peer(&healthy_keep));
@@ -3113,6 +3573,8 @@ mod tests {
         assert_eq!(q.admitted_peer_count(), 0);
         assert_eq!(q.tracked_peer_count(), 0);
         assert_eq!(q.quarantined_peer_count(), 0);
+        assert_eq!(q.overflow_offender_count(), 0);
+        assert_eq!(q.untracked_overflow_events(), 0);
         assert_eq!(q.check_peer(&unseen_peer), Ok(()));
         assert_eq!(q.violation_count(&peer2), 0);
 
@@ -4185,16 +4647,19 @@ mod tests {
         assert_eq!(carrier.metadata().chunk_index, 0);
         assert_eq!(carrier.metadata().chunk_length, CAS_CHUNK_BYTES);
         assert_eq!(carrier.metadata().chunk_digest, d0);
-        assert_eq!(carrier.chunk_data().len(), CAS_CHUNK_BYTES as usize);
-        assert!(carrier.unknown_fields().is_empty());
-        assert_eq!(carrier.verify_against_manifest(&verified_manifest), Ok(d0));
+        let bound_from_carrier = carrier.clone().bind_to_manifest(&verified_manifest)?;
+        assert_eq!(bound_from_carrier.manifest_digest(), &manifest_digest);
+        assert_eq!(bound_from_carrier.chunk_index(), 0);
+        assert_eq!(bound_from_carrier.chunk_digest(), &d0);
+        assert_eq!(bound_from_carrier.data().len(), CAS_CHUNK_BYTES as usize);
+        assert_eq!(bound_from_carrier.into_data(), full_chunk);
 
         // Full 1 MiB chunk carrier exceeds 1 MiB control budget, fits comfortably in 16 MiB message budget.
         let encoded_chunk = carrier.encode();
         assert!(encoded_chunk.len() > DEFAULT_MAX_CONTROL_BYTES as usize);
         assert!(encoded_chunk.len() < DEFAULT_MAX_MESSAGE_BYTES as usize);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(
+            CasChunkCarrier::decode_unbound(
                 &encoded_chunk,
                 (encoded_chunk.len() - 1) as u32,
                 &["cas.v1.chunk"],
@@ -4204,34 +4669,66 @@ mod tests {
                 limit: (encoded_chunk.len() - 1) as u32,
             })
         );
-        let decoded_exact = CasChunkCarrier::decode_and_verify(
+        let decoded_exact = CasChunkCarrier::decode_unbound(
             &encoded_chunk,
             encoded_chunk.len() as u32,
             &["cas.v1.chunk"],
         )?;
-        assert_eq!(decoded_exact, carrier);
+        assert_eq!(decoded_exact, carrier.clone().into_unbound());
+        assert_eq!(
+            decoded_exact.metadata_carrier().schema_id(),
+            CAS_CHUNK_SCHEMA_ID
+        );
+        assert_eq!(decoded_exact.metadata().chunk_digest, d0);
+
+        // Self-consistent chunk from an untrusted peer for a different manifest fails binding.
+        let wrong_manifest_digest = Sha256Digest::from_bytes([0xEE; 32]);
+        let forged_peer_carrier = CasChunkCarrier::build_verified(
+            wrong_manifest_digest,
+            0,
+            tail_chunk.clone(),
+            DigestAlgorithm::Sha256,
+            "req-forged",
+            &[],
+        )?;
+        let forged_decoded = CasChunkCarrier::decode_unbound(
+            &forged_peer_carrier.encode(),
+            DEFAULT_MAX_MESSAGE_BYTES,
+            &[],
+        )?;
+        assert_eq!(
+            forged_decoded.bind_to_manifest(&verified_manifest),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "manifest_digest_mismatch"
+            })
+        );
 
         // Full gRPC frame round-trip through CasChunkResponseCarrier::success.
-        let response = CasChunkResponseCarrier::success(carrier.clone());
+        let response = CasChunkResponseCarrier::success(carrier);
         let response_wire = response.encode();
         let grpc_frame = encode_grpc_frame(&response_wire, DEFAULT_MAX_MESSAGE_BYTES)?;
         let unwrapped_wire = decode_grpc_frame(&grpc_frame, DEFAULT_MAX_MESSAGE_BYTES)?;
-        let decoded_resp = CasChunkResponseCarrier::decode_and_verify(
+        let decoded_resp = CasChunkResponseCarrier::decode_unbound(
             unwrapped_wire,
             DEFAULT_MAX_MESSAGE_BYTES,
             &["cas.v1.chunk"],
         )?;
         assert_eq!(decoded_resp, response);
         assert!(decoded_resp.unknown_fields().is_empty());
-        match decoded_resp.outcome() {
+        assert!(matches!(
+            decoded_resp.outcome(),
+            CasChunkResponseOutcome::Success(_)
+        ));
+        match decoded_resp.into_outcome() {
             CasChunkResponseOutcome::Success(c) => {
-                assert_eq!(c.verify_against_manifest(&verified_manifest), Ok(d0));
-                assert_eq!(
-                    c.clone()
-                        .into_chunk_payload()
-                        .verify_against_manifest(&verified_manifest),
-                    Ok(d0)
-                );
+                let verified_from_resp = c.clone().bind_to_manifest(&verified_manifest)?;
+                assert_eq!(verified_from_resp.chunk_digest(), &d0);
+                assert_eq!(verified_from_resp.data(), full_chunk.as_slice());
+                let verified_from_payload = c
+                    .into_unbound_payload()
+                    .bind_to_manifest(&verified_manifest)?;
+                assert_eq!(verified_from_payload.chunk_digest(), &d0);
+                assert_eq!(verified_from_payload.into_data(), full_chunk);
             }
             CasChunkResponseOutcome::Error { .. } => {
                 return Err(ProtoError::MalformedProtobuf {
@@ -4242,7 +4739,7 @@ mod tests {
 
         // Exact max_bytes boundary on CasChunkResponseCarrier.
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(
+            CasChunkResponseCarrier::decode_unbound(
                 &response_wire,
                 (response_wire.len() - 1) as u32,
                 &["cas.v1.chunk"],
@@ -4253,7 +4750,7 @@ mod tests {
             })
         );
         assert!(
-            CasChunkResponseCarrier::decode_and_verify(
+            CasChunkResponseCarrier::decode_unbound(
                 &response_wire,
                 response_wire.len() as u32,
                 &["cas.v1.chunk"],
@@ -4273,7 +4770,7 @@ mod tests {
         let err_resp = CasChunkResponseCarrier::error(detail.clone())?;
         let err_wire = err_resp.encode();
         let decoded_err =
-            CasChunkResponseCarrier::decode_and_verify(&err_wire, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
+            CasChunkResponseCarrier::decode_unbound(&err_wire, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
         assert_eq!(decoded_err, err_resp);
         match decoded_err.outcome() {
             CasChunkResponseOutcome::Error { detail: d, .. } => assert_eq!(d, &detail),
@@ -4368,7 +4865,7 @@ mod tests {
             })
         );
 
-        // CasChunkCarrier decode_and_verify rejections: missing fields, duplicate fields,
+        // CasChunkCarrier decode_unbound rejections: missing fields, duplicate fields,
         // wrong wire types, wrong schema_id, unknown critical extension, tampered data,
         // mismatched length, and lossless unknown-field preservation.
         let small_carrier = CasChunkCarrier::build_verified(
@@ -4385,13 +4882,13 @@ mod tests {
         let mut only_chunk = Vec::new();
         encode_bytes_field(2, &tail_chunk, &mut only_chunk);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&only_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&only_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MissingRequiredField { field: "metadata" })
         );
         let mut only_meta = Vec::new();
         encode_bytes_field(1, &meta_wire, &mut only_meta);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&only_meta, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&only_meta, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MissingRequiredField {
                 field: "chunk_data"
             })
@@ -4401,13 +4898,13 @@ mod tests {
         let mut dup_meta = only_meta.clone();
         encode_bytes_field(1, &meta_wire, &mut dup_meta);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&dup_meta, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&dup_meta, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::DuplicateCarrierField { tag: 1 })
         );
         let mut dup_chunk = small_carrier.encode();
         encode_bytes_field(2, &tail_chunk, &mut dup_chunk);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&dup_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&dup_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::DuplicateCarrierField { tag: 2 })
         );
 
@@ -4416,7 +4913,7 @@ mod tests {
         encode_varint_u64(1u64 << 3, &mut bad_wt1);
         encode_varint_u64(7, &mut bad_wt1);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -4425,7 +4922,7 @@ mod tests {
         encode_varint_u64(2u64 << 3, &mut bad_wt2);
         encode_varint_u64(7, &mut bad_wt2);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&bad_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&bad_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -4438,7 +4935,7 @@ mod tests {
         encode_bytes_field(1, &meta_wire, &mut tampered_wire);
         encode_bytes_field(2, &tampered_bytes, &mut tampered_wire);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&tampered_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&tampered_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::CasIntegrityFailure {
                 reason: "chunk_digest_mismatch"
             })
@@ -4447,7 +4944,7 @@ mod tests {
         encode_bytes_field(1, &meta_wire, &mut short_wire);
         encode_bytes_field(2, &tail_chunk[..tail_chunk.len() - 1], &mut short_wire);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&short_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&short_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::CasIntegrityFailure {
                 reason: "chunk_length_mismatch"
             })
@@ -4465,14 +4962,14 @@ mod tests {
         encode_bytes_field(1, &wrong_schema_cc.encode(), &mut wrong_schema_wire);
         encode_bytes_field(2, &tail_chunk, &mut wrong_schema_wire);
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&wrong_schema_wire, DEFAULT_MAX_MESSAGE_BYTES, &[],),
+            CasChunkCarrier::decode_unbound(&wrong_schema_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::SchemaMismatch {
                 expected: CAS_CHUNK_SCHEMA_ID,
                 actual: "WrongSchema".to_string(),
             })
         );
         assert_eq!(
-            CasChunkCarrier::decode_and_verify(&encoded_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&encoded_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::UnknownCriticalExtension(
                 "cas.v1.chunk".to_string()
             ))
@@ -4482,14 +4979,14 @@ mod tests {
         let mut with_unknown = small_carrier.encode();
         encode_bytes_field(99, b"opaque-ext", &mut with_unknown);
         let decoded_unk =
-            CasChunkCarrier::decode_and_verify(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
+            CasChunkCarrier::decode_unbound(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
         assert_eq!(decoded_unk.unknown_fields().len(), 1);
         assert_eq!(decoded_unk.unknown_fields()[0].tag, 99);
         assert_eq!(decoded_unk.encode(), with_unknown);
 
         let mut resp_with_unknown = err_wire.clone();
         encode_bytes_field(42, b"resp-ext", &mut resp_with_unknown);
-        let decoded_resp_unk = CasChunkResponseCarrier::decode_and_verify(
+        let decoded_resp_unk = CasChunkResponseCarrier::decode_unbound(
             &resp_with_unknown,
             DEFAULT_MAX_MESSAGE_BYTES,
             &[],
@@ -4500,7 +4997,7 @@ mod tests {
 
         // CasChunkResponseCarrier structural rejections: empty, ambiguous, duplicate, bad wire type.
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(&[], DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(&[], DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::EmptyResponseOutcome)
         );
         let mut ambiguous = Vec::new();
@@ -4511,14 +5008,14 @@ mod tests {
             &mut ambiguous,
         );
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(&ambiguous, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(&ambiguous, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::AmbiguousResponseOutcome)
         );
         let mut dup_resp_1 = Vec::new();
         encode_bytes_field(1, &small_carrier.encode(), &mut dup_resp_1);
         encode_bytes_field(1, &small_carrier.encode(), &mut dup_resp_1);
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(&dup_resp_1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(&dup_resp_1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::DuplicateCarrierField { tag: 1 })
         );
         let mut dup_resp_2 = err_wire.clone();
@@ -4528,11 +5025,11 @@ mod tests {
             &mut dup_resp_2,
         );
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(&dup_resp_2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(&dup_resp_2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::DuplicateCarrierField { tag: 2 })
         );
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -4541,11 +5038,7 @@ mod tests {
         encode_varint_u64(2u64 << 3, &mut bad_resp_wt2);
         encode_varint_u64(5, &mut bad_resp_wt2);
         assert_eq!(
-            CasChunkResponseCarrier::decode_and_verify(
-                &bad_resp_wt2,
-                DEFAULT_MAX_MESSAGE_BYTES,
-                &[]
-            ),
+            CasChunkResponseCarrier::decode_unbound(&bad_resp_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
