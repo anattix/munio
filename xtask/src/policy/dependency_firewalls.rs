@@ -771,6 +771,8 @@ fn validate_dependency_firewalls_graph(
             graph,
             &all_id_to_name,
             &all_id_to_pkg,
+            &ADMITTED_RUSTIX_FEATURES,
+            &admitted_resolved_rustix,
         )?;
     }
 
