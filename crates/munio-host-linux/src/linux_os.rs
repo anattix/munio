@@ -19,8 +19,8 @@ use munio_host::{
     PostconditionCheckKind, ScheduleRebootCommand, VerifyPostconditionCommand,
 };
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, fchmod, fchown, fstat, fsync,
-    openat, openat2, readlinkat, renameat, statat, unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, fchmod, fchown, fremovexattr,
+    fstat, fsync, openat, openat2, readlinkat, renameat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
@@ -45,16 +45,21 @@ use crate::ipc::{
 };
 use crate::os_policy::{
     CHUNK_IO_BYTES, DEFAULT_MAX_MANAGED_FILE_BYTES, DesiredFileMetadata, ObservedFileMetadata,
-    POSIX_MODE_BITS_MASK, check_step_ctx, existing_file_matches_desired, needs_mode_fixup,
+    POSIX_ACL_ACCESS_XATTR, POSIX_MODE_BITS_MASK, PreservedFileMetadata, STAGE_FILE_INITIAL_MODE,
+    StagedDescriptorStat, StagedFileCommitOps, check_step_ctx, commit_staged_file_sequence,
+    existing_file_matches_desired, is_ignorable_acl_remove_errno, join_sysroot_components,
     normalize_lsm_text, parse_kernel_lockdown_mode, parse_optional_numeric_id, parse_sysfs_mtu,
-    read_bounded_with_ctx, resolve_staged_file_metadata, resolve_sysroot_relative_target,
-    should_fallback_openat2_errno, split_confined_root_segments, stage_create_mode_bits,
-    validate_ancestor_directory_stat, validate_confined_leaf_authority,
-    validate_managed_directory_stat, validate_regular_unshared_stat,
-    validate_reopened_file_identity, validate_unlink_parent_stat, write_all_chunked_with_ctx,
+    read_bounded_with_ctx, read_managed_file_bounded_with_ctx, resolve_staged_file_metadata,
+    resolve_sysroot_relative_target, should_fallback_openat2_errno,
+    split_absolute_system_root_segments, split_confined_root_segments,
+    split_sysroot_relative_segments, validate_ancestor_directory_stat,
+    validate_confined_leaf_authority, validate_managed_directory_stat,
+    validate_regular_unshared_stat, validate_reopened_file_identity, validate_unlink_parent_stat,
+    write_all_chunked_with_ctx,
 };
 
 const MAX_OS_RELEASE_SYMLINK_HOPS: usize = 8;
+const MAX_SYSFS_SYMLINK_HOPS: usize = 8;
 const MAX_STAGE_FILE_ATTEMPTS: u32 = 16;
 
 const DIR_OPEN_FLAGS: OFlags = OFlags::RDONLY
@@ -71,6 +76,8 @@ const STAGE_CREATE_FLAGS: OFlags = OFlags::WRONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
 const CONFINED_RESOLVE_FLAGS: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
+const SYSROOT_BENEATH_SYMLINK_RESOLVE_FLAGS: ResolveFlags =
+    ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
 
 static STAGE_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -347,7 +354,7 @@ impl<C> LinuxOsSystemOps<C> {
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<Vec<u8>, LinuxHostError> {
         let mut file = self.open_confined_regular_file_readonly(resolved, file_mode_policy, ctx)?;
-        read_bounded_with_ctx(&mut file, self.max_managed_file_bytes, ctx)
+        read_managed_file_bounded_with_ctx(&mut file, self.max_managed_file_bytes, ctx)
     }
 
     /// Remove a confined regular file (`EnsureAbsent`) beneath `resolved.managed_root()` without
@@ -376,15 +383,21 @@ impl<C> LinuxOsSystemOps<C> {
         resolved: &ResolvedLinuxPath,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<bool, LinuxHostError> {
-        self.remove_confined_regular_file_with_metadata(resolved, ctx)
-            .map(|(changed, _)| changed)
+        let (changed, _, durability_unconfirmed) =
+            self.remove_confined_regular_file_with_metadata(resolved, ctx)?;
+        if durability_unconfirmed {
+            return Err(LinuxHostError::SystemOperationFailed(
+                "failed to fsync Linux parent directory after unlink",
+            ));
+        }
+        Ok(changed)
     }
 
     fn remove_confined_regular_file_with_metadata(
         &self,
         resolved: &ResolvedLinuxPath,
         ctx: &HostStepExecutionContext<'_>,
-    ) -> Result<(bool, Option<u32>), LinuxHostError> {
+    ) -> Result<(bool, Option<u32>, bool), LinuxHostError> {
         check_step_ctx(ctx)?;
         let root_fd = open_confined_directory_root(resolved.managed_root(), ctx)?;
         let (parent_fd, leaf) =
@@ -406,12 +419,10 @@ impl<C> LinuxOsSystemOps<C> {
                     ));
                 }
                 drop(path_fd);
-                fsync(&parent_fd).map_err(map_sys(
-                    "failed to fsync Linux parent directory after unlink",
-                ))?;
-                Ok((true, previous_mode))
+                let durability_unconfirmed = fsync(&parent_fd).is_err();
+                Ok((true, previous_mode, durability_unconfirmed))
             }
-            None => Ok((false, None)),
+            None => Ok((false, None, false)),
         }
     }
 }
@@ -445,7 +456,7 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
 
         let bytes = self.content_source.fetch_content(expected_sha512)?;
         if bytes.len() > self.max_managed_file_bytes {
-            return Err(LinuxHostError::InvalidFactPayload(
+            return Err(LinuxHostError::ManagedFileTooLarge(
                 "staged Linux file content exceeds bounded size limit",
             ));
         }
@@ -465,7 +476,7 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
         let euid = geteuid().as_raw();
         let egid = getegid().as_raw();
         let mut previous_mode: Option<u32> = None;
-        let mut existing_trusted: Option<ObservedFileMetadata> = None;
+        let mut existing_trusted: Option<PreservedFileMetadata> = None;
 
         // Inspect existing target idempotently via dirfd-anchored openat2 + O_PATH without
         // blocking on non-regular files.
@@ -490,34 +501,52 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
                     target_uid_raw,
                     file_mode_policy,
                 )?;
-                let existing_bytes =
-                    read_bounded_with_ctx(&mut existing_file, self.max_managed_file_bytes, ctx)?;
-                let existing_digest = try_sha512(&existing_bytes).map_err(map_sys(
-                    "existing Linux file digest exceeded SHA-512 length bound",
-                ))?;
-                let observed = ObservedFileMetadata {
-                    digest: existing_digest,
-                    mode: existing_mode,
-                    uid: existing_stat.st_uid,
-                    gid: existing_stat.st_gid,
-                };
-                let desired = DesiredFileMetadata {
-                    digest: expected_sha512,
-                    mode: validated_mode,
-                    uid: target_uid_raw,
-                    gid: target_gid_raw,
-                };
-                if existing_file_matches_desired(observed, desired) {
-                    return Ok(LinuxFileOpResult {
-                        changed: false,
-                        observed_sha512: Some(existing_digest),
-                        observed_mode: Some(existing_mode),
-                        previous_mode,
-                        observed_uid: Some(existing_stat.st_uid),
-                        observed_gid: Some(existing_stat.st_gid),
-                    });
+                match read_managed_file_bounded_with_ctx(
+                    &mut existing_file,
+                    self.max_managed_file_bytes,
+                    ctx,
+                ) {
+                    Ok(existing_bytes) => {
+                        let existing_digest = try_sha512(&existing_bytes).map_err(map_sys(
+                            "existing Linux file digest exceeded SHA-512 length bound",
+                        ))?;
+                        let observed = ObservedFileMetadata {
+                            digest: existing_digest,
+                            mode: existing_mode,
+                            uid: existing_stat.st_uid,
+                            gid: existing_stat.st_gid,
+                        };
+                        let desired = DesiredFileMetadata {
+                            digest: expected_sha512,
+                            mode: validated_mode,
+                            uid: target_uid_raw,
+                            gid: target_gid_raw,
+                        };
+                        if existing_file_matches_desired(observed, desired) {
+                            return Ok(LinuxFileOpResult {
+                                changed: false,
+                                observed_sha512: Some(existing_digest),
+                                observed_mode: Some(existing_mode),
+                                previous_mode,
+                                observed_uid: Some(existing_stat.st_uid),
+                                observed_gid: Some(existing_stat.st_gid),
+                                durability_unconfirmed: false,
+                            });
+                        }
+                        existing_trusted = Some(PreservedFileMetadata::from_observed(observed));
+                    }
+                    Err(LinuxHostError::ManagedFileTooLarge(_)) => {
+                        // The authorized existing regular file exceeds `max_managed_file_bytes`,
+                        // so it cannot match the bounded desired payload; preserve its verified
+                        // metadata and stage the bounded replacement cleanly.
+                        existing_trusted = Some(PreservedFileMetadata {
+                            mode: existing_mode,
+                            uid: existing_stat.st_uid,
+                            gid: existing_stat.st_gid,
+                        });
+                    }
+                    Err(err) => return Err(err),
                 }
-                existing_trusted = Some(observed);
             }
             // Existing leaf is a regular unshared file with untrusted owner or unauthorized
             // mode bits: never short-circuit as idempotent and never preserve its metadata;
@@ -532,58 +561,118 @@ impl<C: LinuxContentSource> LinuxOsSystemOps<C> {
             euid,
             egid,
         );
-        let target_uid = staged_meta.uid.map(Uid::from_raw);
-        let target_gid = staged_meta.gid.map(Gid::from_raw);
-        let (tmp_name, tmp_fd) = create_exclusive_stage_file(&parent_fd, staged_meta.mode)?;
+        let (tmp_name, tmp_fd) = create_exclusive_stage_file(&parent_fd)?;
+        let mut commit_ops = LinuxStagedFileCommitOps {
+            parent_fd: &parent_fd,
+            tmp_name: tmp_name.as_str(),
+            leaf,
+            tmp_file: Some(File::from(tmp_fd)),
+        };
+        let outcome = commit_staged_file_sequence(&mut commit_ops, &bytes, staged_meta, ctx)?;
 
-        let commit_res = (|| -> Result<(u32, u32, u32), LinuxHostError> {
-            let mut tmp_file = File::from(tmp_fd);
-            write_all_chunked_with_ctx(&mut tmp_file, &bytes, ctx)?;
+        Ok(LinuxFileOpResult {
+            changed: true,
+            observed_sha512: Some(actual_sha512),
+            observed_mode: Some(outcome.mode),
+            previous_mode,
+            observed_uid: Some(outcome.uid),
+            observed_gid: Some(outcome.gid),
+            durability_unconfirmed: outcome.durability_unconfirmed,
+        })
+    }
+}
 
-            let tmp_stat =
-                fstat(&tmp_file).map_err(map_sys("failed to fstat staged Linux file"))?;
-            if needs_mode_fixup(tmp_stat.st_mode, staged_meta.mode) {
-                fchmod(&tmp_file, Mode::from_raw_mode(staged_meta.mode))
-                    .map_err(map_sys("failed to apply target mode to staged Linux file"))?;
-            }
-            if target_uid.is_some() || target_gid.is_some() {
-                fchown(&tmp_file, target_uid, target_gid).map_err(map_sys(
-                    "failed to apply target ownership to staged Linux file",
-                ))?;
-            }
-            fsync(&tmp_file).map_err(map_sys("failed to fsync staged Linux file"))?;
-            let final_stat =
-                fstat(&tmp_file).map_err(map_sys("failed to re-stat staged Linux file"))?;
-            drop(tmp_file);
+struct LinuxStagedFileCommitOps<'a> {
+    parent_fd: &'a OwnedFd,
+    tmp_name: &'a str,
+    leaf: &'a str,
+    tmp_file: Option<File>,
+}
 
-            check_step_ctx(ctx)?;
-            renameat(&parent_fd, tmp_name.as_str(), &parent_fd, leaf).map_err(map_sys(
-                "failed to atomically rename staged Linux file into target",
-            ))?;
-            fsync(&parent_fd).map_err(map_sys(
-                "failed to fsync Linux parent directory after rename",
-            ))?;
-            Ok((
-                final_stat.st_mode & POSIX_MODE_BITS_MASK,
-                final_stat.st_uid,
-                final_stat.st_gid,
+impl LinuxStagedFileCommitOps<'_> {
+    fn active_file(&mut self) -> Result<&mut File, LinuxHostError> {
+        self.tmp_file
+            .as_mut()
+            .ok_or(LinuxHostError::SystemOperationFailed(
+                "staged Linux file descriptor is closed",
             ))
-        })();
+    }
+}
 
-        match commit_res {
-            Ok((final_mode, final_uid, final_gid)) => Ok(LinuxFileOpResult {
-                changed: true,
-                observed_sha512: Some(actual_sha512),
-                observed_mode: Some(final_mode),
-                previous_mode,
-                observed_uid: Some(final_uid),
-                observed_gid: Some(final_gid),
-            }),
-            Err(err) => {
-                let _ = unlinkat(&parent_fd, tmp_name.as_str(), AtFlags::empty());
-                Err(err)
+impl StagedFileCommitOps for LinuxStagedFileCommitOps<'_> {
+    fn clear_access_acl(&mut self) -> Result<(), LinuxHostError> {
+        let file = self.active_file()?;
+        match fremovexattr(&*file, POSIX_ACL_ACCESS_XATTR) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if is_ignorable_acl_remove_errno(
+                    err.raw_os_error(),
+                    Errno::NODATA.raw_os_error(),
+                    Errno::NOTSUP.raw_os_error(),
+                    Errno::OPNOTSUPP.raw_os_error(),
+                ) =>
+            {
+                Ok(())
             }
+            Err(_) => Err(LinuxHostError::SystemOperationFailed(
+                "failed to clear POSIX access ACL on staged Linux file",
+            )),
         }
+    }
+
+    fn fstat_staged(&mut self) -> Result<StagedDescriptorStat, LinuxHostError> {
+        let file = self.active_file()?;
+        let st = fstat(&*file).map_err(map_sys("failed to fstat staged Linux file"))?;
+        Ok(StagedDescriptorStat {
+            mode: st.st_mode,
+            uid: st.st_uid,
+            gid: st.st_gid,
+        })
+    }
+
+    fn fchmod_staged(&mut self, mode: u32) -> Result<(), LinuxHostError> {
+        let file = self.active_file()?;
+        fchmod(&*file, Mode::from_raw_mode(mode))
+            .map_err(map_sys("failed to apply target mode to staged Linux file"))
+    }
+
+    fn write_staged(
+        &mut self,
+        bytes: &[u8],
+        ctx: &HostStepExecutionContext<'_>,
+    ) -> Result<(), LinuxHostError> {
+        let file = self.active_file()?;
+        write_all_chunked_with_ctx(file, bytes, ctx)
+    }
+
+    fn fchown_staged(&mut self, uid: Option<u32>, gid: Option<u32>) -> Result<(), LinuxHostError> {
+        let file = self.active_file()?;
+        fchown(&*file, uid.map(Uid::from_raw), gid.map(Gid::from_raw)).map_err(map_sys(
+            "failed to apply target ownership to staged Linux file",
+        ))
+    }
+
+    fn fsync_staged(&mut self) -> Result<(), LinuxHostError> {
+        let file = self.active_file()?;
+        fsync(&*file).map_err(map_sys("failed to fsync staged Linux file"))
+    }
+
+    fn rename_into_place(&mut self) -> Result<(), LinuxHostError> {
+        drop(self.tmp_file.take());
+        renameat(self.parent_fd, self.tmp_name, self.parent_fd, self.leaf).map_err(map_sys(
+            "failed to atomically rename staged Linux file into target",
+        ))
+    }
+
+    fn fsync_parent(&mut self) -> Result<(), LinuxHostError> {
+        fsync(self.parent_fd).map_err(map_sys(
+            "failed to fsync Linux parent directory after rename",
+        ))
+    }
+
+    fn unlink_staged(&mut self) {
+        drop(self.tmp_file.take());
+        let _ = unlinkat(self.parent_fd, self.tmp_name, AtFlags::empty());
     }
 }
 
@@ -790,20 +879,16 @@ fn reopen_verified_regular_file_readonly(
     Ok(File::from(data_fd))
 }
 
-fn create_exclusive_stage_file(
-    parent_fd: &OwnedFd,
-    target_mode: u32,
-) -> Result<(String, OwnedFd), LinuxHostError> {
-    create_exclusive_stage_file_with_counter(parent_fd, target_mode, &STAGE_FILE_COUNTER)
+fn create_exclusive_stage_file(parent_fd: &OwnedFd) -> Result<(String, OwnedFd), LinuxHostError> {
+    create_exclusive_stage_file_with_counter(parent_fd, &STAGE_FILE_COUNTER)
 }
 
 fn create_exclusive_stage_file_with_counter(
     parent_fd: &OwnedFd,
-    target_mode: u32,
     counter: &AtomicU64,
 ) -> Result<(String, OwnedFd), LinuxHostError> {
     let pid = getpid().as_raw_pid();
-    let create_mode = Mode::from_raw_mode(stage_create_mode_bits(target_mode));
+    let create_mode = Mode::from_raw_mode(STAGE_FILE_INITIAL_MODE);
     for _ in 0..MAX_STAGE_FILE_ATTEMPTS {
         let seq = counter.fetch_add(1, Ordering::Relaxed);
         let name = format!(".munio-stage-{pid}-{seq}.tmp");
@@ -822,20 +907,295 @@ fn create_exclusive_stage_file_with_counter(
     ))
 }
 
+fn open_system_root_dir(
+    root_path: &str,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<OwnedFd, LinuxHostError> {
+    let segments = split_absolute_system_root_segments(root_path)?;
+    let mut cur = openat(CWD, "/", DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(map_sys("failed to open Linux filesystem root `/`"))?;
+    for seg in segments {
+        check_step_ctx(ctx)?;
+        cur = match openat(&cur, seg, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => {
+                return Err(LinuxHostError::PathConfinement(
+                    "Linux system root path traverses a symlink",
+                ));
+            }
+            Err(_) => {
+                return Err(LinuxHostError::SystemOperationFailed(
+                    "failed to open Linux system root for facts",
+                ));
+            }
+        };
+    }
+    Ok(cur)
+}
+
+fn run_openat2_with_fallback<FOpen2, FFallback>(
+    mut do_openat2: FOpen2,
+    mut do_fallback: FFallback,
+    confinement_msg: &'static str,
+    sys_err_msg: &'static str,
+) -> Result<Option<OwnedFd>, LinuxHostError>
+where
+    FOpen2: FnMut() -> Result<OwnedFd, Errno>,
+    FFallback: FnMut() -> Result<Option<OwnedFd>, LinuxHostError>,
+{
+    match do_openat2() {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(err)
+            if should_fallback_openat2_errno(
+                err.raw_os_error(),
+                Errno::NOSYS.raw_os_error(),
+                Errno::PERM.raw_os_error(),
+            ) =>
+        {
+            do_fallback()
+        }
+        Err(Errno::LOOP | Errno::XDEV) => Err(LinuxHostError::PathConfinement(confinement_msg)),
+        Err(_) => Err(LinuxHostError::SystemOperationFailed(sys_err_msg)),
+    }
+}
+
+fn open_sysroot_dir_nofollow_fallback(
+    sys_root_fd: &OwnedFd,
+    segments: &[&str],
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    let mut cur = openat(sys_root_fd, ".", DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(map_sys("failed to duplicate Linux system root dirfd"))?;
+    for seg in segments {
+        check_step_ctx(ctx)?;
+        cur = match openat(&cur, *seg, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(LinuxHostError::PathConfinement(
+                    "Linux fact directory path traverses a symlink",
+                ));
+            }
+            Err(_) => {
+                return Err(LinuxHostError::SystemOperationFailed(
+                    "failed to open confined Linux fact directory",
+                ));
+            }
+        };
+    }
+    Ok(Some(cur))
+}
+
+fn open_sysroot_dir_nofollow(
+    sys_root_fd: &OwnedFd,
+    rel_path: &str,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    check_step_ctx(ctx)?;
+    let segments = split_sysroot_relative_segments(rel_path)?;
+    run_openat2_with_fallback(
+        || {
+            openat2(
+                sys_root_fd,
+                rel_path,
+                DIR_NOFOLLOW_OPEN_FLAGS,
+                Mode::empty(),
+                CONFINED_RESOLVE_FLAGS,
+            )
+        },
+        || open_sysroot_dir_nofollow_fallback(sys_root_fd, &segments, ctx),
+        "confined Linux fact directory traversal refused",
+        "failed to open confined Linux fact directory",
+    )
+}
+
+fn open_sysroot_leaf_opath_nofollow_fallback(
+    sys_root_fd: &OwnedFd,
+    segments: &[&str],
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(LinuxHostError::PathConfinement(
+            "empty Linux sysroot-relative path",
+        ));
+    };
+    let mut cur = openat(sys_root_fd, ".", DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(map_sys("failed to duplicate Linux system root dirfd"))?;
+    for parent in parents {
+        check_step_ctx(ctx)?;
+        cur = match openat(&cur, *parent, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(LinuxHostError::PathConfinement(
+                    "Linux fact source parent path traverses a symlink",
+                ));
+            }
+            Err(_) => {
+                return Err(LinuxHostError::SystemOperationFailed(
+                    "failed to open Linux system fact source",
+                ));
+            }
+        };
+    }
+    match openat(&cur, *leaf, LEAF_OPATH_FLAGS, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(_) => Err(LinuxHostError::SystemOperationFailed(
+            "failed to open Linux system fact source",
+        )),
+    }
+}
+
+fn open_sysroot_leaf_opath_nofollow(
+    sys_root_fd: &OwnedFd,
+    rel_path: &str,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    check_step_ctx(ctx)?;
+    let segments = split_sysroot_relative_segments(rel_path)?;
+    run_openat2_with_fallback(
+        || {
+            openat2(
+                sys_root_fd,
+                rel_path,
+                LEAF_OPATH_FLAGS,
+                Mode::empty(),
+                CONFINED_RESOLVE_FLAGS,
+            )
+        },
+        || open_sysroot_leaf_opath_nofollow_fallback(sys_root_fd, &segments, ctx),
+        "confined Linux fact source traversal refused",
+        "failed to open Linux system fact source",
+    )
+}
+
+fn open_sysroot_dir_beneath_symlinks(
+    sys_root_fd: &OwnedFd,
+    rel_components: &[&str],
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    check_step_ctx(ctx)?;
+    let rel_path = join_sysroot_components(rel_components)?;
+    run_openat2_with_fallback(
+        || {
+            openat2(
+                sys_root_fd,
+                rel_path.as_str(),
+                DIR_OPEN_FLAGS,
+                Mode::empty(),
+                SYSROOT_BENEATH_SYMLINK_RESOLVE_FLAGS,
+            )
+        },
+        || open_sysroot_dir_beneath_symlinks_fallback(sys_root_fd, rel_components, ctx),
+        "Linux sysfs symlink attempts to escape system root",
+        "failed to open confined Linux sysfs directory",
+    )
+}
+
+fn open_sysroot_dir_beneath_symlinks_fallback(
+    sys_root_fd: &OwnedFd,
+    initial_components: &[&str],
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Option<OwnedFd>, LinuxHostError> {
+    let mut components: Vec<String> = initial_components.iter().map(|s| (*s).to_owned()).collect();
+    for _ in 0..=MAX_SYSFS_SYMLINK_HOPS {
+        check_step_ctx(ctx)?;
+        let Some((leaf, parents)) = components.split_last() else {
+            return Err(LinuxHostError::PathConfinement(
+                "empty path during bounded sysfs resolution",
+            ));
+        };
+        let mut dir_fd = openat(sys_root_fd, ".", DIR_OPEN_FLAGS, Mode::empty())
+            .map_err(map_sys("failed to duplicate Linux system root dirfd"))?;
+        let mut resolved_prefix: Vec<String> = Vec::with_capacity(parents.len());
+        let mut next_hop: Option<Vec<String>> = None;
+        for (idx, parent) in parents.iter().enumerate() {
+            check_step_ctx(ctx)?;
+            match openat(
+                &dir_fd,
+                parent.as_str(),
+                DIR_NOFOLLOW_OPEN_FLAGS,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    dir_fd = fd;
+                    resolved_prefix.push(parent.clone());
+                }
+                Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::LOOP) => {
+                    let link_cstr = readlinkat(&dir_fd, parent.as_str(), Vec::new())
+                        .map_err(map_conf("failed to read sysfs intermediate symlink target"))?;
+                    let link_str = link_cstr.to_str().map_err(map_conf(
+                        "sysfs intermediate symlink target is not valid UTF-8",
+                    ))?;
+                    let mut next_components =
+                        resolve_sysroot_relative_target(&resolved_prefix, link_str)?;
+                    next_components.extend_from_slice(&parents[idx + 1..]);
+                    next_components.push(leaf.clone());
+                    next_hop = Some(next_components);
+                    break;
+                }
+                Err(_) => {
+                    return Err(LinuxHostError::SystemOperationFailed(
+                        "failed to open confined Linux sysfs parent directory",
+                    ));
+                }
+            }
+        }
+        if let Some(next_components) = next_hop {
+            components = next_components;
+            continue;
+        }
+        let path_fd = match openat(&dir_fd, leaf.as_str(), LEAF_OPATH_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => {
+                return Err(LinuxHostError::SystemOperationFailed(
+                    "failed to open confined Linux sysfs entry",
+                ));
+            }
+        };
+        let stat = fstat(&path_fd).map_err(map_sys("failed to fstat Linux sysfs entry"))?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                let opened = openat(
+                    &dir_fd,
+                    leaf.as_str(),
+                    DIR_NOFOLLOW_OPEN_FLAGS,
+                    Mode::empty(),
+                )
+                .map_err(map_sys("failed to open confined Linux sysfs directory"))?;
+                return Ok(Some(opened));
+            }
+            FileType::Symlink => {
+                let link_cstr = readlinkat(&dir_fd, leaf.as_str(), Vec::new())
+                    .map_err(map_conf("failed to read sysfs symlink target"))?;
+                let link_str = link_cstr
+                    .to_str()
+                    .map_err(map_conf("sysfs symlink target is not valid UTF-8"))?;
+                components = resolve_sysroot_relative_target(parents, link_str)?;
+            }
+            _ => {
+                return Err(LinuxHostError::SystemOperationFailed(
+                    "Linux sysfs entry is not a directory",
+                ));
+            }
+        }
+    }
+    Err(LinuxHostError::PathConfinement(
+        "Linux sysfs symlink resolution exceeded maximum hop bound",
+    ))
+}
+
 fn open_sysroot_regular_file_optional(
     sys_root_fd: &OwnedFd,
     rel_path: &str,
     ctx: &HostStepExecutionContext<'_>,
 ) -> Result<Option<File>, LinuxHostError> {
-    check_step_ctx(ctx)?;
-    let path_fd = match openat(sys_root_fd, rel_path, LEAF_OPATH_FLAGS, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(_) => {
-            return Err(LinuxHostError::SystemOperationFailed(
-                "failed to open Linux system fact source",
-            ));
-        }
+    let Some(path_fd) = open_sysroot_leaf_opath_nofollow(sys_root_fd, rel_path, ctx)? else {
+        return Ok(None);
     };
     let stat = fstat(&path_fd).map_err(map_sys("failed to fstat Linux system fact source"))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -978,8 +1338,11 @@ fn collect_network_interfaces(
     ctx: &HostStepExecutionContext<'_>,
 ) -> Result<Vec<LinuxNetworkInterfaceFact>, LinuxHostError> {
     check_step_ctx(ctx)?;
-    let net_dir_fd = openat(sys_root_fd, "sys/class/net", DIR_OPEN_FLAGS, Mode::empty())
-        .map_err(map_sys("failed to open /sys/class/net directory"))?;
+    let Some(net_dir_fd) = open_sysroot_dir_nofollow(sys_root_fd, "sys/class/net", ctx)? else {
+        return Err(LinuxHostError::SystemOperationFailed(
+            "failed to open /sys/class/net directory",
+        ));
+    };
 
     let mut names = Vec::new();
     let mut dir_buf = Vec::with_capacity(CHUNK_IO_BYTES);
@@ -1009,14 +1372,18 @@ fn collect_network_interfaces(
     for iface_name in names {
         check_step_ctx(ctx)?;
         // Kernel sysfs entries under /sys/class/net/<iface> are kernel-managed symlinks into
-        // ../../devices/...; open the interface directory itself and read attributes nofollow.
-        let iface_fd = openat(
-            &net_dir_fd,
-            iface_name.as_str(),
-            DIR_OPEN_FLAGS,
-            Mode::empty(),
-        )
-        .map_err(map_sys("failed to open network interface sysfs entry"))?;
+        // ../../devices/...; resolve strictly beneath `sys_root_fd` (never allowing root escape)
+        // and read attributes nofollow from the pinned interface directory descriptor.
+        let Some(iface_fd) = open_sysroot_dir_beneath_symlinks(
+            sys_root_fd,
+            &["sys", "class", "net", iface_name.as_str()],
+            ctx,
+        )?
+        else {
+            return Err(LinuxHostError::SystemOperationFailed(
+                "failed to open network interface sysfs entry",
+            ));
+        };
         let operstate_raw = read_sysroot_regular_utf8_required(&iface_fd, "operstate", ctx)?;
         let mtu_opt = match read_sysroot_regular_utf8_optional(&iface_fd, "mtu", ctx)? {
             Some(raw) => Some(parse_sysfs_mtu(&raw)?),
@@ -1036,24 +1403,21 @@ fn collect_security_posture(
     ctx: &HostStepExecutionContext<'_>,
 ) -> Result<LinuxSecurityPostureFacts, LinuxHostError> {
     check_step_ctx(ctx)?;
-    let efi_boot = match statat(sys_root_fd, "sys/firmware/efi", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => true,
-        Err(Errno::NOENT) => false,
-        Err(_) => {
-            return Err(LinuxHostError::SystemOperationFailed(
-                "failed to stat /sys/firmware/efi",
-            ));
+    let efi_boot = match open_sysroot_leaf_opath_nofollow(sys_root_fd, "sys/firmware/efi", ctx)? {
+        Some(efi_fd) => {
+            let st = fstat(&efi_fd).map_err(map_sys("failed to stat /sys/firmware/efi"))?;
+            if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                return Err(LinuxHostError::PathConfinement(
+                    "/sys/firmware/efi must not be a symlink",
+                ));
+            }
+            true
         }
+        None => false,
     };
-    let tpm_present = match statat(sys_root_fd, "sys/class/tpm/tpm0", AtFlags::empty()) {
-        Ok(_) => true,
-        Err(Errno::NOENT) => false,
-        Err(_) => {
-            return Err(LinuxHostError::SystemOperationFailed(
-                "failed to stat /sys/class/tpm/tpm0",
-            ));
-        }
-    };
+    let tpm_present =
+        open_sysroot_dir_beneath_symlinks(sys_root_fd, &["sys", "class", "tpm", "tpm0"], ctx)?
+            .is_some();
     let lsm = read_sysroot_regular_utf8_optional(sys_root_fd, "sys/kernel/security/lsm", ctx)?
         .map(|s| normalize_lsm_text(&s));
     let kernel_lockdown =
@@ -1084,13 +1448,7 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
             ));
         }
 
-        let sys_root_fd = openat(
-            CWD,
-            self.system_root_path.as_str(),
-            DIR_OPEN_FLAGS,
-            Mode::empty(),
-        )
-        .map_err(map_sys("failed to open Linux system root for facts"))?;
+        let sys_root_fd = open_system_root_dir(&self.system_root_path, ctx)?;
 
         let uts = uname();
         let mut input = LinuxHostFactsInput {
@@ -1150,7 +1508,7 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
     ) -> Result<LinuxFileOpResult, LinuxHostError> {
         match cmd.operation {
             FileOperation::EnsureAbsent => {
-                let (changed, previous_mode) =
+                let (changed, previous_mode, durability_unconfirmed) =
                     self.remove_confined_regular_file_with_metadata(resolved, ctx)?;
                 Ok(LinuxFileOpResult {
                     changed,
@@ -1159,6 +1517,7 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
                     previous_mode,
                     observed_uid: None,
                     observed_gid: None,
+                    durability_unconfirmed,
                 })
             }
             FileOperation::EnsurePresent => self.write_confined_regular_file(
@@ -1244,13 +1603,7 @@ impl<C: LinuxContentSource> LinuxSystemOps for LinuxOsSystemOps<C> {
                 })
             }
             PostconditionCheckKind::BootGeneration => {
-                let sys_root_fd = openat(
-                    CWD,
-                    self.system_root_path.as_str(),
-                    DIR_OPEN_FLAGS,
-                    Mode::empty(),
-                )
-                .map_err(map_sys("failed to open Linux system root for boot_id"))?;
+                let sys_root_fd = open_system_root_dir(&self.system_root_path, ctx)?;
                 let raw = read_sysroot_regular_utf8_required(
                     &sys_root_fd,
                     "proc/sys/kernel/random/boot_id",
@@ -1326,7 +1679,8 @@ mod tests {
         let dir = base.join(format!("munio-host-linux-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         mkdir_owner_only(&dir)?;
-        Ok(TempDirGuard(dir))
+        let canonical = fs::canonicalize(&dir)?;
+        Ok(TempDirGuard(canonical))
     }
 
     fn test_temp_dir_trusted_ancestors(
@@ -1576,7 +1930,7 @@ mod tests {
                 file_mode_policy,
                 &ctx
             ),
-            Err(LinuxHostError::InvalidFactPayload(_))
+            Err(LinuxHostError::ManagedFileTooLarge(_))
         ));
         let exact_res = tiny_write_ops.apply_file_operation(
             &target_resolved,
@@ -1657,6 +2011,7 @@ mod tests {
                 previous_mode: Some(DEFAULT_MANAGED_FILE_MODE),
                 observed_uid: Some(euid_raw),
                 observed_gid: Some(egid_raw),
+                durability_unconfirmed: false,
             }
         );
         assert_eq!(
@@ -1681,6 +2036,7 @@ mod tests {
                 previous_mode: Some(0o640),
                 observed_uid: Some(euid_raw),
                 observed_gid: Some(egid_raw),
+                durability_unconfirmed: false,
             }
         );
 
@@ -1710,7 +2066,49 @@ mod tests {
                 previous_mode: Some(0o640),
                 observed_uid: Some(euid_raw),
                 observed_gid: Some(egid_raw),
+                durability_unconfirmed: false,
             }
+        );
+        // Oversized existing trusted leaf (> max_managed_file_bytes) can still be replaced by a
+        // bounded desired payload while preserving its verified mode/uid/gid.
+        let mut oversized_replace_src = InMemoryLinuxContentSource::new();
+        let small_replacement = b"ok\n".to_vec();
+        let small_d = oversized_replace_src.insert_bytes(small_replacement.clone())?;
+        let mut bounded_replace_ops = LinuxOsSystemOps::with_content_source(oversized_replace_src)
+            .with_max_managed_file_bytes(4);
+        assert!(matches!(
+            bounded_replace_ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
+            Err(LinuxHostError::ManagedFileTooLarge(_))
+        ));
+        let replaced_oversized = bounded_replace_ops.apply_file_operation(
+            &target_resolved,
+            &ManageFileCommand {
+                path: target_hpath.clone(),
+                operation: FileOperation::EnsurePresent,
+                content_sha512: Some(small_d),
+                mode_octal: None,
+                owner_id: None,
+                group_id: None,
+            },
+            None,
+            file_mode_policy,
+            &ctx,
+        )?;
+        assert_eq!(
+            replaced_oversized,
+            LinuxFileOpResult {
+                changed: true,
+                observed_sha512: Some(small_d),
+                observed_mode: Some(0o640),
+                previous_mode: Some(0o640),
+                observed_uid: Some(euid_raw),
+                observed_gid: Some(egid_raw),
+                durability_unconfirmed: false,
+            }
+        );
+        assert_eq!(
+            bounded_replace_ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
+            Ok(small_replacement)
         );
         // Restore d1 with 0o640 before subsequent tests.
         let _ = ops.apply_file_operation(
@@ -1830,6 +2228,7 @@ mod tests {
                     previous_mode: Some(0o660),
                     observed_uid: Some(euid_raw),
                     observed_gid: Some(egid_raw),
+                    durability_unconfirmed: false,
                 }
             );
         } else {
@@ -1964,7 +2363,7 @@ mod tests {
         let tiny_ops = LinuxOsSystemOps::new().with_max_managed_file_bytes(2);
         assert!(matches!(
             tiny_ops.read_confined_file_bytes(&target_resolved, file_mode_policy, &ctx),
-            Err(LinuxHostError::InvalidFactPayload(_))
+            Err(LinuxHostError::ManagedFileTooLarge(_))
         ));
 
         let cancelled_flag = AtomicBool::new(true);
@@ -2029,6 +2428,7 @@ mod tests {
                 previous_mode: Some(0o600),
                 observed_uid: None,
                 observed_gid: None,
+                durability_unconfirmed: false,
             }
         );
         let removed_again =
@@ -2042,6 +2442,7 @@ mod tests {
                 previous_mode: None,
                 observed_uid: None,
                 observed_gid: None,
+                durability_unconfirmed: false,
             }
         );
 
@@ -2434,7 +2835,7 @@ mod tests {
         let colliding = format!(".munio-stage-{pid}-0.tmp");
         fs::write(stage_dir.join(&colliding), b"taken")?;
         let (allocated_name, allocated_fd) =
-            create_exclusive_stage_file_with_counter(&stage_fd, 0o600, &local_counter)?;
+            create_exclusive_stage_file_with_counter(&stage_fd, &local_counter)?;
         assert_ne!(allocated_name, colliding);
         drop(allocated_fd);
         let _ = fs::remove_file(stage_dir.join(&allocated_name));
@@ -2448,7 +2849,7 @@ mod tests {
             fs::write(stage_dir.join(slot), b"busy")?;
         }
         assert!(matches!(
-            create_exclusive_stage_file_with_counter(&stage_fd, 0o600, &local_counter),
+            create_exclusive_stage_file_with_counter(&stage_fd, &local_counter),
             Err(LinuxHostError::SystemOperationFailed(_))
         ));
 
@@ -2462,7 +2863,7 @@ mod tests {
             Mode::empty(),
         )?;
         assert!(matches!(
-            create_exclusive_stage_file(&reg_fd, 0o600),
+            create_exclusive_stage_file(&reg_fd),
             Err(LinuxHostError::SystemOperationFailed(_))
         ));
 
@@ -2659,6 +3060,191 @@ mod tests {
         ));
         assert!(matches!(
             verify_non_writable_unlink_parent(&file_fd),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn linux_os_fact_sources_enforce_sysroot_confinement_against_symlinks_and_escapes() -> TestResult
+    {
+        let clock = StaticClock(1_000);
+        let cancel = AtomicBool::new(false);
+        let ctx = HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancel);
+
+        let sandbox = test_temp_dir_any("sysroot-confinement")?;
+        let outside = sandbox.0.join("outside");
+        let sr = sandbox.0.join("sysroot");
+        mkdir_owner_only(&outside)?;
+        mkdir_owner_only(&sr)?;
+        fs::write(outside.join("uptime"), "9999.0 9999.0\n")?;
+        mkdir_owner_only(&outside.join("net-dev"))?;
+        fs::write(outside.join("net-dev/operstate"), "up\n")?;
+
+        // 1. Relative system root and symlinked system root fail closed.
+        let mut rel_ops = LinuxOsSystemOps::new().with_system_root("relative/sysroot");
+        assert!(matches!(
+            rel_ops.collect_facts(FactScope::SecurityPosture, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        let sr_link = sandbox.0.join("sysroot-link");
+        symlink(&sr, &sr_link)?;
+        let sr_link_str = sr_link
+            .to_str()
+            .ok_or("symlinked sysroot path must be valid UTF-8")?;
+        let mut link_root_ops = LinuxOsSystemOps::new().with_system_root(sr_link_str);
+        assert!(matches!(
+            link_root_ops.collect_facts(FactScope::SecurityPosture, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        // 2. Intermediate symlink under proc/ fails closed (cannot escape to outside/uptime).
+        for rel in [
+            "etc",
+            "sys",
+            "sys/class",
+            "sys/class/net",
+            "sys/devices",
+            "sys/devices/virtual",
+            "sys/devices/virtual/net",
+            "sys/devices/virtual/net/lo",
+        ] {
+            mkdir_owner_only(&sr.join(rel))?;
+        }
+        fs::write(
+            sr.join("etc/os-release"),
+            "ID=debian\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\n",
+        )?;
+        symlink(&outside, sr.join("proc"))?;
+        let sr_str = sr.to_str().ok_or("sysroot path must be valid UTF-8")?;
+        let mut ops = LinuxOsSystemOps::new().with_system_root(sr_str);
+        assert!(matches!(
+            ops.collect_facts(FactScope::OperatingSystem, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        fs::remove_file(sr.join("proc"))?;
+
+        // 3. Kernel-style in-sysroot relative symlink in /sys/class/net/<iface> succeeds,
+        //    while an escaping symlink fails closed (for both openat2 and userspace fallback).
+        fs::write(sr.join("sys/devices/virtual/net/lo/operstate"), "unknown\n")?;
+        fs::write(sr.join("sys/devices/virtual/net/lo/mtu"), "65536\n")?;
+        symlink("../../devices/virtual/net/lo", sr.join("sys/class/net/lo"))?;
+        let net_facts = ops.collect_facts(FactScope::NetworkInterfaces, &ctx)?;
+        let ifaces = net_facts
+            .network_interfaces
+            .ok_or("expected confined symlinked interface")?;
+        assert_eq!(ifaces.len(), 1);
+        assert_eq!(ifaces[0].name, "lo");
+        assert_eq!(ifaces[0].mtu, Some(65536));
+
+        let sr_fd = open_system_root_dir(sr_str, &ctx)?;
+        assert!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class", "net", "lo"],
+                &ctx
+            )?
+            .is_some()
+        );
+        // Intermediate symlink with remaining parent segments exercises parent hop re-stitching.
+        symlink("class", sr.join("sys/class-link"))?;
+        assert!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class-link", "net", "lo"],
+                &ctx
+            )?
+            .is_some()
+        );
+        assert!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class", "net", "missing0"],
+                &ctx
+            )?
+            .is_none()
+        );
+
+        // Direct fallback tests for nofollow directory and leaf helpers + openat2 dispatch wrapper.
+        assert!(open_sysroot_dir_nofollow_fallback(&sr_fd, &["sys", "class"], &ctx)?.is_some());
+        assert!(open_sysroot_dir_nofollow_fallback(&sr_fd, &["sys", "missing"], &ctx)?.is_none());
+        assert!(matches!(
+            open_sysroot_dir_nofollow_fallback(&sr_fd, &["sys", "class-link"], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(
+            open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["etc", "os-release"], &ctx)?
+                .is_some()
+        );
+        assert!(
+            open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["etc", "missing"], &ctx)?.is_none()
+        );
+        assert!(matches!(
+            open_sysroot_leaf_opath_nofollow_fallback(&sr_fd, &["sys", "class-link", "net"], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        let dup_sr = || openat(&sr_fd, ".", DIR_OPEN_FLAGS, Mode::empty());
+        assert!(run_openat2_with_fallback(dup_sr, || Ok(None), "conf", "sys")?.is_some());
+        assert!(
+            run_openat2_with_fallback(|| Err(Errno::NOENT), || Ok(None), "conf", "sys")?.is_none()
+        );
+        assert!(
+            run_openat2_with_fallback(
+                || Err(Errno::NOSYS),
+                || Ok(Some(dup_sr().map_err(map_sys("dup"))?)),
+                "conf",
+                "sys"
+            )?
+            .is_some()
+        );
+        assert!(
+            run_openat2_with_fallback(
+                || Err(Errno::PERM),
+                || Ok(Some(dup_sr().map_err(map_sys("dup"))?)),
+                "conf",
+                "sys"
+            )?
+            .is_some()
+        );
+        let mut fallback_invoked = false;
+        assert!(matches!(
+            run_openat2_with_fallback(
+                || Err(Errno::LOOP),
+                || {
+                    fallback_invoked = true;
+                    Ok(None)
+                },
+                "conf",
+                "sys"
+            ),
+            Err(LinuxHostError::PathConfinement("conf"))
+        ));
+        assert!(!fallback_invoked);
+        assert!(matches!(
+            run_openat2_with_fallback(|| Err(Errno::XDEV), || Ok(None), "conf", "sys"),
+            Err(LinuxHostError::PathConfinement("conf"))
+        ));
+        assert!(matches!(
+            run_openat2_with_fallback(|| Err(Errno::ACCESS), || Ok(None), "conf", "sys"),
+            Err(LinuxHostError::SystemOperationFailed("sys"))
+        ));
+
+        symlink(
+            "../../../../outside/net-dev",
+            sr.join("sys/class/net/escape0"),
+        )?;
+        assert!(matches!(
+            ops.collect_facts(FactScope::NetworkInterfaces, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_sysroot_dir_beneath_symlinks_fallback(
+                &sr_fd,
+                &["sys", "class", "net", "escape0"],
+                &ctx
+            ),
             Err(LinuxHostError::PathConfinement(_))
         ));
 

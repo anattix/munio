@@ -26,6 +26,9 @@ pub const DETAIL_CODE_LINUX_PACKAGE_MANAGER_UNSUPPORTED: &str = "linux-package-m
 /// Canonical `detail_code` emitted when a Linux fact source fails bounded structural parsing.
 pub const DETAIL_CODE_LINUX_FACT_PAYLOAD_INVALID: &str = "linux-fact-payload-invalid";
 
+/// Canonical `detail_code` emitted when a managed Linux file exceeds the configured byte limit.
+pub const DETAIL_CODE_LINUX_MANAGED_FILE_TOO_LARGE: &str = "linux-managed-file-too-large";
+
 /// Canonical `detail_code` emitted when an observed content or artifact digest does not match.
 pub const DETAIL_CODE_LINUX_DIGEST_MISMATCH: &str = "linux-digest-mismatch";
 
@@ -55,6 +58,8 @@ pub enum LinuxHostError {
     UnsupportedPackageManager(&'static str),
     /// Linux host fact input exceeded bounds or failed strict parsing.
     InvalidFactPayload(&'static str),
+    /// Managed Linux file read or staged write payload exceeded the configured byte limit.
+    ManagedFileTooLarge(&'static str),
     /// Monotonic execution deadline expired before or during Linux step execution.
     DeadlineExceeded,
     /// Caller cancellation signal fired before or during Linux step execution.
@@ -83,6 +88,7 @@ impl LinuxHostError {
             Self::UnsupportedServiceManager(_) => DETAIL_CODE_LINUX_SERVICE_MANAGER_UNSUPPORTED,
             Self::UnsupportedPackageManager(_) => DETAIL_CODE_LINUX_PACKAGE_MANAGER_UNSUPPORTED,
             Self::InvalidFactPayload(_) => DETAIL_CODE_LINUX_FACT_PAYLOAD_INVALID,
+            Self::ManagedFileTooLarge(_) => DETAIL_CODE_LINUX_MANAGED_FILE_TOO_LARGE,
             Self::DeadlineExceeded => DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED,
             Self::Cancelled => DETAIL_CODE_DISPATCH_CANCELLED,
             Self::DigestMismatch(_) => DETAIL_CODE_LINUX_DIGEST_MISMATCH,
@@ -105,14 +111,16 @@ impl LinuxHostError {
             | Self::UnsupportedServiceManager(msg)
             | Self::UnsupportedPackageManager(msg) => HostError::InvalidCommandParams(msg),
             Self::InvalidFactPayload(msg)
+            | Self::ManagedFileTooLarge(msg)
             | Self::DigestMismatch(msg)
             | Self::PostconditionMismatch(msg)
-            | Self::SystemOperationFailed(msg) => HostError::BackendFailure(msg),
+            | Self::SystemOperationFailed(msg)
+            | Self::EvidenceHash(msg) => HostError::BackendFailure(msg),
             Self::DeadlineExceeded => {
                 HostError::Transport("linux host step monotonic deadline exceeded")
             }
             Self::Cancelled => HostError::Transport("linux host step cancelled by runtime"),
-            Self::IpcTransport(msg) | Self::EvidenceHash(msg) => HostError::Transport(msg),
+            Self::IpcTransport(msg) => HostError::Transport(msg),
         }
     }
 }
@@ -140,6 +148,9 @@ impl fmt::Display for LinuxHostError {
                 write!(f, "unsupported linux package manager: {msg}")
             }
             Self::InvalidFactPayload(msg) => write!(f, "invalid linux fact payload: {msg}"),
+            Self::ManagedFileTooLarge(msg) => {
+                write!(f, "managed linux file exceeds bounded size limit: {msg}")
+            }
             Self::DeadlineExceeded => f.write_str("linux host step monotonic deadline exceeded"),
             Self::Cancelled => f.write_str("linux host step cancelled"),
             Self::DigestMismatch(msg) => write!(f, "linux digest mismatch: {msg}"),
@@ -197,6 +208,11 @@ mod tests {
                 HostError::BackendFailure("oversized"),
             ),
             (
+                LinuxHostError::ManagedFileTooLarge("too-large"),
+                DETAIL_CODE_LINUX_MANAGED_FILE_TOO_LARGE,
+                HostError::BackendFailure("too-large"),
+            ),
+            (
                 LinuxHostError::DeadlineExceeded,
                 DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED,
                 HostError::Transport("linux host step monotonic deadline exceeded"),
@@ -229,7 +245,7 @@ mod tests {
             (
                 LinuxHostError::EvidenceHash("hasher"),
                 DETAIL_CODE_EVIDENCE_HASH_FAILED,
-                HostError::Transport("hasher"),
+                HostError::BackendFailure("hasher"),
             ),
         ];
 

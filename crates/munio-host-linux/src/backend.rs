@@ -21,7 +21,7 @@ use crate::confinement::{
     ResolvedLinuxPath, resolve_managed_linux_path, sysctl_key_to_proc_sys_components,
     validate_linux_file_mode_bits, validate_linux_posix_identifier,
 };
-use crate::error::LinuxHostError;
+use crate::error::{DETAIL_CODE_LINUX_SYSTEM_OP_FAILED, LinuxHostError};
 use crate::facts::{LinuxHostFactsInput, build_facts_evidence_json};
 
 /// Domain separation tag for canonical MCJ-1 execution evidence hashes produced by
@@ -214,6 +214,10 @@ pub struct LinuxFileOpResult {
     pub observed_uid: Option<u32>,
     /// Observed numeric group GID after an `EnsurePresent` write/verify.
     pub observed_gid: Option<u32>,
+    /// `true` when the on-disk file mutation (`renameat` or `unlinkat`) already committed, but
+    /// the subsequent parent-directory `fsync` failed so crash-recovery durability could not be
+    /// confirmed.
+    pub durability_unconfirmed: bool,
 }
 
 /// Outcome metadata returned by [`LinuxSystemOps::apply_policy_setting`].
@@ -750,6 +754,19 @@ where
         }
         if let Some(gid) = op_res.observed_gid {
             payload.insert("observed_gid".to_owned(), JsonValue::Int(i64::from(gid)));
+        }
+        if op_res.durability_unconfirmed {
+            payload.insert(
+                "failure_code".to_owned(),
+                JsonValue::String(DETAIL_CODE_LINUX_SYSTEM_OP_FAILED.to_owned()),
+            );
+            payload.insert("durability_unconfirmed".to_owned(), JsonValue::Bool(true));
+            return self.build_output(
+                step,
+                HostStepOutcome::Failed,
+                Some(DETAIL_CODE_LINUX_SYSTEM_OP_FAILED),
+                JsonValue::Object(payload),
+            );
         }
         self.build_output(
             step,
@@ -1902,6 +1919,7 @@ mod tests {
         override_previous_mode: Option<u32>,
         override_observed_uid: Option<u32>,
         override_observed_gid: Option<u32>,
+        override_durability_unconfirmed: bool,
         override_pkg_digest: Option<Sha512Digest>,
         override_reboot_delay: Option<u64>,
         reboot_scheduled: bool,
@@ -1985,6 +2003,7 @@ mod tests {
                 previous_mode: self.override_previous_mode,
                 observed_uid: self.override_observed_uid,
                 observed_gid: self.override_observed_gid,
+                durability_unconfirmed: self.override_durability_unconfirmed,
             })
         }
 
@@ -3727,7 +3746,7 @@ mod tests {
         let (_, gid_resp, _) = fx.dispatch_via_server(
             TypedHostAction::ManageFile,
             ActionKind::Converge,
-            file_params,
+            file_params.clone(),
             with_gid,
             None,
             CryptoEvidenceHasher,
@@ -3738,6 +3757,79 @@ mod tests {
                 .ok_or("expected observed_gid response")?
                 .evidence_digest,
             base_digest
+        );
+
+        // 3. Post-mutation durability failure emits Failed with DETAIL_CODE_LINUX_SYSTEM_OP_FAILED
+        //    while preserving committed mutation metadata in the evidence digest.
+        let mut dur_present = MockLinuxOps::healthy();
+        dur_present.override_durability_unconfirmed = true;
+        dur_present.override_previous_mode = Some(0o644);
+        dur_present.override_observed_uid = Some(1000);
+        dur_present.override_observed_gid = Some(1000);
+        let (_, dur_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            file_params.clone(),
+            dur_present,
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        let dur_resp = dur_resp.ok_or("expected durability failure response")?;
+        assert_eq!(dur_resp.outcome, HostStepOutcome::Failed);
+        assert_eq!(
+            dur_resp.detail_code.as_deref(),
+            Some(DETAIL_CODE_LINUX_SYSTEM_OP_FAILED)
+        );
+        assert_ne!(dur_resp.evidence_digest, base_digest);
+
+        let mut dur_present_diff_uid = MockLinuxOps::healthy();
+        dur_present_diff_uid.override_durability_unconfirmed = true;
+        dur_present_diff_uid.override_previous_mode = Some(0o644);
+        dur_present_diff_uid.override_observed_uid = Some(2000);
+        dur_present_diff_uid.override_observed_gid = Some(1000);
+        let (_, dur_diff_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            file_params,
+            dur_present_diff_uid,
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        assert_ne!(
+            dur_diff_resp
+                .ok_or("expected durability failure diff-uid response")?
+                .evidence_digest,
+            dur_resp.evidence_digest
+        );
+
+        let mut absent_params = BTreeMap::new();
+        absent_params.insert(
+            "path".to_owned(),
+            JsonValue::String("/etc/munio-managed/app.conf".to_owned()),
+        );
+        absent_params.insert(
+            "operation".to_owned(),
+            JsonValue::String("ensure-absent".to_owned()),
+        );
+        let mut dur_absent = MockLinuxOps::healthy();
+        dur_absent.override_durability_unconfirmed = true;
+        dur_absent.override_previous_mode = Some(0o600);
+        let (_, dur_absent_resp, _) = fx.dispatch_via_server(
+            TypedHostAction::ManageFile,
+            ActionKind::Converge,
+            absent_params,
+            dur_absent,
+            None,
+            CryptoEvidenceHasher,
+            &cancel,
+        )?;
+        let dur_absent_resp = dur_absent_resp.ok_or("expected absent durability failure")?;
+        assert_eq!(dur_absent_resp.outcome, HostStepOutcome::Failed);
+        assert_eq!(
+            dur_absent_resp.detail_code.as_deref(),
+            Some(DETAIL_CODE_LINUX_SYSTEM_OP_FAILED)
         );
 
         Ok(())

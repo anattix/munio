@@ -30,20 +30,31 @@ pub const UNIX_GROUP_WORLD_WRITE_MASK: u32 = 0o022;
 /// Permission bitmask covering POSIX file permission + special mode bits (`07777`).
 pub const POSIX_MODE_BITS_MASK: u32 = 0o7777;
 
-/// Permission bitmask covering standard rwx creation mode bits (`0777`).
-pub const POSIX_CREATE_MODE_MASK: u32 = 0o0777;
+/// Owner-only initial creation mode (`0600`) used for exclusive staging files prior to applying
+/// target ownership (`fchown`) and final permissions (`fchmod`).
+pub const STAGE_FILE_INITIAL_MODE: u32 = 0o600;
+
+/// Extended attribute storing inherited POSIX access ACLs on Linux filesystems.
+pub const POSIX_ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
 
 /// Return `true` when the kernel-observed `st_mode` differs from `target_mode` on POSIX mode bits
-/// (`0o7777`) and therefore requires an explicit `fchmod` after `openat(O_CREAT)`.
+/// (`0o7777`) and therefore requires an explicit `fchmod`.
 #[must_use]
 pub const fn needs_mode_fixup(observed_st_mode: u32, target_mode: u32) -> bool {
     (observed_st_mode & POSIX_MODE_BITS_MASK) != target_mode
 }
 
-/// Mask `target_mode` to standard POSIX creation mode bits (`0o0777`) suitable for `openat(O_CREAT)`.
+/// Return `true` when a `fremovexattr("system.posix_acl_access")` error indicates either that no
+/// access ACL exists (`ENODATA`) or that the filesystem does not support extended attributes /
+/// POSIX ACLs (`ENOTSUP` / `EOPNOTSUPP`).
 #[must_use]
-pub const fn stage_create_mode_bits(target_mode: u32) -> u32 {
-    target_mode & POSIX_CREATE_MODE_MASK
+pub const fn is_ignorable_acl_remove_errno(
+    raw_errno: i32,
+    nodata: i32,
+    notsup: i32,
+    opnotsupp: i32,
+) -> bool {
+    raw_errno == nodata || raw_errno == notsup || raw_errno == opnotsupp
 }
 
 /// Observed file metadata used for idempotency checks before staging an atomic replacement.
@@ -207,41 +218,272 @@ pub fn validate_confined_leaf_authority(
     Ok(())
 }
 
+/// Authorized metadata preserved from an existing trusted regular leaf file, available even when
+/// the existing file exceeds the bounded read limit and is replaced with a bounded payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreservedFileMetadata {
+    /// Observed POSIX mode bits (`st_mode & 0o7777`).
+    pub mode: u32,
+    /// Observed owner numeric UID.
+    pub uid: u32,
+    /// Observed group numeric GID.
+    pub gid: u32,
+}
+
+impl PreservedFileMetadata {
+    /// Project [`ObservedFileMetadata`] onto [`PreservedFileMetadata`].
+    #[must_use]
+    pub const fn from_observed(obs: ObservedFileMetadata) -> Self {
+        Self {
+            mode: obs.mode,
+            uid: obs.uid,
+            gid: obs.gid,
+        }
+    }
+}
+
 /// Effective target metadata for staging a replacement regular file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedFileMetadata {
-    /// Target POSIX mode bits (`0o000..=0o777`) to apply on the staged descriptor.
+    /// Target POSIX mode bits (`0o000..=0o777`) to apply on the staged descriptor after ownership.
     pub mode: u32,
-    /// Optional target UID to apply via `fchown` (`None` preserves the adapter's effective UID).
-    pub uid: Option<u32>,
-    /// Optional target GID to apply via `fchown` (`None` preserves the adapter's effective GID).
-    pub gid: Option<u32>,
+    /// Effective target UID required on the staged descriptor before rename.
+    pub uid: u32,
+    /// Effective target GID required on the staged descriptor before rename.
+    pub gid: u32,
 }
 
 /// Compute effective mode/owner/group metadata for an atomic staged replacement.
 ///
 /// When replacing an existing **trusted** regular file (`existing_trusted = Some(obs)`), omitted
-/// desired mode/owner/group fields preserve the existing trusted leaf's metadata (only requesting
-/// `fchown` for preserved UID/GID when they differ from the adapter's effective `euid`/`egid`).
-/// When creating a new file or replacing an **untrusted** leaf (`existing_trusted = None`),
-/// omitted mode falls back to [`DEFAULT_MANAGED_FILE_MODE`] (`0600`) and omitted owner/group
-/// remain the adapter's effective identity.
+/// desired mode/owner/group fields preserve the existing trusted leaf's metadata. When creating a
+/// new file or replacing an **untrusted** leaf (`existing_trusted = None`), omitted mode falls
+/// back to [`DEFAULT_MANAGED_FILE_MODE`] (`0600`) and omitted owner/group fall back to the
+/// adapter's effective `(euid, egid)`.
+///
+/// Returning explicit numeric `(uid, gid)` targets ensures the staged file's actual `fstat`
+/// ownership (which may inherit a parent directory's setgid group) is reconciled deterministically
+/// via `fchown` before `fchmod` and `renameat`.
 #[must_use]
 pub fn resolve_staged_file_metadata(
     validated_mode: Option<u32>,
     desired_uid: Option<u32>,
     desired_gid: Option<u32>,
-    existing_trusted: Option<ObservedFileMetadata>,
+    existing_trusted: Option<PreservedFileMetadata>,
     euid: u32,
     egid: u32,
 ) -> StagedFileMetadata {
     let mode = validated_mode
         .unwrap_or_else(|| existing_trusted.map_or(DEFAULT_MANAGED_FILE_MODE, |obs| obs.mode));
-    let uid = desired_uid
-        .or_else(|| existing_trusted.and_then(|obs| (obs.uid != euid).then_some(obs.uid)));
-    let gid = desired_gid
-        .or_else(|| existing_trusted.and_then(|obs| (obs.gid != egid).then_some(obs.gid)));
+    let uid = desired_uid.unwrap_or_else(|| existing_trusted.map_or(euid, |obs| obs.uid));
+    let gid = desired_gid.unwrap_or_else(|| existing_trusted.map_or(egid, |obs| obs.gid));
     StagedFileMetadata { mode, uid, gid }
+}
+
+/// Descriptor stat tuple observed on a staged regular file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedDescriptorStat {
+    /// Raw or masked `st_mode` bits observed via `fstat`.
+    pub mode: u32,
+    /// Numeric owner UID observed via `fstat`.
+    pub uid: u32,
+    /// Numeric group GID observed via `fstat`.
+    pub gid: u32,
+}
+
+/// Compute which `(uid, gid)` arguments must be passed to `fchown` given the staged descriptor's
+/// actual kernel-observed `(observed_uid, observed_gid)` and the resolved `target` metadata.
+#[must_use]
+pub const fn staged_fchown_targets(
+    observed_uid: u32,
+    observed_gid: u32,
+    target: StagedFileMetadata,
+) -> (Option<u32>, Option<u32>) {
+    let uid = if observed_uid != target.uid {
+        Some(target.uid)
+    } else {
+        None
+    };
+    let gid = if observed_gid != target.gid {
+        Some(target.gid)
+    } else {
+        None
+    };
+    (uid, gid)
+}
+
+/// Verify that the staged file's final `fstat` matches `target` on POSIX mode bits (`0o7777`),
+/// owner UID, and group GID before `fsync` and `renameat`.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::SystemOperationFailed`] on any mismatch.
+pub fn verify_staged_file_final_stat(
+    observed: StagedDescriptorStat,
+    target: StagedFileMetadata,
+) -> Result<StagedDescriptorStat, LinuxHostError> {
+    let masked_mode = observed.mode & POSIX_MODE_BITS_MASK;
+    if masked_mode != target.mode || observed.uid != target.uid || observed.gid != target.gid {
+        return Err(LinuxHostError::SystemOperationFailed(
+            "staged Linux file final metadata diverged from target",
+        ));
+    }
+    Ok(StagedDescriptorStat {
+        mode: masked_mode,
+        uid: observed.uid,
+        gid: observed.gid,
+    })
+}
+
+/// Final outcome of [`commit_staged_file_sequence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedCommitOutcome {
+    /// Verified final POSIX mode bits (`0o7777` mask).
+    pub mode: u32,
+    /// Verified final owner numeric UID.
+    pub uid: u32,
+    /// Verified final group numeric GID.
+    pub gid: u32,
+    /// `true` when `renameat` committed the replacement into place, but the subsequent
+    /// parent-directory `fsync` failed so crash-recovery durability could not be confirmed.
+    pub durability_unconfirmed: bool,
+}
+
+/// Low-level staged-file commit operations orchestrated by [`commit_staged_file_sequence`].
+pub trait StagedFileCommitOps {
+    /// Remove any inherited POSIX access ACL (`system.posix_acl_access`) on the staged descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if removing the ACL fails with an error other than
+    /// `ENODATA` / `ENOTSUP` / `EOPNOTSUPP`.
+    fn clear_access_acl(&mut self) -> Result<(), LinuxHostError>;
+
+    /// Query `fstat` on the staged descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if `fstat` fails.
+    fn fstat_staged(&mut self) -> Result<StagedDescriptorStat, LinuxHostError>;
+
+    /// Apply `fchmod(mode)` on the staged descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if `fchmod` fails.
+    fn fchmod_staged(&mut self, mode: u32) -> Result<(), LinuxHostError>;
+
+    /// Write all `bytes` to the staged descriptor with cooperative deadline/cancellation checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] on write failure, deadline expiry, or cancellation.
+    fn write_staged(
+        &mut self,
+        bytes: &[u8],
+        ctx: &HostStepExecutionContext<'_>,
+    ) -> Result<(), LinuxHostError>;
+
+    /// Apply `fchown(uid, gid)` on the staged descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if `fchown` fails.
+    fn fchown_staged(&mut self, uid: Option<u32>, gid: Option<u32>) -> Result<(), LinuxHostError>;
+
+    /// `fsync` the staged descriptor before atomic rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if `fsync` fails.
+    fn fsync_staged(&mut self) -> Result<(), LinuxHostError>;
+
+    /// Atomically rename the staged file into the target leaf name inside the verified parent dir.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if `renameat` fails.
+    fn rename_into_place(&mut self) -> Result<(), LinuxHostError>;
+
+    /// `fsync` the verified parent directory after `rename_into_place` succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxHostError`] if parent `fsync` fails.
+    fn fsync_parent(&mut self) -> Result<(), LinuxHostError>;
+
+    /// Best-effort unlink of the temporary staged file on any pre-rename failure.
+    fn unlink_staged(&mut self);
+}
+
+/// Execute the hardened atomic staged-file commit sequence:
+///
+/// 1. Clear inherited POSIX access ACL and ensure the staged descriptor stays owner-only
+///    ([`STAGE_FILE_INITIAL_MODE`], `0600`) before writing payload bytes.
+/// 2. Write payload bytes chunked with `ctx` cancellation/deadline checks.
+/// 3. Compare actual staged `fstat` `(uid, gid)` against `target` (defeating setgid parent GID
+///    inheritance) and apply `fchown` **before** widening permissions.
+/// 4. Apply `fchmod(target.mode)` after `fchown`, then re-`fstat` and verify `(mode, uid, gid)`
+///    match `target` exactly.
+/// 5. `fsync` the staged descriptor, check `ctx`, and atomically `rename_into_place`.
+/// 6. On any pre-rename error, unlink the temporary staged file and return `Err`.
+/// 7. After `rename_into_place` succeeds, `fsync` the parent directory; if parent `fsync` fails,
+///    never unlink the temp name and return `Ok` with `durability_unconfirmed = true` so callers
+///    emit fail-closed failure evidence preserving the committed on-disk state.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError`] if any pre-rename step fails (leaving the live target untouched).
+pub fn commit_staged_file_sequence<O: StagedFileCommitOps>(
+    ops: &mut O,
+    bytes: &[u8],
+    target: StagedFileMetadata,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<StagedCommitOutcome, LinuxHostError> {
+    let pre_rename = (|| -> Result<StagedDescriptorStat, LinuxHostError> {
+        ops.clear_access_acl()?;
+        let pre_write = ops.fstat_staged()?;
+        if needs_mode_fixup(pre_write.mode, STAGE_FILE_INITIAL_MODE) {
+            ops.fchmod_staged(STAGE_FILE_INITIAL_MODE)?;
+        }
+
+        ops.write_staged(bytes, ctx)?;
+
+        let post_write = ops.fstat_staged()?;
+        let (chown_uid, chown_gid) = staged_fchown_targets(post_write.uid, post_write.gid, target);
+        let post_chown = if chown_uid.is_some() || chown_gid.is_some() {
+            ops.fchown_staged(chown_uid, chown_gid)?;
+            ops.fstat_staged()?
+        } else {
+            post_write
+        };
+
+        if needs_mode_fixup(post_chown.mode, target.mode) {
+            ops.fchmod_staged(target.mode)?;
+        }
+
+        let final_stat = verify_staged_file_final_stat(ops.fstat_staged()?, target)?;
+        ops.fsync_staged()?;
+        check_step_ctx(ctx)?;
+        ops.rename_into_place()?;
+        Ok(final_stat)
+    })();
+
+    match pre_rename {
+        Ok(final_stat) => {
+            let durability_unconfirmed = ops.fsync_parent().is_err();
+            Ok(StagedCommitOutcome {
+                mode: final_stat.mode,
+                uid: final_stat.uid,
+                gid: final_stat.gid,
+                durability_unconfirmed,
+            })
+        }
+        Err(err) => {
+            ops.unlink_staged();
+            Err(err)
+        }
+    }
 }
 
 /// Return `true` when an `openat2` error code indicates kernel or seccomp unavailability
@@ -324,6 +566,76 @@ pub fn validate_reopened_file_identity(
         ));
     }
     Ok(())
+}
+
+/// Split an absolute system root path (including `"/"`) into validated non-dot, NUL-free path
+/// segments for `O_NOFOLLOW` traversal from `"/"`.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::PathConfinement`] if `root_path` is not absolute or contains `.`,
+/// `..`, or embedded NUL bytes.
+pub fn split_absolute_system_root_segments(root_path: &str) -> Result<Vec<&str>, LinuxHostError> {
+    if !root_path.starts_with('/') || root_path.bytes().any(|b| b == 0) {
+        return Err(LinuxHostError::PathConfinement(
+            "Linux system root must be a NUL-free absolute path",
+        ));
+    }
+    let segments: Vec<&str> = root_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|seg| *seg == "." || *seg == "..") {
+        return Err(LinuxHostError::PathConfinement(
+            "Linux system root path contains dot traversal segments",
+        ));
+    }
+    Ok(segments)
+}
+
+/// Split a relative fact path beneath a configured Linux system root into validated non-empty,
+/// non-dot, NUL-free path segments.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::PathConfinement`] if `rel_path` is empty, absolute, contains empty
+/// segments, `.`, `..`, or embedded NUL bytes.
+pub fn split_sysroot_relative_segments(rel_path: &str) -> Result<Vec<&str>, LinuxHostError> {
+    if rel_path.bytes().any(|b| b == 0) {
+        return Err(LinuxHostError::PathConfinement(
+            "Linux sysroot-relative path must be non-empty, relative, and NUL-free",
+        ));
+    }
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err(LinuxHostError::PathConfinement(
+            "Linux sysroot-relative path contains invalid segments",
+        ));
+    }
+    Ok(segments)
+}
+
+/// Validate and join relative sysroot path components into a single relative path string.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::PathConfinement`] if `rel_components` is empty or any component is
+/// empty, `.`, `..`, contains `/`, or contains embedded NUL bytes.
+pub fn join_sysroot_components(rel_components: &[&str]) -> Result<String, LinuxHostError> {
+    if rel_components.is_empty()
+        || rel_components.iter().any(|seg| {
+            seg.is_empty()
+                || *seg == "."
+                || *seg == ".."
+                || seg.contains('/')
+                || seg.bytes().any(|b| b == 0)
+        })
+    {
+        return Err(LinuxHostError::PathConfinement(
+            "invalid sysfs path component",
+        ));
+    }
+    Ok(rel_components.join("/"))
 }
 
 /// Split an absolute confined root path into validated non-empty, non-dot, NUL-free path segments.
@@ -445,18 +757,11 @@ pub fn existing_file_matches_desired(
     observed.digest == desired.digest && mode_matches && uid_matches && gid_matches
 }
 
-/// Read at most `max_bytes` from `reader` in [`CHUNK_IO_BYTES`] chunks while enforcing `ctx`
-/// cancellation and deadlines and retrying `EINTR`.
-///
-/// # Errors
-///
-/// Returns [`LinuxHostError::Cancelled`], [`LinuxHostError::DeadlineExceeded`],
-/// [`LinuxHostError::InvalidFactPayload`] on overflow, or
-/// [`LinuxHostError::SystemOperationFailed`] on I/O failure.
-pub fn read_bounded_with_ctx<R: Read>(
+fn read_bounded_with_ctx_inner<R: Read>(
     reader: &mut R,
     max_bytes: usize,
     ctx: &HostStepExecutionContext<'_>,
+    overflow_error: LinuxHostError,
 ) -> Result<Vec<u8>, LinuxHostError> {
     let mut out = Vec::new();
     let mut chunk = [0u8; CHUNK_IO_BYTES];
@@ -467,9 +772,7 @@ pub fn read_bounded_with_ctx<R: Read>(
             Ok(n) => {
                 let next_len = out.len().saturating_add(n);
                 if next_len > max_bytes {
-                    return Err(LinuxHostError::InvalidFactPayload(
-                        "Linux file exceeds bounded read limit",
-                    ));
+                    return Err(overflow_error);
                 }
                 out.extend_from_slice(&chunk[..n]);
             }
@@ -481,6 +784,48 @@ pub fn read_bounded_with_ctx<R: Read>(
             }
         }
     }
+}
+
+/// Read at most `max_bytes` from a Linux fact source in [`CHUNK_IO_BYTES`] chunks while enforcing
+/// `ctx` cancellation and deadlines and retrying `EINTR`.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::Cancelled`], [`LinuxHostError::DeadlineExceeded`],
+/// [`LinuxHostError::InvalidFactPayload`] on overflow, or
+/// [`LinuxHostError::SystemOperationFailed`] on I/O failure.
+pub fn read_bounded_with_ctx<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Vec<u8>, LinuxHostError> {
+    read_bounded_with_ctx_inner(
+        reader,
+        max_bytes,
+        ctx,
+        LinuxHostError::InvalidFactPayload("Linux fact file exceeds bounded read limit"),
+    )
+}
+
+/// Read at most `max_bytes` from a confined managed Linux file in [`CHUNK_IO_BYTES`] chunks while
+/// enforcing `ctx` cancellation and deadlines and retrying `EINTR`.
+///
+/// # Errors
+///
+/// Returns [`LinuxHostError::Cancelled`], [`LinuxHostError::DeadlineExceeded`],
+/// [`LinuxHostError::ManagedFileTooLarge`] on overflow, or
+/// [`LinuxHostError::SystemOperationFailed`] on I/O failure.
+pub fn read_managed_file_bounded_with_ctx<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    ctx: &HostStepExecutionContext<'_>,
+) -> Result<Vec<u8>, LinuxHostError> {
+    read_bounded_with_ctx_inner(
+        reader,
+        max_bytes,
+        ctx,
+        LinuxHostError::ManagedFileTooLarge("managed Linux file exceeds bounded read limit"),
+    )
 }
 
 /// Write all `bytes` to `writer` in [`CHUNK_IO_BYTES`] chunks while enforcing `ctx` cancellation
@@ -660,23 +1005,24 @@ mod tests {
         assert!(validate_confined_leaf_authority(1000, 0o666, 1000, None, world_file).is_ok());
         assert!(validate_confined_leaf_authority(1000, 0o4600, 1000, None, world_file).is_err());
 
-        // Staged file metadata preserves trusted leaf mode/uid/gid when omitted and resets untrusted/new.
+        // Staged file metadata preserves trusted leaf mode/uid/gid when omitted and resolves
+        // explicit numeric (uid, gid) targets so setgid parent inheritance is always corrected.
         let trusted_obs = ObservedFileMetadata {
             digest: Sha512Digest::from_bytes([1u8; 64]),
             mode: 0o644,
             uid: 0,
             gid: 42,
         };
+        let trusted_preserved = PreservedFileMetadata::from_observed(trusted_obs);
         assert_eq!(
-            resolve_staged_file_metadata(None, None, None, Some(trusted_obs), 1000, 1000),
+            resolve_staged_file_metadata(None, None, None, Some(trusted_preserved), 1000, 1000),
             StagedFileMetadata {
                 mode: 0o644,
-                uid: Some(0),
-                gid: Some(42),
+                uid: 0,
+                gid: 42,
             }
         );
-        let self_obs = ObservedFileMetadata {
-            digest: Sha512Digest::from_bytes([1u8; 64]),
+        let self_obs = PreservedFileMetadata {
             mode: 0o640,
             uid: 1000,
             gid: 1000,
@@ -685,8 +1031,8 @@ mod tests {
             resolve_staged_file_metadata(None, None, None, Some(self_obs), 1000, 1000),
             StagedFileMetadata {
                 mode: 0o640,
-                uid: None,
-                gid: None,
+                uid: 1000,
+                gid: 1000,
             }
         );
         assert_eq!(
@@ -694,23 +1040,59 @@ mod tests {
                 Some(0o600),
                 Some(500),
                 Some(501),
-                Some(trusted_obs),
+                Some(trusted_preserved),
                 1000,
                 1000
             ),
             StagedFileMetadata {
                 mode: 0o600,
-                uid: Some(500),
-                gid: Some(501),
+                uid: 500,
+                gid: 501,
             }
         );
         assert_eq!(
             resolve_staged_file_metadata(None, None, None, None, 1000, 1000),
             StagedFileMetadata {
                 mode: DEFAULT_MANAGED_FILE_MODE,
-                uid: None,
-                gid: None,
+                uid: 1000,
+                gid: 1000,
             }
+        );
+        assert_eq!(
+            staged_fchown_targets(
+                1000,
+                999,
+                StagedFileMetadata {
+                    mode: 0o640,
+                    uid: 1000,
+                    gid: 1000,
+                }
+            ),
+            (None, Some(1000))
+        );
+        assert_eq!(
+            staged_fchown_targets(
+                0,
+                42,
+                StagedFileMetadata {
+                    mode: 0o640,
+                    uid: 1000,
+                    gid: 42,
+                }
+            ),
+            (Some(1000), None)
+        );
+        assert_eq!(
+            staged_fchown_targets(
+                1000,
+                42,
+                StagedFileMetadata {
+                    mode: 0o640,
+                    uid: 1000,
+                    gid: 42,
+                }
+            ),
+            (None, None)
         );
 
         // openat2 fallback decision accepts ENOSYS and EPERM only.
@@ -804,6 +1186,41 @@ mod tests {
 
     #[test]
     fn root_segments_sysroot_symlinks_lockdown_lsm_and_mtu_parsers() {
+        assert_eq!(
+            split_absolute_system_root_segments("/"),
+            Ok(Vec::<&str>::new())
+        );
+        assert_eq!(
+            split_absolute_system_root_segments("/tmp/sysroot"),
+            Ok(vec!["tmp", "sysroot"])
+        );
+        assert!(split_absolute_system_root_segments("relative/root").is_err());
+        assert!(split_absolute_system_root_segments("/tmp/./root").is_err());
+        assert!(split_absolute_system_root_segments("/tmp/../root").is_err());
+        assert!(split_absolute_system_root_segments("/tmp/bad\0root").is_err());
+
+        assert_eq!(
+            split_sysroot_relative_segments("proc/sys/kernel/random/boot_id"),
+            Ok(vec!["proc", "sys", "kernel", "random", "boot_id"])
+        );
+        assert!(split_sysroot_relative_segments("").is_err());
+        assert!(split_sysroot_relative_segments("/proc/uptime").is_err());
+        assert!(split_sysroot_relative_segments("proc//uptime").is_err());
+        assert!(split_sysroot_relative_segments("proc/./uptime").is_err());
+        assert!(split_sysroot_relative_segments("proc/../etc/passwd").is_err());
+        assert!(split_sysroot_relative_segments("proc/up\0time").is_err());
+
+        assert_eq!(
+            join_sysroot_components(&["sys", "class", "net", "lo"]),
+            Ok("sys/class/net/lo".to_owned())
+        );
+        assert!(join_sysroot_components(&[]).is_err());
+        assert!(join_sysroot_components(&["sys", ""]).is_err());
+        assert!(join_sysroot_components(&["sys", "."]).is_err());
+        assert!(join_sysroot_components(&["sys", ".."]).is_err());
+        assert!(join_sysroot_components(&["sys", "class/net"]).is_err());
+        assert!(join_sysroot_components(&["sys", "bad\0seg"]).is_err());
+
         assert!(split_confined_root_segments("etc/munio").is_err());
         assert!(split_confined_root_segments("/").is_err());
         assert!(split_confined_root_segments("/etc/./munio").is_err());
@@ -891,6 +1308,24 @@ mod tests {
             Err(LinuxHostError::InvalidFactPayload(_))
         ));
 
+        // Managed file bounded read returns ManagedFileTooLarge (distinct from fact overflow).
+        let mut r_managed_ok = ScriptedReader {
+            steps: vec![Ok(b"abcd".to_vec())],
+            idx: 0,
+        };
+        assert_eq!(
+            read_managed_file_bounded_with_ctx(&mut r_managed_ok, 4, &ctx),
+            Ok(b"abcd".to_vec())
+        );
+        let mut r_managed_over = ScriptedReader {
+            steps: vec![Ok(b"abc".to_vec()), Ok(b"de".to_vec())],
+            idx: 0,
+        };
+        assert!(matches!(
+            read_managed_file_bounded_with_ctx(&mut r_managed_over, 4, &ctx),
+            Err(LinuxHostError::ManagedFileTooLarge(_))
+        ));
+
         // Read non-EINTR error.
         let mut r_err = ScriptedReader {
             steps: vec![Err(io::Error::new(
@@ -958,11 +1393,258 @@ mod tests {
     }
 
     #[test]
-    fn mode_helpers_enforce_exact_posix_bitmasks() {
+    fn mode_acl_and_staged_commit_sequence_enforce_ownership_before_permissions_and_durability() {
         assert!(!needs_mode_fixup(0o100_640, 0o640));
         assert!(needs_mode_fixup(0o100_600, 0o640));
         assert!(needs_mode_fixup(0o104_640, 0o640));
-        assert_eq!(stage_create_mode_bits(0o0640), 0o0640);
-        assert_eq!(stage_create_mode_bits(0o7755), 0o0755);
+        assert!(is_ignorable_acl_remove_errno(61, 61, 95, 95));
+        assert!(is_ignorable_acl_remove_errno(95, 61, 95, 45));
+        assert!(is_ignorable_acl_remove_errno(45, 61, 95, 45));
+        assert!(!is_ignorable_acl_remove_errno(13, 61, 95, 45));
+
+        struct MockStageOps {
+            events: Vec<String>,
+            stat: StagedDescriptorStat,
+            written: Vec<u8>,
+            unlinked: bool,
+            fail_clear_acl: bool,
+            fail_fchown: bool,
+            fail_rename: bool,
+            fail_fsync_parent: bool,
+            ignore_fchmod: bool,
+        }
+
+        impl StagedFileCommitOps for MockStageOps {
+            fn clear_access_acl(&mut self) -> Result<(), LinuxHostError> {
+                self.events.push("clear_acl".to_owned());
+                if self.fail_clear_acl {
+                    return Err(LinuxHostError::SystemOperationFailed("acl fail"));
+                }
+                Ok(())
+            }
+
+            fn fstat_staged(&mut self) -> Result<StagedDescriptorStat, LinuxHostError> {
+                Ok(self.stat)
+            }
+
+            fn fchmod_staged(&mut self, mode: u32) -> Result<(), LinuxHostError> {
+                self.events.push(format!("fchmod:{mode:04o}"));
+                if !self.ignore_fchmod {
+                    self.stat.mode = 0o100_000 | mode;
+                }
+                Ok(())
+            }
+
+            fn write_staged(
+                &mut self,
+                bytes: &[u8],
+                ctx: &HostStepExecutionContext<'_>,
+            ) -> Result<(), LinuxHostError> {
+                check_step_ctx(ctx)?;
+                self.events.push("write".to_owned());
+                self.written.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn fchown_staged(
+                &mut self,
+                uid: Option<u32>,
+                gid: Option<u32>,
+            ) -> Result<(), LinuxHostError> {
+                self.events.push(format!("fchown:{uid:?}:{gid:?}"));
+                if self.fail_fchown {
+                    return Err(LinuxHostError::SystemOperationFailed("fchown fail"));
+                }
+                if let Some(u) = uid {
+                    self.stat.uid = u;
+                }
+                if let Some(g) = gid {
+                    self.stat.gid = g;
+                }
+                Ok(())
+            }
+
+            fn fsync_staged(&mut self) -> Result<(), LinuxHostError> {
+                self.events.push("fsync_file".to_owned());
+                Ok(())
+            }
+
+            fn rename_into_place(&mut self) -> Result<(), LinuxHostError> {
+                self.events.push("rename".to_owned());
+                if self.fail_rename {
+                    return Err(LinuxHostError::SystemOperationFailed("rename fail"));
+                }
+                Ok(())
+            }
+
+            fn fsync_parent(&mut self) -> Result<(), LinuxHostError> {
+                self.events.push("fsync_parent".to_owned());
+                if self.fail_fsync_parent {
+                    return Err(LinuxHostError::SystemOperationFailed("parent fsync fail"));
+                }
+                Ok(())
+            }
+
+            fn unlink_staged(&mut self) {
+                self.unlinked = true;
+                self.events.push("unlink_staged".to_owned());
+            }
+        }
+
+        let clock = StaticClock(1_000);
+        let cancel_off = AtomicBool::new(false);
+        let ctx =
+            HostStepExecutionContext::new(&clock, 50_000, Duration::from_secs(1), &cancel_off);
+
+        // 1. Setgid parent inherited gid 999 while target preserves gid 1000 and mode 0640;
+        //    initial mode widened by ACL mask (0640) is pinned back to 0600 before write,
+        //    fchown executes strictly before final fchmod(0640).
+        let target = StagedFileMetadata {
+            mode: 0o640,
+            uid: 1000,
+            gid: 1000,
+        };
+        let mut ops = MockStageOps {
+            events: Vec::new(),
+            stat: StagedDescriptorStat {
+                mode: 0o100_640,
+                uid: 1000,
+                gid: 999,
+            },
+            written: Vec::new(),
+            unlinked: false,
+            fail_clear_acl: false,
+            fail_fchown: false,
+            fail_rename: false,
+            fail_fsync_parent: false,
+            ignore_fchmod: false,
+        };
+        let outcome = commit_staged_file_sequence(&mut ops, b"payload", target, &ctx);
+        assert_eq!(
+            outcome,
+            Ok(StagedCommitOutcome {
+                mode: 0o640,
+                uid: 1000,
+                gid: 1000,
+                durability_unconfirmed: false,
+            })
+        );
+        assert!(!ops.unlinked);
+        assert_eq!(ops.written, b"payload");
+        assert_eq!(
+            ops.events,
+            vec![
+                "clear_acl",
+                "fchmod:0600",
+                "write",
+                "fchown:None:Some(1000)",
+                "fchmod:0640",
+                "fsync_file",
+                "rename",
+                "fsync_parent",
+            ]
+        );
+
+        // 2. Post-rename fsync(parent) failure reports durability_unconfirmed = true and NEVER
+        //    unlinks the temporary staging name after rename succeeded.
+        let mut durability_ops = MockStageOps {
+            events: Vec::new(),
+            stat: StagedDescriptorStat {
+                mode: 0o100_600,
+                uid: 1000,
+                gid: 1000,
+            },
+            written: Vec::new(),
+            unlinked: false,
+            fail_clear_acl: false,
+            fail_fchown: false,
+            fail_rename: false,
+            fail_fsync_parent: true,
+            ignore_fchmod: false,
+        };
+        let dur_res = commit_staged_file_sequence(
+            &mut durability_ops,
+            b"abc",
+            StagedFileMetadata {
+                mode: 0o600,
+                uid: 1000,
+                gid: 1000,
+            },
+            &ctx,
+        );
+        assert_eq!(
+            dur_res,
+            Ok(StagedCommitOutcome {
+                mode: 0o600,
+                uid: 1000,
+                gid: 1000,
+                durability_unconfirmed: true,
+            })
+        );
+        assert!(!durability_ops.unlinked);
+
+        // 3. Pre-rename failure (ACL clear, fchown, final-stat mismatch, rename) unlinks temp file.
+        for (fail_acl, fail_chown, fail_ren, ignore_chmod) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let mut fail_ops = MockStageOps {
+                events: Vec::new(),
+                stat: StagedDescriptorStat {
+                    mode: 0o100_600,
+                    uid: 1000,
+                    gid: 999,
+                },
+                written: Vec::new(),
+                unlinked: false,
+                fail_clear_acl: fail_acl,
+                fail_fchown: fail_chown,
+                fail_rename: fail_ren,
+                fail_fsync_parent: false,
+                ignore_fchmod: ignore_chmod,
+            };
+            assert!(matches!(
+                commit_staged_file_sequence(&mut fail_ops, b"x", target, &ctx),
+                Err(LinuxHostError::SystemOperationFailed(_))
+            ));
+            assert!(fail_ops.unlinked);
+        }
+
+        // Direct verify_staged_file_final_stat mismatch branches (mode, uid, gid).
+        assert!(
+            verify_staged_file_final_stat(
+                StagedDescriptorStat {
+                    mode: 0o100_600,
+                    uid: 1000,
+                    gid: 1000,
+                },
+                target,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_staged_file_final_stat(
+                StagedDescriptorStat {
+                    mode: 0o100_640,
+                    uid: 0,
+                    gid: 1000,
+                },
+                target,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_staged_file_final_stat(
+                StagedDescriptorStat {
+                    mode: 0o100_640,
+                    uid: 1000,
+                    gid: 0,
+                },
+                target,
+            )
+            .is_err()
+        );
     }
 }
