@@ -9,7 +9,10 @@ use munio_custody::secret::SecretVec;
 use munio_execution::BoundCredential;
 
 use crate::error::SshError;
-use crate::host_identity::{OPENSSH_CERT_TYPE_USER, OpenSshCertificate};
+use crate::host_identity::{
+    OPENSSH_CERT_TYPE_USER, OpenSshCertificate, check_cert_validity_window,
+};
+use crate::wire::SSH_HOST_KEY_BINDINGS;
 
 /// Maximum byte length of a validated SSH login username (`64` ASCII bytes).
 pub const MAX_SSH_USERNAME_LEN: usize = 64;
@@ -161,12 +164,11 @@ impl SshAuthMechanism {
 }
 
 fn user_cert_wire_type_matches(negotiated_cert_alg: &str, wire_cert_alg: &str) -> bool {
-    match negotiated_cert_alg {
-        "rsa-sha2-512-cert-v01@openssh.com" | "rsa-sha2-256-cert-v01@openssh.com" => {
-            wire_cert_alg == "ssh-rsa-cert-v01@openssh.com"
-        }
-        other => other == wire_cert_alg,
-    }
+    SSH_HOST_KEY_BINDINGS.iter().any(|b| {
+        b.is_certificate
+            && b.negotiated_algorithm == negotiated_cert_alg
+            && b.wire_key_type == wire_cert_alg
+    })
 }
 
 fn parse_and_validate_user_cert(
@@ -264,8 +266,10 @@ pub fn validate_auth_mechanism(mechanism: &SshAuthMechanism) -> Result<(), SshEr
     }
 }
 
-/// Verify that `mechanism` binds cleanly to `credential` and (for user certificates) passes full
-/// certificate wire validation and is active at `now_unix`.
+/// Verify that `mechanism` binds cleanly to `credential`, that `credential` is active within
+/// `[now_unix - clock_uncertainty_secs, now_unix + clock_uncertainty_secs]`, and (for user
+/// certificates) that the certificate passes full wire validation and is active under the same
+/// conservative clock uncertainty.
 ///
 /// # Errors
 ///
@@ -274,6 +278,7 @@ pub fn verify_credential_binding(
     mechanism: &SshAuthMechanism,
     credential: &BoundCredential,
     now_unix: u64,
+    clock_uncertainty_secs: u64,
 ) -> Result<(), SshError> {
     match mechanism {
         SshAuthMechanism::Password
@@ -287,6 +292,11 @@ pub fn verify_credential_binding(
                     "step-bound credential digest does not match configured SSH public key",
                 ));
             }
+            credential
+                .verify_validity_window_with_uncertainty(now_unix, clock_uncertainty_secs)
+                .map_err(|_| {
+                    SshError::AuthFailed("step-bound credential is expired or not yet active")
+                })?;
             Ok(())
         }
         SshAuthMechanism::UserCertificate(uc) => {
@@ -298,11 +308,21 @@ pub fn verify_credential_binding(
                     "step-bound credential digest does not match configured SSH user certificate",
                 ));
             }
-            if now_unix < cert.valid_after || now_unix >= cert.valid_before {
-                return Err(SshError::AuthFailed(
-                    "ssh user certificate is expired or not yet active",
-                ));
-            }
+            credential
+                .verify_validity_window_with_uncertainty(now_unix, clock_uncertainty_secs)
+                .map_err(|_| {
+                    SshError::AuthFailed("step-bound credential is expired or not yet active")
+                })?;
+            check_cert_validity_window(
+                cert.valid_after,
+                cert.valid_before,
+                MAX_USER_CERT_LIFETIME_SECS,
+                now_unix,
+                clock_uncertainty_secs,
+            )
+            .map_err(|_| {
+                SshError::AuthFailed("ssh user certificate is expired or not yet active")
+            })?;
             Ok(())
         }
     }
@@ -440,7 +460,7 @@ mod tests {
             assert_eq!(mech.expected_material_digest(), None);
             assert_eq!(mech.username(), None);
             assert!(matches!(
-                verify_credential_binding(&mech, &cred, 1_700_000_500),
+                verify_credential_binding(&mech, &cred, 1_700_000_500, 0),
                 Err(SshError::LegacyMechanismRefused(_))
             ));
         }
@@ -458,12 +478,54 @@ mod tests {
         assert_eq!(validate_auth_mechanism(&pk), Ok(()));
         assert_eq!(pk.username(), Some("munio_svc"));
         assert_eq!(pk.expected_material_digest(), Some(digest(0x44)));
+        let pk_cred = sample_credential(digest(0x44))?;
         assert_eq!(
-            verify_credential_binding(&pk, &sample_credential(digest(0x44))?, 1_700_000_500),
+            verify_credential_binding(&pk, &pk_cred, 1_700_000_500, 0),
+            Ok(())
+        );
+        // PublicKey enforces BoundCredential validity window and clock uncertainty.
+        assert_eq!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_000_000, 0),
+            Ok(())
+        );
+        assert_eq!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_002_999, 0),
             Ok(())
         );
         assert!(matches!(
-            verify_credential_binding(&pk, &sample_credential(digest(0x99))?, 1_700_000_500),
+            verify_credential_binding(&pk, &pk_cred, 1_699_999_999, 0),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_003_000, 0),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert_eq!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_000_030, 30),
+            Ok(())
+        );
+        assert!(matches!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_000_029, 30),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert_eq!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_002_969, 30),
+            Ok(())
+        );
+        assert!(matches!(
+            verify_credential_binding(&pk, &pk_cred, 1_700_002_970, 30),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            verify_credential_binding(&pk, &pk_cred, 5, 10),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            verify_credential_binding(&pk, &pk_cred, u64::MAX, 1),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            verify_credential_binding(&pk, &sample_credential(digest(0x99))?, 1_700_000_500, 0),
             Err(SshError::AuthFailed(_))
         ));
 
@@ -536,24 +598,101 @@ mod tests {
         assert_eq!(validate_auth_mechanism(&uc), Ok(()));
         assert_eq!(uc.username(), Some("munio_svc"));
         assert_eq!(uc.expected_material_digest(), Some(valid_blob_sha512));
+        let cred_long = BoundCredential::new(
+            TenantId::parse("11111111-2222-4333-8444-555555555555")?,
+            "op-ssh-unit".to_owned(),
+            "lease-ssh-unit".to_owned(),
+            digest(0x22),
+            "action-ssh-unit".to_owned(),
+            "host-linux-01".to_owned(),
+            1_700_000_000,
+            1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS,
+            valid_blob_sha512,
+        )?;
         let cred = sample_credential(valid_blob_sha512)?;
-        assert_eq!(verify_credential_binding(&uc, &cred, 1_700_000_000), Ok(()));
         assert_eq!(
-            verify_credential_binding(&uc, &cred, 1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS - 1),
+            verify_credential_binding(&uc, &cred_long, 1_700_000_000, 0),
+            Ok(())
+        );
+        assert_eq!(
+            verify_credential_binding(
+                &uc,
+                &cred_long,
+                1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS - 1,
+                0,
+            ),
+            Ok(())
+        );
+        // Conservative clock uncertainty tightens both sides of user cert and credential window.
+        assert_eq!(
+            verify_credential_binding(&uc, &cred_long, 1_700_000_030, 30),
             Ok(())
         );
         assert!(matches!(
-            verify_credential_binding(&uc, &cred, 1_699_999_999),
+            verify_credential_binding(&uc, &cred_long, 1_700_000_029, 30),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert_eq!(
+            verify_credential_binding(
+                &uc,
+                &cred_long,
+                1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS - 31,
+                30,
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            verify_credential_binding(
+                &uc,
+                &cred_long,
+                1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS - 30,
+                30,
+            ),
             Err(SshError::AuthFailed(_))
         ));
         assert!(matches!(
-            verify_credential_binding(&uc, &cred, 1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS),
+            verify_credential_binding(&uc, &cred_long, 1_699_999_999, 0),
             Err(SshError::AuthFailed(_))
         ));
         assert!(matches!(
-            verify_credential_binding(&uc, &sample_credential(digest(0xEE))?, 1_700_000_500),
+            verify_credential_binding(
+                &uc,
+                &cred_long,
+                1_700_000_000 + MAX_USER_CERT_LIFETIME_SECS,
+                0,
+            ),
             Err(SshError::AuthFailed(_))
         ));
+        // User certificate outliving BoundCredential (`cred` expires at +3000, cert at +3600)
+        // must be rejected once BoundCredential expires.
+        assert_eq!(
+            verify_credential_binding(&uc, &cred, 1_700_002_999, 0),
+            Ok(())
+        );
+        assert!(matches!(
+            verify_credential_binding(&uc, &cred, 1_700_003_000, 0),
+            Err(SshError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            verify_credential_binding(&uc, &sample_credential(digest(0xEE))?, 1_700_000_500, 0),
+            Err(SshError::AuthFailed(_))
+        ));
+
+        // Verify user-key & user-cert tables align with SSH_HOST_KEY_BINDINGS.
+        for alg in ADMITTED_SSH_USER_KEY_ALGORITHMS {
+            assert!(
+                SSH_HOST_KEY_BINDINGS
+                    .iter()
+                    .any(|b| !b.is_certificate && b.negotiated_algorithm == alg)
+            );
+        }
+        for alg in ADMITTED_SSH_USER_CERT_ALGORITHMS {
+            assert!(
+                SSH_HOST_KEY_BINDINGS
+                    .iter()
+                    .any(|b| b.is_certificate && b.negotiated_algorithm == alg)
+            );
+        }
 
         // RSA SHA-2 user certificate negotiated algorithm maps to wire `ssh-rsa-cert-v01@openssh.com`.
         assert!(user_cert_wire_type_matches(
@@ -709,7 +848,7 @@ mod tests {
             let mech = SshAuthMechanism::UserCertificate(bad_uc);
             assert!(validate_auth_mechanism(&mech).is_err());
             assert!(matches!(
-                verify_credential_binding(&mech, &cred, 150),
+                verify_credential_binding(&mech, &cred, 150, 0),
                 Err(SshError::AuthFailed(_))
             ));
         }

@@ -63,6 +63,7 @@ pub struct SshConnectorConfig {
     auth_mechanism: SshAuthMechanism,
     adapter: FixedSignedAdapter,
     channel_limits: ChannelLimits,
+    clock_uncertainty_secs: u64,
 }
 
 impl SshConnectorConfig {
@@ -72,6 +73,11 @@ impl SshConnectorConfig {
     /// - Zero-TOFU host identity policy invariants (`PinnedHostKey` or `PinnedHostCa`);
     /// - Unconditional refusal of password, keyboard-interactive, and `none` auth;
     /// - Bounded RFC 4254 channel stdout/stderr ceilings.
+    ///
+    /// Initializes the conservative credential clock-uncertainty margin from
+    /// [`SshHostIdentityPolicy::clock_uncertainty_secs`]. Call
+    /// [`Self::with_clock_uncertainty_secs`] to raise this margin further when using direct host
+    /// key pins or stricter credential skew budgets.
     ///
     /// # Errors
     ///
@@ -86,12 +92,14 @@ impl SshConnectorConfig {
         host_identity_policy.validate()?;
         validate_auth_mechanism(&auth_mechanism)?;
         channel_limits.validate()?;
+        let clock_uncertainty_secs = host_identity_policy.clock_uncertainty_secs();
         Ok(Self {
             endpoint,
             host_identity_policy,
             auth_mechanism,
             adapter,
             channel_limits,
+            clock_uncertainty_secs,
         })
     }
 
@@ -123,6 +131,36 @@ impl SshConnectorConfig {
     #[must_use]
     pub const fn channel_limits(&self) -> &ChannelLimits {
         &self.channel_limits
+    }
+
+    /// Configured conservative clock-uncertainty margin in seconds applied when verifying
+    /// step-bound credential and OpenSSH user-certificate validity windows.
+    #[must_use]
+    pub const fn clock_uncertainty_secs(&self) -> u64 {
+        self.clock_uncertainty_secs
+    }
+
+    /// Override the conservative clock-uncertainty margin applied to step-bound credential and
+    /// user-certificate validity checks.
+    ///
+    /// The margin may be increased above [`SshHostIdentityPolicy::clock_uncertainty_secs`], but
+    /// may never be lowered below the host identity policy's configured floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if `clock_uncertainty_secs` is smaller than
+    /// `self.host_identity_policy.clock_uncertainty_secs()`.
+    pub fn with_clock_uncertainty_secs(
+        mut self,
+        clock_uncertainty_secs: u64,
+    ) -> Result<Self, SshError> {
+        if clock_uncertainty_secs < self.host_identity_policy.clock_uncertainty_secs() {
+            return Err(SshError::Validation(
+                "connector clock_uncertainty_secs must not be smaller than host identity policy floor",
+            ));
+        }
+        self.clock_uncertainty_secs = clock_uncertainty_secs;
+        Ok(self)
     }
 }
 
@@ -336,9 +374,12 @@ where
             }
         };
 
-        if let Err(err) =
-            verify_credential_binding(self.config.auth_mechanism(), credential, now_after_connect)
-        {
+        if let Err(err) = verify_credential_binding(
+            self.config.auth_mechanism(),
+            credential,
+            now_after_connect,
+            self.config.clock_uncertainty_secs(),
+        ) {
             self.transport.close(conn);
             return Err(err.into_execution_error());
         }
@@ -370,9 +411,12 @@ where
             return Err(err.into_execution_error());
         }
 
-        if let Err(err) =
-            verify_credential_binding(self.config.auth_mechanism(), credential, now_before_auth)
-        {
+        if let Err(err) = verify_credential_binding(
+            self.config.auth_mechanism(),
+            credential,
+            now_before_auth,
+            self.config.clock_uncertainty_secs(),
+        ) {
             drop(auth_token);
             self.transport.close(conn);
             return Err(err.into_execution_error());
@@ -561,6 +605,7 @@ mod tests {
         obs: SshTransportObservation,
         next_output: Result<ChannelOutput, SshError>,
         auth_fail: bool,
+        auth_calls: usize,
         closed: usize,
     }
 
@@ -587,6 +632,7 @@ mod tests {
             _: &SshAuthMechanism,
             _: &SshAuthToken,
         ) -> Result<(), SshError> {
+            self.auth_calls += 1;
             if self.auth_fail {
                 return Err(SshError::AuthFailed("peer rejected publickey"));
             }
@@ -743,6 +789,7 @@ mod tests {
                 obs: bad_obs,
                 next_output: Err(SshError::Transport("unused")),
                 auth_fail: false,
+                auth_calls: 0,
                 closed: 0,
             },
             StubAuthProvider {
@@ -783,6 +830,7 @@ mod tests {
                     obs: good_obs.clone(),
                     next_output: Err(SshError::Transport("unused")),
                     auth_fail: false,
+                    auth_calls: 0,
                     closed: 0,
                 },
                 StubAuthProvider {
@@ -807,6 +855,7 @@ mod tests {
                     obs: good_obs.clone(),
                     next_output: Err(SshError::Transport("unused")),
                     auth_fail: false,
+                    auth_calls: 0,
                     closed: 0,
                 },
                 StubAuthProvider {
@@ -830,6 +879,7 @@ mod tests {
                     obs: good_obs.clone(),
                     next_output: Err(SshError::Transport("unused")),
                     auth_fail: true,
+                    auth_calls: 0,
                     closed: 0,
                 },
                 StubAuthProvider {
@@ -866,6 +916,7 @@ mod tests {
                     exit: ExitOutcome::ExitStatus(0),
                 }),
                 auth_fail: false,
+                auth_calls: 0,
                 closed: 0,
             },
             StubAuthProvider {
@@ -1058,6 +1109,7 @@ mod tests {
                 obs: good_obs.clone(),
                 next_output: Err(SshError::Transport("unused")),
                 auth_fail: false,
+                auth_calls: 0,
                 closed: 0,
             },
             StubAuthProvider {
@@ -1072,6 +1124,7 @@ mod tests {
             Err(ExecutionError::AuthDenied(_))
         ));
         assert_eq!(mid_acquire_expiring.auth_provider_ref().calls, 1);
+        assert_eq!(mid_acquire_expiring.transport_ref().auth_calls, 0);
         assert_eq!(mid_acquire_expiring.transport_ref().closed, 1);
 
         // Host CA cert expiring between post-connect verification and pre-auth revalidation is
@@ -1127,11 +1180,12 @@ mod tests {
             session_id_sha512: digest(0x77),
         };
         let mut expiring_host_cert_conn = SshConnector::new(
-            host_ca_cfg,
+            host_ca_cfg.clone(),
             StubTransport {
                 obs: host_ca_obs,
                 next_output: Err(SshError::Transport("unused")),
                 auth_fail: false,
+                auth_calls: 0,
                 closed: 0,
             },
             StubAuthProvider {
@@ -1146,7 +1200,177 @@ mod tests {
             Err(ExecutionError::HostKeyMismatch)
         ));
         assert_eq!(expiring_host_cert_conn.auth_provider_ref().calls, 1);
+        assert_eq!(expiring_host_cert_conn.transport_ref().auth_calls, 0);
         assert_eq!(expiring_host_cert_conn.transport_ref().closed, 1);
+
+        // 4b. PublicKey BoundCredential expiry is enforced both post-connect and pre-auth,
+        // including when clock_uncertainty_secs is non-zero or when a user certificate outlives
+        // its step-bound credential.
+        let mut pk_expired_during_connect = SshConnector::new(
+            cfg.clone(),
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                auth_calls: 0,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::fixed(1_700_003_000),
+        );
+        assert!(matches!(
+            pk_expired_during_connect.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(pk_expired_during_connect.auth_provider_ref().calls, 0);
+        assert_eq!(pk_expired_during_connect.transport_ref().auth_calls, 0);
+        assert_eq!(pk_expired_during_connect.transport_ref().closed, 1);
+
+        let mut pk_expired_during_signing = SshConnector::new(
+            cfg.clone(),
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                auth_calls: 0,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::advancing(1_700_002_999, 1),
+        );
+        assert!(matches!(
+            pk_expired_during_signing.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(pk_expired_during_signing.auth_provider_ref().calls, 1);
+        assert_eq!(pk_expired_during_signing.transport_ref().auth_calls, 0);
+        assert_eq!(pk_expired_during_signing.transport_ref().closed, 1);
+
+        // UserCertificate valid until 1_700_003_600 while BoundCredential expires at 1_700_003_000:
+        // signing drifts across 1_700_003_000 -> must fail closed BEFORE transport.authenticate.
+        let long_lived_cert_nonce = derive_test_nonce(0x5553_4552_4C4F_4E47);
+        let long_lived_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
+            &long_lived_cert_nonce,
+            &[0x56; 32],
+            13,
+            OPENSSH_CERT_TYPE_USER,
+            "user-cert-longer-than-cred",
+            &["munio_svc"],
+            1_700_000_000,
+            1_700_003_600,
+            &[],
+            &[],
+            user_ca_key,
+            b"user-ca-sig",
+        )?;
+        let long_lived_cred = make_credential(try_sha512(&long_lived_cert_blob)?)?;
+        let long_lived_cfg = SshConnectorConfig::new(
+            cfg.endpoint().clone(),
+            cfg.host_identity_policy().clone(),
+            SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
+                username: "munio_svc".to_owned(),
+                cert_algorithm: "ssh-ed25519-cert-v01@openssh.com".to_owned(),
+                cert_blob: long_lived_cert_blob,
+                ca_public_key_sha512: user_ca_pin,
+            }),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+        )?;
+        let mut uc_cred_expired_during_signing = SshConnector::new(
+            long_lived_cfg,
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                auth_calls: 0,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::advancing(1_700_002_999, 1),
+        );
+        assert!(matches!(
+            uc_cred_expired_during_signing.acquire(&appraisal, &long_lived_cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(uc_cred_expired_during_signing.auth_provider_ref().calls, 1);
+        assert_eq!(uc_cred_expired_during_signing.transport_ref().auth_calls, 0);
+        assert_eq!(uc_cred_expired_during_signing.transport_ref().closed, 1);
+
+        // Non-zero clock_uncertainty_secs configuration and floor invariants.
+        assert_eq!(cfg.clock_uncertainty_secs(), 0);
+        assert_eq!(host_ca_cfg.clock_uncertainty_secs(), 30);
+        assert!(matches!(
+            host_ca_cfg.clone().with_clock_uncertainty_secs(29),
+            Err(SshError::Validation(_))
+        ));
+        assert_eq!(
+            host_ca_cfg
+                .clone()
+                .with_clock_uncertainty_secs(30)?
+                .clock_uncertainty_secs(),
+            30
+        );
+        let skewed_cfg = cfg.clone().with_clock_uncertainty_secs(30)?;
+        assert_eq!(skewed_cfg.clock_uncertainty_secs(), 30);
+
+        // At 1_700_002_970 with uncertainty=30, latest=1_700_003_000 == expires_at -> refused.
+        let mut skewed_refused = SshConnector::new(
+            skewed_cfg.clone(),
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                auth_calls: 0,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::fixed(1_700_002_970),
+        );
+        assert!(matches!(
+            skewed_refused.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(skewed_refused.auth_provider_ref().calls, 0);
+        assert_eq!(skewed_refused.transport_ref().auth_calls, 0);
+        assert_eq!(skewed_refused.transport_ref().closed, 1);
+
+        // At 1_700_002_969 with uncertainty=30, latest=1_700_002_999 < expires_at -> admitted.
+        let mut skewed_admitted = SshConnector::new(
+            skewed_cfg,
+            StubTransport {
+                obs: good_obs.clone(),
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                auth_calls: 0,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubClock::fixed(1_700_002_969),
+        );
+        let skewed_sess = skewed_admitted.acquire(&appraisal, &cred)?;
+        assert_eq!(skewed_admitted.transport_ref().auth_calls, 1);
+        skewed_admitted.release(skewed_sess);
+        assert_eq!(skewed_admitted.transport_ref().closed, 1);
 
         // 5. Failing clock (both post-connect and pre-auth) fails closed and closes connection.
         let mut broken_clock_post = SshConnector::new(
@@ -1155,6 +1379,7 @@ mod tests {
                 obs: good_obs.clone(),
                 next_output: Err(SshError::Transport("unused")),
                 auth_fail: false,
+                auth_calls: 0,
                 closed: 0,
             },
             StubAuthProvider {
@@ -1176,6 +1401,7 @@ mod tests {
                 obs: good_obs,
                 next_output: Err(SshError::Transport("unused")),
                 auth_fail: false,
+                auth_calls: 0,
                 closed: 0,
             },
             StubAuthProvider {

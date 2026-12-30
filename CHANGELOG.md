@@ -64,7 +64,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     stdin/stdout verification with strict per-operation unknown-key rejection (zero shell
     interpolation), bounded RFC 4254 exec channel accounting preserving distinct exit status,
     exit signal, and stdout/stderr truncation flags, non-secret `SSH_MSG_KEXINIT` capability
-    probing, reboot-spanning boot-identity probing, and five bounded Kani verification harnesses
+    probing, reboot-spanning boot-identity probing, and six bounded Kani verification harnesses
     (concrete live TCP/SSH transport backends plug into `SshTransport` separately).
 - **Pinned NIST OSCAL 1.2.3 released-schema conformance harness (`munio-policy`):**
   - Vendored the verbatim released NIST OSCAL `v1.2.3` Draft-07 JSON Schemas (`assessment-results`

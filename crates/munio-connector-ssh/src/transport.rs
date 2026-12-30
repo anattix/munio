@@ -17,8 +17,9 @@ use crate::host_identity::{
 };
 use crate::wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,
-    ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, SSH_STRICT_KEX_CLIENT_EXT, SshBanner,
-    SshKexInit, is_kex_signaling_marker, negotiate_kexinit,
+    ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, LegacyNonKexCategory,
+    SSH_STRICT_KEX_CLIENT_EXT, SshBanner, SshKexInit, classify_legacy_non_kex_algorithm,
+    find_host_key_binding, is_kex_signaling_marker, negotiate_kexinit,
 };
 
 /// Standard SSH listener port (`22`).
@@ -251,6 +252,13 @@ impl SshTransportPolicy {
         }
         let admitted_kex = appraisal.admitted_ssh_kex().to_vec();
         let offered_kex = derive_offered_kex(&admitted_kex, appraisal.exception_applied())?;
+        for alg in appraisal.legacy_algorithm_allowlist() {
+            if classify_legacy_non_kex_algorithm(alg).is_none() {
+                return Err(SshError::LegacyMechanismRefused(
+                    "legacy SSH algorithm allowlist contains an unsupported or prohibited algorithm",
+                ));
+            }
+        }
 
         Ok(Self {
             endpoint: endpoint.clone(),
@@ -382,16 +390,29 @@ fn build_kexinit_for_policy(
         .collect();
 
     for legacy in legacy_non_kex_allowlist {
-        if legacy.ends_with("-cert-v01@openssh.com") == expect_host_cert
-            && !host_keys.contains(legacy)
-        {
-            host_keys.push(legacy.clone());
-        }
-        if !ciphers.contains(legacy) {
-            ciphers.push(legacy.clone());
-        }
-        if !macs.contains(legacy) {
-            macs.push(legacy.clone());
+        match classify_legacy_non_kex_algorithm(legacy) {
+            Some(LegacyNonKexCategory::HostKeyPlain) if !expect_host_cert => {
+                if !host_keys.contains(legacy) {
+                    host_keys.push(legacy.clone());
+                }
+            }
+            Some(LegacyNonKexCategory::HostKeyCertificate) if expect_host_cert => {
+                if !host_keys.contains(legacy) {
+                    host_keys.push(legacy.clone());
+                }
+            }
+            Some(LegacyNonKexCategory::Cipher) => {
+                if !ciphers.contains(legacy) {
+                    ciphers.push(legacy.clone());
+                }
+            }
+            Some(LegacyNonKexCategory::Mac) => {
+                if !macs.contains(legacy) {
+                    macs.push(legacy.clone());
+                }
+            }
+            Some(LegacyNonKexCategory::HostKeyPlain | LegacyNonKexCategory::HostKeyCertificate)
+            | None => {}
         }
     }
 
@@ -459,72 +480,22 @@ fn verify_host_key_and_signature_binding(
     wire_key_type: &str,
     sig_alg: &str,
 ) -> Result<(), SshError> {
+    if find_host_key_binding(
+        expect_host_cert,
+        negotiated_host_key,
+        wire_key_type,
+        sig_alg,
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
     if expect_host_cert {
-        match (negotiated_host_key, wire_key_type, sig_alg) {
-            (
-                "ssh-ed25519-cert-v01@openssh.com",
-                "ssh-ed25519-cert-v01@openssh.com",
-                "ssh-ed25519",
-            )
-            | (
-                "sk-ssh-ed25519-cert-v01@openssh.com",
-                "sk-ssh-ed25519-cert-v01@openssh.com",
-                "sk-ssh-ed25519@openssh.com",
-            )
-            | (
-                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
-                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
-                "ecdsa-sha2-nistp256",
-            )
-            | (
-                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
-                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
-                "ecdsa-sha2-nistp384",
-            )
-            | (
-                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
-                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
-                "ecdsa-sha2-nistp521",
-            )
-            | (
-                "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
-                "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
-                "sk-ecdsa-sha2-nistp256@openssh.com",
-            )
-            | (
-                "rsa-sha2-512-cert-v01@openssh.com",
-                "ssh-rsa-cert-v01@openssh.com",
-                "rsa-sha2-512",
-            )
-            | (
-                "rsa-sha2-256-cert-v01@openssh.com",
-                "ssh-rsa-cert-v01@openssh.com",
-                "rsa-sha2-256",
-            ) => Ok(()),
-            _ => Err(SshError::HostCertificateInvalid(
-                "negotiated host certificate algorithm, wire cert type, and exchange-hash signature algorithm are inconsistent",
-            )),
-        }
+        Err(SshError::HostCertificateInvalid(
+            "negotiated host certificate algorithm, wire cert type, and exchange-hash signature algorithm are inconsistent",
+        ))
     } else {
-        match (negotiated_host_key, wire_key_type, sig_alg) {
-            ("ssh-ed25519", "ssh-ed25519", "ssh-ed25519")
-            | (
-                "sk-ssh-ed25519@openssh.com",
-                "sk-ssh-ed25519@openssh.com",
-                "sk-ssh-ed25519@openssh.com",
-            )
-            | ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256")
-            | ("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384")
-            | ("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521")
-            | (
-                "sk-ecdsa-sha2-nistp256@openssh.com",
-                "sk-ecdsa-sha2-nistp256@openssh.com",
-                "sk-ecdsa-sha2-nistp256@openssh.com",
-            )
-            | ("rsa-sha2-512", "ssh-rsa", "rsa-sha2-512")
-            | ("rsa-sha2-256", "ssh-rsa", "rsa-sha2-256") => Ok(()),
-            _ => Err(SshError::HostKeyMismatch),
-        }
+        Err(SshError::HostKeyMismatch)
     }
 }
 
@@ -930,6 +901,9 @@ mod tests {
                 "aes128-ctr".to_owned(),
                 "hmac-sha2-512-etm@openssh.com".to_owned(),
                 "hmac-sha2-256".to_owned(),
+                "aes128-cbc".to_owned(),
+                "hmac-sha1".to_owned(),
+                "ssh-rsa".to_owned(),
             ],
             false,
             [0x22; 16],
@@ -952,6 +926,22 @@ mod tests {
                 .iter()
                 .all(|s| !s.ends_with("-cert-v01@openssh.com"))
         );
+        // Strictly category-isolated: ciphers, MACs, and prohibited names NEVER pollute host keys.
+        for unexpected_hk in [
+            "aes128-ctr",
+            "aes256-gcm@openssh.com",
+            "hmac-sha2-256",
+            "aes128-cbc",
+            "hmac-sha1",
+            "ssh-rsa",
+        ] {
+            assert!(
+                !kex_plain
+                    .server_host_key_algorithms
+                    .contains(&unexpected_hk.to_owned()),
+                "{unexpected_hk} must not appear in server_host_key_algorithms"
+            );
+        }
         assert_eq!(
             kex_plain
                 .server_host_key_algorithms
@@ -976,6 +966,22 @@ mod tests {
                 .count(),
             1
         );
+        for unexpected_cipher in [
+            "rsa-sha2-512",
+            "rsa-sha2-512-cert-v01@openssh.com",
+            "ssh-ed25519",
+            "hmac-sha2-256",
+            "aes128-cbc",
+            "hmac-sha1",
+            "ssh-rsa",
+        ] {
+            assert!(
+                !kex_plain
+                    .encryption_c2s
+                    .contains(&unexpected_cipher.to_owned()),
+                "{unexpected_cipher} must not appear in encryption_c2s"
+            );
+        }
         assert_eq!(kex_plain.encryption_s2c, kex_plain.encryption_c2s);
         assert_eq!(
             kex_plain
@@ -993,6 +999,18 @@ mod tests {
                 .count(),
             1
         );
+        for unexpected_mac in [
+            "rsa-sha2-512",
+            "aes128-ctr",
+            "aes128-cbc",
+            "hmac-sha1",
+            "ssh-rsa",
+        ] {
+            assert!(
+                !kex_plain.mac_c2s.contains(&unexpected_mac.to_owned()),
+                "{unexpected_mac} must not appear in mac_c2s"
+            );
+        }
         assert_eq!(kex_plain.mac_s2c, kex_plain.mac_c2s);
 
         let kex_cert = build_kexinit_for_policy(
@@ -1000,6 +1018,8 @@ mod tests {
             &[
                 "rsa-sha2-512".to_owned(),
                 "rsa-sha2-512-cert-v01@openssh.com".to_owned(),
+                "ssh-ed25519-cert-v01@openssh.com".to_owned(),
+                "aes128-ctr".to_owned(),
             ],
             true,
             [0x22; 16],
@@ -1013,6 +1033,25 @@ mod tests {
         assert!(
             kex_cert
                 .server_host_key_algorithms
+                .contains(&"rsa-sha2-512-cert-v01@openssh.com".to_owned())
+        );
+        assert_eq!(
+            kex_cert
+                .server_host_key_algorithms
+                .iter()
+                .filter(|s| s.as_str() == "ssh-ed25519-cert-v01@openssh.com")
+                .count(),
+            1
+        );
+        assert!(
+            !kex_cert
+                .server_host_key_algorithms
+                .contains(&"aes128-ctr".to_owned())
+        );
+        assert!(kex_cert.encryption_c2s.contains(&"aes128-ctr".to_owned()));
+        assert!(
+            !kex_cert
+                .encryption_c2s
                 .contains(&"rsa-sha2-512-cert-v01@openssh.com".to_owned())
         );
     }
@@ -1150,13 +1189,367 @@ mod tests {
 
         // Exercise non-empty legacy allowlist and exception_applied == true accessors directly.
         let mut exc_policy = policy.clone();
-        exc_policy.legacy_non_kex_allowlist = vec!["ssh-rsa".to_owned()];
+        exc_policy.legacy_non_kex_allowlist = vec!["rsa-sha2-512".to_owned()];
         exc_policy.exception_applied = true;
         assert_eq!(
             exc_policy.legacy_non_kex_allowlist(),
-            &["ssh-rsa".to_owned()]
+            &["rsa-sha2-512".to_owned()]
         );
         assert!(exc_policy.exception_applied());
+
+        // Legacy mechanism exception with permitted SSH algorithms succeeds in `from_appraisal`,
+        // while any prohibited/unsupported algorithm (`aes128-cbc`, `hmac-sha1`, `ssh-rsa`,
+        // `ssh-dss`, `none`) fails closed in `from_appraisal` with `LegacyMechanismRefused`.
+        use munio_approver_verify::activation::DeviceActivationAssertion;
+        use munio_approver_verify::enrollment::{
+            ApprovalPolicy, ApprovalPolicyInput, ApproverEnrollment, ApproverSetSnapshot,
+            ComponentCustody, DeviceAttestationVerifier, EnrolledComponentKey,
+            HardwareActivationPolicy, HardwareDeviceAttestationEvidence, HardwarePinPolicy,
+            HardwarePresencePolicy, SignedApproverEnrollment, VerifiedApproverEnrollment,
+            encode_approver_set_auth_subject, encode_enrollment_auth_subject,
+        };
+        use munio_approver_verify::error::ApproverError;
+        use munio_approver_verify::subject::{
+            ApproverAttestation, AttestationSubjectType, QuorumSpec,
+        };
+        use munio_approver_verify::verifier::SignedApproval;
+        use munio_contracts::ids::PrincipalId;
+        use munio_crypto::digest::try_sha256;
+        use munio_crypto::registry::{AssuranceLabel, SignatureDomain, SignatureSuite};
+        use munio_crypto::roles::SignatureVerifier;
+        use munio_crypto::verify::{
+            CoSignatureEnvelope, ComponentSignature, GovernanceTrustRootEntry,
+            GovernanceTrustRootRegister, TrustedComponentKey,
+        };
+        use munio_execution::{
+            ExceptionQuorumContext, LegacyMechanismException, LegacyMechanismKind,
+            VerifiedLegacyMechanismException,
+        };
+
+        struct AcceptAllVerifier;
+        impl SignatureVerifier for AcceptAllVerifier {
+            fn verify_component(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: &[u8],
+                _: Option<&[u8]>,
+                _: &[u8],
+            ) -> bool {
+                true
+            }
+        }
+        impl DeviceAttestationVerifier for AcceptAllVerifier {
+            fn verify_device_attestation(
+                &self,
+                _: &TenantId,
+                _: &PrincipalId,
+                _: &EnrolledComponentKey,
+                evidence: &HardwareDeviceAttestationEvidence,
+            ) -> Result<(), ApproverError> {
+                evidence.validate_structure()
+            }
+        }
+
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let sign_stub = |domain: SignatureDomain,
+                         canonical_subject: Vec<u8>,
+                         kids: &[(String, String)]|
+         -> Result<CoSignatureEnvelope, Box<dyn std::error::Error>> {
+            Ok(CoSignatureEnvelope {
+                domain,
+                suite,
+                subject_sha256: try_sha256(&canonical_subject)?,
+                subject_sha512: try_sha512(&canonical_subject)?,
+                canonical_subject,
+                components: kids
+                    .iter()
+                    .map(|(alg, kid)| ComponentSignature {
+                        algorithm: alg.clone(),
+                        key_id: kid.clone(),
+                        signature: vec![0xAA; 32],
+                    })
+                    .collect(),
+            })
+        };
+
+        let gov_kids: Vec<(String, String)> = suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(i, &alg)| (alg.to_owned(), format!("gov:1:{i}")))
+            .collect();
+        let gov_reg =
+            GovernanceTrustRootRegister::from_configured_entries(vec![GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: suite,
+                trusted_keys: gov_kids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (alg, kid))| TrustedComponentKey {
+                        algorithm: alg.clone(),
+                        key_id: kid.clone(),
+                        public_key: vec![u8::try_from(i + 1).unwrap_or(1); 32],
+                    })
+                    .collect(),
+            }])?;
+        let trust_root = gov_reg
+            .resolve_epoch(1)
+            .ok_or("missing trust root")?
+            .clone();
+
+        type MemberWithKids = (VerifiedApproverEnrollment, Vec<(String, String)>);
+        let make_member = |principal: &str,
+                           key_id: &str,
+                           seed: u8|
+         -> Result<MemberWithKids, Box<dyn std::error::Error>> {
+            let pid = PrincipalId::parse(principal)?;
+            let mut comps = Vec::new();
+            let mut kids = Vec::new();
+            let mut attests = Vec::new();
+            for (idx, &alg) in suite.component_algorithms().iter().enumerate() {
+                let comp_kid = format!("{key_id}:{alg}:{idx}");
+                let custody = if suite.is_classical_component(alg) {
+                    ComponentCustody::HardwareToken
+                } else {
+                    ComponentCustody::TenantHsm
+                };
+                let comp = EnrolledComponentKey {
+                    algorithm: alg.to_owned(),
+                    key_id: comp_kid.clone(),
+                    public_key: vec![seed.wrapping_add(u8::try_from(idx).unwrap_or(0)); 32],
+                    custody,
+                    certified_non_exportable: true,
+                    enforced_pin_policy: HardwarePinPolicy::Always,
+                    enforced_presence_policy: HardwarePresencePolicy::AlwaysPerSignature,
+                };
+                attests.push(HardwareDeviceAttestationEvidence {
+                    component_algorithm: comp.algorithm.clone(),
+                    component_key_id: comp.key_id.clone(),
+                    attestation_format: String::from("hsm-key-attestation"),
+                    attested_pin_policy: comp.enforced_pin_policy,
+                    attested_presence_policy: comp.enforced_presence_policy,
+                    certificate_chain_der: vec![b"LEAF".to_vec(), b"ROOT".to_vec()],
+                    attestation_statement: vec![seed; 32],
+                });
+                comps.push(comp);
+                kids.push((alg.to_owned(), comp_kid));
+            }
+            let enrollment = ApproverEnrollment::new(pid, key_id.to_owned(), suite, comps, false)?;
+            let subj = encode_enrollment_auth_subject(
+                &tenant,
+                trust_root.root_epoch(),
+                &enrollment,
+                &attests,
+            )?;
+            let env = sign_stub(SignatureDomain::TrustRootUpdate, subj, &gov_kids)?;
+            let verified = VerifiedApproverEnrollment::verify(
+                SignedApproverEnrollment {
+                    tenant_id: tenant.clone(),
+                    enrollment,
+                    device_attestations: attests,
+                    governance_envelope: env,
+                },
+                &trust_root,
+                0,
+                None,
+                &AcceptAllVerifier,
+                &AcceptAllVerifier,
+            )?;
+            Ok((verified, kids))
+        };
+
+        let (alice_v, alice_kids) = make_member("alice@hospital.example", "key:alice", 0x21)?;
+        let (bob_v, bob_kids) = make_member("bob@hospital.example", "key:bob", 0x41)?;
+        let raw_members = vec![alice_v.enrollment().clone(), bob_v.enrollment().clone()];
+        let (_, snap_digest) = ApproverSetSnapshot::canonical_snapshot_bytes(&tenant, raw_members)?;
+        let snap_subj =
+            encode_approver_set_auth_subject(&tenant, trust_root.root_epoch(), snap_digest)?;
+        let snap_env = sign_stub(SignatureDomain::TrustRootUpdate, snap_subj, &gov_kids)?;
+        let snapshot = ApproverSetSnapshot::verify_signed(
+            tenant.clone(),
+            vec![alice_v.clone(), bob_v.clone()],
+            &snap_env,
+            &trust_root,
+            0,
+            None,
+            &AcceptAllVerifier,
+        )?;
+        let approval_policy = ApprovalPolicy::new(ApprovalPolicyInput {
+            tenant_id: tenant.clone(),
+            quorum: QuorumSpec::new(2, 2)?,
+            enforce_requester_separation: true,
+            profile: CryptoProfile::HybridDefenseInDepth,
+            suite,
+            assurance_label: AssuranceLabel::FullDiversity,
+            activation_policy: HardwareActivationPolicy {
+                require_pin: true,
+                require_per_signature_presence: true,
+                require_certified_non_exportable: true,
+                allow_local_sealed_pq_software: false,
+                max_activation_age_secs: 60,
+            },
+            max_validity_secs: 3_600,
+            min_recovery_generation: 1,
+            min_trust_epoch: 1,
+            min_revocation_epoch: 1,
+            min_profile_epoch: 0,
+            min_key_set_epoch: 1,
+        })?;
+        let requester = PrincipalId::parse("requester@hospital.example")?;
+        let root_binding = trust_root.binding();
+        let policy_floors = TrustedEpochFloors::from_policy(&approval_policy);
+
+        let sign_member = |member: &VerifiedApproverEnrollment,
+                           kids: &[(String, String)],
+                           subject_digest: Sha512Digest,
+                           nonce_byte: u8|
+         -> Result<SignedApproval, Box<dyn std::error::Error>> {
+            let e = member.enrollment();
+            let hw = e
+                .components()
+                .iter()
+                .find(|c| c.custody.is_hardware_backed())
+                .ok_or("missing hw component")?;
+            let assertion = DeviceActivationAssertion {
+                subject_digest,
+                challenge_nonce: [nonce_byte; 32],
+                issued_at_unix_secs: 1_700_000_100,
+                principal_id: e.principal_id().clone(),
+                key_id: e.key_id().to_owned(),
+                domain: SignatureDomain::ExecutionException,
+                suite,
+                pin_verified: true,
+                per_signature_presence_verified: true,
+                hardware_component_algorithm: hw.algorithm.clone(),
+                hardware_component_key_id: hw.key_id.clone(),
+                component_custodies: e
+                    .components()
+                    .iter()
+                    .map(EnrolledComponentKey::custody_record)
+                    .collect(),
+                device_signature: vec![0xBB; 32],
+            };
+            let att = ApproverAttestation {
+                subject_type: AttestationSubjectType::LegacyMechanismException,
+                subject_digest,
+                key_id: e.key_id().to_owned(),
+                signer_principal_id: e.principal_id().clone(),
+                enrollment_binding_digest: e.binding_digest(),
+                activation_assertion_digest: assertion.evidence_digest()?,
+                signed_at_unix_secs: 1_700_000_100,
+            };
+            let envelope = sign_stub(
+                SignatureDomain::ExecutionException,
+                att.to_canonical_bytes()?,
+                kids,
+            )?;
+            Ok(SignedApproval {
+                envelope,
+                activation_assertion: assertion,
+            })
+        };
+
+        let make_legacy_profile_and_appraisal =
+            |algs: Vec<String>| -> Result<VerifiedTransportAppraisal, Box<dyn std::error::Error>> {
+                let record = LegacyMechanismException::new(
+                    "leg-ssh-01".to_owned(),
+                    tenant.clone(),
+                    requester.clone(),
+                    ConnectorTransport::Ssh,
+                    "host-linux-01".to_owned(),
+                    "linux01.example:22".to_owned(),
+                    ImpactClass::StandardChange,
+                    LegacyMechanismKind::SshLegacyPeer {
+                        legacy_algorithms: algs,
+                    },
+                    1_700_000_000,
+                    1_700_003_600,
+                    approval_policy.policy_digest(),
+                    snapshot.snapshot_digest(),
+                    policy_floors,
+                    None,
+                    None,
+                    SignatureDomain::ExecutionException,
+                )?;
+                let approvals = vec![
+                    sign_member(&alice_v, &alice_kids, record.subject_digest(), 0x11)?,
+                    sign_member(&bob_v, &bob_kids, record.subject_digest(), 0x22)?,
+                ];
+                let qctx = ExceptionQuorumContext {
+                    expected_approver_set_digest: snapshot.snapshot_digest(),
+                    expected_approval_policy_digest: approval_policy.policy_digest(),
+                    min_epochs: policy_floors,
+                    profile_epoch: 0,
+                    now_unix: 1_700_000_100,
+                    profile_selection: None,
+                    profile_exception: None,
+                    expected_trust_root: Some(&root_binding),
+                    verifier: &AcceptAllVerifier,
+                };
+                let exc = VerifiedLegacyMechanismException::verify(
+                    record,
+                    &snapshot,
+                    &approval_policy,
+                    &approvals,
+                    &qctx,
+                )?;
+                let leg_profile = ConnectorProfile::new(
+                    tenant.clone(),
+                    "prof-ssh-leg".to_owned(),
+                    "host-linux-01".to_owned(),
+                    ConnectorTransport::Ssh,
+                    ConnectorCryptoFloor::SshHybridPqKexOrAuthorizedException,
+                    "linux01.example:22".to_owned(),
+                    Some(host_pin),
+                    None,
+                    Some("leg-ssh-01".to_owned()),
+                    2,
+                    1,
+                )?;
+                let leg_ctx = TransportAppraisalContext {
+                    legacy_mechanism_exception: Some(&exc),
+                    min_epochs: policy_floors,
+                    ..ctx
+                };
+                Ok(appraise_transport_floor(
+                    &leg_profile,
+                    &TransportAppraisalInput {
+                        tls_version: None,
+                        tls_named_group: None,
+                        ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+                        presented_host_identity: Some(host_pin),
+                    },
+                    &leg_ctx,
+                )?)
+            };
+
+        let ok_leg_appraisal = make_legacy_profile_and_appraisal(vec![
+            "rsa-sha2-512".to_owned(),
+            "aes128-ctr".to_owned(),
+            "hmac-sha2-256".to_owned(),
+        ])?;
+        let ok_leg_policy =
+            SshTransportPolicy::from_appraisal(&endpoint, &ok_leg_appraisal, &host_policy)?;
+        assert_eq!(
+            ok_leg_policy.legacy_non_kex_allowlist(),
+            &[
+                "rsa-sha2-512".to_owned(),
+                "aes128-ctr".to_owned(),
+                "hmac-sha2-256".to_owned(),
+            ]
+        );
+        for prohibited_alg in ["aes128-cbc", "hmac-sha1", "ssh-rsa", "ssh-dss", "none"] {
+            let bad_leg_appraisal =
+                make_legacy_profile_and_appraisal(vec![prohibited_alg.to_owned()])?;
+            assert!(
+                matches!(
+                    SshTransportPolicy::from_appraisal(&endpoint, &bad_leg_appraisal, &host_policy),
+                    Err(SshError::LegacyMechanismRefused(_))
+                ),
+                "from_appraisal must reject prohibited legacy algorithm {prohibited_alg}"
+            );
+        }
 
         // 3. VerifiedSshHandshake::verify error paths and Windows OpenSSH floor (including exact 7.9).
         assert!(!policy.expects_host_certificate());
@@ -1274,31 +1667,31 @@ mod tests {
             Err(SshError::HostKeyMismatch)
         );
 
-        // Verify host key & signature binding matrix covers RSA SHA-2 mapping and rejects SHA-1.
-        assert_eq!(
-            verify_host_key_and_signature_binding(
-                true,
-                "rsa-sha2-512-cert-v01@openssh.com",
-                "ssh-rsa-cert-v01@openssh.com",
-                "rsa-sha2-512"
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            verify_host_key_and_signature_binding(false, "rsa-sha2-256", "ssh-rsa", "rsa-sha2-256"),
-            Ok(())
-        );
-        assert!(
+        // Verify host key & signature binding matrix covers every SSH_HOST_KEY_BINDINGS entry
+        // (including RSA SHA-2 mapping) and rejects SHA-1 / mode mismatches with distinct errors.
+        for binding in &crate::wire::SSH_HOST_KEY_BINDINGS {
+            assert_eq!(
+                verify_host_key_and_signature_binding(
+                    binding.is_certificate,
+                    binding.negotiated_algorithm,
+                    binding.wire_key_type,
+                    binding.signature_algorithm,
+                ),
+                Ok(())
+            );
+        }
+        assert!(matches!(
             verify_host_key_and_signature_binding(
                 true,
                 "rsa-sha2-512-cert-v01@openssh.com",
                 "ssh-rsa-cert-v01@openssh.com",
                 "ssh-rsa"
-            )
-            .is_err()
-        );
-        assert!(
-            verify_host_key_and_signature_binding(false, "ssh-rsa", "ssh-rsa", "ssh-rsa").is_err()
+            ),
+            Err(SshError::HostCertificateInvalid(_))
+        ));
+        assert_eq!(
+            verify_host_key_and_signature_binding(false, "ssh-rsa", "ssh-rsa", "ssh-rsa"),
+            Err(SshError::HostKeyMismatch)
         );
 
         // Windows non-OpenSSH banner rejected.

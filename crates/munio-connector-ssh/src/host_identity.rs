@@ -27,6 +27,11 @@ const MAX_CERT_TEXT_BYTES: usize = 256;
 
 /// Supported OpenSSH certificate v01 wire key-type identifiers (`PROTOCOL.certkeys`).
 ///
+/// This parser table intentionally covers a broader set of algorithms than the default host-key
+/// offer ([`crate::wire::ADMITTED_SSH_HOST_KEY_ALGORITHMS`]): it also serves authorized legacy
+/// host-key exceptions ([`crate::wire::PERMITTED_LEGACY_SSH_HOST_KEY_ALGORITHMS`]) and
+/// short-lived OpenSSH user certificates ([`crate::auth::ADMITTED_SSH_USER_CERT_ALGORITHMS`]).
+///
 /// Per OpenSSH `PROTOCOL.certkeys`, RSA certificates carry wire key type
 /// `"ssh-rsa-cert-v01@openssh.com"` even when RSA SHA-2 (`rsa-sha2-512` / `rsa-sha2-256`)
 /// signature algorithms are negotiated.
@@ -39,6 +44,44 @@ const ADMITTED_CERT_TYPES: [&str; 7] = [
     "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
     "ssh-rsa-cert-v01@openssh.com",
 ];
+
+/// Minimum RSA modulus strength in bits accepted in OpenSSH certificates (`2048` bits).
+const MIN_RSA_MODULUS_BITS: usize = 2048;
+
+/// Validate a canonical positive RFC 4251 §5 `mpint` encoding and return its exact bit length.
+///
+/// Rejects empty slices (zero), negative encodings (`raw[0] & 0x80 != 0`), and redundant leading
+/// `0x00` bytes (a leading `0x00` sign byte is permitted only when `raw.len() >= 2` and
+/// `raw[1] & 0x80 != 0`).
+fn validate_positive_mpint_bit_len(raw: &[u8]) -> Result<usize, SshError> {
+    let Some(&first) = raw.first() else {
+        return Err(SshError::HostCertificateInvalid(
+            "rsa mpint parameter must not be empty",
+        ));
+    };
+    if first & 0x80 != 0 {
+        return Err(SshError::HostCertificateInvalid(
+            "rsa mpint parameter must be positive",
+        ));
+    }
+    let magnitude = if first == 0x00 {
+        let Some(&second) = raw.get(1) else {
+            return Err(SshError::HostCertificateInvalid(
+                "rsa mpint parameter has redundant leading zero byte",
+            ));
+        };
+        if second & 0x80 == 0 {
+            return Err(SshError::HostCertificateInvalid(
+                "rsa mpint parameter has redundant leading zero byte",
+            ));
+        }
+        &raw[1..]
+    } else {
+        raw
+    };
+    let top_bits = 8usize - (magnitude[0].leading_zeros() as usize);
+    Ok((magnitude.len() - 1) * 8 + top_bits)
+}
 
 /// Encode a canonical RFC 8709 `ssh-ed25519` public-key wire blob
 /// (`string "ssh-ed25519" || string <32-byte key>`).
@@ -262,9 +305,16 @@ impl OpenSshCertificate {
                 let n = r
                     .read_bytes_bounded(1024)
                     .map_err(|_| SshError::HostCertificateInvalid("malformed rsa modulus"))?;
-                if e.is_empty() || n.len() < 256 {
+                let e_bits = validate_positive_mpint_bit_len(e)?;
+                let n_bits = validate_positive_mpint_bit_len(n)?;
+                if e_bits < 2 || e.last().is_none_or(|&last| last & 1 == 0) {
                     return Err(SshError::HostCertificateInvalid(
-                        "rsa certificate public key parameters are below minimum strength",
+                        "rsa certificate public exponent must be an odd integer >= 3",
+                    ));
+                }
+                if n_bits < MIN_RSA_MODULUS_BITS {
+                    return Err(SshError::HostCertificateInvalid(
+                        "rsa certificate modulus is below 2048-bit minimum strength",
                     ));
                 }
                 subj.write_bytes(b"ssh-rsa")
@@ -453,7 +503,7 @@ fn parse_principals(blob: &[u8]) -> Result<Vec<String>, SshError> {
 
 fn parse_option_pairs(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SshError> {
     let mut r = SshWireReader::new(blob);
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     while r.remaining() > 0 {
         if out.len() == 32 {
             return Err(SshError::HostCertificateInvalid(
@@ -466,6 +516,13 @@ fn parse_option_pairs(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SshError> {
         if name.is_empty() {
             return Err(SshError::HostCertificateInvalid(
                 "certificate option name must not be empty",
+            ));
+        }
+        if let Some((prev_name, _)) = out.last()
+            && name.as_bytes() <= prev_name.as_bytes()
+        {
+            return Err(SshError::HostCertificateInvalid(
+                "certificate option names must be unique and in strictly increasing lexical order",
             ));
         }
         let data = r
@@ -581,6 +638,16 @@ impl SshHostIdentityPolicy {
         match self {
             Self::PinnedHostKey { expected_sha512 } => *expected_sha512,
             Self::PinnedHostCa(ca) => ca.ca_key_sha512,
+        }
+    }
+
+    /// Returns the configured conservative clock-uncertainty margin in seconds (`0` for direct
+    /// host-key pins, or `ca.clock_uncertainty_secs` for Host CA policies).
+    #[must_use]
+    pub const fn clock_uncertainty_secs(&self) -> u64 {
+        match self {
+            Self::PinnedHostKey { .. } => 0,
+            Self::PinnedHostCa(ca) => ca.clock_uncertainty_secs,
         }
     }
 }
@@ -1347,11 +1414,15 @@ mod tests {
             })
         }));
 
+        // Canonical 2048-bit RSA modulus (256 magnitude bytes with MSB set -> 0x00 sign prefix).
+        let mut rsa_2048_n = vec![0x00u8; 257];
+        rsa_2048_n[1] = 0x80;
+        rsa_2048_n[256] = 0x01;
         let rsa_ok = build_raw_cert(
             "ssh-rsa-cert-v01@openssh.com",
             &|w| {
                 w.write_bytes(&[0x01, 0x00, 0x01])?;
-                w.write_bytes(&[0xCC; 256])
+                w.write_bytes(&rsa_2048_n)
             },
             &["rsa.example"],
             &[],
@@ -1365,6 +1436,131 @@ mod tests {
             OpenSshCertificate::parse(b)
                 .is_ok_and(|c| extract_ssh_key_type(&c.subject_public_key_blob) == Ok("ssh-rsa"))
         }));
+
+        // 2049-bit RSA modulus (257 bytes without leading zero) and minimal odd e = 3 accepted.
+        let mut rsa_2049_n = vec![0x00u8; 257];
+        rsa_2049_n[0] = 0x01;
+        rsa_2049_n[256] = 0x01;
+        let rsa_2049_ok = build_raw_cert(
+            "ssh-rsa-cert-v01@openssh.com",
+            &|w| {
+                w.write_bytes(&[0x03])?;
+                w.write_bytes(&rsa_2049_n)
+            },
+            &["rsa.example"],
+            &[],
+            &[],
+            &[],
+            b"ca-key",
+            b"sig",
+            &[],
+        );
+        assert!(
+            rsa_2049_ok
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_ok())
+        );
+
+        // Exact 2047-bit RSA modulus (256 bytes, MSB clear: 0x7F...) rejected.
+        let mut rsa_2047_n = vec![0xFFu8; 256];
+        rsa_2047_n[0] = 0x7F;
+        let bad_rsa_2047 = build_raw_cert(
+            "ssh-rsa-cert-v01@openssh.com",
+            &|w| {
+                w.write_bytes(&[0x01, 0x00, 0x01])?;
+                w.write_bytes(&rsa_2047_n)
+            },
+            &["h"],
+            &[],
+            &[],
+            &[],
+            b"ca",
+            b"sig",
+            &[],
+        );
+        assert!(
+            bad_rsa_2047
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // Negative mpint modulus (MSB set without leading 0x00) rejected.
+        let bad_rsa_neg_n = build_raw_cert(
+            "ssh-rsa-cert-v01@openssh.com",
+            &|w| {
+                w.write_bytes(&[0x01, 0x00, 0x01])?;
+                w.write_bytes(&[0xCC; 256])
+            },
+            &["h"],
+            &[],
+            &[],
+            &[],
+            b"ca",
+            b"sig",
+            &[],
+        );
+        assert!(
+            bad_rsa_neg_n
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // Redundant leading 0x00 padding in modulus or single-zero slice rejected.
+        let mut rsa_padded_n = vec![0x00u8; 257];
+        rsa_padded_n[1] = 0x7F;
+        let mut rsa_double_zero_n = vec![0x00u8; 258];
+        rsa_double_zero_n[2] = 0x80;
+        for bad_n in [rsa_padded_n, rsa_double_zero_n, vec![0x00]] {
+            let bad = build_raw_cert(
+                "ssh-rsa-cert-v01@openssh.com",
+                &|w| {
+                    w.write_bytes(&[0x01, 0x00, 0x01])?;
+                    w.write_bytes(&bad_n)
+                },
+                &["h"],
+                &[],
+                &[],
+                &[],
+                b"ca",
+                b"sig",
+                &[],
+            );
+            assert!(
+                bad.as_ref()
+                    .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+            );
+        }
+
+        // Degenerate, even, negative, or non-canonical RSA public exponents rejected.
+        for bad_e in [
+            &[][..],
+            &[0x00][..],
+            &[0x01][..],
+            &[0x02][..],
+            &[0x04][..],
+            &[0x80, 0x01][..],
+            &[0x00, 0x03][..],
+        ] {
+            let bad = build_raw_cert(
+                "ssh-rsa-cert-v01@openssh.com",
+                &|w| {
+                    w.write_bytes(bad_e)?;
+                    w.write_bytes(&rsa_2048_n)
+                },
+                &["h"],
+                &[],
+                &[],
+                &[],
+                b"ca",
+                b"sig",
+                &[],
+            );
+            assert!(
+                bad.as_ref()
+                    .is_ok_and(|b| OpenSshCertificate::parse(b).is_err()),
+                "exponent {bad_e:02x?} must be rejected"
+            );
+        }
 
         // Reject non-PROTOCOL.certkeys RSA wire cert alg `rsa-sha2-512-cert-v01@openssh.com`,
         // bad ed25519 key len, bad sk key len / empty app, bad ecdsa/sk-ecdsa curves/points,
@@ -1694,7 +1890,74 @@ mod tests {
                 .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
         );
 
-        let many_opts: Vec<(&str, &[u8])> = vec![("ext", b""); 33];
+        // Duplicate or lexically out-of-order critical options and extensions fail closed per
+        // OpenSSH PROTOCOL.certkeys.
+        for bad_pairs in [
+            &[("dup", b"1".as_slice()), ("dup", b"2".as_slice())][..],
+            &[("z-opt", b"".as_slice()), ("a-opt", b"".as_slice())][..],
+            &[("permit-pty", b"".as_slice()), ("no-pty", b"".as_slice())][..],
+        ] {
+            let bad_crit = build_raw_cert(
+                "ssh-ed25519-cert-v01@openssh.com",
+                &|w| w.write_bytes(&[0x11; 32]),
+                &["h"],
+                bad_pairs,
+                &[],
+                &[],
+                b"ca",
+                b"sig",
+                &[],
+            );
+            assert!(
+                bad_crit
+                    .as_ref()
+                    .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+            );
+            let bad_ext = build_raw_cert(
+                "ssh-ed25519-cert-v01@openssh.com",
+                &|w| w.write_bytes(&[0x11; 32]),
+                &["h"],
+                &[],
+                bad_pairs,
+                &[],
+                b"ca",
+                b"sig",
+                &[],
+            );
+            assert!(
+                bad_ext
+                    .as_ref()
+                    .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+            );
+        }
+
+        // Exact ceiling of 32 distinct lexically sorted extensions passes; 33 fails closed.
+        let opt_names: Vec<String> = (0..33).map(|i| format!("ext-{i:02}")).collect();
+        let exact_32_opts: Vec<(&str, &[u8])> = opt_names[..32]
+            .iter()
+            .map(|n| (n.as_str(), b"".as_slice()))
+            .collect();
+        let exact_32_cert = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &exact_32_opts,
+            &[],
+            b"ca",
+            b"sig",
+            &[],
+        );
+        assert!(
+            exact_32_cert
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_ok_and(|c| c.extensions.len() == 32))
+        );
+
+        let many_opts: Vec<(&str, &[u8])> = opt_names
+            .iter()
+            .map(|n| (n.as_str(), b"".as_slice()))
+            .collect();
         let over_opts = build_raw_cert(
             "ssh-ed25519-cert-v01@openssh.com",
             &|w| w.write_bytes(&[0x11; 32]),
@@ -1711,6 +1974,19 @@ mod tests {
                 .as_ref()
                 .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
         );
+
+        // Verify ADMITTED_CERT_TYPES matches the exact unique wire_key_type set of certificate
+        // bindings in SSH_HOST_KEY_BINDINGS.
+        let mut expected_wire_certs: Vec<&str> = crate::wire::SSH_HOST_KEY_BINDINGS
+            .iter()
+            .filter(|b| b.is_certificate)
+            .map(|b| b.wire_key_type)
+            .collect();
+        expected_wire_certs.sort_unstable();
+        expected_wire_certs.dedup();
+        let mut parser_certs: Vec<&str> = ADMITTED_CERT_TYPES.to_vec();
+        parser_certs.sort_unstable();
+        assert_eq!(parser_certs, expected_wire_certs);
 
         // Every strict prefix of each valid certificate format must fail closed without panicking.
         let ed_ok = build_raw_cert(

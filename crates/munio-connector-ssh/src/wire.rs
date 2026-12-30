@@ -52,6 +52,157 @@ pub const MAX_SSH_ALGORITHM_NAME_BYTES: usize = 64;
 /// `mlkem768x25519-sha256`. `sntrup761x25519-sha512` is never offered by default.
 pub const DEFAULT_OFFERED_SSH_KEX: [&str; 1] = [SSH_PQ_KEX_PREFERRED];
 
+/// Canonical binding between an SSH negotiated host-key/certificate algorithm, the leading wire
+/// key-type identifier carried in the presented host key or OpenSSH certificate blob, and the
+/// SSH signature algorithm verified over exchange hash `H`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshHostKeyBinding {
+    /// Negotiated `server_host_key_algorithms` identifier in `SSH_MSG_KEXINIT`.
+    pub negotiated_algorithm: &'static str,
+    /// Leading SSH wire key-type or certificate-type identifier in the presented blob.
+    pub wire_key_type: &'static str,
+    /// Required signature algorithm verified over exchange hash `H`.
+    pub signature_algorithm: &'static str,
+    /// `true` iff this entry represents an OpenSSH certificate v01 (`-cert-v01@openssh.com`).
+    pub is_certificate: bool,
+    /// `true` iff this entry is admitted by default without a legacy peer exception.
+    pub admitted_by_default: bool,
+}
+
+/// Single source of truth for every SSH host-key and host-certificate algorithm supported by
+/// Munio (both modern defaults and bounded legacy peer exceptions).
+pub const SSH_HOST_KEY_BINDINGS: [SshHostKeyBinding; 16] = [
+    SshHostKeyBinding {
+        negotiated_algorithm: "ssh-ed25519-cert-v01@openssh.com",
+        wire_key_type: "ssh-ed25519-cert-v01@openssh.com",
+        signature_algorithm: "ssh-ed25519",
+        is_certificate: true,
+        admitted_by_default: true,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "sk-ssh-ed25519-cert-v01@openssh.com",
+        wire_key_type: "sk-ssh-ed25519-cert-v01@openssh.com",
+        signature_algorithm: "sk-ssh-ed25519@openssh.com",
+        is_certificate: true,
+        admitted_by_default: true,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        wire_key_type: "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        signature_algorithm: "ecdsa-sha2-nistp384",
+        is_certificate: true,
+        admitted_by_default: true,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ssh-ed25519",
+        wire_key_type: "ssh-ed25519",
+        signature_algorithm: "ssh-ed25519",
+        is_certificate: false,
+        admitted_by_default: true,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "sk-ssh-ed25519@openssh.com",
+        wire_key_type: "sk-ssh-ed25519@openssh.com",
+        signature_algorithm: "sk-ssh-ed25519@openssh.com",
+        is_certificate: false,
+        admitted_by_default: true,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ecdsa-sha2-nistp384",
+        wire_key_type: "ecdsa-sha2-nistp384",
+        signature_algorithm: "ecdsa-sha2-nistp384",
+        is_certificate: false,
+        admitted_by_default: true,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        wire_key_type: "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        signature_algorithm: "ecdsa-sha2-nistp256",
+        is_certificate: true,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        wire_key_type: "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        signature_algorithm: "ecdsa-sha2-nistp521",
+        is_certificate: true,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        wire_key_type: "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        signature_algorithm: "sk-ecdsa-sha2-nistp256@openssh.com",
+        is_certificate: true,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "rsa-sha2-512-cert-v01@openssh.com",
+        wire_key_type: "ssh-rsa-cert-v01@openssh.com",
+        signature_algorithm: "rsa-sha2-512",
+        is_certificate: true,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "rsa-sha2-256-cert-v01@openssh.com",
+        wire_key_type: "ssh-rsa-cert-v01@openssh.com",
+        signature_algorithm: "rsa-sha2-256",
+        is_certificate: true,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ecdsa-sha2-nistp256",
+        wire_key_type: "ecdsa-sha2-nistp256",
+        signature_algorithm: "ecdsa-sha2-nistp256",
+        is_certificate: false,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "ecdsa-sha2-nistp521",
+        wire_key_type: "ecdsa-sha2-nistp521",
+        signature_algorithm: "ecdsa-sha2-nistp521",
+        is_certificate: false,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "sk-ecdsa-sha2-nistp256@openssh.com",
+        wire_key_type: "sk-ecdsa-sha2-nistp256@openssh.com",
+        signature_algorithm: "sk-ecdsa-sha2-nistp256@openssh.com",
+        is_certificate: false,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "rsa-sha2-512",
+        wire_key_type: "ssh-rsa",
+        signature_algorithm: "rsa-sha2-512",
+        is_certificate: false,
+        admitted_by_default: false,
+    },
+    SshHostKeyBinding {
+        negotiated_algorithm: "rsa-sha2-256",
+        wire_key_type: "ssh-rsa",
+        signature_algorithm: "rsa-sha2-256",
+        is_certificate: false,
+        admitted_by_default: false,
+    },
+];
+
+/// Look up a supported SSH host-key or host-certificate binding by certificate mode, negotiated
+/// algorithm, leading wire key type, and exchange-hash signature algorithm.
+#[must_use]
+pub fn find_host_key_binding(
+    is_certificate: bool,
+    negotiated_algorithm: &str,
+    wire_key_type: &str,
+    signature_algorithm: &str,
+) -> Option<&'static SshHostKeyBinding> {
+    SSH_HOST_KEY_BINDINGS.iter().find(|b| {
+        b.is_certificate == is_certificate
+            && b.negotiated_algorithm == negotiated_algorithm
+            && b.wire_key_type == wire_key_type
+            && b.signature_algorithm == signature_algorithm
+    })
+}
+
 /// Modern admitted SSH host-key and host-certificate public key algorithms.
 pub const ADMITTED_SSH_HOST_KEY_ALGORITHMS: [&str; 6] = [
     "ssh-ed25519-cert-v01@openssh.com",
@@ -60,6 +211,23 @@ pub const ADMITTED_SSH_HOST_KEY_ALGORITHMS: [&str; 6] = [
     "ssh-ed25519",
     "sk-ssh-ed25519@openssh.com",
     "ecdsa-sha2-nistp384",
+];
+
+/// Closed allowlist of legacy SSH host-key and host-certificate algorithms eligible for explicit
+/// opt-in via a verified `LegacyMechanismException`.
+///
+/// Unconditionally excludes SHA-1 RSA (`ssh-rsa`), DSA (`ssh-dss`), and unrecognized identifiers.
+pub const PERMITTED_LEGACY_SSH_HOST_KEY_ALGORITHMS: [&str; 10] = [
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "rsa-sha2-512-cert-v01@openssh.com",
+    "rsa-sha2-256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp521",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
 ];
 
 /// Modern admitted SSH AEAD ciphers (implicit integrity; separate MAC algorithm is ignored per
@@ -77,21 +245,68 @@ const ADMITTED_SSH_ALL_CIPHERS: [&str; 3] = [
     "aes256-ctr",
 ];
 
+/// Closed allowlist of legacy SSH ciphers eligible for explicit opt-in via a verified
+/// `LegacyMechanismException`.
+///
+/// Unconditionally excludes CBC modes (`*-cbc`), RC4 (`arcfour*`), DES/3DES/Blowfish/CAST, and
+/// `none`.
+pub const PERMITTED_LEGACY_SSH_CIPHERS: [&str; 3] =
+    ["aes128-gcm@openssh.com", "aes192-ctr", "aes128-ctr"];
+
 /// Modern admitted SSH Encrypt-then-MAC algorithms.
 pub const ADMITTED_SSH_MAC_ALGORITHMS: [&str; 2] = [
     "hmac-sha2-512-etm@openssh.com",
     "hmac-sha2-256-etm@openssh.com",
 ];
 
-/// Unconditionally prohibited cipher and MAC names (even under a legacy peer exception).
-const PROHIBITED_ALGORITHMS: [&str; 6] = [
-    "none",
-    "arcfour",
-    "arcfour128",
-    "arcfour256",
-    "3des-cbc",
-    "hmac-md5",
-];
+/// Closed allowlist of legacy SSH MAC algorithms eligible for explicit opt-in via a verified
+/// `LegacyMechanismException`.
+///
+/// Unconditionally excludes MD5, SHA-1, truncated MACs (`*-96`), UMAC-64, and `none`.
+pub const PERMITTED_LEGACY_SSH_MAC_ALGORITHMS: [&str; 2] = ["hmac-sha2-512", "hmac-sha2-256"];
+
+/// Wire negotiation category of an SSH non-KEX algorithm admitted by Munio's closed tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyNonKexCategory {
+    /// Plain (non-certificate) SSH host public-key algorithm.
+    HostKeyPlain,
+    /// OpenSSH host certificate v01 algorithm.
+    HostKeyCertificate,
+    /// Symmetric encryption cipher.
+    Cipher,
+    /// Non-AEAD message authentication code.
+    Mac,
+}
+
+/// Classify `alg` into its exact wire category if and only if it belongs to Munio's closed
+/// admitted (modern or permitted legacy) SSH host-key, cipher, or MAC tables.
+///
+/// Returns `None` for any prohibited, unsupported, unknown, or KEX algorithm (including CBC
+/// ciphers, RC4, DES/3DES, MD5/SHA-1 MACs, DSA, SHA-1 `ssh-rsa`, and `none`).
+#[must_use]
+pub fn classify_legacy_non_kex_algorithm(alg: &str) -> Option<LegacyNonKexCategory> {
+    if let Some(binding) = SSH_HOST_KEY_BINDINGS
+        .iter()
+        .find(|b| b.negotiated_algorithm == alg)
+    {
+        return Some(if binding.is_certificate {
+            LegacyNonKexCategory::HostKeyCertificate
+        } else {
+            LegacyNonKexCategory::HostKeyPlain
+        });
+    }
+    if slice_contains_str(&ADMITTED_SSH_ALL_CIPHERS, alg)
+        || slice_contains_str(&PERMITTED_LEGACY_SSH_CIPHERS, alg)
+    {
+        return Some(LegacyNonKexCategory::Cipher);
+    }
+    if slice_contains_str(&ADMITTED_SSH_MAC_ALGORITHMS, alg)
+        || slice_contains_str(&PERMITTED_LEGACY_SSH_MAC_ALGORITHMS, alg)
+    {
+        return Some(LegacyNonKexCategory::Mac);
+    }
+    None
+}
 
 /// Bounded RFC 4251 binary wire reader.
 #[derive(Debug, Clone)]
@@ -598,11 +813,11 @@ fn slice_contains_str(list: &[&str], needle: &str) -> bool {
     false
 }
 
-/// Returns `true` if `cipher` is an admitted AEAD cipher whose integrity tag replaces separate
-/// MAC negotiation.
+/// Returns `true` if `cipher` is an admitted or permitted-legacy AEAD cipher whose integrity tag
+/// replaces separate MAC negotiation (RFC 5647 AES-GCM and OpenSSH `chacha20-poly1305`).
 #[must_use]
 pub fn is_aead_cipher(cipher: &str) -> bool {
-    slice_contains_str(&ADMITTED_SSH_AEAD_CIPHERS, cipher)
+    slice_contains_str(&ADMITTED_SSH_AEAD_CIPHERS, cipher) || cipher == "aes128-gcm@openssh.com"
 }
 
 #[expect(
@@ -637,16 +852,14 @@ fn first_common_kex<'a>(client: &'a [&'a str], server: &[&str]) -> Option<&'a st
 fn check_non_kex_algorithm(
     alg: &str,
     modern_admitted: &[&str],
+    permitted_legacy: &[&str],
     legacy_allowlist: &[&str],
     refusal_msg: &'static str,
 ) -> Result<bool, SshError> {
-    if slice_contains_str(&PROHIBITED_ALGORITHMS, alg) {
-        return Err(SshError::LegacyMechanismRefused(refusal_msg));
-    }
     if slice_contains_str(modern_admitted, alg) {
         return Ok(false);
     }
-    if slice_contains_str(legacy_allowlist, alg) {
+    if slice_contains_str(permitted_legacy, alg) && slice_contains_str(legacy_allowlist, alg) {
         return Ok(true);
     }
     Err(SshError::LegacyMechanismRefused(refusal_msg))
@@ -711,6 +924,7 @@ fn negotiate_kexinit_slices<'a>(
     let hk_legacy = check_non_kex_algorithm(
         host_key,
         &ADMITTED_SSH_HOST_KEY_ALGORITHMS,
+        &PERMITTED_LEGACY_SSH_HOST_KEY_ALGORITHMS,
         legacy_non_kex_allowlist,
         "negotiated SSH host-key algorithm is not admitted",
     )?;
@@ -723,6 +937,7 @@ fn negotiate_kexinit_slices<'a>(
     let c2s_legacy = check_non_kex_algorithm(
         enc_c2s,
         &ADMITTED_SSH_ALL_CIPHERS,
+        &PERMITTED_LEGACY_SSH_CIPHERS,
         legacy_non_kex_allowlist,
         "negotiated SSH client-to-server cipher is not admitted",
     )?;
@@ -735,6 +950,7 @@ fn negotiate_kexinit_slices<'a>(
     let s2c_legacy = check_non_kex_algorithm(
         enc_s2c,
         &ADMITTED_SSH_ALL_CIPHERS,
+        &PERMITTED_LEGACY_SSH_CIPHERS,
         legacy_non_kex_allowlist,
         "negotiated SSH server-to-client cipher is not admitted",
     )?;
@@ -750,6 +966,7 @@ fn negotiate_kexinit_slices<'a>(
         let is_leg = check_non_kex_algorithm(
             mac,
             &ADMITTED_SSH_MAC_ALGORITHMS,
+            &PERMITTED_LEGACY_SSH_MAC_ALGORITHMS,
             legacy_non_kex_allowlist,
             "negotiated SSH client-to-server MAC is not admitted",
         )?;
@@ -767,6 +984,7 @@ fn negotiate_kexinit_slices<'a>(
         let is_leg = check_non_kex_algorithm(
             mac,
             &ADMITTED_SSH_MAC_ALGORITHMS,
+            &PERMITTED_LEGACY_SSH_MAC_ALGORITHMS,
             legacy_non_kex_allowlist,
             "negotiated SSH server-to-client MAC is not admitted",
         )?;
@@ -811,9 +1029,10 @@ fn negotiate_kexinit_slices<'a>(
 /// Perform RFC 4253 §7.1 first-match algorithm negotiation between `client` and `server`,
 /// enforcing:
 /// - Selected KEX MUST belong to `admitted_kex` (never weakened by `legacy_non_kex_allowlist`).
-/// - Selected host-key, cipher, and MAC algorithms MUST be modern admitted algorithms OR
-///   explicitly listed in `legacy_non_kex_allowlist` (and never unconditionally prohibited such
-///   as `"none"` cipher or `"hmac-md5"`).
+/// - Selected host-key, cipher, and MAC algorithms MUST belong to Munio's modern admitted tables
+///   OR to BOTH the corresponding closed permitted-legacy category table
+///   ([`PERMITTED_LEGACY_SSH_HOST_KEY_ALGORITHMS`], [`PERMITTED_LEGACY_SSH_CIPHERS`],
+///   [`PERMITTED_LEGACY_SSH_MAC_ALGORITHMS`]) AND `legacy_non_kex_allowlist`.
 /// - Compression MUST negotiate `"none"` in both directions to avoid compression side-channels.
 ///
 /// # Errors
@@ -1052,10 +1271,12 @@ mod kani_proofs {
         kani::assume(ck_choice < 4);
         let sk_choice: u8 = kani::any();
         kani::assume(sk_choice < 4);
+        let host_key_idx: u8 = kani::any();
+        kani::assume(host_key_idx < 5);
         let cipher_idx: u8 = kani::any();
-        kani::assume(cipher_idx < 4);
+        kani::assume(cipher_idx < 6);
         let mac_idx: u8 = kani::any();
-        kani::assume(mac_idx < 2);
+        kani::assume(mac_idx < 4);
 
         let client_primary = match ck_choice {
             0 => SSH_PQ_KEX_PREFERRED,
@@ -1069,16 +1290,26 @@ mod kani_proofs {
             2 => SSH_EXT_INFO_CLIENT,
             _ => SSH_PQ_KEX_LATTICE_ONLY,
         };
+        let host_key = match host_key_idx {
+            0 => "ssh-ed25519",
+            1 => "rsa-sha2-512",
+            2 => "ssh-dss",
+            3 => "ssh-rsa",
+            _ => "aes128-ctr",
+        };
         let cipher = match cipher_idx {
             0 => "aes256-gcm@openssh.com",
             1 => "aes256-ctr",
-            2 => "none",
-            _ => "arcfour",
+            2 => "aes128-gcm@openssh.com",
+            3 => "aes128-ctr",
+            4 => "aes128-cbc",
+            _ => "none",
         };
-        let mac = if mac_idx == 0 {
-            "hmac-sha2-512-etm@openssh.com"
-        } else {
-            "hmac-md5"
+        let mac = match mac_idx {
+            0 => "hmac-sha2-512-etm@openssh.com",
+            1 => "hmac-sha2-256",
+            2 => "hmac-sha1",
+            _ => "hmac-md5",
         };
 
         let client_strict_slot = if client_has_strict {
@@ -1096,7 +1327,7 @@ mod kani_proofs {
         let client_kex: &[&str] = &client_kex_arr;
         let server_kex: &[&str] = &server_kex_arr;
 
-        let hk = ["ssh-ed25519"];
+        let hk = [host_key];
         let c2s = [cipher];
         let s2c = ["aes256-gcm@openssh.com"];
         let macs = [mac];
@@ -1125,7 +1356,19 @@ mod kani_proofs {
             &client_slices,
             &server_slices,
             &[SSH_PQ_KEX_PREFERRED],
-            &["curve25519-sha256", "none", "arcfour", "hmac-md5"],
+            &[
+                "curve25519-sha256",
+                "rsa-sha2-512",
+                "ssh-dss",
+                "ssh-rsa",
+                "aes128-gcm@openssh.com",
+                "aes128-ctr",
+                "aes128-cbc",
+                "none",
+                "hmac-sha2-256",
+                "hmac-sha1",
+                "hmac-md5",
+            ],
         );
 
         let accepted = res.is_ok();
@@ -1134,24 +1377,44 @@ mod kani_proofs {
             assert!(server_has_strict);
             assert!(!is_kex_signaling_marker(refs.kex));
             assert!(refs.kex == SSH_PQ_KEX_PREFERRED);
-            assert!(refs.enc_c2s != "none" && refs.enc_c2s != "arcfour");
-            assert!(refs.mac_c2s != Some("hmac-md5"));
+            assert!(refs.host_key == "ssh-ed25519" || refs.host_key == "rsa-sha2-512");
+            assert!(refs.enc_c2s != "aes128-cbc" && refs.enc_c2s != "none");
+            if is_aead_cipher(refs.enc_c2s) {
+                assert!(refs.mac_c2s.is_none());
+            } else {
+                assert!(
+                    refs.mac_c2s == Some("hmac-sha2-512-etm@openssh.com")
+                        || refs.mac_c2s == Some("hmac-sha2-256")
+                );
+            }
         }
         kani::cover!(
-            accepted && cipher_idx == 0,
-            "strict-kex pq negotiation with aead cipher reaches acceptance"
+            accepted && host_key_idx == 0 && cipher_idx == 0,
+            "strict-kex pq negotiation with modern aead cipher reaches acceptance"
         );
         kani::cover!(
-            accepted && cipher_idx == 1,
-            "strict-kex pq negotiation with non-aead cipher and etm mac reaches acceptance"
+            accepted && host_key_idx == 1 && cipher_idx == 2,
+            "strict-kex pq negotiation with permitted legacy host key and legacy aead cipher reaches acceptance"
+        );
+        kani::cover!(
+            accepted && cipher_idx == 3 && mac_idx == 1,
+            "strict-kex pq negotiation with permitted legacy ctr cipher and sha2 mac reaches acceptance"
         );
         kani::cover!(
             !accepted && !server_has_strict,
             "missing strict-kex marker reaches rejection"
         );
         kani::cover!(
-            !accepted && server_has_strict && cipher_idx >= 2,
-            "prohibited cipher reaches rejection even with strict-kex"
+            !accepted && server_has_strict && host_key_idx >= 2,
+            "prohibited or cross-category host key reaches rejection even when allowlisted"
+        );
+        kani::cover!(
+            !accepted && server_has_strict && cipher_idx >= 4,
+            "prohibited cbc or none cipher reaches rejection even when allowlisted"
+        );
+        kani::cover!(
+            !accepted && server_has_strict && cipher_idx == 1 && mac_idx >= 2,
+            "prohibited sha1 or md5 mac reaches rejection for non-aead cipher even when allowlisted"
         );
     }
 }
@@ -1475,20 +1738,204 @@ mod tests {
             );
         }
 
-        // Prohibited `none` cipher rejected even if in legacy allowlist.
-        let mut none_c = client.clone();
-        none_c.encryption_c2s = vec!["none".to_owned()];
-        let mut none_s = server.clone();
-        none_s.encryption_c2s = vec!["none".to_owned()];
-        assert!(
-            negotiate_kexinit(
-                &none_c,
-                &none_s,
-                &[SSH_PQ_KEX_PREFERRED],
-                &["none".to_owned()]
-            )
-            .is_err()
+        // Prohibited ciphers, MACs, weak host keys, and cross-category abuses are unconditionally
+        // rejected even when explicitly listed in `legacy_non_kex_allowlist`.
+        for bad_cipher in [
+            "none",
+            "aes128-cbc",
+            "aes192-cbc",
+            "aes256-cbc",
+            "3des-cbc",
+            "blowfish-cbc",
+            "cast128-cbc",
+            "arcfour",
+            "arcfour128",
+            "arcfour256",
+            "rsa-sha2-512",
+            "hmac-sha2-256",
+        ] {
+            let mut bad_c = client.clone();
+            bad_c.encryption_c2s = vec![bad_cipher.to_owned()];
+            let mut bad_s = server.clone();
+            bad_s.encryption_c2s = vec![bad_cipher.to_owned()];
+            assert!(
+                matches!(
+                    negotiate_kexinit(
+                        &bad_c,
+                        &bad_s,
+                        &[SSH_PQ_KEX_PREFERRED],
+                        &[bad_cipher.to_owned()],
+                    ),
+                    Err(SshError::LegacyMechanismRefused(_))
+                ),
+                "cipher {bad_cipher} must be rejected even if allowlisted"
+            );
+        }
+
+        for bad_mac in [
+            "none",
+            "hmac-md5",
+            "hmac-md5-96",
+            "hmac-sha1",
+            "hmac-sha1-96",
+            "hmac-sha1-etm@openssh.com",
+            "umac-64@openssh.com",
+            "umac-64-etm@openssh.com",
+            "aes128-ctr",
+            "rsa-sha2-512",
+        ] {
+            let mut bad_c = non_aead_c.clone();
+            bad_c.mac_c2s = vec![bad_mac.to_owned()];
+            let mut bad_s = non_aead_s.clone();
+            bad_s.mac_c2s = vec![bad_mac.to_owned()];
+            assert!(
+                matches!(
+                    negotiate_kexinit(
+                        &bad_c,
+                        &bad_s,
+                        &[SSH_PQ_KEX_PREFERRED],
+                        &[bad_mac.to_owned()],
+                    ),
+                    Err(SshError::LegacyMechanismRefused(_))
+                ),
+                "MAC {bad_mac} must be rejected even if allowlisted"
+            );
+        }
+
+        for bad_hk in [
+            "ssh-dss",
+            "ssh-dss-cert-v01@openssh.com",
+            "ssh-rsa",
+            "ssh-rsa-cert-v01@openssh.com",
+            "none",
+            "aes128-ctr",
+            "hmac-sha2-256",
+        ] {
+            let mut bad_c = client.clone();
+            bad_c.server_host_key_algorithms = vec![bad_hk.to_owned()];
+            let mut bad_s = server.clone();
+            bad_s.server_host_key_algorithms = vec![bad_hk.to_owned()];
+            assert!(
+                matches!(
+                    negotiate_kexinit(
+                        &bad_c,
+                        &bad_s,
+                        &[SSH_PQ_KEX_PREFERRED],
+                        &[bad_hk.to_owned()],
+                    ),
+                    Err(SshError::LegacyMechanismRefused(_))
+                ),
+                "host-key {bad_hk} must be rejected even if allowlisted"
+            );
+        }
+
+        // Permitted legacy AEAD cipher `aes128-gcm@openssh.com` requires explicit allowlisting
+        // and skips MAC negotiation per RFC 5647.
+        assert!(is_aead_cipher("aes128-gcm@openssh.com"));
+        assert!(!is_aead_cipher("aes128-ctr"));
+        let mut gcm128_c = client.clone();
+        gcm128_c.encryption_c2s = vec!["aes128-gcm@openssh.com".to_owned()];
+        gcm128_c.encryption_s2c = vec!["aes128-gcm@openssh.com".to_owned()];
+        gcm128_c.mac_c2s = vec!["hmac-md5".to_owned()];
+        gcm128_c.mac_s2c = vec!["hmac-md5".to_owned()];
+        let mut gcm128_s = server.clone();
+        gcm128_s.encryption_c2s = vec!["aes128-gcm@openssh.com".to_owned()];
+        gcm128_s.encryption_s2c = vec!["aes128-gcm@openssh.com".to_owned()];
+        gcm128_s.mac_c2s = vec!["hmac-md5".to_owned()];
+        gcm128_s.mac_s2c = vec!["hmac-md5".to_owned()];
+        assert!(negotiate_kexinit(&gcm128_c, &gcm128_s, &[SSH_PQ_KEX_PREFERRED], &[]).is_err());
+        let neg_gcm128 = negotiate_kexinit(
+            &gcm128_c,
+            &gcm128_s,
+            &[SSH_PQ_KEX_PREFERRED],
+            &["aes128-gcm@openssh.com".to_owned()],
         );
+        assert!(neg_gcm128.is_ok());
+        if let Ok(n) = neg_gcm128 {
+            assert_eq!(n.encryption_c2s, "aes128-gcm@openssh.com");
+            assert_eq!(n.encryption_s2c, "aes128-gcm@openssh.com");
+            assert_eq!(n.mac_c2s, None);
+            assert_eq!(n.mac_s2c, None);
+            assert_eq!(
+                n.legacy_algorithms_used,
+                vec!["aes128-gcm@openssh.com".to_owned()]
+            );
+        }
+
+        // Verify single-source-of-truth host-key binding table invariants and classification.
+        let default_from_table: Vec<&str> = SSH_HOST_KEY_BINDINGS
+            .iter()
+            .filter(|b| b.admitted_by_default)
+            .map(|b| b.negotiated_algorithm)
+            .collect();
+        assert_eq!(default_from_table, ADMITTED_SSH_HOST_KEY_ALGORITHMS);
+        let legacy_from_table: Vec<&str> = SSH_HOST_KEY_BINDINGS
+            .iter()
+            .filter(|b| !b.admitted_by_default)
+            .map(|b| b.negotiated_algorithm)
+            .collect();
+        assert_eq!(legacy_from_table, PERMITTED_LEGACY_SSH_HOST_KEY_ALGORITHMS);
+        for binding in &SSH_HOST_KEY_BINDINGS {
+            let expected_cat = if binding.is_certificate {
+                LegacyNonKexCategory::HostKeyCertificate
+            } else {
+                LegacyNonKexCategory::HostKeyPlain
+            };
+            assert_eq!(
+                classify_legacy_non_kex_algorithm(binding.negotiated_algorithm),
+                Some(expected_cat)
+            );
+            assert_eq!(
+                find_host_key_binding(
+                    binding.is_certificate,
+                    binding.negotiated_algorithm,
+                    binding.wire_key_type,
+                    binding.signature_algorithm,
+                ),
+                Some(binding)
+            );
+            assert_eq!(
+                find_host_key_binding(
+                    !binding.is_certificate,
+                    binding.negotiated_algorithm,
+                    binding.wire_key_type,
+                    binding.signature_algorithm,
+                ),
+                None
+            );
+        }
+        for cipher in ADMITTED_SSH_ALL_CIPHERS
+            .iter()
+            .chain(PERMITTED_LEGACY_SSH_CIPHERS.iter())
+        {
+            assert_eq!(
+                classify_legacy_non_kex_algorithm(cipher),
+                Some(LegacyNonKexCategory::Cipher)
+            );
+        }
+        for mac in ADMITTED_SSH_MAC_ALGORITHMS
+            .iter()
+            .chain(PERMITTED_LEGACY_SSH_MAC_ALGORITHMS.iter())
+        {
+            assert_eq!(
+                classify_legacy_non_kex_algorithm(mac),
+                Some(LegacyNonKexCategory::Mac)
+            );
+        }
+        for unsupported in [
+            "aes128-cbc",
+            "3des-cbc",
+            "arcfour",
+            "none",
+            "hmac-sha1",
+            "hmac-md5",
+            "ssh-rsa",
+            "ssh-dss",
+            "curve25519-sha256",
+            "unknown-alg",
+        ] {
+            assert_eq!(classify_legacy_non_kex_algorithm(unsupported), None);
+        }
 
         // Compression != none rejected.
         let mut zlib_c = client.clone();

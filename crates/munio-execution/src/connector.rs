@@ -1392,6 +1392,33 @@ impl BoundCredential {
         )
     }
 
+    /// Verify credential lifetime conservatively across
+    /// `[now_unix - clock_uncertainty_secs, now_unix + clock_uncertainty_secs]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Lease`] (`ClockUncertaintyOverflow`) on timestamp underflow or
+    /// overflow, or [`ExecutionError::AuthDenied`] if the conservative time window falls outside
+    /// `[issued_at_unix, expires_at_unix)`.
+    pub fn verify_validity_window_with_uncertainty(
+        &self,
+        now_unix: u64,
+        clock_uncertainty_secs: u64,
+    ) -> Result<(), ExecutionError> {
+        let earliest = now_unix
+            .checked_sub(clock_uncertainty_secs)
+            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
+        let latest = now_unix
+            .checked_add(clock_uncertainty_secs)
+            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
+        if earliest < self.issued_at_unix || latest >= self.expires_at_unix {
+            return Err(ExecutionError::AuthDenied(
+                "step-bound credential is expired or not yet active",
+            ));
+        }
+        Ok(())
+    }
+
     /// Verify credential binding and validity conservatively across
     /// `[now_unix - clock_uncertainty_secs, now_unix + clock_uncertainty_secs]`.
     ///
@@ -1426,18 +1453,7 @@ impl BoundCredential {
                 "credential is not bound to this tenant, operation, lease, plan, step, and target",
             ));
         }
-        let earliest = now_unix
-            .checked_sub(clock_uncertainty_secs)
-            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
-        let latest = now_unix
-            .checked_add(clock_uncertainty_secs)
-            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
-        if earliest < self.issued_at_unix || latest >= self.expires_at_unix {
-            return Err(ExecutionError::AuthDenied(
-                "step-bound credential is expired or not yet active",
-            ));
-        }
-        Ok(())
+        self.verify_validity_window_with_uncertainty(now_unix, clock_uncertainty_secs)
     }
 
     /// Digest identifying the bound credential material without exposing raw secret bytes.
