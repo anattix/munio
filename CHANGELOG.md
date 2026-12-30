@@ -15,6 +15,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Pull-request mutation shard parallelism cap (`ci/gates.toml`, `.github/workflows/ci.yml`,
+  `xtask`):**
+  - Added `[ci_capacity].pr_mutation_max_parallel` (`36`) in `ci/gates.toml` and pinned
+    `max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}` on the
+    `mutation-shards` strategy in `.github/workflows/ci.yml` so full-fallback pull requests leave
+    runner capacity available for `main` while `push` and `schedule` runs stay uncapped at `64`.
+  - Extended `cargo xtask policy-check` so `strategy.max-parallel` is admitted solely on
+    `mutation-shards` as the exact pinned expression bound to `[ci_capacity].pr_mutation_max_parallel`
+    (`1..=64`), rejecting bare literals, arbitrary expressions, duplicate keys, or `max-parallel`
+    declarations on any other job.
 - **Canonical Apache-2.0 `LICENSE` text and deterministic `NOTICE` generation (`LICENSE`,
   `NOTICE`, `.gitattributes`, `governance/legal-register.toml`, `xtask`):**
   - Replaced `LICENSE` with the verbatim 11,357-byte Apache License, Version 2.0 text (LF-only,

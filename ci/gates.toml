@@ -559,3 +559,6 @@ cover_exempt_harnesses = []
 schedule = "weekly"
 minimum_publish_age_days = 7
 pending_vet_stubs_are_approval = false
+
+[ci_capacity]
+pr_mutation_max_parallel = 36
