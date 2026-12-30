@@ -3,7 +3,8 @@
 //! Provides three isolated, store-kind-validated persistence engines with zero `unsafe` code and
 //! zero external database dependencies:
 //! - [`floor_store::LocalFloorStore`]: write-ahead-logged, crash-recoverable monotonic trust-floor
-//!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
+//!   store implementing [`munio_contracts::ports::FloorReader`] and
+//!   [`munio_contracts::ports::AnchoredFloorStore`] with strict anchor-first
 //!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
 //!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
 //!   history, configurable generation archive retention with explicit pruning and automatic

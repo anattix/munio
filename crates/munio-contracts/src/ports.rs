@@ -117,18 +117,17 @@ impl ReceiptRecord {
     }
 }
 
-/// Cross-context port for persisting monotonic trust floors (zero IO in `munio-contracts`).
+/// Cross-context read port for persisted monotonic trust floors (zero IO in `munio-contracts`).
 ///
-/// Adapters backed by non-blocking OS file locks may return transient contention errors from both
-/// reads and writes. Callers must treat lock contention as a retryable error (for example via
-/// bounded backoff or serialized access) and must never interpret a contention error as absence of
-/// a persisted floor checkpoint.
+/// Adapters backed by non-blocking OS file locks may return transient contention errors on reads.
+/// Callers must treat lock contention as a retryable error (for example via bounded backoff or
+/// serialized access) and must never interpret a contention error as absence of a persisted floor
+/// checkpoint.
 ///
-/// Crash-durability guarantees depend on the concrete storage adapter and host platform (for
-/// example, Unix local-filesystem adapters flush both file descriptors and parent directories,
-/// whereas platforms without stdlib directory-handle `fsync` provide weaker rename power-loss
-/// guarantees unless backed by a reviewed platform-specific durability implementation).
-pub trait MonotonicFloorStore {
+/// Floor mutations are deliberately excluded from this read port; durable trust-floor advances
+/// MUST flow through [`AnchoredFloorStore`] so every local write is bound to a durable pending
+/// intent and an independently verified freshness-anchor acknowledgement.
+pub trait FloorReader {
     /// Adapter-specific storage error type.
     type Error;
 
@@ -138,17 +137,6 @@ pub trait MonotonicFloorStore {
     ///
     /// Returns `Self::Error` if the underlying store cannot be read.
     fn current_floor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error>;
-
-    /// Atomically advance the floor if and only if `next.epoch > current.epoch`.
-    ///
-    /// Adapters enforcing anchor-first two-phase commits fail closed here and require callers to
-    /// commit through an anchor-verified transition path.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Self::Error` on missing anchor admission, downgrade attempt, conflict, or storage
-    /// failure.
-    fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error>;
 }
 
 /// Structured error classification for [`DurableReceiptStore`] adapters.
@@ -253,10 +241,18 @@ impl core::error::Error for AnchorCheckpointError {}
 /// `AssertedAnchorCheckpoint` distinguishes an external anchor observation produced by an
 /// authenticated [`FreshnessAnchor`] verification boundary from an arbitrary raw
 /// [`FloorCheckpoint`]. Constructing this wrapper is gated behind the `anchor-witness-gate`
-/// Cargo feature (permitted in production solely for `munio-trust-anchor`) and enforces epoch
-/// bounds (`1..=MAX_ADMITTED_FLOOR_EPOCH`). Cryptographic authenticity (signature and trust-root
-/// verification) and freshness (bound challenge-nonce head verification) remain strictly the
-/// responsibility of the [`FreshnessAnchor`] adapter that constructs it.
+/// Cargo feature and enforces epoch bounds (`1..=MAX_ADMITTED_FLOOR_EPOCH`).
+///
+/// **Repository Policy Boundary:** Cargo feature unification is additive across a workspace build
+/// graph: once any dependency (such as `munio-trust-anchor`) activates `anchor-witness-gate`,
+/// other crates sharing that unified `munio-contracts` instance can see `asserted_verified` at
+/// compile time. Feature-disabled `compile_fail` doctests therefore demonstrate only the default
+/// non-unified surface; restricting production construction exclusively to `munio-trust-anchor` is
+/// enforced as a repository policy boundary by `cargo xtask policy-check` (Cargo metadata feature
+/// firewalls plus Rust token source scanning across workspace production targets). Cryptographic
+/// authenticity (signature and trust-root verification) and freshness (bound challenge-nonce head
+/// verification) remain strictly the responsibility of the [`FreshnessAnchor`] adapter that
+/// constructs it.
 #[cfg_attr(
     not(feature = "anchor-witness-gate"),
     doc = "\n```\n# // External callers without `anchor-witness-gate` cannot forge checkpoints.\n```\n\n```compile_fail\nuse munio_contracts::digest::Sha512Digest;\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::ports::{AssertedAnchorCheckpoint, FloorCheckpoint};\n\nlet tid = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\").unwrap();\nlet cp = FloorCheckpoint {\n    tenant_id: tid,\n    epoch: 1,\n    state_digest: Sha512Digest::from_bytes([0x11; 64]),\n};\nlet _forged = AssertedAnchorCheckpoint::asserted_verified(cp);\n```"
@@ -317,10 +313,15 @@ pub struct PendingAdvance {
 /// Acknowledgement record asserted to have been returned by the independent freshness anchor.
 ///
 /// Pure domain crates (`munio-contracts` and `munio-kernel`) are cryptography-free: all fields are
-/// private and construction is restricted behind the `anchor-witness-gate` Cargo feature
-/// (permitted in production solely for `munio-trust-anchor`) so records are minted only after an
-/// upstream cryptographic verification boundary validates the anchor's co-signature, freshness
-/// binding, and canonical payload framing.
+/// private and construction is gated behind the `anchor-witness-gate` Cargo feature so records are
+/// minted only after an upstream cryptographic verification boundary validates the anchor's
+/// co-signature, freshness binding, and canonical payload framing.
+///
+/// **Repository Policy Boundary:** Because Cargo unifies features across a build graph, once
+/// `munio-trust-anchor` enables `anchor-witness-gate`, peer crates in the same unified graph can
+/// see `asserted_verified` at compile time. Production confinement to `munio-trust-anchor` is
+/// enforced by repository policy scanning (`cargo xtask policy-check`), not by Cargo feature
+/// isolation alone.
 ///
 /// ```compile_fail
 /// use munio_contracts::digest::Sha512Digest;
@@ -413,8 +414,10 @@ enum AnchorAckStateInner {
 ///
 /// Safe non-committing states ([`Self::uncertain`] and [`Self::absent`]) may be constructed by any
 /// caller. Constructing an asserted-verified state (`AnchorAckState::asserted_verified`) is gated
-/// behind the `anchor-witness-gate` Cargo feature (permitted in production solely for
-/// `munio-trust-anchor`).
+/// behind the `anchor-witness-gate` Cargo feature; because Cargo feature unification exposes the
+/// constructor across unified build graphs that include `munio-trust-anchor`, production
+/// confinement to `munio-trust-anchor` is enforced by repository policy scanning
+/// (`cargo xtask policy-check`), not by Cargo feature isolation alone.
 #[cfg_attr(
     not(feature = "anchor-witness-gate"),
     doc = "\n```compile_fail\nuse munio_contracts::ports::{AnchorAckRecord, AnchorAckState};\n\nfn forge(record: AnchorAckRecord) -> AnchorAckState {\n    AnchorAckState::asserted_verified(record)\n}\n```"
@@ -469,10 +472,15 @@ impl AnchorAckState {
 
 /// Storage-neutral port for anchor-first two-phase monotonic trust-floor persistence.
 ///
-/// Extends [`MonotonicFloorStore`] with durable pending-intent recording prior to anchor
-/// submission, exact-intent withdrawal after confirmed pre-commit refusal or conflict, and
-/// anchored two-phase commit after independent anchor verification.
-pub trait AnchoredFloorStore: MonotonicFloorStore {
+/// Extends [`FloorReader`] with durable pending-intent recording prior to anchor submission,
+/// exact-intent withdrawal after confirmed pre-commit refusal or conflict, and anchored two-phase
+/// commit after independent anchor verification.
+///
+/// Crash-durability guarantees depend on the concrete storage adapter and host platform (for
+/// example, Unix local-filesystem adapters flush both file descriptors and parent directories,
+/// whereas platforms without stdlib directory-handle `fsync` provide weaker rename power-loss
+/// guarantees unless backed by a reviewed platform-specific durability implementation).
+pub trait AnchoredFloorStore: FloorReader {
     /// Durably persist `pending` before submitting the advance to the independent freshness
     /// anchor.
     ///

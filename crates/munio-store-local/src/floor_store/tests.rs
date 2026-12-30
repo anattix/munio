@@ -84,11 +84,6 @@ fn anchored_commits_enforce_monotonicity_pending_intent_and_fail_closed_unanchor
 
     let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
 
-    // Unanchored MonotonicFloorStore::compare_and_advance fails closed with UnsupportedOperation.
-    assert!(matches!(
-        store.compare_and_advance(cp1.clone()),
-        Err(LocalStoreError::UnsupportedOperation(_))
-    ));
     // Commit without durable pending intent fails closed with PendingIntentRequired.
     assert!(matches!(
         store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?)),

@@ -1801,14 +1801,13 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
     acknowledge_checkpoint(&mut client, cp2.clone())?;
     // Duplicate acknowledge of head checkpoint at epoch 2 succeeds idempotently.
     acknowledge_checkpoint(&mut client, cp2.clone())?;
-    // Re-acknowledging an earlier checkpoint below the current anchor head MUST fail closed
-    // with SequenceRegression so a rolled-back local store cannot commit stale state.
+    // Re-acknowledging an already-committed earlier checkpoint below the current anchor head MUST
+    // preserve uncertainty (`AnchorAckState::uncertain`) rather than returning a verified commit
+    // (which would let a rolled-back local store commit stale state) or a `ConfirmedRefusal`
+    // (which would cause callers to withdraw an already-committed pending intent).
     assert_eq!(
         acknowledge_checkpoint(&mut client, cp1),
-        Err(TrustAnchorError::SequenceRegression {
-            current: 2,
-            candidate: 1,
-        })
+        Ok(AnchorAckState::uncertain())
     );
     assert_eq!(
         client
@@ -3719,9 +3718,11 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
-    // 5. Historical FreshnessAnchor::acknowledge (< head) fails closed with SequenceRegression,
-    //    and duplicate acknowledge at head (== head) fails closed with Conflict when replay
-    //    returns empty entries or a mismatched sequence.
+    // 5. Historical FreshnessAnchor::acknowledge (< head) for an already-committed candidate
+    //    preserves uncertainty (`AnchorAckState::uncertain`), while a non-committed candidate
+    //    disproven by authenticated history fails closed with SequenceRegression, and duplicate
+    //    acknowledge at head (== head) fails closed with CorruptLog when replay returns empty
+    //    entries or a mismatched sequence.
     let mut stale_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
         ScriptedLiveTransport {
             head: Ok(head_ok.clone()),
@@ -3743,10 +3744,7 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
                 state_digest: r1.state_digest,
             }
         ),
-        Err(TrustAnchorError::SequenceRegression {
-            current: 2,
-            candidate: 1,
-        })
+        Ok(AnchorAckState::uncertain())
     );
     for (bad_replay, expected_err) in [
         (

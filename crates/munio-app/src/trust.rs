@@ -7,9 +7,9 @@ use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::ports::{
     AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, DurableReceiptStore,
-    FloorCheckpoint, FreshnessAnchor, FreshnessAnchorError, FreshnessAnchorErrorKind,
-    MAX_ADMITTED_FLOOR_EPOCH, MonotonicFloorStore, PendingAdvance, ReceiptRecord,
-    ReceiptStoreError, ReceiptStoreErrorKind,
+    FloorCheckpoint, FloorReader, FreshnessAnchor, FreshnessAnchorError, FreshnessAnchorErrorKind,
+    MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance, ReceiptRecord, ReceiptStoreError,
+    ReceiptStoreErrorKind,
 };
 use munio_kernel::trust::{
     AdvanceOutcome, AnchorRead, FloorAdmission, FloorReceiptObservation, FloorVector,
@@ -262,7 +262,7 @@ where
 /// 6. Durable anchored local commit via [`AnchoredFloorStore::commit_anchored_advance`], passing
 ///    through the authenticated [`AssertedAnchorCheckpoint`] returned earlier without promoting raw
 ///    checkpoints, and
-/// 7. Post-commit read-back verification via [`MonotonicFloorStore::current_floor`] confirming
+/// 7. Post-commit read-back verification via [`FloorReader::current_floor`] confirming
 ///    that the local store now observes the committed tenant and at least `committed_epoch` (with
 ///    exact `state_digest` equality when at `committed_epoch`, admitting a higher same-tenant
 ///    epoch from a subsequent legitimate monotonic advance).
@@ -430,7 +430,7 @@ pub fn check_restore_admission<S>(
     anchor_read: &RestoreAnchorRead,
 ) -> Result<RestoreCheckReport, AppError>
 where
-    S: MonotonicFloorStore,
+    S: FloorReader,
     S::Error: Display,
 {
     let local_epoch = store
@@ -540,7 +540,7 @@ mod tests {
         fail_write: bool,
     }
 
-    impl MonotonicFloorStore for MemFloorStore {
+    impl FloorReader for MemFloorStore {
         type Error = &'static str;
 
         fn current_floor(
@@ -551,10 +551,6 @@ mod tests {
                 return Err("read error");
             }
             Ok(self.floors.get(tenant_id).cloned())
-        }
-
-        fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
-            Err("unanchored compare_and_advance disabled")
         }
     }
 
@@ -1408,16 +1404,13 @@ mod tests {
         // 8. Documented idempotent absence (`Ok(false)` from withdraw_pending_intent) preserves
         //    the primary refusal/conflict diagnosis cleanly.
         struct AbsentWithdrawStore(MemFloorStore);
-        impl MonotonicFloorStore for AbsentWithdrawStore {
+        impl FloorReader for AbsentWithdrawStore {
             type Error = &'static str;
             fn current_floor(
                 &self,
                 tenant_id: &TenantId,
             ) -> Result<Option<FloorCheckpoint>, Self::Error> {
                 self.0.current_floor(tenant_id)
-            }
-            fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error> {
-                self.0.compare_and_advance(next)
             }
         }
         impl AnchoredFloorStore for AbsentWithdrawStore {
@@ -1635,16 +1628,7 @@ mod tests {
         };
         assert_eq!(storage_err.code(), "receipt_store_append_failed");
         assert_eq!(storage_err.exit_code(), MunioExitCode::GeneralError);
-
-        assert!(
-            store
-                .compare_and_advance(FloorCheckpoint {
-                    tenant_id: tid,
-                    epoch: 1,
-                    state_digest: digest,
-                })
-                .is_err()
-        );
+        let _ = store.current_floor(&tid)?;
         Ok(())
     }
 
@@ -1667,7 +1651,7 @@ mod tests {
             commit_called: bool,
         }
 
-        impl MonotonicFloorStore for ReadbackFaultStore {
+        impl FloorReader for ReadbackFaultStore {
             type Error = &'static str;
 
             fn current_floor(
@@ -1703,10 +1687,6 @@ mod tests {
                     }
                     ReadbackMode::ConcurrentAdvance(newer) => Ok(Some(newer.clone())),
                 }
-            }
-
-            fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error> {
-                self.inner.compare_and_advance(next)
             }
         }
 

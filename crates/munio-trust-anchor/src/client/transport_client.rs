@@ -252,8 +252,15 @@ impl SigningEpochFloorStore for InMemorySigningEpochFloorStore {
 ///   the existing head record against `latest_checkpoint_digest` so retries preserve the exact
 ///   original floor vector, while differing coordinates, `state_digest`, or head digest fail
 ///   closed with [`TrustAnchorError::Conflict`].
-/// - **Regressing sequence (`pending.sequence < latest_sequence`):** always fails closed with
-///   [`TrustAnchorError::SequenceRegression`].
+/// - **Regressing sequence (`pending.sequence < latest_sequence`):** queries and cryptographically
+///   verifies the historical anchor entry at `pending.sequence`. Only an authenticated same-anchor
+///   entry proving a different coordinate or `state_digest` committed at `pending.sequence` fails
+///   closed with [`TrustAnchorError::SequenceRegression`] (`ConfirmedRefusal`); if history proves
+///   the exact pending candidate already committed (and was since superseded by `latest_sequence`)
+///   or if historical evidence cannot be read/authenticated (for example due to history compaction
+///   or transport error), the client fails closed with [`TrustAnchorError::OutcomeUncertain`]
+///   (mapped to [`AnchorAckState::uncertain`] by [`FreshnessAnchor::acknowledge_pending`]) so
+///   callers neither commit stale state nor withdraw an already-committed pending intent.
 ///
 /// Inside [`Self::acknowledge_record`], the signed anchor acknowledgement binds the canonical
 /// digest of the submitted [`AnchoredFloorRecord`] (which cryptographically commits to
@@ -920,20 +927,20 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
         let head = self
             .transport
             .read_fresh_head(challenge.tenant_id(), challenge.nonce())
-            .map_err(map_transport_to_anchor_error)?;
-        let verified_head = self.verifier.verify_fresh_head_signature_only(
-            &head,
-            challenge.tenant_id(),
-            challenge.nonce(),
-        )?;
+            .map_err(map_recovery_read_transport_to_anchor_error)?;
+        let verified_head = self
+            .verifier
+            .verify_fresh_head_signature_only(&head, challenge.tenant_id(), challenge.nonce())
+            .map_err(map_unauthenticated_read_verification_to_uncertain)?;
         self.verify_head_coordinates(&verified_head)?;
         self.admit_anchor_and_signing_epoch(
             verified_head.anchor_id(),
             &checkpoint.tenant_id,
             verified_head.signing_key_set_epoch(),
-        )?;
+        )
+        .map_err(map_unauthenticated_read_verification_to_uncertain)?;
 
-        let record = match verified_head {
+        let (record, is_verified_existing_commit) = match verified_head {
             AnchorHeadPayload::Empty { .. } => {
                 if checkpoint.epoch != 1 {
                     return Err(TrustAnchorError::SequenceJump {
@@ -941,29 +948,79 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
                         candidate: checkpoint.epoch,
                     });
                 }
-                AnchoredFloorRecord {
-                    tenant_id: checkpoint.tenant_id,
-                    trust_root_id: self.trust_root_id,
-                    role_id: self.role_id,
-                    sequence: checkpoint.epoch,
-                    floors: FloorVector {
-                        trust_floor: self.genesis_floors.trust_floor.max(checkpoint.epoch),
-                        revocation_epoch: self.genesis_floors.revocation_epoch,
-                        profile_epoch: self.genesis_floors.profile_epoch,
-                        recovery_generation: self.genesis_floors.recovery_generation,
+                (
+                    AnchoredFloorRecord {
+                        tenant_id: checkpoint.tenant_id,
+                        trust_root_id: self.trust_root_id,
+                        role_id: self.role_id,
+                        sequence: checkpoint.epoch,
+                        floors: FloorVector {
+                            trust_floor: self.genesis_floors.trust_floor.max(checkpoint.epoch),
+                            revocation_epoch: self.genesis_floors.revocation_epoch,
+                            profile_epoch: self.genesis_floors.profile_epoch,
+                            recovery_generation: self.genesis_floors.recovery_generation,
+                        },
+                        key_set_epoch: self.key_set_epoch,
+                        state_digest: checkpoint.state_digest,
+                        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
                     },
-                    key_set_epoch: self.key_set_epoch,
-                    state_digest: checkpoint.state_digest,
-                    prev_checkpoint_digest: GENESIS_PREV_DIGEST,
-                }
+                    false,
+                )
             }
             AnchorHeadPayload::Anchored {
-                latest_sequence, ..
+                anchor_id: head_anchor_id,
+                latest_sequence,
+                ..
             } if checkpoint.epoch < latest_sequence => {
-                return Err(TrustAnchorError::SequenceRegression {
-                    current: latest_sequence,
-                    candidate: checkpoint.epoch,
-                });
+                // A later authenticated head alone does not prove whether `checkpoint` committed
+                // at `checkpoint.epoch` before being superseded. Inspect authenticated history at
+                // `checkpoint.epoch`:
+                // - Authenticated entry proving a DIFFERENT checkpoint committed -> safe
+                //   `SequenceRegression` (`ConfirmedRefusal`).
+                // - Authenticated entry proving THIS candidate committed (now superseded) OR any
+                //   missing/compacted/unauthenticated/failing replay -> `OutcomeUncertain` so
+                //   callers never commit stale state and never withdraw a possibly-committed
+                //   pending intent.
+                let entries = self
+                    .transport
+                    .replay_range(&checkpoint.tenant_id, checkpoint.epoch, 1)
+                    .map_err(map_recovery_read_transport_to_anchor_error)?;
+                let Some(existing) = entries.first() else {
+                    return Err(TrustAnchorError::OutcomeUncertain(String::from(
+                        "replay omitted historical checkpoint below current anchor head",
+                    )));
+                };
+                if existing.record.sequence != checkpoint.epoch {
+                    return Err(TrustAnchorError::OutcomeUncertain(String::from(
+                        "replay returned mismatched sequence for historical checkpoint below current anchor head",
+                    )));
+                }
+                self.verifier
+                    .verify_checkpoint_entry(existing)
+                    .map_err(map_unauthenticated_read_verification_to_uncertain)?;
+                if existing.anchor_id != head_anchor_id {
+                    return Err(TrustAnchorError::CoordinateMismatch);
+                }
+                if (
+                    &existing.record.tenant_id,
+                    existing.record.trust_root_id,
+                    existing.record.role_id,
+                    existing.record.state_digest,
+                ) != (
+                    &checkpoint.tenant_id,
+                    self.trust_root_id,
+                    self.role_id,
+                    checkpoint.state_digest,
+                ) {
+                    return Err(TrustAnchorError::SequenceRegression {
+                        current: latest_sequence,
+                        candidate: checkpoint.epoch,
+                    });
+                }
+                return Err(TrustAnchorError::OutcomeUncertain(format!(
+                    "pending checkpoint at sequence {} already committed and is superseded by anchor head {}",
+                    checkpoint.epoch, latest_sequence
+                )));
             }
             AnchorHeadPayload::Anchored {
                 anchor_id: head_anchor_id,
@@ -981,7 +1038,7 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
                 let entries = self
                     .transport
                     .replay_range(&checkpoint.tenant_id, checkpoint.epoch, 1)
-                    .map_err(map_transport_to_anchor_error)?;
+                    .map_err(map_recovery_read_transport_to_anchor_error)?;
                 let Some(existing) = entries.first() else {
                     return Err(TrustAnchorError::CorruptLog(
                         "replay omitted attested current head checkpoint",
@@ -994,20 +1051,28 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
                         "replay head entry disagrees with attested current head checkpoint",
                     ));
                 }
-                self.verifier.verify_checkpoint_entry(existing)?;
+                self.verifier
+                    .verify_checkpoint_entry(existing)
+                    .map_err(map_unauthenticated_read_verification_to_uncertain)?;
                 if existing.anchor_id != head_anchor_id {
                     return Err(TrustAnchorError::CoordinateMismatch);
                 }
-                if existing.record.tenant_id != checkpoint.tenant_id
-                    || existing.record.trust_root_id != self.trust_root_id
-                    || existing.record.role_id != self.role_id
-                    || existing.record.state_digest != checkpoint.state_digest
-                {
+                if (
+                    &existing.record.tenant_id,
+                    existing.record.trust_root_id,
+                    existing.record.role_id,
+                    existing.record.state_digest,
+                ) != (
+                    &checkpoint.tenant_id,
+                    self.trust_root_id,
+                    self.role_id,
+                    checkpoint.state_digest,
+                ) {
                     return Err(TrustAnchorError::Conflict {
                         sequence: checkpoint.epoch,
                     });
                 }
-                existing.record.clone()
+                (existing.record.clone(), true)
             }
             AnchorHeadPayload::Anchored {
                 latest_sequence,
@@ -1034,26 +1099,69 @@ impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, 
                         candidate: checkpoint.epoch,
                     });
                 }
-                AnchoredFloorRecord {
-                    tenant_id: checkpoint.tenant_id,
-                    trust_root_id: self.trust_root_id,
-                    role_id: self.role_id,
-                    sequence: checkpoint.epoch,
-                    floors: FloorVector {
-                        trust_floor: latest_floors.trust_floor.max(checkpoint.epoch),
-                        revocation_epoch: latest_floors.revocation_epoch,
-                        profile_epoch: latest_floors.profile_epoch,
-                        recovery_generation: latest_floors.recovery_generation,
+                (
+                    AnchoredFloorRecord {
+                        tenant_id: checkpoint.tenant_id,
+                        trust_root_id: self.trust_root_id,
+                        role_id: self.role_id,
+                        sequence: checkpoint.epoch,
+                        floors: FloorVector {
+                            trust_floor: latest_floors.trust_floor.max(checkpoint.epoch),
+                            revocation_epoch: latest_floors.revocation_epoch,
+                            profile_epoch: latest_floors.profile_epoch,
+                            recovery_generation: latest_floors.recovery_generation,
+                        },
+                        key_set_epoch: self.key_set_epoch,
+                        state_digest: checkpoint.state_digest,
+                        prev_checkpoint_digest: latest_checkpoint_digest,
                     },
-                    key_set_epoch: self.key_set_epoch,
-                    state_digest: checkpoint.state_digest,
-                    prev_checkpoint_digest: latest_checkpoint_digest,
-                }
+                    false,
+                )
             }
         };
         let verified_state_digest = record.state_digest;
-        let verified_ack = self.acknowledge_record(record)?;
+        let verified_ack = match self.acknowledge_record(record) {
+            Ok(ack) => ack,
+            Err(err) if is_verified_existing_commit => {
+                return Err(map_unauthenticated_read_verification_to_uncertain(err));
+            }
+            Err(err) => return Err(err),
+        };
         Ok((verified_state_digest, verified_ack))
+    }
+}
+
+fn map_recovery_read_transport_to_anchor_error(err: AnchorTransportError) -> TrustAnchorError {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    match err {
+        AnchorTransportError::PreCommitRejected(inner) => TrustAnchorError::OutcomeUncertain(
+            format!("anchor recovery read failed without authenticated refusal proof: {inner}"),
+        ),
+        AnchorTransportError::Protocol(inner) => match inner.kind() {
+            FreshnessAnchorErrorKind::Uncertain => inner,
+            FreshnessAnchorErrorKind::ConfirmedRefusal | FreshnessAnchorErrorKind::Conflict => {
+                TrustAnchorError::OutcomeUncertain(format!(
+                    "anchor recovery read protocol error without authenticated refusal proof: {inner}"
+                ))
+            }
+        },
+        AnchorTransportError::LockContention(_) => TrustAnchorError::LockContention,
+        AnchorTransportError::TimeoutUncertain(msg) => TrustAnchorError::OutcomeUncertain(msg),
+        AnchorTransportError::Unavailable(msg) => TrustAnchorError::Io(msg),
+    }
+}
+
+fn map_unauthenticated_read_verification_to_uncertain(err: TrustAnchorError) -> TrustAnchorError {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    match err.kind() {
+        FreshnessAnchorErrorKind::Uncertain => err,
+        FreshnessAnchorErrorKind::ConfirmedRefusal | FreshnessAnchorErrorKind::Conflict => {
+            TrustAnchorError::OutcomeUncertain(format!(
+                "unauthenticated anchor recovery evidence rejected: {err}"
+            ))
+        }
     }
 }
 

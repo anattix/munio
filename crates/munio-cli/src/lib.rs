@@ -922,10 +922,11 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     obj.insert(
         "status".to_owned(),
         JsonValue::String(
-            if outcome.is_allowed() {
-                "valid"
-            } else {
-                "denied"
+            match outcome {
+                PlanValidationOutcome::SchemaValid(_) | PlanValidationOutcome::Allowed(_) => {
+                    "valid"
+                }
+                PlanValidationOutcome::Denied { .. } => "denied",
             }
             .to_owned(),
         ),
@@ -958,7 +959,9 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return write_code;
     }
     match outcome {
-        PlanValidationOutcome::Allowed(_) => MunioExitCode::Ok,
+        PlanValidationOutcome::SchemaValid(_) | PlanValidationOutcome::Allowed(_) => {
+            MunioExitCode::Ok
+        }
         PlanValidationOutcome::Denied { detail, .. } => {
             let _ = writeln!(io.stderr, "error: {detail}");
             MunioExitCode::AuthDenied

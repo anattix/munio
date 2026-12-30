@@ -629,17 +629,25 @@ existing `/crates/` rule in `governance/ownership.toml`):
   `L4` (`munio-bundle`). It deliberately carries zero dependencies on `munio-execution`, management
   stores (`munio-store-local`, `munio-store-pg`), `munio-trust-anchor`, approver crates
   (`munio-approver`, `munio-approver-app`), delivery surfaces (`munio`, `munio-cli`, `munio-api`),
-  or non-dev external third-party crates. `xtask/src/policy/dependency_firewalls.rs` mechanically
-  enforces these boundaries across both default and `--all-features` resolved Cargo metadata graphs
-  (`firewall-app-depends-on-store`, `firewall-app-depends-on-trust-anchor`,
+  or non-dev external third-party crates. `xtask/src/policy/dependency_firewalls/mod.rs`
+  mechanically enforces these boundaries across both default and `--all-features` resolved Cargo
+  metadata graphs (`firewall-app-depends-on-store`, `firewall-app-depends-on-trust-anchor`,
   `firewall-app-depends-on-surface`, `firewall-app-disallowed-external-dep`, plus management-plane
   approver isolation).
-- **Development-Only `anchor-witness-gate` Confinement:** `crates/munio-app/Cargo.toml` enables
-  `munio-contracts/anchor-witness-gate` exclusively under `[dev-dependencies]` for test fixtures.
-  `xtask/src/policy/dependency_firewalls.rs` (`validate_restricted_anchor_features` and
-  `validate_anchor_witness_gate_source_usage`) fails closed if `munio-app` enables or forwards
-  `anchor-witness-gate` on any non-dev dependency or feature edge, or invokes `asserted_verified`
-  anywhere outside `#[cfg(test)]` / test targets.
+- **Repository-Policy-Enforced `anchor-witness-gate` Boundary:** `munio-trust-anchor` enables
+  `munio-contracts/anchor-witness-gate` as a normal dependency, and `crates/munio-app/Cargo.toml`
+  enables it solely under `[dev-dependencies]` for test fixtures. Because Cargo feature unification
+  is additive across a unified dependency graph (for example `munio-approver-app`, which links both
+  `munio-contracts` and `munio-trust-anchor`), other crates in that unified graph can see
+  `asserted_verified` at compile time; feature-disabled `compile_fail` doctests do not establish
+  exclusive construction rights once the feature is enabled. Production confinement of
+  `asserted_verified` strictly to `munio-trust-anchor` is therefore enforced as a repository policy
+  boundary by `xtask/src/policy/dependency_firewalls/mod.rs`
+  (`validate_restricted_anchor_features`) and
+  `xtask/src/policy/dependency_firewalls/source_scan.rs`
+  (`validate_anchor_witness_gate_source_usage`), which fail closed if any non-exempt workspace
+  package enables/forwards `anchor-witness-gate` on a non-dev dependency or feature edge or invokes
+  `asserted_verified` outside `#[cfg(test)]`/`#[cfg(kani)]` or Cargo test/bench targets.
 - **Orchestration Scope & Plan-Commitment Ownership:** `munio-app` orchestrates mode-neutral
   application use cases strictly through `munio-contracts` ports: deterministic plan authorization
   gating, origin-feature-classified `MNB-1` bundle export/verify/verify-before-commit import and

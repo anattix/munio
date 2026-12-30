@@ -29,8 +29,8 @@ use std::sync::Mutex;
 
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{
-    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, FloorCheckpoint,
-    MAX_ADMITTED_FLOOR_EPOCH, MonotonicFloorStore, PendingAdvance,
+    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, FloorCheckpoint, FloorReader,
+    MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance,
 };
 use munio_kernel::trust::{
     AdvanceOutcome, MAX_RECONCILE_ADVANCE, commit_advance, evaluate_trust_floor,
@@ -333,17 +333,16 @@ fn derive_max_floor_tenants(
     Ok(usize::try_from(count.min(1_024)).unwrap_or(1_024))
 }
 
-/// Local filesystem implementation of [`MonotonicFloorStore`] with strict anchor-first two-phase
-/// commits and crash-safe write-ahead recovery.
+/// Local filesystem implementation of [`FloorReader`] and [`AnchoredFloorStore`] with strict
+/// anchor-first two-phase commits and crash-safe write-ahead recovery.
 ///
-/// Unanchored direct calls to [`MonotonicFloorStore::compare_and_advance`] fail closed with
-/// [`LocalStoreError::UnsupportedOperation`]; callers must persist an intent with
-/// [`Self::record_pending_intent`] and commit with [`Self::commit_anchored_advance`].
+/// Callers must persist an intent with [`Self::record_pending_intent`] and commit with
+/// [`Self::commit_anchored_advance`].
 ///
 /// # Tenant-Wide Epoch Sequencing and Capacity Maintenance
 ///
 /// Active floors are stored per tenant (`floors/<tenant_id>.floor`) in accordance with
-/// [`MonotonicFloorStore`]. Sequence numbers (`PendingAdvance::sequence`) therefore share a
+/// [`FloorReader`]. Sequence numbers (`PendingAdvance::sequence`) therefore share a
 /// single strictly monotonic tenant-wide epoch space across all `(trust_root_id, role_id)` pairs
 /// for that tenant:
 /// - [`Self::record_pending_intent`] rejects any sequence `<= current_floor.epoch` with
@@ -1160,7 +1159,7 @@ impl LocalFloorStore {
     }
 }
 
-impl MonotonicFloorStore for LocalFloorStore {
+impl FloorReader for LocalFloorStore {
     type Error = LocalStoreError;
 
     fn current_floor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
@@ -1173,12 +1172,6 @@ impl MonotonicFloorStore for LocalFloorStore {
         let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         self.read_verified_floor_cached_locked(tenant_id)
-    }
-
-    fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
-        Err(LocalStoreError::UnsupportedOperation(
-            "unanchored compare_and_advance is disabled; use record_pending_intent and commit_anchored_advance",
-        ))
     }
 }
 

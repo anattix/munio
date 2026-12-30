@@ -12,8 +12,8 @@ use munio_app::trust::{advance_trust_floor_anchor_first, record_idempotent_recei
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::ports::{
-    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
-    FreshnessAnchorError, FreshnessAnchorErrorKind, MonotonicFloorStore, PendingAdvance, ReceiptId,
+    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FloorReader,
+    FreshnessAnchor, FreshnessAnchorError, FreshnessAnchorErrorKind, PendingAdvance, ReceiptId,
     ReceiptRecord,
 };
 use munio_kernel::trust::AdvanceOutcome;
@@ -253,7 +253,7 @@ fn local_floor_store_interrupted_durable_commit_recovers_as_success_on_restart()
         fail_after_commit: bool,
     }
 
-    impl MonotonicFloorStore for InterruptAfterDurableCommitStore {
+    impl FloorReader for InterruptAfterDurableCommitStore {
         type Error = LocalStoreError;
 
         fn current_floor(
@@ -261,10 +261,6 @@ fn local_floor_store_interrupted_durable_commit_recovers_as_success_on_restart()
             tenant_id: &TenantId,
         ) -> Result<Option<FloorCheckpoint>, Self::Error> {
             self.inner.current_floor(tenant_id)
-        }
-
-        fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error> {
-            self.inner.compare_and_advance(next)
         }
     }
 

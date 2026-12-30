@@ -25,7 +25,8 @@ use crate::protection::OriginClassification;
 /// `munio_custody::mne::seal_envelope` commits `public_header` into both the envelope transcript
 /// digest and every chunk's AEAD AAD, preventing protected or untagged `mne2` envelopes from being
 /// accepted as non-protected application envelopes at decryption time.
-pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] = b"munio-app-envelope-class-v1:unprotected\0";
+pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] =
+    munio_contracts::digest::DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG.as_bytes();
 
 /// Result of read-only offline `MNB-1` bundle verification via [`verify_mnb1_bundle`].
 ///
