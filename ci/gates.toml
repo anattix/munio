@@ -13,6 +13,7 @@ paths = [
     "xtask/src/policy/dependency_firewalls.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/io_boundary.rs",
+    "xtask/src/policy/labels.rs",
     "xtask/src/policy/legal.rs",
     "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene/mod.rs",

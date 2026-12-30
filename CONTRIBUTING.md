@@ -130,6 +130,30 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
      the exception to `status = "closed"`, or open a dedicated risk-review pull request renewing
      `review_by` (for example, on a quarterly 90-day cadence) with updated compensating controls.
 
+## Labels and Triage
+
+The canonical repository label catalog lives in `.github/labels.json` and is validated by
+`cargo xtask policy-check` (`labels-contract`). Labels are organized into six groups:
+
+- **`kind/*`** (`kind/bug`, `kind/feature`, `kind/rfc`, `kind/hardening`, `kind/compliance`,
+  `kind/docs`, `kind/refactor`, `kind/test`, `kind/dependency`, `kind/flake`): primary
+  classification of an issue or pull request. Use `kind/rfc` instead of `kind/feature` when an
+  item requires a recorded design decision before implementation.
+- **`area/*`**: primary subsystem or governance surface touched by the work.
+- **`priority/*`** (`priority/p0`–`priority/p3`): urgency tier. `priority/p0` (critical security,
+  data-integrity, or broken `main`) is assigned exclusively by the human `lead` principal or
+  designated maintainers.
+- **`release/*`**: release-train modifiers (`release/blocker`, `release/compat-review`,
+  `release/no-changelog`).
+- **`status/*`**: triage lifecycle (`status/triage` -> `status/needs-info` / `status/accepted` /
+  `status/blocked` / `status/declined`). `status/manual-triage` marks items excluded from future
+  automated labeling workflows and is currently enforced manually by maintainers.
+- **`community`**: top-level newcomer labels (`good first issue`, `help wanted`).
+
+New issues enter triage under `status/triage` until maintainers confirm `kind/*`, `area/*`, and
+`priority/*` and transition them to `status/accepted`, `status/needs-info`, `status/blocked`, or
+`status/declined`.
+
 ## Review & Publication Flow
 
 Pull requests undergo independent, automated, credential-free maintainer verification
