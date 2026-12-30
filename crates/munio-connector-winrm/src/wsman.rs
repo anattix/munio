@@ -705,7 +705,7 @@ fn parse_soap_body_and_check_fault(
         let relates_to = header
             .child_by_ns(WSA_NS, "RelatesTo")
             .ok_or(WinRmError::WsMan("SOAP response missing RelatesTo"))?;
-        if relates_to.text.trim() != expected {
+        if relates_to.simple_text()?.trim() != expected {
             return Err(WinRmError::WsMan(
                 "SOAP response RelatesTo does not match request MessageID",
             ));
@@ -788,21 +788,25 @@ pub fn parse_identify_response(xml_bytes: &[u8]) -> Result<WsManIdentifyResponse
     let resp = body
         .child_by_ns(WSMAN_ID_NS, "IdentifyResponse")
         .ok_or(WinRmError::WsMan("missing IdentifyResponse element"))?;
-    let protocol_version = resp
-        .child_by_ns(WSMAN_ID_NS, "ProtocolVersion")
-        .map(|e| e.text.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or(WinRmError::WsMan(
+    let protocol_version_elem =
+        resp.child_by_ns(WSMAN_ID_NS, "ProtocolVersion")
+            .ok_or(WinRmError::WsMan(
+                "IdentifyResponse missing ProtocolVersion",
+            ))?;
+    let protocol_version = protocol_version_elem.simple_text()?.trim().to_owned();
+    if protocol_version.is_empty() {
+        return Err(WinRmError::WsMan(
             "IdentifyResponse missing ProtocolVersion",
-        ))?;
-    let product_vendor = resp
-        .child_by_ns(WSMAN_ID_NS, "ProductVendor")
-        .map(|e| e.text.trim().to_owned())
-        .unwrap_or_default();
-    let product_version = resp
-        .child_by_ns(WSMAN_ID_NS, "ProductVersion")
-        .map(|e| e.text.trim().to_owned())
-        .unwrap_or_default();
+        ));
+    }
+    let product_vendor = match resp.child_by_ns(WSMAN_ID_NS, "ProductVendor") {
+        Some(e) => e.simple_text()?.trim().to_owned(),
+        None => String::new(),
+    };
+    let product_version = match resp.child_by_ns(WSMAN_ID_NS, "ProductVersion") {
+        Some(e) => e.simple_text()?.trim().to_owned(),
+        None => String::new(),
+    };
     Ok(WsManIdentifyResponse {
         protocol_version,
         product_vendor,
@@ -825,16 +829,14 @@ pub fn parse_create_response(
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
         .ok_or(WinRmError::WsMan("Create response missing Body"))?;
-    let shell_id = find_shell_id_selector(body)
-        .map(|sel| sel.text.trim().to_owned())
-        .or_else(|| {
-            find_descendant_by_ns(body, RSP_NS, "ShellId").map(|e| e.text.trim().to_owned())
-        })
+    let shell_id_elem = find_shell_id_selector(body)
+        .or_else(|| find_descendant_by_ns(body, RSP_NS, "ShellId"))
         .ok_or(WinRmError::WsMan("Create response missing ShellId"))?;
+    let shell_id = shell_id_elem.simple_text()?.trim().to_owned();
     validate_wsman_id(&shell_id, "invalid ShellId in Create response")?;
 
     let creation_bytes = if let Some(elem) = find_descendant_by_ns(body, PSRP_NS, "creationXml") {
-        let trimmed = elem.text.trim();
+        let trimmed = elem.simple_text()?.trim();
         if trimmed.is_empty() {
             None
         } else {
@@ -871,12 +873,30 @@ pub fn parse_command_response(
     let resp = body
         .child_by_ns(RSP_NS, "CommandResponse")
         .ok_or(WinRmError::WsMan("missing CommandResponse element"))?;
-    let command_id = resp
+    let command_id_elem = resp
         .child_by_ns(RSP_NS, "CommandId")
-        .map(|e| e.text.trim().to_owned())
         .ok_or(WinRmError::WsMan("CommandResponse missing CommandId"))?;
+    let command_id = command_id_elem.simple_text()?.trim().to_owned();
     validate_wsman_id(&command_id, "invalid CommandId in CommandResponse")?;
     Ok(WsManCommandResponse { command_id })
+}
+
+/// Validate a WS-Man `SendResponse` envelope (`RelatesTo` match, absence of SOAP fault, and
+/// presence of `<rsp:SendResponse>` in the SOAP body).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_send_response(xml_bytes: &[u8], expected_message_id: &str) -> Result<(), WinRmError> {
+    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let body = doc
+        .root
+        .child_by_ns(SOAP_ENV_NS, "Body")
+        .ok_or(WinRmError::WsMan("Send response missing Body"))?;
+    let _ = body
+        .child_by_ns(RSP_NS, "SendResponse")
+        .ok_or(WinRmError::WsMan("missing SendResponse element"))?;
+    Ok(())
 }
 
 /// Parse a WS-Man `ReceiveResponse`, verifying `RelatesTo == expected_message_id`, decoding all
@@ -907,7 +927,7 @@ pub fn parse_receive_response(
             ))?
             .to_owned();
         let command_id = stream_elem.attr("CommandId").map(str::to_owned);
-        let trimmed = stream_elem.text.trim();
+        let trimmed = stream_elem.simple_text()?.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1474,6 +1494,70 @@ mod tests {
              <s:Body><rsp:ReceiveResponse><rsp:CommandState x:State=\"{COMMAND_STATE_DONE}\"/></rsp:ReceiveResponse></s:Body></s:Envelope>"
         );
         assert!(parse_receive_response(prefixed_cmd_state.as_bytes(), "uuid:1").is_err());
+
+        // parse_send_response validation: valid SendResponse, RelatesTo mismatch, missing element,
+        // wrong namespace, and SOAP fault.
+        let ok_send = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        parse_send_response(ok_send.as_bytes(), "uuid:send-1")?;
+        assert!(parse_send_response(ok_send.as_bytes(), "uuid:wrong").is_err());
+        let empty_send = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Body/></s:Envelope>"
+        );
+        assert!(parse_send_response(empty_send.as_bytes(), "uuid:send-1").is_err());
+        let wrong_ns_send = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"urn:spoof\">\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert!(parse_send_response(wrong_ns_send.as_bytes(), "uuid:send-1").is_err());
+        let fault_send = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>send failed</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_send_response(fault_send.as_bytes(), "uuid:send-1"),
+            Err(WinRmError::SoapFault { .. })
+        ));
+
+        // Mixed-content elements MUST be rejected across all simple-text SOAP fields.
+        let mixed_relates = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+             <s:Header><a:RelatesTo>uuid:<x/>1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert!(parse_send_response(mixed_relates.as_bytes(), "uuid:1").is_err());
+        let mixed_shell_id = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:Shell><rsp:ShellId>SH<x/>-1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>"
+        );
+        assert!(parse_create_response(mixed_shell_id.as_bytes(), "uuid:1").is_err());
+        let mixed_cmd_id = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:CommandResponse><rsp:CommandId>CMD<x/>-1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>"
+        );
+        assert!(parse_command_response(mixed_cmd_id.as_bytes(), "uuid:1").is_err());
+        let mixed_stream = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">AQ<x/>ID</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert!(parse_receive_response(mixed_stream.as_bytes(), "uuid:1").is_err());
+        let mixed_identify = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\"><s:Header/><s:Body>\
+             <wsmid:IdentifyResponse xmlns:wsmid=\"{WSMAN_ID_NS}\">\
+             <wsmid:ProtocolVersion>v<x/>1</wsmid:ProtocolVersion>\
+             </wsmid:IdentifyResponse></s:Body></s:Envelope>"
+        );
+        assert!(parse_identify_response(mixed_identify.as_bytes()).is_err());
         Ok(())
     }
 }

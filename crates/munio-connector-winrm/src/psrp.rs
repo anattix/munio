@@ -1028,9 +1028,8 @@ impl RunspacePoolFsm {
                         "unexpected SESSION_CAPABILITY outside initial Opening state",
                     ));
                 }
-                let ver_str = extract_clixml_property(doc, "protocolversion").ok_or(
-                    WinRmError::Psrp("SESSION_CAPABILITY missing protocolversion"),
-                )?;
+                let ver_str = extract_top_level_clixml_member(doc, "Version", "protocolversion")
+                    .map_err(|_| WinRmError::Psrp("SESSION_CAPABILITY invalid protocolversion"))?;
                 let (major, minor) = parse_protocol_version(ver_str)?;
                 if (major, minor) < (2, 3) {
                     self.state = RunspacePoolState::Broken;
@@ -1074,8 +1073,20 @@ impl RunspacePoolFsm {
                         "unsupported RUNSPACEPOOL_HOST_CALL interactive host callback",
                     )),
                     PSRP_MSG_RUNSPACEPOOL_STATE => {
-                        let raw_state = extract_clixml_property(doc, "RunspaceState")
-                            .ok_or(WinRmError::Psrp("RUNSPACEPOOL_STATE missing RunspaceState"))?;
+                        if matches!(
+                            self.state,
+                            RunspacePoolState::BeforeOpen
+                                | RunspacePoolState::Broken
+                                | RunspacePoolState::Closed
+                        ) {
+                            return Err(WinRmError::Psrp(
+                                "RUNSPACEPOOL_STATE received in non-transitionable pool state",
+                            ));
+                        }
+                        let raw_state =
+                            extract_top_level_clixml_member(doc, "I32", "RunspaceState").map_err(
+                                |_| WinRmError::Psrp("RUNSPACEPOOL_STATE invalid RunspaceState"),
+                            )?;
                         let code: u32 = raw_state
                             .trim()
                             .parse()
@@ -1094,10 +1105,25 @@ impl RunspacePoolFsm {
                                 Ok(())
                             }
                             3 => {
+                                // Closed: allowed strictly from Opened or Closing
+                                if !matches!(
+                                    self.state,
+                                    RunspacePoolState::Opened | RunspacePoolState::Closing
+                                ) {
+                                    return Err(WinRmError::Psrp(
+                                        "invalid RUNSPACEPOOL_STATE transition to Closed",
+                                    ));
+                                }
                                 self.state = RunspacePoolState::Closed;
                                 Ok(())
                             }
                             4 => {
+                                // Closing: allowed strictly from Opened
+                                if self.state != RunspacePoolState::Opened {
+                                    return Err(WinRmError::Psrp(
+                                        "invalid RUNSPACEPOOL_STATE transition to Closing",
+                                    ));
+                                }
                                 self.state = RunspacePoolState::Closing;
                                 Ok(())
                             }
@@ -1141,8 +1167,10 @@ impl RunspacePoolFsm {
 pub enum PipelineState {
     /// Pipeline created locally, not yet running.
     NotStarted,
-    /// Pipeline dispatched to peer.
+    /// Pipeline dispatched to peer (`PipelineState == 1`).
     Running,
+    /// Pipeline stopping before reaching a terminal state (`PipelineState == 2`).
+    Stopping,
     /// Pipeline completed cleanly (`PipelineState == 4`).
     Completed,
     /// Pipeline failed (`PipelineState == 5`).
@@ -1330,9 +1358,9 @@ impl PipelineFsm {
         if msg.rpid() != self.rpid || msg.pid() != self.pid {
             return Err(WinRmError::Psrp("psrp pipeline (rpid, pid) mismatch"));
         }
-        if self.state != PipelineState::Running {
+        if !matches!(self.state, PipelineState::Running | PipelineState::Stopping) {
             return Err(WinRmError::Psrp(
-                "received psrp pipeline message outside Running state",
+                "received psrp pipeline message outside active Running/Stopping state",
             ));
         }
         let doc = msg.xml_document();
@@ -1392,14 +1420,30 @@ impl PipelineFsm {
                 "unsupported PIPELINE_HOST_CALL interactive host callback",
             )),
             PSRP_MSG_PIPELINE_STATE => {
-                let raw_state = extract_clixml_property(doc, "PipelineState")
-                    .ok_or(WinRmError::Psrp("PIPELINE_STATE missing PipelineState"))?;
+                let raw_state = extract_top_level_clixml_member(doc, "I32", "PipelineState")
+                    .map_err(|_| WinRmError::Psrp("PIPELINE_STATE invalid PipelineState"))?;
                 let code: u32 = raw_state
                     .trim()
                     .parse()
                     .map_err(|_| WinRmError::Psrp("invalid PipelineState integer"))?;
                 match code {
-                    1 => Ok(()), // Running
+                    1 => {
+                        if self.state != PipelineState::Running {
+                            return Err(WinRmError::Psrp(
+                                "invalid PIPELINE_STATE transition to Running",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    2 => {
+                        if self.state != PipelineState::Running {
+                            return Err(WinRmError::Psrp(
+                                "invalid PIPELINE_STATE transition to Stopping",
+                            ));
+                        }
+                        self.state = PipelineState::Stopping;
+                        Ok(())
+                    }
                     3 => {
                         self.state = PipelineState::Stopped;
                         Ok(())
@@ -1436,6 +1480,44 @@ fn parse_protocol_version(raw: &str) -> Result<(u16, u16), WinRmError> {
     Ok((major, minor))
 }
 
+fn extract_top_level_clixml_member<'a>(
+    doc: &'a XmlDocument,
+    expected_tag: &str,
+    prop_name: &str,
+) -> Result<&'a str, WinRmError> {
+    if doc.root.local_name != "Obj" {
+        return Err(WinRmError::Psrp("CLIXML control payload root is not Obj"));
+    }
+    let ms_children = doc.root.children_by_local("MS");
+    if ms_children.len() != 1 {
+        return Err(WinRmError::Psrp(
+            "CLIXML control payload must contain exactly one top-level MS element",
+        ));
+    }
+    let ms = ms_children[0];
+    let mut found: Option<&'a str> = None;
+    for child in &ms.children {
+        if child.attr("N") == Some(prop_name) {
+            if child.local_name != expected_tag {
+                return Err(WinRmError::Psrp(
+                    "CLIXML control member has unexpected element type",
+                ));
+            }
+            if found.is_some() {
+                return Err(WinRmError::Psrp("duplicate CLIXML control member"));
+            }
+            let text = child
+                .simple_text()
+                .map_err(|_| WinRmError::Psrp("CLIXML control member contains mixed content"))?;
+            if text.trim().is_empty() {
+                return Err(WinRmError::Psrp("CLIXML control member has empty value"));
+            }
+            found = Some(text);
+        }
+    }
+    found.ok_or(WinRmError::Psrp("CLIXML control payload missing member"))
+}
+
 fn extract_clixml_property<'a>(doc: &'a XmlDocument, prop_name: &str) -> Option<&'a str> {
     find_clixml_property_in_element(&doc.root, prop_name)
 }
@@ -1444,8 +1526,11 @@ fn find_clixml_property_in_element<'a>(
     elem: &'a crate::xml::XmlElement,
     prop_name: &str,
 ) -> Option<&'a str> {
-    if elem.attr("N") == Some(prop_name) && !elem.text.is_empty() {
-        return Some(elem.text.as_str());
+    if elem.attr("N") == Some(prop_name)
+        && let Ok(text) = elem.simple_text()
+        && !text.is_empty()
+    {
+        return Some(text);
     }
     for child in &elem.children {
         if let Some(found) = find_clixml_property_in_element(child, prop_name) {
@@ -1457,11 +1542,11 @@ fn find_clixml_property_in_element<'a>(
 
 fn extract_clixml_string(doc: &XmlDocument) -> Option<&str> {
     if doc.root.local_name == "S" {
-        return Some(doc.root.text.as_str());
+        return doc.root.simple_text().ok();
     }
     for child in &doc.root.children {
         if child.local_name == "S" {
-            return Some(child.text.as_str());
+            return child.simple_text().ok();
         }
     }
     None
@@ -2010,6 +2095,7 @@ mod tests {
         )?;
         pool.apply_server_message(&closed_msg)?;
         assert_eq!(pool.state(), RunspacePoolState::Closed);
+        // Closed is absorbing: Broken, Closing, and Opened are all rejected and keep state Closed.
         let broken_msg = PsrpMessage::new(
             PSRP_DESTINATION_CLIENT,
             PSRP_MSG_RUNSPACEPOOL_STATE,
@@ -2018,7 +2104,131 @@ mod tests {
             String::from("<Obj><MS><I32 N=\"RunspaceState\">5</I32></MS></Obj>"),
         )?;
         assert!(pool.apply_server_message(&broken_msg).is_err());
-        assert_eq!(pool.state(), RunspacePoolState::Broken);
+        assert_eq!(pool.state(), RunspacePoolState::Closed);
+        assert!(pool.apply_server_message(&closing_msg).is_err());
+        assert_eq!(pool.state(), RunspacePoolState::Closed);
+        assert!(pool.apply_server_message(&opened_msg).is_err());
+        assert_eq!(pool.state(), RunspacePoolState::Closed);
+
+        // Opened -> Broken transitions to Broken, and Broken is absorbing.
+        let mut p_broken = RunspacePoolFsm::new(RPID)?;
+        p_broken.begin_open()?;
+        p_broken.apply_server_message(&cap_msg)?;
+        p_broken.apply_server_message(&opened_msg)?;
+        assert_eq!(p_broken.state(), RunspacePoolState::Opened);
+        assert!(p_broken.apply_server_message(&broken_msg).is_err());
+        assert_eq!(p_broken.state(), RunspacePoolState::Broken);
+        assert!(p_broken.apply_server_message(&closing_msg).is_err());
+        assert_eq!(p_broken.state(), RunspacePoolState::Broken);
+        assert!(p_broken.apply_server_message(&closed_msg).is_err());
+        assert_eq!(p_broken.state(), RunspacePoolState::Broken);
+        assert!(p_broken.apply_server_message(&opened_msg).is_err());
+        assert_eq!(p_broken.state(), RunspacePoolState::Broken);
+
+        // BeforeOpen and Opening reject invalid RunspacePoolState transitions.
+        let mut p_before = RunspacePoolFsm::new(RPID)?;
+        assert!(p_before.apply_server_message(&opened_msg).is_err());
+        assert_eq!(p_before.state(), RunspacePoolState::BeforeOpen);
+        p_before.begin_open()?;
+        p_before.apply_server_message(&cap_msg)?;
+        assert!(p_before.apply_server_message(&closing_msg).is_err());
+        assert!(p_before.apply_server_message(&closed_msg).is_err());
+
+        // Top-level CLIXML member strictness: reject nested MS spoof, wrong tag, duplicate, mixed content.
+        for bad_cap_xml in [
+            "<Obj><MS><Obj N=\"Nested\"><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj></MS></Obj>",
+            "<Obj><MS><S N=\"protocolversion\">2.3</S></MS></Obj>",
+            "<Obj><MS><Version N=\"protocolversion\">2.3</Version><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+            "<Obj><MS><Version N=\"protocolversion\">2.<x/>3</Version></MS></Obj>",
+            "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS><MS/></Obj>",
+            "<S>not-an-obj</S>",
+        ] {
+            let mut p_bad = RunspacePoolFsm::new(RPID)?;
+            p_bad.begin_open()?;
+            let bad_cap = PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from(bad_cap_xml),
+            )?;
+            assert!(
+                p_bad.apply_server_message(&bad_cap).is_err(),
+                "expected rejection for malformed capability CLIXML: {bad_cap_xml}"
+            );
+        }
+        for bad_state_xml in [
+            "<Obj><MS><Obj N=\"Nested\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj></MS></Obj>",
+            "<Obj><MS><S N=\"RunspaceState\">2</S></MS></Obj>",
+            "<Obj><MS><I32 N=\"RunspaceState\">2</I32><I32 N=\"RunspaceState\">2</I32></MS></Obj>",
+            "<Obj><MS><I32 N=\"RunspaceState\">2<x/></I32></MS></Obj>",
+        ] {
+            let mut p_bad = RunspacePoolFsm::new(RPID)?;
+            p_bad.begin_open()?;
+            p_bad.apply_server_message(&cap_msg)?;
+            let bad_st = PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_RUNSPACEPOOL_STATE,
+                RPID,
+                [0u8; 16],
+                String::from(bad_state_xml),
+            )?;
+            assert!(
+                p_bad.apply_server_message(&bad_st).is_err(),
+                "expected rejection for malformed RunspaceState CLIXML: {bad_state_xml}"
+            );
+        }
+
+        // PipelineState::Stopping (2) is non-terminal; accepts in-flight messages and terminal states,
+        // rejects regression back to Running or duplicate Stopping.
+        let mut pipe_stopping = PipelineFsm::new(RPID, PID)?;
+        pipe_stopping.mark_running()?;
+        let stopping_state = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">2</I32></MS></Obj>"),
+        )?;
+        pipe_stopping.apply_server_message(&stopping_state)?;
+        assert_eq!(pipe_stopping.state(), PipelineState::Stopping);
+        assert!(!pipe_stopping.state().is_terminal());
+        pipe_stopping.apply_server_message(&out_msg)?;
+        assert_eq!(pipe_stopping.outputs().len(), 1);
+        assert!(pipe_stopping.apply_server_message(&running_state).is_err());
+        assert!(pipe_stopping.apply_server_message(&stopping_state).is_err());
+        let stopped_state = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">3</I32></MS></Obj>"),
+        )?;
+        pipe_stopping.apply_server_message(&stopped_state)?;
+        assert_eq!(pipe_stopping.state(), PipelineState::Stopped);
+        assert!(pipe_stopping.state().is_terminal());
+
+        let mut pipe_bad_state = PipelineFsm::new(RPID, PID)?;
+        pipe_bad_state.mark_running()?;
+        for bad_pipe_xml in [
+            "<Obj><MS><Obj N=\"Nested\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj></MS></Obj>",
+            "<Obj><MS><S N=\"PipelineState\">4</S></MS></Obj>",
+            "<Obj><MS><I32 N=\"PipelineState\">4</I32><I32 N=\"PipelineState\">4</I32></MS></Obj>",
+            "<Obj><MS><I32 N=\"PipelineState\">4<x/></I32></MS></Obj>",
+        ] {
+            let msg = PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_PIPELINE_STATE,
+                RPID,
+                PID,
+                String::from(bad_pipe_xml),
+            )?;
+            assert!(
+                pipe_bad_state.apply_server_message(&msg).is_err(),
+                "expected rejection for malformed PipelineState CLIXML: {bad_pipe_xml}"
+            );
+        }
+
         let bad_state_msg = PsrpMessage::new(
             PSRP_DESTINATION_CLIENT,
             PSRP_MSG_RUNSPACEPOOL_STATE,
@@ -2094,6 +2304,17 @@ mod tests {
             String::from("<Obj><MS><I32 N=\"X\">1</I32></MS></Obj>"),
         )?;
         assert!(pipe2.apply_server_message(&missing_str_out).is_err());
+
+        // Wrapped <S> child skips preceding non-<S> children (kills `child.local_name == "S"` mutation).
+        let wrapped_str_out = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_OUTPUT,
+            RPID,
+            PID,
+            String::from("<Obj><X>not-string</X><S>picked-string</S></Obj>"),
+        )?;
+        pipe2.apply_server_message(&wrapped_str_out)?;
+        assert_eq!(pipe2.outputs(), &[String::from("picked-string")]);
 
         let stopped_msg = PsrpMessage::new(
             PSRP_DESTINATION_CLIENT,

@@ -20,8 +20,8 @@ use munio_connector_winrm::{
     TlsChannelBinding, WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WinRmAuthMechanism, WinRmAuthProvider,
     WinRmConnector, WinRmConnectorConfig, WinRmEndpoint, WinRmError, WinRmHttpResponse,
     WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation, decode_base64_strict,
-    decode_http_soap_response, encode_base64_strict, encode_http_soap_request, encode_psrp_string,
-    parse_document, validate_server_negotiate_token,
+    decode_fragment_stream, decode_http_soap_response, encode_base64_strict,
+    encode_http_soap_request, encode_psrp_string, parse_document,
 };
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
@@ -44,6 +44,7 @@ const FAULT_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
 const ACTION_CREATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create";
 const ACTION_DELETE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete";
 const ACTION_COMMAND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Command";
+const ACTION_SEND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Send";
 const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive";
 const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
 
@@ -105,8 +106,11 @@ struct MockWinRmServer {
     close_calls: usize,
     post_calls: usize,
     command_calls: usize,
+    send_calls: usize,
     delete_calls: usize,
     signal_calls: usize,
+    action_sequence: Vec<String>,
+    send_end_flags: Vec<bool>,
     last_resource_uri: Option<String>,
     seen_auth_headers: Vec<Option<String>>,
     captured_commands_clixml: Vec<String>,
@@ -116,6 +120,7 @@ struct MockWinRmServer {
     active_pid: [u8; 16],
     active_shell_id: String,
     active_command_id: String,
+    pending_command_reasm: Option<(String, PsrpReassembler)>,
     step_outputs: VecDeque<String>,
     pending_receive_chunks: VecDeque<(Option<String>, Vec<u8>, bool)>,
     inject_401_negotiate_once: bool,
@@ -133,8 +138,11 @@ impl MockWinRmServer {
             close_calls: 0,
             post_calls: 0,
             command_calls: 0,
+            send_calls: 0,
             delete_calls: 0,
             signal_calls: 0,
+            action_sequence: Vec::new(),
+            send_end_flags: Vec::new(),
             last_resource_uri: None,
             seen_auth_headers: Vec::new(),
             captured_commands_clixml: Vec::new(),
@@ -144,6 +152,7 @@ impl MockWinRmServer {
             active_pid: [0u8; 16],
             active_shell_id: String::from("SHELL-MOCK-0001"),
             active_command_id: String::from("CMD-MOCK-0001"),
+            pending_command_reasm: None,
             step_outputs: VecDeque::new(),
             pending_receive_chunks: VecDeque::new(),
             inject_401_negotiate_once: false,
@@ -234,6 +243,179 @@ impl MockWinRmServer {
         Ok(out)
     }
 
+    fn enqueue_pipeline_responses(&mut self, msg: &PsrpMessage) -> Result<(), WinRmError> {
+        self.active_pid = msg.pid();
+        self.captured_commands_clixml
+            .push(msg.data_xml().to_owned());
+
+        let out_json = self
+            .step_outputs
+            .pop_front()
+            .unwrap_or_else(|| String::from("{\"status\":\"failed\"}"));
+
+        match self.reply_override {
+            ScriptedReply::WrongPidInOutput => {
+                let mut bad_pid = self.active_pid;
+                bad_pid[0] ^= 0xFF;
+                let out_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_OUTPUT,
+                    self.active_rpid,
+                    bad_pid,
+                    format!(
+                        "<S>{}</S>",
+                        munio_connector_winrm::escape_xml_text(&encode_psrp_string(&out_json)?)?
+                    ),
+                )?;
+                let wire = self.encode_psrp_fragments(&out_msg)?;
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    wire,
+                    true,
+                ));
+            }
+            ScriptedReply::ErrorRecordOnlyNoOutput => {
+                let err_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_ERROR_RECORD,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from(
+                        "<Obj RefId=\"0\"><MS><S N=\"Exception\">access denied</S></MS></Obj>",
+                    ),
+                )?;
+                let done_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_STATE,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from(
+                        "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
+                    ),
+                )?;
+                let mut wire = self.encode_psrp_fragments(&err_msg)?;
+                wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    wire,
+                    true,
+                ));
+            }
+            ScriptedReply::OutputPlusNonTerminatingErrorAndInfo => {
+                let warn_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_WARNING_RECORD,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from("<S>reboot pending check</S>"),
+                )?;
+                let info_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_INFORMATION_RECORD,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from("<S>service restarted</S>"),
+                )?;
+                let err_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_ERROR_RECORD,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from("<S>non-terminating advisory error</S>"),
+                )?;
+                let out_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_OUTPUT,
+                    self.active_rpid,
+                    self.active_pid,
+                    format!(
+                        "<S>{}</S>",
+                        munio_connector_winrm::escape_xml_text(&encode_psrp_string(&out_json)?)?
+                    ),
+                )?;
+                let done_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_STATE,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from(
+                        "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
+                    ),
+                )?;
+                let mut wire = self.encode_psrp_fragments(&warn_msg)?;
+                wire.extend_from_slice(&self.encode_psrp_fragments(&info_msg)?);
+                wire.extend_from_slice(&self.encode_psrp_fragments(&err_msg)?);
+                wire.extend_from_slice(&self.encode_psrp_fragments(&out_msg)?);
+                wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    wire,
+                    true,
+                ));
+            }
+            ScriptedReply::PipelineFailedState => {
+                let fail_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_STATE,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from(
+                        "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>",
+                    ),
+                )?;
+                let wire = self.encode_psrp_fragments(&fail_msg)?;
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    wire,
+                    true,
+                ));
+            }
+            ScriptedReply::PrematureCommandDone => {
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    Vec::new(),
+                    true,
+                ));
+            }
+            ScriptedReply::EmptyReceiveLoop => {}
+            _ => {
+                let out_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_OUTPUT,
+                    self.active_rpid,
+                    self.active_pid,
+                    format!(
+                        "<S>{}</S>",
+                        munio_connector_winrm::escape_xml_text(&encode_psrp_string(&out_json)?)?
+                    ),
+                )?;
+                let done_msg = PsrpMessage::new(
+                    PSRP_DESTINATION_CLIENT,
+                    PSRP_MSG_PIPELINE_STATE,
+                    self.active_rpid,
+                    self.active_pid,
+                    String::from(
+                        "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
+                    ),
+                )?;
+                let out_wire = self.encode_psrp_fragments(&out_msg)?;
+                let done_wire = self.encode_psrp_fragments(&done_msg)?;
+                // Split across two Receive rounds to exercise multi-round streaming!
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    out_wire,
+                    false,
+                ));
+                self.pending_receive_chunks.push_back((
+                    Some(self.active_command_id.clone()),
+                    done_wire,
+                    true,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn make_response_envelope(relates_to: &str, body_inner: &str) -> Vec<u8> {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -310,6 +492,7 @@ impl WinRmTransport for MockWinRmServer {
             .ok_or(WinRmError::WsMan("mock server missing Action"))?
             .text
             .clone();
+        self.action_sequence.push(action.clone());
         let message_id = header
             .child_by_local("MessageID")
             .ok_or(WinRmError::WsMan("mock server missing MessageID"))?
@@ -451,188 +634,36 @@ impl WinRmTransport for MockWinRmServer {
                 let cmd_line = body
                     .child_by_local("CommandLine")
                     .ok_or(WinRmError::WsMan("missing CommandLine"))?;
+                let requested_cmd_id = cmd_line
+                    .attr("CommandId")
+                    .ok_or(WinRmError::WsMan("missing CommandLine CommandId"))?
+                    .to_owned();
+                self.active_command_id = requested_cmd_id;
                 let args_b64 = cmd_line
                     .child_by_local("Arguments")
                     .ok_or(WinRmError::WsMan("missing Arguments"))?
                     .text
                     .clone();
-                let msgs = Self::parse_client_psrp_messages(&args_b64)?;
-                if let Some(first) = msgs.first() {
-                    self.active_pid = first.pid();
-                    self.captured_commands_clixml
-                        .push(first.data_xml().to_owned());
+                let args_wire = decode_base64_strict(&args_b64)
+                    .map_err(|_| WinRmError::WsMan("bad client base64 in Arguments"))?;
+                let frags = decode_fragment_stream(&args_wire)?;
+                if frags.len() != 1 {
+                    return Err(WinRmError::Psrp(
+                        "mock server strictly requires exactly 1 PSRP fragment in WS-Man Command Arguments",
+                    ));
                 }
-
-                let out_json = self
-                    .step_outputs
-                    .pop_front()
-                    .unwrap_or_else(|| String::from("{\"status\":\"failed\"}"));
-
-                match self.reply_override {
-                    ScriptedReply::WrongPidInOutput => {
-                        let mut bad_pid = self.active_pid;
-                        bad_pid[0] ^= 0xFF;
-                        let out_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_OUTPUT,
-                            self.active_rpid,
-                            bad_pid,
-                            format!(
-                                "<S>{}</S>",
-                                munio_connector_winrm::escape_xml_text(&encode_psrp_string(
-                                    &out_json
-                                )?)?
-                            ),
-                        )?;
-                        let wire = self.encode_psrp_fragments(&out_msg)?;
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            wire,
-                            true,
-                        ));
-                    }
-                    ScriptedReply::ErrorRecordOnlyNoOutput => {
-                        let err_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_ERROR_RECORD,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from(
-                                "<Obj RefId=\"0\"><MS><S N=\"Exception\">access denied</S></MS></Obj>",
-                            ),
-                        )?;
-                        let done_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_STATE,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from(
-                                "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
-                            ),
-                        )?;
-                        let mut wire = self.encode_psrp_fragments(&err_msg)?;
-                        wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            wire,
-                            true,
-                        ));
-                    }
-                    ScriptedReply::OutputPlusNonTerminatingErrorAndInfo => {
-                        let warn_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_WARNING_RECORD,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from("<S>reboot pending check</S>"),
-                        )?;
-                        let info_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_INFORMATION_RECORD,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from("<S>service restarted</S>"),
-                        )?;
-                        let err_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_ERROR_RECORD,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from("<S>non-terminating advisory error</S>"),
-                        )?;
-                        let out_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_OUTPUT,
-                            self.active_rpid,
-                            self.active_pid,
-                            format!(
-                                "<S>{}</S>",
-                                munio_connector_winrm::escape_xml_text(&encode_psrp_string(
-                                    &out_json
-                                )?)?
-                            ),
-                        )?;
-                        let done_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_STATE,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from(
-                                "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
-                            ),
-                        )?;
-                        let mut wire = self.encode_psrp_fragments(&warn_msg)?;
-                        wire.extend_from_slice(&self.encode_psrp_fragments(&info_msg)?);
-                        wire.extend_from_slice(&self.encode_psrp_fragments(&err_msg)?);
-                        wire.extend_from_slice(&self.encode_psrp_fragments(&out_msg)?);
-                        wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            wire,
-                            true,
-                        ));
-                    }
-                    ScriptedReply::PipelineFailedState => {
-                        let fail_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_STATE,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from(
-                                "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>",
-                            ),
-                        )?;
-                        let wire = self.encode_psrp_fragments(&fail_msg)?;
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            wire,
-                            true,
-                        ));
-                    }
-                    ScriptedReply::PrematureCommandDone => {
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            Vec::new(),
-                            true,
-                        ));
-                    }
-                    ScriptedReply::EmptyReceiveLoop => {}
-                    _ => {
-                        let out_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_OUTPUT,
-                            self.active_rpid,
-                            self.active_pid,
-                            format!(
-                                "<S>{}</S>",
-                                munio_connector_winrm::escape_xml_text(&encode_psrp_string(
-                                    &out_json
-                                )?)?
-                            ),
-                        )?;
-                        let done_msg = PsrpMessage::new(
-                            PSRP_DESTINATION_CLIENT,
-                            PSRP_MSG_PIPELINE_STATE,
-                            self.active_rpid,
-                            self.active_pid,
-                            String::from(
-                                "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
-                            ),
-                        )?;
-                        let out_wire = self.encode_psrp_fragments(&out_msg)?;
-                        let done_wire = self.encode_psrp_fragments(&done_msg)?;
-                        // Split across two Receive rounds to exercise multi-round streaming!
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            out_wire,
-                            false,
-                        ));
-                        self.pending_receive_chunks.push_back((
-                            Some(self.active_command_id.clone()),
-                            done_wire,
-                            true,
-                        ));
-                    }
+                let mut reasm = PsrpReassembler::new();
+                if let Some(full) = reasm.push(
+                    frags
+                        .into_iter()
+                        .next()
+                        .ok_or(WinRmError::Psrp("missing fragment 0"))?,
+                )? {
+                    let msg = PsrpMessage::decode(&full)?;
+                    self.pending_command_reasm = None;
+                    self.enqueue_pipeline_responses(&msg)?;
+                } else {
+                    self.pending_command_reasm = Some((self.active_command_id.clone(), reasm));
                 }
 
                 let body_inner = format!(
@@ -646,7 +677,73 @@ impl WinRmTransport for MockWinRmServer {
                     body: Self::make_response_envelope(&relates, &body_inner),
                 })
             }
+            ACTION_SEND => {
+                self.send_calls += 1;
+                let send_elem = body
+                    .child_by_local("Send")
+                    .ok_or(WinRmError::WsMan("missing Send body"))?;
+                let stream_elem = send_elem
+                    .child_by_local("Stream")
+                    .ok_or(WinRmError::WsMan("missing Send Stream"))?;
+                if stream_elem.attr("Name") != Some("stdin") {
+                    return Err(WinRmError::WsMan("Send Stream Name must be stdin"));
+                }
+                let stream_cid = stream_elem
+                    .attr("CommandId")
+                    .ok_or(WinRmError::WsMan("Send Stream missing CommandId"))?;
+                let is_end = stream_elem.attr("End") == Some("true");
+                self.send_end_flags.push(is_end);
+
+                let stream_wire = decode_base64_strict(stream_elem.text.trim())
+                    .map_err(|_| WinRmError::WsMan("bad client base64 in Send Stream"))?;
+                let frags = decode_fragment_stream(&stream_wire)?;
+                if frags.len() != 1 {
+                    return Err(WinRmError::Psrp(
+                        "mock server strictly requires exactly 1 PSRP fragment per WS-Man Send",
+                    ));
+                }
+                let (expected_cid, mut reasm) = self
+                    .pending_command_reasm
+                    .take()
+                    .ok_or(WinRmError::Psrp("unexpected Send with no pending command"))?;
+                if !expected_cid.eq_ignore_ascii_case(stream_cid) {
+                    return Err(WinRmError::WsMan(
+                        "Send Stream CommandId does not match pending command",
+                    ));
+                }
+                let frag = frags
+                    .into_iter()
+                    .next()
+                    .ok_or(WinRmError::Psrp("missing Send fragment"))?;
+                if let Some(full) = reasm.push(frag)? {
+                    if !is_end {
+                        return Err(WinRmError::WsMan(
+                            "final Send fragment must set End=\"true\"",
+                        ));
+                    }
+                    let msg = PsrpMessage::decode(&full)?;
+                    self.enqueue_pipeline_responses(&msg)?;
+                } else {
+                    if is_end {
+                        return Err(WinRmError::WsMan(
+                            "non-final Send fragment must not set End=\"true\"",
+                        ));
+                    }
+                    self.pending_command_reasm = Some((expected_cid, reasm));
+                }
+                Ok(WinRmHttpResponse {
+                    status_code: 200,
+                    www_authenticate: www_auth,
+                    content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
+                    body: Self::make_response_envelope(&relates, "<rsp:SendResponse/>"),
+                })
+            }
             ACTION_RECEIVE => {
+                if self.pending_command_reasm.is_some() {
+                    return Err(WinRmError::Psrp(
+                        "Receive invoked before Send completed multi-fragment CREATE_PIPELINE",
+                    ));
+                }
                 let (stream_xml, state_xml) = if let Some((cmd_id, wire, done)) =
                     self.pending_receive_chunks.pop_front()
                 {
@@ -732,6 +829,7 @@ struct MockAuthProvider {
     subsequent_calls: usize,
     mutual_verify_calls: usize,
     last_channel_binding: Option<TlsChannelBinding>,
+    last_server_negotiate_token: Option<Vec<u8>>,
     return_none_for_krb: bool,
 }
 
@@ -743,6 +841,7 @@ impl MockAuthProvider {
             subsequent_calls: 0,
             mutual_verify_calls: 0,
             last_channel_binding: None,
+            last_server_negotiate_token: None,
             return_none_for_krb: false,
         }
     }
@@ -806,18 +905,15 @@ impl WinRmAuthProvider for MockAuthProvider {
     fn verify_server_mutual_auth(
         &mut self,
         mechanism: &WinRmAuthMechanism,
-        www_authenticate: Option<&str>,
+        server_negotiate_token: Option<&[u8]>,
     ) -> Result<(), WinRmError> {
         self.mutual_verify_calls += 1;
+        self.last_server_negotiate_token = server_negotiate_token.map(<[u8]>::to_vec);
         if let WinRmAuthMechanism::KerberosSpnego(cfg) = mechanism
             && cfg.require_mutual_auth
+            && server_negotiate_token.is_none()
         {
-            let Some(hdr) = www_authenticate else {
-                return Err(WinRmError::AuthFailed(
-                    "missing Kerberos mutual auth header",
-                ));
-            };
-            let _ = validate_server_negotiate_token(hdr)?;
+            return Err(WinRmError::AuthFailed("missing Kerberos mutual auth token"));
         }
         Ok(())
     }
@@ -1635,5 +1731,154 @@ fn http11_soap_framing_roundtrip_with_ipv6_endpoint() -> Result<(), Box<dyn std:
         Some(SERVER_SPNEGO_COMPLETE_HDR)
     );
     assert_eq!(parsed.body, body);
+    Ok(())
+}
+
+#[test]
+fn multi_fragment_command_send_continuation_at_64_and_1024_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cert_pin = mock_server_pin()?;
+    let (appraisal, credential, input) =
+        build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
+
+    for max_frag in [64usize, 1024usize] {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let cfg = WinRmConnectorConfig::new(
+            ep,
+            krb,
+            JeaEndpointPolicy::default_powershell(),
+            max_frag,
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+            [0x88; 32],
+        )?;
+        let apply_digest = Sha512Digest::from_bytes([0x9A; 64]);
+        let mut server = MockWinRmServer::new(default_obs(cert_pin));
+        server.push_output(format!(
+            "{{\"evidence_digest\":\"{}\",\"status\":\"applied\"}}",
+            apply_digest.to_hex()
+        ));
+
+        let mut connector = WinRmConnector::new(cfg, server, MockAuthProvider::new())?;
+        let mut session = connector.acquire(&appraisal, &credential)?;
+        assert!(
+            connector
+                .auth_provider()
+                .last_server_negotiate_token
+                .is_some()
+        );
+
+        let step_res = connector.execute_step(&mut session, &input)?;
+        assert_eq!(
+            step_res,
+            ConnectorStepResult::Applied {
+                evidence_digest: apply_digest,
+            }
+        );
+        assert!(!session.is_poisoned());
+        let srv = connector.transport_adapter();
+        assert_eq!(srv.command_calls, 1);
+        assert!(
+            srv.send_calls >= 1,
+            "expected multi-fragment Send calls for max_frag={max_frag}"
+        );
+        assert_eq!(srv.send_end_flags.len(), srv.send_calls);
+        assert!(srv.send_end_flags[..srv.send_calls - 1].iter().all(|&f| !f));
+        assert!(srv.send_end_flags[srv.send_calls - 1]);
+        // Verify exact WS-Man action ordering: Command -> Send+ -> Receive+ -> Signal.
+        let cmd_pos = srv
+            .action_sequence
+            .iter()
+            .position(|a| a == ACTION_COMMAND)
+            .ok_or("missing Command")?;
+        let first_send = srv
+            .action_sequence
+            .iter()
+            .position(|a| a == ACTION_SEND)
+            .ok_or("missing Send")?;
+        let last_send = srv
+            .action_sequence
+            .iter()
+            .rposition(|a| a == ACTION_SEND)
+            .ok_or("missing last Send")?;
+        let first_pipe_recv = srv
+            .action_sequence
+            .iter()
+            .enumerate()
+            .skip(cmd_pos + 1)
+            .find(|(_, a)| a.as_str() == ACTION_RECEIVE)
+            .map(|(i, _)| i)
+            .ok_or("missing pipeline Receive")?;
+        let sig_pos = srv
+            .action_sequence
+            .iter()
+            .position(|a| a == ACTION_SIGNAL)
+            .ok_or("missing Signal")?;
+        assert_eq!(first_send, cmd_pos + 1);
+        assert_eq!(first_pipe_recv, last_send + 1);
+        assert!(sig_pos > first_pipe_recv);
+        assert_eq!(srv.captured_commands_clixml.len(), 1);
+        assert!(srv.captured_commands_clixml[0].contains("Munio-InvokeTypedStep"));
+
+        connector.release(session);
+        assert_eq!(connector.transport_adapter().delete_calls, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn post_command_failure_sends_signal_and_poisons_session() -> Result<(), Box<dyn std::error::Error>>
+{
+    let cert_pin = mock_server_pin()?;
+    let (appraisal, credential, input) =
+        build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
+
+    // 1. max_receive_rounds exhaustion during pipeline -> Signal(terminate) + poisoned session.
+    let mut c_rounds = WinRmConnector::new(
+        krb_config(
+            "win01.corp.example:5986",
+            JeaEndpointPolicy::default_powershell(),
+            2,
+        )?,
+        MockWinRmServer::new(default_obs(cert_pin)),
+        MockAuthProvider::new(),
+    )?;
+    let mut sess_1 = c_rounds.acquire(&appraisal, &credential)?;
+    c_rounds.transport_adapter_mut().reply_override = ScriptedReply::EmptyReceiveLoop;
+    assert!(c_rounds.execute_step(&mut sess_1, &input).is_err());
+    assert_eq!(c_rounds.transport_adapter().signal_calls, 1);
+    assert!(sess_1.is_poisoned());
+    let posts_after_poison = c_rounds.transport_adapter().post_calls;
+    assert!(c_rounds.execute_step(&mut sess_1, &input).is_err());
+    assert_eq!(c_rounds.transport_adapter().post_calls, posts_after_poison);
+    c_rounds.release(sess_1);
+    assert_eq!(c_rounds.transport_adapter().delete_calls, 1);
+    assert_eq!(c_rounds.transport_adapter().close_calls, 1);
+
+    // 2. Wrong CommandId in ReceiveResponse -> Signal(terminate) + poisoned session.
+    let mut srv_cid = MockWinRmServer::new(default_obs(cert_pin));
+    srv_cid.reply_override = ScriptedReply::WrongCommandId;
+    srv_cid.fail_on_action = Some(ACTION_RECEIVE);
+    let mut c_cid = WinRmConnector::new(
+        krb_config(
+            "win01.corp.example:5986",
+            JeaEndpointPolicy::default_powershell(),
+            4,
+        )?,
+        srv_cid,
+        MockAuthProvider::new(),
+    )?;
+    let mut sess_2 = c_cid.acquire(&appraisal, &credential)?;
+    assert!(c_cid.execute_step(&mut sess_2, &input).is_err());
+    assert_eq!(c_cid.transport_adapter().signal_calls, 1);
+    assert!(sess_2.is_poisoned());
+    c_cid.release(sess_2);
+    assert_eq!(c_cid.transport_adapter().delete_calls, 1);
+    assert_eq!(c_cid.transport_adapter().close_calls, 1);
     Ok(())
 }

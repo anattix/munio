@@ -562,17 +562,24 @@ pub trait WinRmAuthProvider {
         Ok(None)
     }
 
-    /// Verify the server's mutual-authentication response token (`WWW-Authenticate` header) when
-    /// Kerberos mutual authentication is active.
+    /// Verify the server's mutual-authentication response token when Kerberos mutual
+    /// authentication is active.
+    ///
+    /// For [`WinRmAuthMechanism::KerberosSpnego`], the connector core requires a concrete
+    /// `WWW-Authenticate: Negotiate <token>` header on HTTP 200, validates its framing and
+    /// NTLM-exclusion via [`validate_server_negotiate_token`], and passes `Some(decoded_token)`
+    /// here so the authentication adapter can perform cryptographic GSSAPI/SSPI context
+    /// completion (`gss_init_sec_context` / `InitializeSecurityContext`). For client-certificate
+    /// mTLS, `server_negotiate_token` is `None`.
     ///
     /// # Errors
     ///
     /// Returns [`WinRmError::AuthFailed`] or [`WinRmError::LegacyMechanismRefused`] if mutual
-    /// authentication fails or is missing when required.
+    /// authentication fails or cryptographic context verification rejects the token.
     fn verify_server_mutual_auth(
         &mut self,
         mechanism: &WinRmAuthMechanism,
-        www_authenticate: Option<&str>,
+        server_negotiate_token: Option<&[u8]>,
     ) -> Result<(), WinRmError>;
 }
 
@@ -980,7 +987,7 @@ mod tests {
             fn verify_server_mutual_auth(
                 &mut self,
                 _mechanism: &WinRmAuthMechanism,
-                _www_authenticate: Option<&str>,
+                _server_negotiate_token: Option<&[u8]>,
             ) -> Result<(), WinRmError> {
                 Ok(())
             }

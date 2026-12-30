@@ -156,6 +156,21 @@ impl XmlElement {
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attributes.get(name).map(String::as_str)
     }
+
+    /// Return this element's text content iff it contains no child elements, rejecting mixed
+    /// content (for example `<a:RelatesTo>uuid:A<x/>B</a:RelatesTo>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Xml`] if this element contains any child elements.
+    pub fn simple_text(&self) -> Result<&str, WinRmError> {
+        if !self.children.is_empty() {
+            return Err(WinRmError::Xml(
+                "unexpected child element inside simple-content XML element",
+            ));
+        }
+        Ok(self.text.as_str())
+    }
 }
 
 /// Returns `true` iff `ch` is a legal XML 1.0 scalar value (`#x9 | #xA | #xD | [#x20-#xD7FF] |
@@ -387,12 +402,40 @@ const fn is_xml_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-const fn is_xml_name_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+/// XML 1.0 (Fifth Edition) §2.3 `NameStartChar` minus `:` (`NCNameStartChar` per Namespaces in
+/// XML 1.0 §3).
+const fn is_xml_ncname_start(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x41..=0x5A
+            | 0x5F
+            | 0x61..=0x7A
+            | 0xC0..=0xD6
+            | 0xD8..=0xF6
+            | 0xF8..=0x2FF
+            | 0x370..=0x37D
+            | 0x37F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
 }
 
-const fn is_xml_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+/// XML 1.0 (Fifth Edition) §2.3 `NameChar` minus `:` (`NCNameChar` per Namespaces in XML 1.0 §3).
+const fn is_xml_ncname_char(ch: char) -> bool {
+    if is_xml_ncname_start(ch) {
+        return true;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2D | 0x2E | 0x30..=0x39 | 0xB7 | 0x0300..=0x036F | 0x203F..=0x2040
+    )
 }
 
 struct XmlParser<'a> {
@@ -716,35 +759,58 @@ impl<'a> XmlParser<'a> {
         Ok(())
     }
 
-    fn parse_name_slice(&mut self) -> Result<&'a str, WinRmError> {
-        let rest = &self.bytes()[self.pos..];
-        let Some(&first) = rest.first() else {
-            return Err(WinRmError::Xml("unexpected EOF while parsing XML name"));
+    fn parse_ncname_component(
+        &mut self,
+        start: usize,
+        start_err: &'static str,
+    ) -> Result<(), WinRmError> {
+        let rest = self
+            .text
+            .get(self.pos..)
+            .ok_or(WinRmError::Xml("invalid UTF-8 boundary in XML name"))?;
+        let mut chars = rest.chars();
+        let Some(first) = chars.next() else {
+            return Err(WinRmError::Xml(start_err));
         };
-        if !is_xml_name_start(first) {
-            return Err(WinRmError::Xml("invalid XML name start character"));
+        if !is_xml_ncname_start(first) {
+            return Err(WinRmError::Xml(start_err));
         }
-        let tail_len = rest[1..]
-            .iter()
-            .take_while(|&&b| is_xml_name_char(b))
-            .count();
-        let name_len = 1 + tail_len;
-        if name_len > self.limits.max_name_bytes {
+        let mut advance = first.len_utf8();
+        if (self.pos - start).saturating_add(advance) > self.limits.max_name_bytes {
             return Err(WinRmError::Xml("XML name exceeds maximum byte length"));
         }
+        for ch in chars {
+            if !is_xml_ncname_char(ch) {
+                break;
+            }
+            advance = advance.saturating_add(ch.len_utf8());
+            if (self.pos - start).saturating_add(advance) > self.limits.max_name_bytes {
+                return Err(WinRmError::Xml("XML name exceeds maximum byte length"));
+            }
+        }
+        self.pos += advance;
+        Ok(())
+    }
+
+    fn parse_name_slice(&mut self) -> Result<&'a str, WinRmError> {
         let start = self.pos;
-        self.pos += name_len;
-        let name = self
-            .text
+        if self.pos >= self.bytes().len() {
+            return Err(WinRmError::Xml("unexpected EOF while parsing XML name"));
+        }
+        self.parse_ncname_component(start, "invalid XML name start character")?;
+        if self.peek() == Some(b':') {
+            self.pos += 1;
+            if self.pos >= self.bytes().len() {
+                return Err(WinRmError::Xml("XML name has empty local part after colon"));
+            }
+            self.parse_ncname_component(start, "invalid XML local name start character")?;
+            if self.peek() == Some(b':') {
+                return Err(WinRmError::Xml("XML name contains multiple colons"));
+            }
+        }
+        self.text
             .get(start..self.pos)
-            .ok_or(WinRmError::Xml("XML name is not valid UTF-8"))?;
-        if name.bytes().filter(|&b| b == b':').count() > 1 {
-            return Err(WinRmError::Xml("XML name contains multiple colons"));
-        }
-        if name.ends_with(':') {
-            return Err(WinRmError::Xml("XML name has empty local part after colon"));
-        }
-        Ok(name)
+            .ok_or(WinRmError::Xml("XML name is not valid UTF-8"))
     }
 
     fn parse_name(&mut self) -> Result<String, WinRmError> {
@@ -1616,6 +1682,71 @@ mod tests {
                 "prefixed namespace must be restored after sibling {idx}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_ncnames_and_simple_text_mixed_content_enforcement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // XML 1.0 5th Ed Unicode NameStartChar / NameChar across Latin-1, CJK, combining marks,
+        // middle dot (U+00B7), and supplementary plane (U+10000).
+        let xml = "<élément xmlns:ns_é=\"urn:fr\" café=\"1\" a\u{00B7}b=\"2\" c\u{0300}d=\"3\">\
+            <ns_é:donnée>\u{20AC}</ns_é:donnée>\
+            <日本語/>\
+            <\u{10000}name/>\
+        </élément>";
+        let doc = parse_document(xml.as_bytes())?;
+        assert_eq!(doc.root.local_name, "élément");
+        assert_eq!(doc.root.attr("café"), Some("1"));
+        assert_eq!(doc.root.attr("a\u{00B7}b"), Some("2"));
+        assert_eq!(doc.root.attr("c\u{0300}d"), Some("3"));
+        let child = doc
+            .root
+            .child_by_ns("urn:fr", "donnée")
+            .ok_or("missing Unicode prefixed child")?;
+        assert_eq!(child.simple_text()?, "\u{20AC}");
+        assert!(doc.root.child_by_local("日本語").is_some());
+        assert!(doc.root.child_by_local("\u{10000}name").is_some());
+
+        // Disallowed start characters (middle dot, combining diacritic, multiplication sign U+00D7,
+        // division sign U+00F7, invalid colon forms).
+        for bad in [
+            "<\u{00B7}bad/>",
+            "<\u{0300}bad/>",
+            "<\u{00D7}bad/>",
+            "<\u{00F7}bad/>",
+            "<:bad/>",
+            "<bad:/>",
+            "<a:b:c/>",
+            "<a:\u{00B7}b/>",
+        ] {
+            assert!(
+                parse_document(bad.as_bytes()).is_err(),
+                "expected invalid XML name rejection for {bad:?}"
+            );
+        }
+
+        // max_name_bytes still bounds multi-byte UTF-8 names strictly.
+        let tight = XmlParseLimits {
+            max_bytes: MAX_XML_BYTES,
+            max_depth: MAX_XML_DEPTH,
+            max_elements: MAX_XML_ELEMENTS,
+            max_attrs: MAX_XML_ATTRS_PER_ELEMENT,
+            max_name_bytes: 4,
+            max_text_bytes: MAX_XML_TEXT_BYTES,
+            max_ns_uri_bytes: MAX_XML_NAMESPACE_URI_BYTES,
+            max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
+            max_retained_bytes: MAX_XML_RETAINED_BYTES,
+        };
+        assert!(parse_document_with_budget("<éé/>".as_bytes(), tight).is_ok()); // 4 UTF-8 bytes
+        assert!(parse_document_with_budget("<ééa/>".as_bytes(), tight).is_err()); // 5 UTF-8 bytes
+
+        // simple_text() rejects mixed content elements cleanly.
+        let mixed = parse_document(b"<r>before<c/>after</r>")?;
+        assert_eq!(mixed.root.text, "beforeafter");
+        assert!(mixed.root.simple_text().is_err());
+        let simple = parse_document(b"<r>pure</r>")?;
+        assert_eq!(simple.root.simple_text()?, "pure");
         Ok(())
     }
 }

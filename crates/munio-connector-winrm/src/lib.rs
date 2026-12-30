@@ -83,8 +83,8 @@ pub use psrp::{
     PSRP_MSG_RUNSPACEPOOL_HOST_CALL, PSRP_MSG_RUNSPACEPOOL_INIT_DATA, PSRP_MSG_RUNSPACEPOOL_STATE,
     PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_VERBOSE_RECORD, PSRP_MSG_WARNING_RECORD, PipelineFsm,
     PipelineInfoRecord, PipelineInfoStream, PipelineState, PsrpFragment, PsrpFragmenter,
-    PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState, decode_psrp_string,
-    encode_psrp_string,
+    PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState, decode_fragment_stream,
+    decode_psrp_string, encode_psrp_string,
 };
 pub use transport::{
     DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
@@ -101,7 +101,7 @@ pub use wsman::{
     build_receive_envelope, build_send_envelope, build_signal_terminate_envelope,
     decode_base64_strict, encode_base64_strict, format_dotnet_guid_lower, format_dotnet_guid_upper,
     format_message_id, parse_command_response, parse_create_response, parse_delete_response,
-    parse_identify_response, parse_receive_response, parse_signal_response,
+    parse_identify_response, parse_receive_response, parse_send_response, parse_signal_response,
 };
 pub use xml::{
     MAX_XML_ATTRS_PER_ELEMENT, MAX_XML_BYTES, MAX_XML_DEPTH, MAX_XML_ELEMENTS, MAX_XML_NAME_BYTES,

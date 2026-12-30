@@ -35,7 +35,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     adapters for end-to-end network enforcement), with hardened bounded namespace-aware DTD-free
     XML 1.0 parsing, `[MS-PSRP]` rev 21.0 binary fragment framing, bounded replay-fenced fragment
     reassembly, `[MS-PSRP]` §2.2.5.3.1 string escaping/decoding, complete `INIT_RUNSPACEPOOL` and
-    version-aware `CREATE_PIPELINE` schemas, RunspacePool (`APPLICATION_PRIVATE_DATA`) and
+    PSRP 2.3+ `CREATE_PIPELINE` schemas with multi-fragment `Command`/`Send` continuation framing,
+    RunspacePool (`APPLICATION_PRIVATE_DATA`) and
     Pipeline (bounded informational streams) state machines, namespace-validated WS-Man SOAP 1.2
     envelopes with `<w:OperationTimeout>` idle-receive handling, `.NET` mixed-endian GUID
     formatting, strict RFC 4648 Base64, RFC 5929 §4.1 `tls-server-end-point` channel binding,
