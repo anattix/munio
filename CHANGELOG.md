@@ -15,6 +15,29 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Repository label catalog, contract validation, and idempotent sync tooling
+  (`.github/labels.json`, `ci/scripts/sync-labels.py`, `CONTRIBUTING.md`, `xtask`):**
+  - Added the canonical repository label catalog in `.github/labels.json` covering `kind/*`,
+    `area/*`, `priority/*`, `release/*`, `status/*`, and community labels with unique colors
+    disjoint from surviving default labels, and documented the label taxonomy and triage flow in
+    `CONTRIBUTING.md`.
+  - Added `labels-contract` validation in `xtask/src/policy/labels.rs` (wired into
+    `cargo xtask policy-check`) verifying strict JSON structure, ASCII case-folded name
+    uniqueness, taxonomy grammar, prefix-group consistency, color uniqueness and surviving
+    default-color exclusion, description length and neutrality hygiene, a pinned LF-normalized
+    SHA-256 digest for `ci/scripts/sync-labels.py`, and fail-closed cross-file label declarations
+    across `.github/ISSUE_TEMPLATE/*.{yml,yaml,md}` (including Markdown YAML front-matter
+    validation with unterminated-fence rejection and rejection of standalone CR and Unicode line
+    separators across YAML and Markdown templates), optional `.github/dependabot.{yml,yaml}`, and
+    optional `.github/release.{yml,yaml}` (admitting GitHub's `"*"` catch-all release-notes
+    wildcard), rejecting symlinks and non-regular config paths with file-scoped diagnostics.
+  - Added `ci/scripts/sync-labels.py`, an idempotent dry-run-by-default label synchronization
+    script using the `gh` CLI that validates strict GitHub `owner/repo` syntax, rejects symlinks
+    and non-regular catalog paths before opening, matches live labels case-insensitively, refuses
+    ambiguous rename conflicts before applying mutations, renames standard default labels in
+    place, upserts catalog colors and descriptions, re-fetches live labels after apply to report
+    undeclared labels with all-state usage counts (even after partial apply failure), and never
+    deletes labels.
 - **Pull-request mutation shard parallelism cap (`ci/gates.toml`, `.github/workflows/ci.yml`,
   `xtask`):**
   - Added `[ci_capacity].pr_mutation_max_parallel` (`36`) in `ci/gates.toml` and pinned
