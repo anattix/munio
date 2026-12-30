@@ -142,21 +142,46 @@ impl BundleImportSink for NoopVerifySink {
     fn abort_staged(&mut self, _token: Self::StagedToken) {}
 }
 
-/// Export a deterministic `MNB-1` bundle after enforcing protected-class stop-gate policy.
+/// Export a deterministic `MNB-1` bundle after deriving payload protection classification from
+/// trusted origin [`PayloadFeatures`] and verifying agreement with `request.payload_class`.
 ///
-/// Any protected [`PayloadClass`] (including [`PayloadClass::BundleAtRest`]) fails closed with
-/// `LIM-PROTECTED-CLASS-HQC` (exit code `8`).
+/// Any derived protected [`PayloadClass`] (including [`PayloadClass::BundleAtRest`]) fails closed
+/// with `LIM-PROTECTED-CLASS-HQC` (exit code `8`) before `munio-bundle` is invoked. Any
+/// disagreement between `request.payload_class` and the derived origin class fails closed with
+/// [`AppError::PolicyRefused`] (`payload_class_mismatch`).
+///
+/// # Origin Trust Boundary
+///
+/// `features` must be populated by the trusted application origin boundary that produced the
+/// bundle objects (never deserialized from untrusted peer input). Caller-supplied features alone
+/// do not independently inspect arbitrary object bytes.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::CryptoProfileUnavailable`] for protected payload classes or mapped
-/// [`AppError`] variants from [`munio_bundle::export_bundle`].
-pub fn export_mnb1_bundle(request: &ExportRequest<'_>) -> Result<ExportedBundle, AppError> {
-    if request.payload_class.is_protected() {
+/// Returns [`AppError::CryptoProfileUnavailable`] when `features` classify as any protected
+/// class, [`AppError::PolicyRefused`] (`payload_class_mismatch`) when `request.payload_class`
+/// disagrees with the derived class, or mapped [`AppError`] variants from
+/// [`munio_bundle::export_bundle`].
+pub fn export_mnb1_bundle(
+    features: &PayloadFeatures,
+    request: &ExportRequest<'_>,
+) -> Result<ExportedBundle, AppError> {
+    let classification = OriginClassification::from_features(features);
+    if classification.is_protected() {
         return Err(AppError::protected_class_stop_gate(format!(
             "MNB-1 export for protected payload class `{}` is blocked pending HQC-3 qualification",
-            request.payload_class.as_str()
+            classification.payload_class.as_str()
         )));
+    }
+    if request.payload_class != classification.payload_class {
+        return Err(AppError::policy_refused(
+            "payload_class_mismatch",
+            format!(
+                "declared payload class `{}` disagrees with derived origin class `{}`",
+                request.payload_class.as_str(),
+                classification.payload_class.as_str()
+            ),
+        ));
     }
     export_bundle(request).map_err(AppError::from_bundle_error)
 }
@@ -639,19 +664,77 @@ mod tests {
             verifier: &sig,
         };
 
-        let exported = export_mnb1_bundle(&req)?;
+        let exported = export_mnb1_bundle(&PayloadFeatures::default(), &req)?;
 
-        // Protected payload class must fail closed with exit code 8.
+        // Every protected origin indicator must fail closed with exit code 8 even when the caller
+        // declares `PayloadClass::Unprotected`.
+        for features in [
+            PayloadFeatures {
+                has_escrow_secret: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                has_sealed_resource_value: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                is_bundle_at_rest: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                is_backup: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                has_evidence_pii: true,
+                ..PayloadFeatures::default()
+            },
+            PayloadFeatures {
+                has_plan_sealed_refs: true,
+                ..PayloadFeatures::default()
+            },
+        ] {
+            let Err(prot_err) = export_mnb1_bundle(&features, &req) else {
+                return Err(
+                    "expected protected origin indicator export to fail closed despite unprotected declaration".into(),
+                );
+            };
+            assert_eq!(
+                prot_err.exit_code(),
+                MunioExitCode::CryptoProfileUnavailable
+            );
+            assert_eq!(prot_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        }
+
+        // Disagreement between a declared protected class and unprotected origin features must
+        // fail closed with `payload_class_mismatch`, while matching protected features still fail
+        // closed with the HQC-3 stop-gate.
         let mut protected_req = req;
         protected_req.payload_class = PayloadClass::BundleAtRest;
-        let Err(prot_err) = export_mnb1_bundle(&protected_req) else {
-            return Err("expected protected class export to fail closed".into());
+        let Err(mismatch_err) = export_mnb1_bundle(&PayloadFeatures::default(), &protected_req)
+        else {
+            return Err("expected declared/derived payload class mismatch to fail closed".into());
+        };
+        assert_eq!(mismatch_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert_eq!(mismatch_err.code(), "payload_class_mismatch");
+
+        let Err(aligned_prot_err) = export_mnb1_bundle(
+            &PayloadFeatures {
+                is_bundle_at_rest: true,
+                ..PayloadFeatures::default()
+            },
+            &protected_req,
+        ) else {
+            return Err("expected aligned protected class export to fail closed".into());
         };
         assert_eq!(
-            prot_err.exit_code(),
+            aligned_prot_err.exit_code(),
             MunioExitCode::CryptoProfileUnavailable
         );
-        assert_eq!(prot_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        assert_eq!(
+            aligned_prot_err.limitation(),
+            Some("LIM-PROTECTED-CLASS-HQC")
+        );
 
         let mut pinned_roots = BTreeMap::new();
         pinned_roots.insert(
@@ -805,6 +888,10 @@ mod tests {
 
         // Any protected origin feature must fail closed with exit code 8 on seal.
         let protected_cases = [
+            PayloadFeatures {
+                has_escrow_secret: true,
+                ..PayloadFeatures::default()
+            },
             PayloadFeatures {
                 is_backup: true,
                 ..PayloadFeatures::default()
