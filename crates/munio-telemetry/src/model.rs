@@ -1665,4 +1665,116 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn telemetry_record_accepts_exact_upper_bounds_and_rejects_one_over()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            AttributeValue, MAX_ATTRIBUTE_KEY_BYTES, MAX_ATTRIBUTE_VALUE_BYTES,
+            MAX_RECORD_ATTRIBUTES, TelemetryError,
+        };
+
+        // Exact 32-byte severity_text succeeds; 33 bytes fails.
+        let sev_32 = "S".repeat(32);
+        let rec_sev = TelemetryRecord::new(
+            "bound-sev-32",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            sev_32.clone(),
+            JsonValue::Null,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(rec_sev.severity_text(), sev_32);
+        assert!(
+            TelemetryRecord::new(
+                "bound-sev-33",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                "S".repeat(33),
+                JsonValue::Null,
+                BTreeMap::new(),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Exact MAX_RECORD_ATTRIBUTES entries with exact MAX_ATTRIBUTE_KEY_BYTES key and exact
+        // MAX_ATTRIBUTE_VALUE_BYTES string value succeed.
+        let max_key = "k".repeat(MAX_ATTRIBUTE_KEY_BYTES);
+        let max_val = "v".repeat(MAX_ATTRIBUTE_VALUE_BYTES);
+        let mut attrs = BTreeMap::new();
+        attrs.insert(max_key.clone(), AttributeValue::String(max_val.clone()));
+        for idx in 1..MAX_RECORD_ATTRIBUTES {
+            attrs.insert(
+                format!("attr_{idx:03}"),
+                AttributeValue::Int(i64::try_from(idx)?),
+            );
+        }
+        assert_eq!(attrs.len(), MAX_RECORD_ATTRIBUTES);
+        let rec_max = TelemetryRecord::new(
+            "bound-attrs-max",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            attrs.clone(),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(rec_max.attributes().len(), MAX_RECORD_ATTRIBUTES);
+        assert_eq!(
+            rec_max.attributes().get(&max_key),
+            Some(&AttributeValue::String(max_val))
+        );
+
+        // One over MAX_RECORD_ATTRIBUTES fails.
+        attrs.insert("attr_overflow".to_owned(), AttributeValue::Bool(true));
+        assert!(matches!(
+            TelemetryRecord::new(
+                "bound-attrs-over",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                "INFO",
+                JsonValue::Null,
+                attrs,
+                None,
+                None,
+                None,
+            ),
+            Err(TelemetryError::TooManyAttributes {
+                max: MAX_RECORD_ATTRIBUTES
+            })
+        ));
+
+        // One over MAX_ATTRIBUTE_KEY_BYTES fails.
+        assert!(
+            TelemetryRecord::new(
+                "bound-key-over",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                "INFO",
+                JsonValue::Null,
+                BTreeMap::from([(
+                    "k".repeat(MAX_ATTRIBUTE_KEY_BYTES + 1),
+                    AttributeValue::Bool(true),
+                )]),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }
