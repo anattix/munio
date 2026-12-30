@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use munio_contracts::tenancy::TenantId;
@@ -36,7 +37,9 @@ pub const MAX_RETRY_ATTEMPTS: u8 = 16;
 /// dashboard metric label).
 pub const MAX_DESTINATION_ID_BYTES: usize = 64;
 
-const _: () = assert!(MAX_DESTINATION_ID_BYTES <= crate::metrics::MAX_LABEL_VALUE_BYTES);
+const _: () = {
+    assert!(MAX_DESTINATION_ID_BYTES <= crate::metrics::MAX_LABEL_VALUE_BYTES);
+};
 
 /// Minimum per-destination queue byte budget (`4 KiB`).
 pub const MIN_QUEUE_MAX_BYTES: usize = 4 * 1024;
@@ -319,6 +322,12 @@ pub struct EndpointUrl(String);
 impl EndpointUrl {
     /// Parse and validate an HTTPS collector URL against the required protocol path contract.
     ///
+    /// Syntactically valid IPv4 and bracketed IPv6 literals—including loopback (`127.0.0.1`,
+    /// `[::1]`), unspecified, and link-local addresses—are permitted so local/sidecar collectors
+    /// can be targeted; any network-level egress filtering policy is enforced by the caller's
+    /// transport implementation. Malformed IPv6 literals and malformed all-numeric dotted host
+    /// literals are rejected fail-closed.
+    ///
     /// # Errors
     ///
     /// Returns [`TelemetryError::InsecureEndpointScheme`] for non-`https://` URLs,
@@ -326,7 +335,7 @@ impl EndpointUrl {
     /// [`TelemetryError::EndpointContainsCredentials`] for embedded authority credentials,
     /// [`TelemetryError::EndpointPathMismatch`] when the path does not satisfy
     /// `protocol.required_path_suffix()`, or [`TelemetryError::InvalidEndpointUrl`] for malformed
-    /// RFC 1123 host/port/path syntax or percent-encoded path segments.
+    /// RFC 1123 host/IP/port/path syntax or percent-encoded path segments.
     pub fn parse_for_protocol(raw: &str, protocol: ExportProtocol) -> Result<Self, TelemetryError> {
         if raw.is_empty() || raw.len() > MAX_ENDPOINT_URL_BYTES {
             return Err(TelemetryError::InvalidEndpointUrl {
@@ -389,11 +398,7 @@ fn validate_authority(authority: &str) -> Result<(), TelemetryError> {
                 reason: "unclosed IPv6 literal bracket",
             });
         };
-        if ipv6_host.is_empty()
-            || !ipv6_host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        if ipv6_host.parse::<Ipv6Addr>().is_err() {
             return Err(TelemetryError::InvalidEndpointUrl {
                 reason: "invalid IPv6 host literal",
             });
@@ -418,6 +423,7 @@ fn validate_authority(authority: &str) -> Result<(), TelemetryError> {
             reason: "invalid hostname syntax",
         });
     }
+    let mut all_labels_numeric = true;
     for label in host.split('.') {
         if label.is_empty() || label.len() > MAX_HOSTNAME_LABEL_BYTES {
             return Err(TelemetryError::InvalidEndpointUrl {
@@ -437,6 +443,14 @@ fn validate_authority(authority: &str) -> Result<(), TelemetryError> {
                 reason: "hostname contains disallowed bytes",
             });
         }
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            all_labels_numeric = false;
+        }
+    }
+    if all_labels_numeric && host.parse::<Ipv4Addr>().is_err() {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "invalid IPv4 host literal",
+        });
     }
     if let Some(port_str) = port_opt {
         validate_port(port_str)?;

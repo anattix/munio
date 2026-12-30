@@ -762,6 +762,60 @@ pub(crate) const OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES: usize = 2_048;
 pub(crate) const OTLP_JSON_BATCH_MAX_NODES: usize = MCJ1_MAX_NODES;
 pub(crate) const OTLP_JSON_BATCH_MAX_STRING_BYTES: usize = MCJ1_MAX_STRING_BYTES;
 
+/// Derived upper-bound fixed MCJ-1 string bytes for one OTLP JSON `LogRecord` (all object keys,
+/// 20-digit `timeUnixNano`, optional 32-byte `traceId` + 16-byte `spanId`, and all three system
+/// attributes including max `RecordClass` label length `18`, excluding variable `body`,
+/// `event_id`, `severity_text`, `source_evidence_record_id`, and caller attributes added
+/// explicitly below).
+pub(crate) const OTLP_LOG_RECORD_FIXED_STRING_BYTES: usize = "timeUnixNano".len()
+    + 20
+    + "severityNumber".len()
+    + "severityText".len()
+    + "body".len()
+    + "attributes".len()
+    + "traceId".len()
+    + 32
+    + "spanId".len()
+    + 16
+    + ("key".len() + "munio.event_id".len() + "value".len() + "stringValue".len())
+    + ("key".len() + "munio.record_class".len() + "value".len() + "stringValue".len() + 18)
+    + ("key".len() + "munio.source_evidence_record_id".len() + "value".len() + "stringValue".len());
+
+/// Derived upper-bound fixed MCJ-1 string bytes for one OTLP JSON `Metric` (`Sum` worst case
+/// over `Gauge`, including 20-digit `startTimeUnixNano`, `timeUnixNano`, and `asInt`, excluding
+/// variable `name`, `unit`, and metric labels added explicitly below).
+pub(crate) const OTLP_METRIC_SAMPLE_FIXED_STRING_BYTES: usize = "name".len()
+    + "unit".len()
+    + "sum".len()
+    + "aggregationTemporality".len()
+    + "isMonotonic".len()
+    + "dataPoints".len()
+    + "attributes".len()
+    + "startTimeUnixNano".len()
+    + 20
+    + "timeUnixNano".len()
+    + 20
+    + "asInt".len()
+    + 20;
+
+/// Derived upper-bound fixed MCJ-1 string bytes for one OTLP JSON `Span` (all object keys,
+/// 32-byte `traceId`, 16-byte `spanId`, 20-digit `startTimeUnixNano` + `endTimeUnixNano`, and
+/// all three system attributes including max `RecordClass` label length `18`, excluding variable
+/// `name`, `event_id`, `source_evidence_record_id`, and caller attributes added explicitly below).
+pub(crate) const OTLP_TRACE_RECORD_FIXED_STRING_BYTES: usize = "traceId".len()
+    + 32
+    + "spanId".len()
+    + 16
+    + "name".len()
+    + "startTimeUnixNano".len()
+    + 20
+    + "endTimeUnixNano".len()
+    + 20
+    + "attributes".len()
+    + ("key".len() + "munio.event_id".len() + "value".len() + "stringValue".len())
+    + ("key".len() + "munio.record_class".len() + "value".len() + "stringValue".len() + 18)
+    + ("key".len() + "munio.source_evidence_record_id".len() + "value".len() + "stringValue".len());
+
 /// Estimate the exact upper-bound MCJ-1 `(nodes, string_bytes)` consumed by one log record inside
 /// an OTLP/HTTP or Grafana Loki JSON batch.
 pub(crate) fn estimate_otlp_log_record_mcj1_cost(rec: &TelemetryRecord) -> (usize, usize) {
@@ -769,7 +823,7 @@ pub(crate) fn estimate_otlp_log_record_mcj1_cost(rec: &TelemetryRecord) -> (usiz
     // Base LogRecord object + timeUnixNano + severityNumber + severityText + attributes array
     // + optional traceId/spanId + 3 system attrs (event_id, record_class, optional source_evidence)
     let mut nodes = 24usize.saturating_add(body.nodes);
-    let mut string_bytes = 256usize
+    let mut string_bytes = OTLP_LOG_RECORD_FIXED_STRING_BYTES
         .saturating_add(body.string_bytes)
         .saturating_add(rec.event_id().len())
         .saturating_add(rec.severity_text().len())
@@ -796,7 +850,9 @@ pub(crate) fn estimate_otlp_log_record_mcj1_cost(rec: &TelemetryRecord) -> (usiz
 /// OTLP/HTTP or Grafana Mimir JSON batch.
 pub(crate) fn estimate_otlp_metric_sample_mcj1_cost(sample: &MetricSample) -> (usize, usize) {
     let mut nodes = 16usize;
-    let mut string_bytes = 256usize.saturating_add(sample.metric().metric_name().len());
+    let mut string_bytes = OTLP_METRIC_SAMPLE_FIXED_STRING_BYTES
+        .saturating_add(sample.metric().metric_name().len())
+        .saturating_add(sample.metric().unit().len());
     for (k, v) in sample.labels() {
         nodes = nodes.saturating_add(4);
         string_bytes = string_bytes
@@ -811,7 +867,7 @@ pub(crate) fn estimate_otlp_metric_sample_mcj1_cost(sample: &MetricSample) -> (u
 /// OTLP/HTTP or Grafana Tempo JSON batch.
 pub(crate) fn estimate_otlp_trace_record_mcj1_cost(rec: &TelemetryRecord) -> (usize, usize) {
     let mut nodes = 24usize;
-    let mut string_bytes = 320usize
+    let mut string_bytes = OTLP_TRACE_RECORD_FIXED_STRING_BYTES
         .saturating_add(rec.event_id().len())
         .saturating_add(
             rec.span_name()
@@ -889,7 +945,7 @@ pub fn telemetry_record_from_authenticated_evidence(
         );
     }
     let record_id = evidence.evidence().record_id().to_owned();
-    let record = TelemetryRecord::new(
+    let record = TelemetryRecord::new_with_library_attributes(
         record_id.clone(),
         RecordClass::SignedEvidence,
         timestamp_unix_nanos,
@@ -1099,7 +1155,7 @@ pub fn encode_api_activity_native_record(
         AttributeValue::String(entry.status.to_owned()),
     );
 
-    TelemetryRecord::new(
+    TelemetryRecord::new_with_library_attributes(
         rec.event_id(),
         RecordClass::Audit,
         ts_nanos,
@@ -1279,7 +1335,7 @@ mod tests {
                 + ("key".len() + "value".len() + "k_int".len() + "intValue".len() + 20)
                 + ("key".len() + "value".len() + "k_bool".len() + "boolValue".len());
         let base_log_nodes = 24 + log_rec.body_otlp_budget().nodes + 3 * 4;
-        let base_log_str = 256
+        let base_log_str = super::OTLP_LOG_RECORD_FIXED_STRING_BYTES
             + log_rec.body_otlp_budget().string_bytes
             + "evt-cost-1".len()
             + "INFO".len()
@@ -1290,6 +1346,7 @@ mod tests {
             estimate_otlp_log_record_mcj1_cost(&log_rec),
             (base_log_nodes, base_log_str)
         );
+        const { assert!(super::OTLP_LOG_RECORD_FIXED_STRING_BYTES >= 271) };
 
         // Splunk HEC exact single-line byte measurement matches encoded payload length
         let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
@@ -1315,6 +1372,10 @@ mod tests {
             encoded_hec.body_bytes().len()
         );
 
+        assert_eq!(super::OTLP_LOG_RECORD_FIXED_STRING_BYTES, 271);
+        assert_eq!(super::OTLP_METRIC_SAMPLE_FIXED_STRING_BYTES, 158);
+        assert_eq!(super::OTLP_TRACE_RECORD_FIXED_STRING_BYTES, 285);
+
         // Metric sample cost
         let sample = MetricSample::new(
             DashboardMetric::ExportBacklogItems,
@@ -1325,8 +1386,9 @@ mod tests {
                 ("protocol".to_owned(), "otlp_http".to_owned()),
             ]),
         )?;
-        let expected_metric_str = 256
+        let expected_metric_str = super::OTLP_METRIC_SAMPLE_FIXED_STRING_BYTES
             + DashboardMetric::ExportBacklogItems.metric_name().len()
+            + DashboardMetric::ExportBacklogItems.unit().len()
             + ("key".len()
                 + "value".len()
                 + "stringValue".len()
@@ -1355,8 +1417,10 @@ mod tests {
             Some("0123456789abcdef".to_owned()),
             None,
         )?;
-        let expected_trace_str =
-            320 + "evt-trace-1".len() + DEFAULT_TRACE_SPAN_NAME.len() + expected_attrs_str;
+        let expected_trace_str = super::OTLP_TRACE_RECORD_FIXED_STRING_BYTES
+            + "evt-trace-1".len()
+            + DEFAULT_TRACE_SPAN_NAME.len()
+            + expected_attrs_str;
         assert_eq!(
             estimate_otlp_trace_record_mcj1_cost(&trace_rec),
             (24 + 3 * 4, expected_trace_str)

@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use munio_contracts::mcj1::{self, JsonValue, MCJ1_MAX_SAFE_INT};
+use munio_contracts::mcj1::{
+    self, JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES, MCJ1_MIN_SAFE_INT,
+};
 use munio_contracts::tenancy::TenantId;
 use munio_evidence::OCSF_SCHEMA_VERSION;
 use munio_evidence::verifier::{
@@ -3366,9 +3368,19 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     assert_eq!(splunk_rep.partial_rejected_count, 1);
     assert!(splunk_rep.degraded);
 
+    let mimir_id = DestinationId::parse("a-mimir")?;
     let mimir_rep = by_id.get("a-mimir").ok_or("missing a-mimir report")?;
     assert_eq!(mimir_rep.accepted_count, 1);
-    assert!(!mimir_rep.degraded); // Clean full ack clears degraded state
+    // Prior cardinality-cap drop latches degraded until explicitly acknowledged.
+    assert!(mimir_rep.degraded);
+    pipeline.acknowledge_degraded_loss(&mimir_id)?;
+    let mimir_health = pipeline
+        .snapshot_health(19_000_000_000)
+        .into_iter()
+        .find(|h| h.destination_id == mimir_id)
+        .ok_or("missing a-mimir health")?;
+    assert!(!mimir_health.degraded);
+    assert!(mimir_health.drops_total >= 1);
 
     let tempo_rep = by_id.get("a-tempo").ok_or("missing a-tempo report")?;
     assert_eq!(tempo_rep.dispatched_count, 0);
@@ -3438,7 +3450,8 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     );
     assert!(loki_warn_rep.degraded);
 
-    // Empty OtlpPartialSuccess clears degraded state just like FullAck
+    // Empty OtlpPartialSuccess succeeds cleanly, but prior drops keep degraded latched until
+    // explicitly acknowledged by the operator/consumer.
     let clear_log = make_log("loki-clear", RecordClass::Audit)?;
     let _ = pipeline.enqueue_record(&t_a, &clear_log, 19_000_000_000)?;
     scripted.push(
@@ -3450,8 +3463,18 @@ fn pipeline_isolation_eviction_retries_partial_rejects_and_degraded_health() -> 
     );
     let loki_clear_rep = pipeline.flush_destination_at(&loki_id, &transport, t2)?;
     assert_eq!(loki_clear_rep.accepted_count, 1);
-    assert!(!loki_clear_rep.degraded);
+    assert!(loki_clear_rep.degraded);
     assert_eq!(loki_clear_rep.collector_warning, None);
+    pipeline.acknowledge_degraded_loss(&loki_id)?;
+    let loki_acked_health = pipeline
+        .snapshot_health(19_500_000_000)
+        .into_iter()
+        .find(|h| h.destination_id == loki_id)
+        .ok_or("missing a-loki health after acknowledge")?;
+    assert!(!loki_acked_health.degraded);
+    assert_eq!(loki_acked_health.drops_total, 4);
+    assert_eq!(loki_acked_health.protected_drops_total, 2);
+    assert_eq!(loki_acked_health.partial_rejects_total, 1);
 
     // 6. Unknown destination errors
     let missing_id = DestinationId::parse("does-not-exist")?;
@@ -4607,6 +4630,7 @@ fn concurrent_flush_all_isolates_stalled_destination_and_enforces_send_timeout_c
         std::thread::yield_now();
         reaped = pipeline.flush_destination(&slow_id, &transport)?;
     }
+    assert_eq!(reaped.dispatched_count, 0);
     assert_eq!(reaped.in_doubt_count, 0);
     assert_eq!(reaped.retried_count, 1);
     assert_eq!(reaped.dropped_count, 0);
@@ -5186,7 +5210,9 @@ fn splunk_hec_request_ceiling_hol_bypass_and_timeout_reservation_work_end_to_end
     assert!(r_iso_1.degraded);
     let r_iso_2 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
     assert_eq!(r_iso_2.accepted_count, 1);
-    assert!(!r_iso_2.degraded);
+    assert!(r_iso_2.degraded);
+    hec_pipeline.acknowledge_degraded_loss(&hec_id)?;
+    assert!(!hec_pipeline.is_observability_degraded());
 
     // 2. End-to-end head-of-line backoff bypass on Splunk HEC:
     //    `hol-a` enters 5s backoff via PartialReject; freshly enqueued `hol-b` delivers
@@ -5209,7 +5235,8 @@ fn splunk_hec_request_ceiling_hol_bypass_and_timeout_reservation_work_end_to_end
     let r_hol_bypass = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
     assert_eq!(r_hol_bypass.dispatched_count, 1);
     assert_eq!(r_hol_bypass.accepted_count, 1);
-    assert!(!r_hol_bypass.degraded);
+    // `hol-a` is still queued in retry backoff (`attempts == 1`), so destination remains degraded.
+    assert!(r_hol_bypass.degraded);
     let last_body = scripted
         .sent_snapshot()
         .last()
@@ -5302,10 +5329,781 @@ fn splunk_hec_request_ceiling_hol_bypass_and_timeout_reservation_work_end_to_end
         std::thread::yield_now();
         reaped = tight_pipeline.flush_destination(&tight_id, &hold_transport)?;
     }
+    assert_eq!(reaped.dispatched_count, 0);
     assert_eq!(reaped.in_doubt_count, 0);
     assert_eq!(reaped.retried_count, 1);
     let snap = tight_pipeline.snapshot_health(10);
     assert_eq!(snap[0].backlog_len, 2);
     assert_eq!(snap[0].in_doubt_len, 0);
+    Ok(())
+}
+
+#[test]
+fn public_record_rejects_all_munio_prefix_and_loki_reserved_keys_while_bridges_succeed()
+-> TestResult {
+    let forbidden_keys = [
+        "munio.api_operation",
+        "munio.api_transport",
+        "munio.evidence_profile",
+        "munio.ocsf_class_uid",
+        "munio.ocsf_mapping_status",
+        "munio.ocsf_version",
+        "munio.custom_claim",
+        "MuNiO.Event_Id",
+        "MUNIO.RECORD_CLASS",
+        "loki.structured_metadata",
+        "LOKI.STRUCTURED_METADATA",
+    ];
+    for key in forbidden_keys {
+        assert!(
+            is_reserved_system_attribute_key(key),
+            "key must be reserved: {key}"
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert(key.to_owned(), AttributeValue::String("spoofed".to_owned()));
+        let err = TelemetryRecord::new(
+            "evt-reserved-key",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("payload".to_owned()),
+            attrs,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            matches!(
+                err,
+                Err(TelemetryError::InvalidField {
+                    field: "attributes",
+                    ..
+                })
+            ),
+            "public TelemetryRecord::new must reject reserved key {key}: {err:?}"
+        );
+    }
+
+    // Tenant override keys under `munio.*` fail closed with UntrustedTenantOverrideAttribute.
+    let mut tenant_override_attrs = BTreeMap::new();
+    tenant_override_attrs.insert(
+        "MUNIO.TENANT_ID".to_owned(),
+        AttributeValue::String("spoofed".to_owned()),
+    );
+    assert!(matches!(
+        TelemetryRecord::new(
+            "evt-tenant-override",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("payload".to_owned()),
+            tenant_override_attrs,
+            None,
+            None,
+            None,
+        ),
+        Err(TelemetryError::UntrustedTenantOverrideAttribute { .. })
+    ));
+
+    // Non-prefix key containing "munio" as a substring remains allowed.
+    let mut allowed_attrs = BTreeMap::new();
+    allowed_attrs.insert(
+        "vendor.munio_compatible".to_owned(),
+        AttributeValue::String("yes".to_owned()),
+    );
+    let ok_rec = TelemetryRecord::new(
+        "evt-non-prefix",
+        RecordClass::OperationalLog,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::String("ok".to_owned()),
+        allowed_attrs,
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(ok_rec.attributes().len(), 1);
+
+    // DestinationConfig must reject `munio.*` keys in `loki_structured_metadata_keys`.
+    let t_a = tenant_a()?;
+    let mut bad_opts = ProtocolOptions::default();
+    bad_opts
+        .loki_structured_metadata_keys
+        .insert("munio.evidence_profile".to_owned());
+    let cfg_err = make_dest(
+        "loki-bad-meta",
+        &t_a,
+        ExportProtocol::GrafanaLokiOtlp,
+        "https://loki.example.net/otlp/v1/logs",
+        None,
+        4,
+        2,
+        1,
+        0,
+        bad_opts,
+    );
+    assert!(matches!(
+        cfg_err,
+        Err(TelemetryError::InvalidStructuredMetadataKey { .. })
+    ));
+
+    // Internal library bridges still succeed and stamp the 6 allowlisted `munio.*` keys.
+    let api_record = ApiActivityAuditRecord::new(
+        "api-evt-1",
+        1_700_000_000_000,
+        "policy.apply",
+        "ok",
+        "ops-admin",
+        ApiActivityStatus::grpc(0)?,
+    )?;
+    let native_rec = encode_api_activity_native_record(&api_record)?;
+    assert_eq!(
+        native_rec.attributes().get("munio.api_operation"),
+        Some(&AttributeValue::String("policy.apply".to_owned()))
+    );
+    assert_eq!(
+        native_rec.attributes().get("munio.api_transport"),
+        Some(&AttributeValue::String("grpc".to_owned()))
+    );
+    assert_eq!(
+        native_rec.attributes().get("munio.ocsf_mapping_status"),
+        Some(&AttributeValue::String("pending".to_owned()))
+    );
+
+    let compliance_json = format!(
+        r#"{{"schema_version":"0.2","record_id":"ev-bridge-1","tenant_id":"tenant-1","authority":{{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null}},"critical_extensions":[],"signature":{{"signer":"agent-01","algorithm":"ml-dsa-65","digest":"{DIG_A}"}},"subject":{{"kind":"asset","id":"asset-01"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T12:34:56.789Z"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"CIS-1.1.1","pack_id":"cis-linux","pack_version":"1.0.0"}},"mappings":[{{"framework":"CIS","framework_version":"8.0","control_id":"1.1","mapping_version":"1.0","indicative":true}}],"result":{{"status":"fail","status_id":3}}}}"#
+    );
+    let auth = verify_evidence_authenticated(compliance_json.as_bytes(), &AcceptAllVerifier)?;
+    let (bridge_rec, _proj) = telemetry_record_from_authenticated_evidence(
+        &auth,
+        1_700_000_000_000_000_000,
+        10_000,
+        100_000,
+    )?;
+    assert!(
+        bridge_rec
+            .attributes()
+            .contains_key("munio.evidence_profile")
+    );
+    assert!(bridge_rec.attributes().contains_key("munio.ocsf_class_uid"));
+    assert!(bridge_rec.attributes().contains_key("munio.ocsf_version"));
+    Ok(())
+}
+
+#[test]
+fn telemetry_record_enforces_mcj1_safe_integer_bounds_on_attributes_and_nested_bodies() -> TestResult
+{
+    let t_a = tenant_a()?;
+    let otlp_dest = make_dest(
+        "safe-int-otlp",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let hec_dest = make_dest(
+        "safe-int-hec",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("openbao://munio/splunk/token"),
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+
+    // Reject out-of-range integers in attributes.
+    for bad_int in [
+        MCJ1_MAX_SAFE_INT + 1,
+        MCJ1_MIN_SAFE_INT - 1,
+        1_i64 << 60,
+        -(1_i64 << 60),
+    ] {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("counter".to_owned(), AttributeValue::Int(bad_int));
+        let err = TelemetryRecord::new(
+            "bad-attr-int",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("ok".to_owned()),
+            attrs,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            matches!(
+                err,
+                Err(TelemetryError::InvalidField {
+                    field: "attributes",
+                    ..
+                })
+            ),
+            "expected attribute safe-int rejection for {bad_int}: {err:?}"
+        );
+    }
+
+    // Reject out-of-range integers in scalar, array, and nested object bodies.
+    let bad_bodies = [
+        JsonValue::Int(MCJ1_MAX_SAFE_INT + 1),
+        JsonValue::Int(MCJ1_MIN_SAFE_INT - 1),
+        JsonValue::Array(vec![JsonValue::Int(1_i64 << 60)]),
+        JsonValue::Object(BTreeMap::from([(
+            "nested".to_owned(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                "deep".to_owned(),
+                JsonValue::Int(-(1_i64 << 60)),
+            )]))]),
+        )])),
+    ];
+    for body in bad_bodies {
+        let err = TelemetryRecord::new(
+            "bad-body-int",
+            RecordClass::OperationalLog,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            body,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            matches!(err, Err(TelemetryError::InvalidField { field: "body", .. })),
+            "expected body safe-int rejection: {err:?}"
+        );
+    }
+
+    // Admit exact MCJ-1 safe-integer endpoints on both Audit and OperationalLog and encode cleanly.
+    let mut boundary_records = Vec::new();
+    for (idx, class) in [RecordClass::Audit, RecordClass::OperationalLog]
+        .into_iter()
+        .enumerate()
+    {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "min_safe".to_owned(),
+            AttributeValue::Int(MCJ1_MIN_SAFE_INT),
+        );
+        attrs.insert(
+            "max_safe".to_owned(),
+            AttributeValue::Int(MCJ1_MAX_SAFE_INT),
+        );
+        let body = JsonValue::Object(BTreeMap::from([
+            ("min".to_owned(), JsonValue::Int(MCJ1_MIN_SAFE_INT)),
+            ("max".to_owned(), JsonValue::Int(MCJ1_MAX_SAFE_INT)),
+        ]));
+        boundary_records.push(TelemetryRecord::new(
+            format!("safe-boundary-{idx}"),
+            class,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            body,
+            attrs,
+            None,
+            None,
+            None,
+        )?);
+    }
+    let otlp_payload = encode_otlp_logs_batch(&otlp_dest, &boundary_records)?;
+    assert_eq!(otlp_payload.item_count(), 2);
+    let hec_payload = encode_splunk_hec_batch(&hec_dest, &boundary_records)?;
+    assert_eq!(hec_payload.item_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn live_flush_anchors_retry_backoff_to_worker_completion_not_flush_start() -> TestResult {
+    struct SlowOutcomeTransport {
+        delay: Duration,
+        outcomes: Mutex<std::collections::VecDeque<Result<TransportAck, TransportError>>>,
+    }
+    impl ExportTransport for SlowOutcomeTransport {
+        fn send(
+            &self,
+            _destination: &DestinationConfig,
+            payload: &EncodedPayload,
+            _context: &SendContext,
+        ) -> Result<TransportAck, TransportError> {
+            std::thread::sleep(self.delay);
+            let Ok(mut q) = self.outcomes.lock() else {
+                return Err(TransportError::Permanent {
+                    code: "poisoned".to_owned(),
+                });
+            };
+            q.pop_front().unwrap_or(Ok(TransportAck::FullAck {
+                accepted_count: payload.item_count(),
+            }))
+        }
+    }
+
+    let t_a = tenant_a()?;
+    let otlp_dest = make_dest(
+        "live-backoff-otlp",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        4,
+        1,
+        2,
+        0,
+        ProtocolOptions::default(),
+    )?
+    .with_retry_backoff_base_millis(250)?
+    .with_send_timeout_millis(3_000)?;
+    let hec_dest = make_dest(
+        "live-backoff-hec",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk.example.net:8088/services/collector/event",
+        Some("openbao://munio/splunk/token"),
+        4,
+        1,
+        2,
+        0,
+        ProtocolOptions::default(),
+    )?
+    .with_retry_backoff_base_millis(250)?
+    .with_send_timeout_millis(3_000)?;
+    let otlp_id = otlp_dest.id().clone();
+    let hec_id = hec_dest.id().clone();
+
+    let mut pipeline =
+        TelemetryPipeline::with_default_cardinality_cap(vec![otlp_dest, hec_dest], 1_000_000_000)?;
+    pipeline.enqueue_record(&t_a, &make_log("slow-err-1", RecordClass::Audit)?, 1)?;
+
+    // 1. Live `flush_destination` on Transient error exceeding backoff duration:
+    //    worker takes 300ms > 250ms backoff base; backoff must start at completion, so an
+    //    immediate second flush dispatches 0 items, and a flush after 280ms dispatches 1.
+    let transient_transport: Arc<dyn ExportTransport> = Arc::new(SlowOutcomeTransport {
+        delay: Duration::from_millis(300),
+        outcomes: Mutex::new(std::collections::VecDeque::from([
+            Err(TransportError::Transient {
+                code: "slow_503".to_owned(),
+            }),
+            Ok(TransportAck::FullAck { accepted_count: 1 }),
+        ])),
+    });
+    let r1 = pipeline.flush_destination(&otlp_id, &transient_transport)?;
+    assert_eq!(r1.dispatched_count, 1);
+    assert_eq!(r1.retried_count, 1);
+
+    let r2 = pipeline.flush_destination(&otlp_id, &transient_transport)?;
+    assert_eq!(r2.dispatched_count, 0);
+    assert!(r2.degraded);
+
+    std::thread::sleep(Duration::from_millis(280));
+    let r3 = pipeline.flush_destination(&otlp_id, &transient_transport)?;
+    assert_eq!(r3.dispatched_count, 1);
+    assert_eq!(r3.accepted_count, 1);
+    assert!(!r3.degraded);
+
+    // 2. Live `flush_all` on Splunk HEC PartialReject exceeding backoff duration.
+    let partial_transport: Arc<dyn ExportTransport> = Arc::new(SlowOutcomeTransport {
+        delay: Duration::from_millis(300),
+        outcomes: Mutex::new(std::collections::VecDeque::from([
+            Ok(TransportAck::PartialReject {
+                accepted_count: 0,
+                rejected_indices: vec![0],
+                reason_code: "slow_busy".to_owned(),
+            }),
+            Ok(TransportAck::FullAck { accepted_count: 1 }),
+        ])),
+    });
+    let all_1 = pipeline.flush_all(&partial_transport);
+    let hec_r1 = all_1
+        .iter()
+        .find(|r| r.destination_id == hec_id)
+        .ok_or("missing hec report 1")?;
+    assert_eq!(hec_r1.dispatched_count, 1);
+    assert_eq!(hec_r1.retried_count, 1);
+
+    let all_2 = pipeline.flush_all(&partial_transport);
+    let hec_r2 = all_2
+        .iter()
+        .find(|r| r.destination_id == hec_id)
+        .ok_or("missing hec report 2")?;
+    assert_eq!(hec_r2.dispatched_count, 0);
+    assert!(hec_r2.degraded);
+
+    std::thread::sleep(Duration::from_millis(280));
+    let all_3 = pipeline.flush_all(&partial_transport);
+    let hec_r3 = all_3
+        .iter()
+        .find(|r| r.destination_id == hec_id)
+        .ok_or("missing hec report 3")?;
+    assert_eq!(hec_r3.dispatched_count, 1);
+    assert_eq!(hec_r3.accepted_count, 1);
+    assert!(!hec_r3.degraded);
+    Ok(())
+}
+
+#[test]
+fn quarantine_timeout_and_late_reap_conserve_dispatched_and_dropped_counts() -> TestResult {
+    struct ReleaseAckTransport {
+        state: Mutex<(bool, bool)>,
+        cvar: Condvar,
+        outcome: Result<TransportAck, TransportError>,
+    }
+    impl ExportTransport for ReleaseAckTransport {
+        fn send(
+            &self,
+            _destination: &DestinationConfig,
+            _payload: &EncodedPayload,
+            _context: &SendContext,
+        ) -> Result<TransportAck, TransportError> {
+            let Ok(mut g) = self.state.lock() else {
+                return Err(TransportError::Permanent {
+                    code: "poisoned".to_owned(),
+                });
+            };
+            g.1 = true;
+            self.cvar.notify_all();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !g.0 && std::time::Instant::now() < deadline {
+                match self.cvar.wait_timeout(g, Duration::from_millis(5)) {
+                    Ok((next, _)) => g = next,
+                    Err(_) => break,
+                }
+            }
+            self.outcome.clone()
+        }
+    }
+
+    let t_a = tenant_a()?;
+    for (name, late_outcome) in [
+        (
+            "reap-full-ack",
+            Ok(TransportAck::FullAck { accepted_count: 1 }),
+        ),
+        (
+            "reap-transient",
+            Err(TransportError::Transient {
+                code: "late_503".to_owned(),
+            }),
+        ),
+    ] {
+        let dest = make_dest(
+            name,
+            &t_a,
+            ExportProtocol::SplunkHec,
+            "https://splunk.example.net:8088/services/collector/event",
+            Some("openbao://munio/splunk/token"),
+            8,
+            2,
+            2,
+            0,
+            ProtocolOptions {
+                splunk_hec_max_request_bytes: Some(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES),
+                ..ProtocolOptions::default()
+            },
+        )?
+        .with_send_timeout_millis(30)?;
+        let dest_id = dest.id().clone();
+        let mut pipeline =
+            TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
+
+        // Enqueue 1 unencodable oversized record + 1 valid record in the same batch (max_batch_size = 2)
+        // so encode quarantines `oversized` (`quarantined_during_encode == 1`) and dispatches `valid`
+        // in the same flush, which then times out (`in_doubt_count == 1`).
+        let oversized = TelemetryRecord::new(
+            "quarantine-rec",
+            RecordClass::Audit,
+            1_700_000_000_000_000_001,
+            9,
+            "INFO",
+            JsonValue::String("x".repeat(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES)),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?;
+        let valid = make_log("valid-rec", RecordClass::Audit)?;
+        pipeline.enqueue_record(&t_a, &oversized, 1)?;
+        pipeline.enqueue_record(&t_a, &valid, 2)?;
+
+        let holder = Arc::new(ReleaseAckTransport {
+            state: Mutex::new((false, false)),
+            cvar: Condvar::new(),
+            outcome: late_outcome.clone(),
+        });
+        let transport: Arc<dyn ExportTransport> = holder.clone();
+
+        // First flush quarantines `oversized` (dispatched_count == 1, dropped_count == 1).
+        let q_rep = pipeline.flush_destination(&dest_id, &transport)?;
+        assert_eq!(q_rep.dispatched_count, 1);
+        assert_eq!(q_rep.dropped_count, 1);
+        assert_eq!(q_rep.in_doubt_count, 0);
+
+        // Second flush dispatches `valid` and times out (dispatched_count == 1, in_doubt_count == 1).
+        let to_rep = pipeline.flush_destination(&dest_id, &transport)?;
+        assert_eq!(to_rep.dispatched_count, 1);
+        assert_eq!(to_rep.dropped_count, 0);
+        assert_eq!(to_rep.in_doubt_count, 1);
+
+        // Release worker and reap.
+        if let Ok(mut g) = holder.state.lock() {
+            g.0 = true;
+            holder.cvar.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut reaped = pipeline.flush_destination(&dest_id, &transport)?;
+        while reaped.in_doubt_count == 1 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+            reaped = pipeline.flush_destination(&dest_id, &transport)?;
+        }
+        assert_eq!(reaped.in_doubt_count, 0);
+        // Reaping a timed-out dispatch must never double-count dispatched or prior quarantined drops.
+        assert_eq!(reaped.dispatched_count, 0);
+        assert_eq!(reaped.dropped_count, 0);
+        assert_eq!(
+            q_rep.dispatched_count + to_rep.dispatched_count + reaped.dispatched_count,
+            2
+        );
+        assert_eq!(
+            q_rep.dropped_count + to_rep.dropped_count + reaped.dropped_count,
+            1
+        );
+        if late_outcome.is_ok() {
+            assert_eq!(reaped.accepted_count, 1);
+            assert_eq!(reaped.retried_count, 0);
+        } else {
+            assert_eq!(reaped.accepted_count, 0);
+            assert_eq!(reaped.retried_count, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn degraded_loss_latch_acknowledgement_and_warning_only_recovery_contract() -> TestResult {
+    let t_a = tenant_a()?;
+    let dest = make_dest(
+        "warn-and-latch",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        4,
+        2,
+        2,
+        0,
+        ProtocolOptions::default(),
+    )?
+    .with_retry_backoff_base_millis(500)?;
+    let dest_id = dest.id().clone();
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
+    let scripted = ScriptedTransport::new();
+    let transport: Arc<dyn ExportTransport> = scripted.clone();
+    let t0 = std::time::Instant::now();
+
+    // Unknown destination acknowledgement fails cleanly.
+    let unknown = DestinationId::parse("missing-dest")?;
+    assert_eq!(
+        pipeline.acknowledge_degraded_loss(&unknown),
+        Err(TelemetryError::UnknownDestination {
+            destination_id: "missing-dest".to_owned(),
+        })
+    );
+
+    // OTLP 1.12.0 empty OtlpPartialSuccess (None or whitespace-only) validates as full success.
+    assert_eq!(
+        TransportAck::OtlpPartialSuccess {
+            rejected_count: 0,
+            error_message: None,
+        }
+        .validate_for_batch(3)?,
+        ValidatedAck {
+            accepted_count: 3,
+            rejected_count: 0,
+        }
+    );
+    assert_eq!(
+        TransportAck::OtlpPartialSuccess {
+            rejected_count: 0,
+            error_message: Some(" \t\n ".to_owned()),
+        }
+        .validate_for_protocol(ExportProtocol::OtlpHttp, 3)?,
+        ValidatedAck {
+            accepted_count: 3,
+            rejected_count: 0,
+        }
+    );
+
+    // Warning-only OtlpPartialSuccess with ZERO loss sets degraded=true and clears automatically
+    // on the next empty OtlpPartialSuccess without needing acknowledge_degraded_loss().
+    pipeline.enqueue_record(&t_a, &make_log("warn-1", RecordClass::Audit)?, 1)?;
+    scripted.push(
+        "warn-and-latch",
+        Ok(TransportAck::OtlpPartialSuccess {
+            rejected_count: 0,
+            error_message: Some("deprecation notice".to_owned()),
+        }),
+    );
+    let r_warn = pipeline.flush_destination_at(&dest_id, &transport, t0)?;
+    assert!(r_warn.degraded);
+    assert_eq!(
+        r_warn.collector_warning.as_deref(),
+        Some("deprecation notice")
+    );
+
+    pipeline.enqueue_record(&t_a, &make_log("clear-1", RecordClass::Audit)?, 2)?;
+    scripted.push(
+        "warn-and-latch",
+        Ok(TransportAck::OtlpPartialSuccess {
+            rejected_count: 0,
+            error_message: Some("   ".to_owned()),
+        }),
+    );
+    let r_clear = pipeline.flush_destination_at(&dest_id, &transport, t0)?;
+    assert!(!r_clear.degraded);
+    assert_eq!(r_clear.collector_warning, None);
+
+    // If loss AND an active transient failure coexist, acknowledging loss keeps degraded=true
+    // until the retrying item succeeds cleanly.
+    pipeline.record_projection_error(&dest_id)?;
+    pipeline.enqueue_record(&t_a, &make_log("retry-1", RecordClass::Audit)?, 3)?;
+    scripted.push(
+        "warn-and-latch",
+        Err(TransportError::Transient {
+            code: "temp_503".to_owned(),
+        }),
+    );
+    let r_fail = pipeline.flush_destination_at(&dest_id, &transport, t0)?;
+    assert!(r_fail.degraded);
+    assert_eq!(r_fail.retried_count, 1);
+
+    // Acknowledge loss while consecutive_failures > 0 and item has attempts > 0 -> stays degraded!
+    pipeline.acknowledge_degraded_loss(&dest_id)?;
+    assert!(pipeline.is_observability_degraded());
+
+    // Once the retry succeeds, degraded clears automatically because loss was already acknowledged.
+    let r_recover =
+        pipeline.flush_destination_at(&dest_id, &transport, t0 + Duration::from_secs(2))?;
+    assert_eq!(r_recover.accepted_count, 1);
+    assert!(!r_recover.degraded);
+    assert!(!pipeline.is_observability_degraded());
+    Ok(())
+}
+
+#[test]
+fn otlp_log_batch_packing_respects_mcj1_string_budget_at_1024_item_worst_case_boundary()
+-> TestResult {
+    let t_a = tenant_a()?;
+    let dest = make_dest(
+        "otlp-1024-boundary",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        1_024,
+        1_024,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let dest_id = dest.id().clone();
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
+
+    // Fill 1024 worst-case OperationalLog records with u64::MAX timestamp, trace_id, span_id,
+    // source_evidence_record_id, and body sized so 1024 records exceed MCJ1_MAX_STRING_BYTES
+    // specifically when fixed per-record metadata strings are accounted for accurately.
+    let body_text = "b".repeat(740);
+    for i in 0..1_024usize {
+        let rec = TelemetryRecord::new(
+            format!("boundary-evt-{i:04}"),
+            RecordClass::OperationalLog,
+            u64::MAX,
+            9,
+            "INFORMATIONAL",
+            JsonValue::String(body_text.clone()),
+            BTreeMap::new(),
+            Some(TRACE_ID_1.to_owned()),
+            Some(SPAN_ID_1.to_owned()),
+            Some(format!("evidence-record-{i:04}-payload-id")),
+        )?;
+        let out = pipeline.enqueue_record(&t_a, &rec, 1_700_000_000_000_000_000 + i as u64)?;
+        assert_eq!(out.get(&dest_id), Some(&EnqueueOutcome::Enqueued));
+    }
+
+    let scripted = ScriptedTransport::new();
+    let transport: Arc<dyn ExportTransport> = scripted.clone();
+    let t0 = std::time::Instant::now();
+
+    let mut total_accepted = 0usize;
+    let mut flushes = 0usize;
+    while total_accepted < 1_024 && flushes < 8 {
+        let rep = pipeline.flush_destination_at(&dest_id, &transport, t0)?;
+        assert_eq!(rep.dropped_count, 0);
+        assert_eq!(rep.retried_count, 0);
+        assert!(!rep.degraded);
+        assert!(rep.accepted_count > 0);
+        assert!(
+            rep.accepted_count < 1_024,
+            "1024 worst-case records must split proactively before MCJ1_MAX_STRING_BYTES ({MCJ1_MAX_STRING_BYTES})"
+        );
+        total_accepted += rep.accepted_count;
+        flushes += 1;
+    }
+    assert_eq!(total_accepted, 1_024);
+    assert!(flushes >= 2);
+    // Every dispatched payload must parse cleanly as canonical MCJ-1 JSON.
+    let sent = scripted.sent_snapshot();
+    assert_eq!(sent.len(), flushes);
+    for (_, payload) in &sent {
+        let body = payload.body().ok_or("expected JSON payload body")?;
+        let parsed = mcj1::parse(body)?;
+        assert!(matches!(parsed, JsonValue::Object(_)));
+    }
+    Ok(())
+}
+
+#[test]
+fn endpoint_url_rejects_malformed_ipv4_and_ipv6_literals_and_accepts_valid_literals() -> TestResult
+{
+    let invalid_urls = [
+        "https://999.0.0.1/v1/logs",
+        "https://256.1.1.1:4318/v1/logs",
+        "https://1.2.3.4.5/v1/logs",
+        "https://01.2.3.4/v1/logs",
+        "https://1.2.3/v1/logs",
+        "https://[:::1]/v1/logs",
+        "https://[1::2::3]/v1/logs",
+        "https://[gggg::1]:4318/v1/logs",
+        "https://[2001:db8::1%25eth0]/v1/logs",
+    ];
+    for raw in invalid_urls {
+        let err = EndpointUrl::parse_for_protocol(raw, ExportProtocol::OtlpHttp);
+        assert!(
+            matches!(err, Err(TelemetryError::InvalidEndpointUrl { .. })),
+            "malformed IP literal URL must be rejected: {raw} -> {err:?}"
+        );
+    }
+
+    let valid_urls = [
+        "https://192.0.2.10:4318/v1/logs",
+        "https://127.0.0.1:4318/v1/logs",
+        "https://[2001:db8::1]:4318/v1/logs",
+        "https://[::1]:4318/v1/logs",
+    ];
+    for raw in valid_urls {
+        let parsed = EndpointUrl::parse_for_protocol(raw, ExportProtocol::OtlpHttp)?;
+        assert_eq!(parsed.as_str(), raw);
+    }
     Ok(())
 }

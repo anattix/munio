@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use munio_contracts::mcj1::JsonValue;
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, MCJ1_MIN_SAFE_INT};
 use munio_crypto::digest::{DomainTag, try_sha256_domain};
 
 use crate::config::SignalKind;
@@ -57,22 +57,26 @@ pub const UNTRUSTED_TENANT_ATTRIBUTE_KEYS: [&str; 10] = [
     "x_scope_orgid",
 ];
 
-/// Reserved system-stamped attribute keys that callers may not spoof in record attributes.
-const RESERVED_SYSTEM_ATTRIBUTE_KEYS: [&str; 6] = [
-    "loki.structured_metadata",
-    "munio.event_id",
-    "munio.otlp_version",
-    "munio.record_class",
-    "munio.retention_proof",
-    "munio.source_evidence_record_id",
+/// Reserved non-`munio.*` system attribute keys that callers may not spoof in record attributes.
+const RESERVED_NON_MUNIO_SYSTEM_KEYS: [&str; 1] = ["loki.structured_metadata"];
+
+/// Library-stamped `munio.*` attribute keys permitted exclusively through internal crate builders
+/// ([`TelemetryRecord::new_with_library_attributes`]).
+const ALLOWED_LIBRARY_STAMPED_MUNIO_KEYS: [&str; 6] = [
+    "munio.api_operation",
+    "munio.api_transport",
+    "munio.evidence_profile",
+    "munio.ocsf_class_uid",
+    "munio.ocsf_mapping_status",
+    "munio.ocsf_version",
 ];
 
-/// Return `true` when `key` matches a reserved system-stamped attribute key (ASCII
-/// case-insensitive).
+/// Return `true` when `key` matches a reserved system-stamped attribute key or the reserved
+/// `munio.*` attribute namespace (ASCII case-insensitive).
 #[must_use]
 pub fn is_reserved_system_attribute_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    RESERVED_SYSTEM_ATTRIBUTE_KEYS.contains(&lower.as_str())
+    lower.starts_with("munio.") || RESERVED_NON_MUNIO_SYSTEM_KEYS.contains(&lower.as_str())
 }
 
 /// Return `true` when `key` attempts to supply or spoof a tenant-routing attribute.
@@ -196,6 +200,12 @@ fn measure_otlp_any_value_recursive(
             Ok(depth)
         }
         JsonValue::Int(n) => {
+            if !(MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(n) {
+                return Err(TelemetryError::InvalidField {
+                    field: "body",
+                    reason: "record body integer exceeds MCJ-1 safe range",
+                });
+            }
             let depth = current_depth.saturating_add(2);
             if depth > MAX_BODY_OTLP_DEPTH {
                 return Err(TelemetryError::InvalidField {
@@ -501,14 +511,16 @@ pub struct TelemetryRecord {
 impl TelemetryRecord {
     /// Construct and validate a telemetry record.
     ///
-    /// Rejects untrusted tenant-override attribute keys, out-of-range OTel severities
-    /// (must be `1..=24`), malformed trace/span hex IDs, missing trace/span IDs on
-    /// [`RecordClass::OperationalTrace`], or bounded-size violations.
+    /// Rejects untrusted tenant-override attribute keys, reserved `munio.*` and
+    /// `loki.structured_metadata` system keys, integers outside the MCJ-1 safe range
+    /// (`±(2^53 - 1)`), out-of-range OTel severities (must be `1..=24`), malformed trace/span
+    /// hex IDs, missing trace/span IDs on [`RecordClass::OperationalTrace`], or bounded-size
+    /// violations.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError`] when any structural, trace-ID, or tenant-isolation invariant
-    /// is violated.
+    /// Returns [`TelemetryError`] when any structural, trace-ID, integer-range, or
+    /// tenant-isolation invariant is violated.
     #[expect(
         clippy::too_many_arguments,
         reason = "validated constructor enforces all record invariants atomically"
@@ -524,6 +536,72 @@ impl TelemetryRecord {
         trace_id: Option<String>,
         span_id: Option<String>,
         source_evidence_record_id: Option<String>,
+    ) -> Result<Self, TelemetryError> {
+        Self::new_internal(
+            event_id,
+            record_class,
+            timestamp_unix_nanos,
+            severity_number,
+            severity_text,
+            body,
+            attributes,
+            trace_id,
+            span_id,
+            source_evidence_record_id,
+            false,
+        )
+    }
+
+    /// Crate-internal constructor for authenticated evidence and native API audit bridges that
+    /// stamp specific library-owned `munio.*` attributes while preserving every validation check,
+    /// untrusted tenant-key rejection, and reserved non-library key protection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validated constructor enforces all record invariants atomically"
+    )]
+    pub(crate) fn new_with_library_attributes(
+        event_id: impl Into<String>,
+        record_class: RecordClass,
+        timestamp_unix_nanos: u64,
+        severity_number: u8,
+        severity_text: impl Into<String>,
+        body: JsonValue,
+        attributes: BTreeMap<String, AttributeValue>,
+        trace_id: Option<String>,
+        span_id: Option<String>,
+        source_evidence_record_id: Option<String>,
+    ) -> Result<Self, TelemetryError> {
+        Self::new_internal(
+            event_id,
+            record_class,
+            timestamp_unix_nanos,
+            severity_number,
+            severity_text,
+            body,
+            attributes,
+            trace_id,
+            span_id,
+            source_evidence_record_id,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validated constructor enforces all record invariants atomically"
+    )]
+    fn new_internal(
+        event_id: impl Into<String>,
+        record_class: RecordClass,
+        timestamp_unix_nanos: u64,
+        severity_number: u8,
+        severity_text: impl Into<String>,
+        body: JsonValue,
+        attributes: BTreeMap<String, AttributeValue>,
+        trace_id: Option<String>,
+        span_id: Option<String>,
+        source_evidence_record_id: Option<String>,
+        allow_library_stamped_munio_keys: bool,
     ) -> Result<Self, TelemetryError> {
         let event_id = event_id.into();
         validate_identifier_token(&event_id, "event_id", MAX_EVENT_ID_BYTES)?;
@@ -574,25 +652,39 @@ impl TelemetryRecord {
             if is_untrusted_tenant_attribute_key(key) {
                 return Err(TelemetryError::UntrustedTenantOverrideAttribute { key: key.clone() });
             }
-            if is_reserved_system_attribute_key(key) {
+            if is_reserved_system_attribute_key(key)
+                && !(allow_library_stamped_munio_keys
+                    && ALLOWED_LIBRARY_STAMPED_MUNIO_KEYS.contains(&key.as_str()))
+            {
                 return Err(TelemetryError::InvalidField {
                     field: "attributes",
                     reason: "reserved system attribute key cannot be supplied by caller",
                 });
             }
-            if let AttributeValue::String(s) = value {
-                if s.len() > MAX_ATTRIBUTE_VALUE_BYTES {
-                    return Err(TelemetryError::InvalidField {
-                        field: "attributes",
-                        reason: "attribute string value exceeds 1024 bytes",
-                    });
+            match value {
+                AttributeValue::String(s) => {
+                    if s.len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                        return Err(TelemetryError::InvalidField {
+                            field: "attributes",
+                            reason: "attribute string value exceeds 1024 bytes",
+                        });
+                    }
+                    if s.bytes().any(|b| b.is_ascii_control()) {
+                        return Err(TelemetryError::InvalidField {
+                            field: "attributes",
+                            reason: "attribute string value must not contain ASCII control characters",
+                        });
+                    }
                 }
-                if s.bytes().any(|b| b.is_ascii_control()) {
-                    return Err(TelemetryError::InvalidField {
-                        field: "attributes",
-                        reason: "attribute string value must not contain ASCII control characters",
-                    });
+                AttributeValue::Int(n) => {
+                    if !(MCJ1_MIN_SAFE_INT..=MCJ1_MAX_SAFE_INT).contains(n) {
+                        return Err(TelemetryError::InvalidField {
+                            field: "attributes",
+                            reason: "attribute integer exceeds MCJ-1 safe range",
+                        });
+                    }
                 }
+                AttributeValue::Bool(_) => {}
             }
         }
 
@@ -1522,6 +1614,55 @@ mod tests {
             trace.end_timestamp_unix_nanos(),
             Some(1_700_000_000_000_000_000)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn library_attribute_constructor_allows_only_allowlisted_munio_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::AttributeValue;
+
+        // Allowlisted library-stamped key succeeds.
+        let ok = TelemetryRecord::new_with_library_attributes(
+            "lib-allowlisted",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::Null,
+            BTreeMap::from([("munio.ocsf_class_uid".to_owned(), AttributeValue::Int(1007))]),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(
+            ok.attributes().get("munio.ocsf_class_uid"),
+            Some(&AttributeValue::Int(1007))
+        );
+
+        // Non-allowlisted `munio.*` keys MUST still be rejected even via the internal constructor.
+        for forbidden in [
+            "munio.event_id",
+            "munio.unknown",
+            "loki.structured_metadata",
+        ] {
+            let err = TelemetryRecord::new_with_library_attributes(
+                "lib-forbidden",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                "INFO",
+                JsonValue::Null,
+                BTreeMap::from([(forbidden.to_owned(), AttributeValue::String("x".to_owned()))]),
+                None,
+                None,
+                None,
+            );
+            assert!(
+                err.is_err(),
+                "library constructor must reject non-allowlisted reserved key {forbidden}"
+            );
+        }
         Ok(())
     }
 }
