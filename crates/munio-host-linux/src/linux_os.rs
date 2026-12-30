@@ -918,9 +918,9 @@ fn open_system_root_dir(
         check_step_ctx(ctx)?;
         cur = match openat(&cur, seg, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
-            Err(Errno::LOOP) => {
+            Err(Errno::LOOP | Errno::NOTDIR) => {
                 return Err(LinuxHostError::PathConfinement(
-                    "Linux system root path traverses a symlink",
+                    "Linux system root path traverses a symlink or non-directory",
                 ));
             }
             Err(_) => {
@@ -955,7 +955,9 @@ where
         {
             do_fallback()
         }
-        Err(Errno::LOOP | Errno::XDEV) => Err(LinuxHostError::PathConfinement(confinement_msg)),
+        Err(Errno::LOOP | Errno::XDEV | Errno::NOTDIR) => {
+            Err(LinuxHostError::PathConfinement(confinement_msg))
+        }
         Err(_) => Err(LinuxHostError::SystemOperationFailed(sys_err_msg)),
     }
 }
@@ -972,9 +974,9 @@ fn open_sysroot_dir_nofollow_fallback(
         cur = match openat(&cur, *seg, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP) => {
+            Err(Errno::LOOP | Errno::NOTDIR) => {
                 return Err(LinuxHostError::PathConfinement(
-                    "Linux fact directory path traverses a symlink",
+                    "Linux fact directory path traverses a symlink or non-directory",
                 ));
             }
             Err(_) => {
@@ -1027,9 +1029,9 @@ fn open_sysroot_leaf_opath_nofollow_fallback(
         cur = match openat(&cur, *parent, DIR_NOFOLLOW_OPEN_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP) => {
+            Err(Errno::LOOP | Errno::NOTDIR) => {
                 return Err(LinuxHostError::PathConfinement(
-                    "Linux fact source parent path traverses a symlink",
+                    "Linux fact source parent path traverses a symlink or non-directory",
                 ));
             }
             Err(_) => {
@@ -1124,9 +1126,10 @@ fn open_sysroot_dir_beneath_symlinks_fallback(
                     resolved_prefix.push(parent.clone());
                 }
                 Err(Errno::NOENT) => return Ok(None),
-                Err(Errno::LOOP) => {
-                    let link_cstr = readlinkat(&dir_fd, parent.as_str(), Vec::new())
-                        .map_err(map_conf("failed to read sysfs intermediate symlink target"))?;
+                Err(Errno::LOOP | Errno::NOTDIR) => {
+                    let link_cstr = readlinkat(&dir_fd, parent.as_str(), Vec::new()).map_err(
+                        map_conf("Linux sysfs parent is not a directory or readable symlink"),
+                    )?;
                     let link_str = link_cstr.to_str().map_err(map_conf(
                         "sysfs intermediate symlink target is not valid UTF-8",
                     ))?;
@@ -3224,6 +3227,10 @@ mod tests {
         assert!(!fallback_invoked);
         assert!(matches!(
             run_openat2_with_fallback(|| Err(Errno::XDEV), || Ok(None), "conf", "sys"),
+            Err(LinuxHostError::PathConfinement("conf"))
+        ));
+        assert!(matches!(
+            run_openat2_with_fallback(|| Err(Errno::NOTDIR), || Ok(None), "conf", "sys"),
             Err(LinuxHostError::PathConfinement("conf"))
         ));
         assert!(matches!(
