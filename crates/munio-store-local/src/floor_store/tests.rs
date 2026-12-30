@@ -870,21 +870,31 @@ fn os_lock_holder_helper_for_subprocess_crash_recovery() -> Result<(), LocalStor
 fn os_exclusive_lock_releases_automatically_after_abrupt_process_termination()
 -> Result<(), LocalStoreError> {
     let dir = temp_dir("lock-crash-recovery");
+    let profraw_dir = temp_dir("lock-crash-recovery-profraw");
     crate::staging::test_create_dir_all_owner_only(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&profraw_dir)?;
 
     let exe = std::env::current_exe()?;
-    let mut child = Command::new(exe)
-        .args([
-            "--ignored",
-            "--exact",
-            "floor_store::tests::os_lock_holder_helper_for_subprocess_crash_recovery",
-            "--nocapture",
-        ])
-        .env("MUNIO_TEST_LOCK_HOLDER_DIR", &dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--ignored",
+        "--exact",
+        "floor_store::tests::os_lock_holder_helper_for_subprocess_crash_recovery",
+        "--nocapture",
+    ])
+    .env("MUNIO_TEST_LOCK_HOLDER_DIR", &dir)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    // Isolate abruptly-killed child LLVM coverage files outside `CARGO_LLVM_COV_TARGET_DIR` so
+    // `SIGKILL` cannot leave a truncated `.profraw` artifact in the workspace coverage directory.
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        cmd.env(
+            "LLVM_PROFILE_FILE",
+            profraw_dir.join("killed-child-%p.profraw"),
+        );
+    }
+    let mut child = cmd.spawn()?;
 
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
@@ -921,6 +931,7 @@ fn os_exclusive_lock_releases_automatically_after_abrupt_process_termination()
     let reacquired = ExclusiveDirLock::acquire(&dir)?;
     drop(reacquired);
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&profraw_dir);
     Ok(())
 }
 
