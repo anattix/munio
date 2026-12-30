@@ -926,6 +926,10 @@ mod tests {
                 "rsa-sha2-512".to_owned(),
                 "rsa-sha2-512-cert-v01@openssh.com".to_owned(),
                 "ssh-ed25519".to_owned(),
+                "aes256-gcm@openssh.com".to_owned(),
+                "aes128-ctr".to_owned(),
+                "hmac-sha2-512-etm@openssh.com".to_owned(),
+                "hmac-sha2-256".to_owned(),
             ],
             false,
             [0x22; 16],
@@ -956,6 +960,40 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            kex_plain
+                .encryption_c2s
+                .iter()
+                .filter(|s| s.as_str() == "aes128-ctr")
+                .count(),
+            1
+        );
+        assert_eq!(
+            kex_plain
+                .encryption_c2s
+                .iter()
+                .filter(|s| s.as_str() == "aes256-gcm@openssh.com")
+                .count(),
+            1
+        );
+        assert_eq!(kex_plain.encryption_s2c, kex_plain.encryption_c2s);
+        assert_eq!(
+            kex_plain
+                .mac_c2s
+                .iter()
+                .filter(|s| s.as_str() == "hmac-sha2-256")
+                .count(),
+            1
+        );
+        assert_eq!(
+            kex_plain
+                .mac_c2s
+                .iter()
+                .filter(|s| s.as_str() == "hmac-sha2-512-etm@openssh.com")
+                .count(),
+            1
+        );
+        assert_eq!(kex_plain.mac_s2c, kex_plain.mac_c2s);
 
         let kex_cert = build_kexinit_for_policy(
             &[SSH_PQ_KEX_PREFERRED],
