@@ -119,20 +119,10 @@ impl ChannelOutput {
     }
 }
 
-fn is_disallowed_exit_signal_char(ch: char) -> bool {
-    let cp = ch as u32;
-    cp < 0x20
-        || cp == 0x7F
-        || (0x80..=0x9F).contains(&cp)
-        || matches!(
-            cp,
-            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-        )
-}
-
 /// Validate RFC 4254 `exit-signal` metadata (`signal_name` and diagnostic `error_message`),
-/// rejecting ASCII control bytes (`< 0x20`, `0x7F`), C1 controls (`U+0080..=U+009F`), and
-/// Unicode bidirectional formatting/override characters.
+/// enforcing uppercase ASCII/digit/underscore signal names and strictly printable ASCII
+/// (`0x20..=0x7E`) diagnostic text so ASCII/C1 controls, Unicode line/paragraph separators,
+/// invisible/zero-width characters, tag characters, and bidirectional overrides are rejected.
 ///
 /// # Errors
 ///
@@ -152,9 +142,9 @@ pub fn validate_exit_signal(signal_name: &str, error_message: &str) -> Result<()
             "ssh exit-signal diagnostic message exceeds bound",
         ));
     }
-    if error_message.chars().any(is_disallowed_exit_signal_char) {
+    if !error_message.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         return Err(SshError::Channel(
-            "ssh exit-signal diagnostic message contains disallowed control or bidi characters",
+            "ssh exit-signal diagnostic message must contain only printable ASCII",
         ));
     }
     Ok(())
@@ -568,12 +558,17 @@ mod tests {
         let fsm3 = SshExecChannelFsm::new(ChannelLimits::default())?;
         assert!(fsm3.finish_on_close().is_err());
 
-        // Exit-signal error_message rejects ASCII controls (NUL, LF, CR, ESC, DEL), C1 controls,
-        // and Unicode bidirectional overrides/isolates while accepting normal printable text.
-        assert_eq!(validate_exit_signal("TERM", "graceful shutdown ok"), Ok(()));
+        // Exit-signal error_message accepts only printable ASCII (0x20..=0x7E) and rejects ASCII
+        // controls, C1 controls, Unicode line/paragraph separators, zero-width/invisible
+        // formatters, interlinear annotations, tag characters, bidi overrides, and non-ASCII text.
+        assert_eq!(
+            validate_exit_signal("TERM", " ~graceful shutdown ok!"),
+            Ok(())
+        );
         for disallowed_cp in [
-            0x00u32, 0x0A, 0x0D, 0x1B, 0x7F, 0x80, 0x85, 0x9F, 0x061C, 0x200E, 0x200F, 0x202A,
-            0x202E, 0x2066, 0x2069,
+            0x00u32, 0x0A, 0x0D, 0x1B, 0x1F, 0x7F, 0x80, 0x85, 0x9F, 0x00E9, 0x061C, 0x200B,
+            0x200C, 0x200D, 0x200E, 0x200F, 0x2028, 0x2029, 0x202A, 0x202E, 0x2060, 0x2064, 0x2066,
+            0x2069, 0xFEFF, 0xFFF9, 0xFFFB, 0xE0000, 0xE007F,
         ] {
             if let Some(ch) = char::from_u32(disallowed_cp) {
                 let msg = format!("bad{ch}msg");

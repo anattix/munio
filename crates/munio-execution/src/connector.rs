@@ -1456,6 +1456,18 @@ impl BoundCredential {
         self.verify_validity_window_with_uncertainty(now_unix, clock_uncertainty_secs)
     }
 
+    /// Unix timestamp (seconds) when this bound credential becomes active.
+    #[must_use]
+    pub const fn issued_at_unix(&self) -> u64 {
+        self.issued_at_unix
+    }
+
+    /// Unix timestamp (seconds) when this bound credential expires.
+    #[must_use]
+    pub const fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
+    }
+
     /// Digest identifying the bound credential material without exposing raw secret bytes.
     #[must_use]
     pub const fn material_digest(&self) -> Sha512Digest {
@@ -6002,6 +6014,26 @@ mod tests {
                 .to_string()
                 .contains("destructive-effect guard was durably committed despite commit error")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bound_credential_exposes_validated_validity_bounds() -> Result<(), ExecutionError> {
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")
+            .map_err(|_| ExecutionError::Validation("bad test tenant"))?;
+        let cred = BoundCredential::new(
+            tenant,
+            "op-window".to_owned(),
+            "lease-window".to_owned(),
+            Sha512Digest::from_bytes([0x11; 64]),
+            "step-window".to_owned(),
+            "target-window".to_owned(),
+            1_700_000_000,
+            1_700_003_600,
+            Sha512Digest::from_bytes([0x22; 64]),
+        )?;
+        assert_eq!(cred.issued_at_unix(), 1_700_000_000);
+        assert_eq!(cred.expires_at_unix(), 1_700_003_600);
         Ok(())
     }
 }

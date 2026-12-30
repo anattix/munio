@@ -398,6 +398,7 @@ harnesses = [
     "munio_bundle::ustar::kani_proofs::kani_format_checksum_field_canonical_octal",
     "munio_bundle::ustar::kani_proofs::kani_write_canonical_octal_exact_range_and_format",
     "munio_connector_ssh::adapter::kani_proofs::kani_unix_adapter_path_rejects_traversal_and_shell_metacharacters",
+    "munio_connector_ssh::adapter::kani_proofs::kani_windows_adapter_path_rejects_traversal_reserved_and_shell_metacharacters",
     "munio_connector_ssh::channel::kani_proofs::kani_channel_accumulator_bounds_and_truncation_latch_monotonic",
     "munio_connector_ssh::host_identity::kani_proofs::kani_host_cert_time_window_with_uncertainty_fails_closed",
     "munio_connector_ssh::wire::kani_proofs::kani_ssh_kexinit_negotiation_never_selects_unadmitted_kex_or_none_cipher",

@@ -45,15 +45,18 @@ const ADMITTED_CERT_TYPES: [&str; 7] = [
     "ssh-rsa-cert-v01@openssh.com",
 ];
 
-/// Minimum RSA modulus strength in bits accepted in OpenSSH certificates (`2048` bits).
-const MIN_RSA_MODULUS_BITS: usize = 2048;
+/// Minimum RSA modulus strength in bits accepted in OpenSSH keys and certificates (`2048` bits).
+pub(crate) const MIN_RSA_MODULUS_BITS: usize = 2048;
+
+/// Maximum RSA modulus strength in bits accepted in OpenSSH keys and certificates (`8192` bits).
+pub(crate) const MAX_RSA_MODULUS_BITS: usize = 8192;
 
 /// Validate a canonical positive RFC 4251 §5 `mpint` encoding and return its exact bit length.
 ///
 /// Rejects empty slices (zero), negative encodings (`raw[0] & 0x80 != 0`), and redundant leading
 /// `0x00` bytes (a leading `0x00` sign byte is permitted only when `raw.len() >= 2` and
 /// `raw[1] & 0x80 != 0`).
-fn validate_positive_mpint_bit_len(raw: &[u8]) -> Result<usize, SshError> {
+pub(crate) fn validate_positive_mpint_bit_len(raw: &[u8]) -> Result<usize, SshError> {
     let Some(&first) = raw.first() else {
         return Err(SshError::HostCertificateInvalid(
             "rsa mpint parameter must not be empty",
@@ -94,6 +97,180 @@ pub fn encode_ed25519_public_key_blob(pubkey: &[u8; 32]) -> Result<Vec<u8>, SshE
     w.write_bytes(b"ssh-ed25519")?;
     w.write_bytes(pubkey)?;
     Ok(w.into_bytes())
+}
+
+/// Encode a canonical RFC 4253 / RFC 8332 SSH signature wire blob
+/// (`string <signature_algorithm> || string <signature_payload>`).
+///
+/// # Errors
+///
+/// Returns [`SshError::Wire`] if `signature_algorithm` is not a valid SSH algorithm name, if
+/// `signature_payload` is empty, or if encoding fails.
+pub fn encode_ssh_signature_blob(
+    signature_algorithm: &str,
+    signature_payload: &[u8],
+) -> Result<Vec<u8>, SshError> {
+    validate_algorithm_name(signature_algorithm)?;
+    if signature_payload.is_empty() {
+        return Err(SshError::Wire("SSH signature payload must not be empty"));
+    }
+    let mut w = SshWireWriter::new();
+    w.write_bytes(signature_algorithm.as_bytes())?;
+    w.write_bytes(signature_payload)?;
+    Ok(w.into_bytes())
+}
+
+/// Decode and structurally validate an RFC 4253 / RFC 8332 SSH signature wire blob
+/// (`string <signature_algorithm> || string <signature_payload>`), returning
+/// `(signature_algorithm, signature_payload)` and rejecting empty payloads or trailing bytes.
+pub(crate) fn parse_ssh_signature_blob(
+    raw: &[u8],
+    max_payload_bytes: usize,
+) -> Result<(&str, &[u8]), SshError> {
+    let mut r = SshWireReader::new(raw);
+    let alg = r
+        .read_utf8_bounded(64)
+        .map_err(|_| SshError::Wire("malformed SSH signature algorithm"))?;
+    validate_algorithm_name(alg)?;
+    let payload = r
+        .read_bytes_bounded(max_payload_bytes)
+        .map_err(|_| SshError::Wire("malformed SSH signature payload"))?;
+    if payload.is_empty() {
+        return Err(SshError::Wire("SSH signature payload must not be empty"));
+    }
+    r.finish()
+        .map_err(|_| SshError::Wire("trailing bytes in SSH signature blob"))?;
+    Ok((alg, payload))
+}
+
+/// Validate a plain (non-certificate) SSH public-key wire blob against strict RFC 4253 / RFC 5656 /
+/// RFC 8709 / OpenSSH `PROTOCOL.u2f` structural rules, returning its leading wire key type.
+///
+/// Rejects unsupported key types, wrong Ed25519 key lengths, empty FIDO/SK application strings,
+/// mismatched or compressed SEC1 ECDSA points, non-canonical/even/weak (`< 2048`-bit) or oversized
+/// (`> 8192`-bit) RSA `mpint` parameters, and trailing bytes.
+pub(crate) fn validate_plain_public_key_blob(blob: &[u8]) -> Result<&str, SshError> {
+    if blob.is_empty() || blob.len() > MAX_HOST_CERT_BYTES {
+        return Err(SshError::Wire(
+            "SSH public-key blob is empty or exceeds 16 KiB ceiling",
+        ));
+    }
+    let mut r = SshWireReader::new(blob);
+    let key_type = r
+        .read_utf8_bounded(64)
+        .map_err(|_| SshError::Wire("malformed leading SSH key-type string"))?;
+    validate_algorithm_name(key_type)?;
+    match key_type {
+        "ssh-ed25519" => {
+            let pk = r
+                .read_bytes_bounded(64)
+                .map_err(|_| SshError::Wire("malformed ed25519 public key"))?;
+            if pk.len() != 32 {
+                return Err(SshError::Wire("ed25519 public key must be 32 bytes"));
+            }
+        }
+        "sk-ssh-ed25519@openssh.com" => {
+            let pk = r
+                .read_bytes_bounded(64)
+                .map_err(|_| SshError::Wire("malformed sk-ed25519 public key"))?;
+            if pk.len() != 32 {
+                return Err(SshError::Wire("sk-ed25519 public key must be 32 bytes"));
+            }
+            let app = r
+                .read_utf8_bounded(256)
+                .map_err(|_| SshError::Wire("malformed sk-ed25519 application string"))?;
+            if app.is_empty() {
+                return Err(SshError::Wire(
+                    "sk-ed25519 application string must not be empty",
+                ));
+            }
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
+            let (expected_curve, expected_point_len) = match key_type {
+                "ecdsa-sha2-nistp256" => ("nistp256", 65usize),
+                "ecdsa-sha2-nistp384" => ("nistp384", 97usize),
+                _ => ("nistp521", 133usize),
+            };
+            let curve = r
+                .read_utf8_bounded(32)
+                .map_err(|_| SshError::Wire("malformed ecdsa curve identifier"))?;
+            if curve != expected_curve {
+                return Err(SshError::Wire(
+                    "ecdsa public-key curve does not match wire key type",
+                ));
+            }
+            let point = r
+                .read_bytes_bounded(256)
+                .map_err(|_| SshError::Wire("malformed ecdsa public point"))?;
+            if point.len() != expected_point_len || point[0] != 0x04 {
+                return Err(SshError::Wire(
+                    "ecdsa public point must be an uncompressed SEC1 point matching curve size",
+                ));
+            }
+        }
+        "sk-ecdsa-sha2-nistp256@openssh.com" => {
+            let curve = r
+                .read_utf8_bounded(32)
+                .map_err(|_| SshError::Wire("malformed sk-ecdsa curve identifier"))?;
+            if curve != "nistp256" {
+                return Err(SshError::Wire("sk-ecdsa curve must be nistp256"));
+            }
+            let point = r
+                .read_bytes_bounded(256)
+                .map_err(|_| SshError::Wire("malformed sk-ecdsa public point"))?;
+            if point.len() != 65 || point[0] != 0x04 {
+                return Err(SshError::Wire(
+                    "sk-ecdsa public point must be an uncompressed 65-byte SEC1 nistp256 point",
+                ));
+            }
+            let app = r
+                .read_utf8_bounded(256)
+                .map_err(|_| SshError::Wire("malformed sk-ecdsa application string"))?;
+            if app.is_empty() {
+                return Err(SshError::Wire(
+                    "sk-ecdsa application string must not be empty",
+                ));
+            }
+        }
+        "ssh-rsa" => {
+            let e = r
+                .read_bytes_bounded(64)
+                .map_err(|_| SshError::Wire("malformed rsa exponent"))?;
+            let n = r
+                .read_bytes_bounded(1025)
+                .map_err(|_| SshError::Wire("malformed rsa modulus"))?;
+            let e_bits = validate_positive_mpint_bit_len(e)
+                .map_err(|_| SshError::Wire("invalid rsa exponent mpint encoding"))?;
+            let n_bits = validate_positive_mpint_bit_len(n)
+                .map_err(|_| SshError::Wire("invalid rsa modulus mpint encoding"))?;
+            if e_bits < 2 || e.last().is_none_or(|&last| last & 1 == 0) {
+                return Err(SshError::Wire(
+                    "rsa public exponent must be an odd integer >= 3",
+                ));
+            }
+            if n_bits < MIN_RSA_MODULUS_BITS {
+                return Err(SshError::Wire(
+                    "rsa modulus is below 2048-bit minimum strength",
+                ));
+            }
+            if n_bits > MAX_RSA_MODULUS_BITS {
+                return Err(SshError::Wire(
+                    "rsa modulus exceeds 8192-bit maximum strength",
+                ));
+            }
+            if n.last().is_none_or(|&last| last & 1 == 0) {
+                return Err(SshError::Wire("rsa modulus must be odd"));
+            }
+        }
+        _ => {
+            return Err(SshError::Wire(
+                "unsupported plain SSH public-key wire algorithm",
+            ));
+        }
+    }
+    r.finish()
+        .map_err(|_| SshError::Wire("trailing bytes in SSH public-key blob"))?;
+    Ok(key_type)
 }
 
 /// Extract and validate the leading RFC 4251 length-prefixed SSH key-type identifier from a
@@ -149,7 +326,10 @@ pub struct OpenSshCertificate {
     pub signature_key_sha512: Sha512Digest,
     /// Exact prefix of the wire certificate covered by `signature`.
     pub signed_bytes: Vec<u8>,
-    /// Raw signature wire blob.
+    /// Validated SSH signature algorithm embedded inside `signature` (for example `"ssh-ed25519"`,
+    /// `"ecdsa-sha2-nistp384"`, `"rsa-sha2-512"`, or `"rsa-sha2-256"`).
+    pub signature_algorithm: String,
+    /// Raw signature wire blob (`string <signature_algorithm> || string <payload>`).
     pub signature: Vec<u8>,
 }
 
@@ -308,7 +488,7 @@ impl OpenSshCertificate {
                     .read_bytes_bounded(64)
                     .map_err(|_| SshError::HostCertificateInvalid("malformed rsa exponent"))?;
                 let n = r
-                    .read_bytes_bounded(1024)
+                    .read_bytes_bounded(1025)
                     .map_err(|_| SshError::HostCertificateInvalid("malformed rsa modulus"))?;
                 let e_bits = validate_positive_mpint_bit_len(e)?;
                 let n_bits = validate_positive_mpint_bit_len(n)?;
@@ -320,6 +500,11 @@ impl OpenSshCertificate {
                 if n_bits < MIN_RSA_MODULUS_BITS {
                     return Err(SshError::HostCertificateInvalid(
                         "rsa certificate modulus is below 2048-bit minimum strength",
+                    ));
+                }
+                if n_bits > MAX_RSA_MODULUS_BITS {
+                    return Err(SshError::HostCertificateInvalid(
+                        "rsa certificate modulus exceeds 8192-bit maximum strength",
                     ));
                 }
                 if n.last().is_none_or(|&last| last & 1 == 0) {
@@ -393,6 +578,11 @@ impl OpenSshCertificate {
                 "OpenSSH certificate signature_key must not be empty",
             ));
         }
+        let ca_key_type = validate_plain_public_key_blob(&signature_key).map_err(|_| {
+            SshError::HostCertificateInvalid(
+                "OpenSSH certificate signature_key must be a valid plain public key",
+            )
+        })?;
         let signed_end = r.position();
         let signed_bytes = raw[..signed_end].to_vec();
 
@@ -405,6 +595,21 @@ impl OpenSshCertificate {
                 "OpenSSH certificate signature must not be empty",
             ));
         }
+        let (ca_sig_alg, _) = parse_ssh_signature_blob(&signature, 2048).map_err(|_| {
+            SshError::HostCertificateInvalid("malformed OpenSSH certificate signature blob")
+        })?;
+        let ca_sig_allowed = match ca_key_type {
+            "ssh-ed25519" => ca_sig_alg == "ssh-ed25519",
+            "ecdsa-sha2-nistp384" => ca_sig_alg == "ecdsa-sha2-nistp384",
+            "ssh-rsa" => matches!(ca_sig_alg, "rsa-sha2-512" | "rsa-sha2-256"),
+            _ => false,
+        };
+        if !ca_sig_allowed {
+            return Err(SshError::HostCertificateInvalid(
+                "unsupported OpenSSH CA key type or signature algorithm",
+            ));
+        }
+        let signature_algorithm = ca_sig_alg.to_owned();
         r.finish()
             .map_err(|_| SshError::HostCertificateInvalid("trailing bytes in host certificate"))?;
 
@@ -426,6 +631,7 @@ impl OpenSshCertificate {
             signature_key,
             signature_key_sha512,
             signed_bytes,
+            signature_algorithm,
             signature,
         })
     }
@@ -545,7 +751,8 @@ fn parse_option_pairs(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SshError> {
 
 /// Cryptographic verifier hook for OpenSSH Host CA certificate signatures.
 pub trait SshHostCaVerifier {
-    /// Verify `signature` over `signed_bytes` using the issuing Host CA `ca_key_blob`.
+    /// Verify `signature` over `signed_bytes` using the issuing Host CA `ca_key_blob` under the
+    /// structurally validated `signature_algorithm`.
     ///
     /// # Errors
     ///
@@ -553,6 +760,7 @@ pub trait SshHostCaVerifier {
     fn verify_host_cert_signature(
         &self,
         ca_key_blob: &[u8],
+        signature_algorithm: &str,
         signed_bytes: &[u8],
         signature: &[u8],
     ) -> Result<(), SshError>;
@@ -702,8 +910,14 @@ impl SshHostCaPolicy {
 /// Trust-on-first-use (TOFU) and unconditional acceptance callbacks are structurally absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshHostIdentityPolicy {
-    /// Pre-enrolled tenant/endpoint-bound SHA-512 digest of the SSH host public-key wire blob.
+    /// Pre-enrolled tenant/endpoint-bound SHA-512 digest of the SSH host public-key wire blob,
+    /// bound to its declared plain wire key type (for example `"ssh-ed25519"`,
+    /// `"ecdsa-sha2-nistp384"`, or `"ssh-rsa"`) so KEXINIT host-key offers are scoped to the
+    /// pinned key family.
     PinnedHostKey {
+        /// Declared plain SSH wire key type matching a non-certificate entry in
+        /// [`crate::wire::SSH_HOST_KEY_BINDINGS`].
+        wire_key_type: String,
         /// Expected SHA-512 digest of the host public key wire blob.
         expected_sha512: Sha512Digest,
     },
@@ -716,10 +930,22 @@ impl SshHostIdentityPolicy {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::Validation`] on all-zero digests or invalid Host CA parameters.
+    /// Returns [`SshError::Validation`] on unsupported wire key types, all-zero digests, or
+    /// invalid Host CA parameters.
     pub fn validate(&self) -> Result<(), SshError> {
         match self {
-            Self::PinnedHostKey { expected_sha512 } => {
+            Self::PinnedHostKey {
+                wire_key_type,
+                expected_sha512,
+            } => {
+                if !crate::wire::SSH_HOST_KEY_BINDINGS
+                    .iter()
+                    .any(|b| !b.is_certificate && b.wire_key_type == wire_key_type)
+                {
+                    return Err(SshError::Validation(
+                        "pinned SSH host key wire_key_type is not a supported plain key type",
+                    ));
+                }
                 if expected_sha512.as_bytes().iter().all(|&b| b == 0) {
                     return Err(SshError::Validation(
                         "pinned SSH host key digest must not be all-zero",
@@ -749,7 +975,9 @@ impl SshHostIdentityPolicy {
     #[must_use]
     pub const fn appraisal_identity_digest(&self) -> Sha512Digest {
         match self {
-            Self::PinnedHostKey { expected_sha512 } => *expected_sha512,
+            Self::PinnedHostKey {
+                expected_sha512, ..
+            } => *expected_sha512,
             Self::PinnedHostCa(ca) => ca.ca_key_sha512,
         }
     }
@@ -857,16 +1085,23 @@ pub fn verify_host_identity<V: SshHostCaVerifier>(
         return Err(SshError::UnknownHostIdentity);
     };
     match policy {
-        SshHostIdentityPolicy::PinnedHostKey { expected_sha512 } => {
+        SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: expected_wire_key_type,
+            expected_sha512,
+        } => {
             let actual = try_sha512(blob).map_err(|_| SshError::HostKeyMismatch)?;
             if actual != *expected_sha512 {
                 return Err(SshError::HostKeyMismatch);
             }
-            let wire_key_type = extract_ssh_key_type(blob)?.to_owned();
-            if wire_key_type.ends_with("-cert-v01@openssh.com") {
+            let leading_type = extract_ssh_key_type(blob)?;
+            if leading_type.ends_with("-cert-v01@openssh.com") {
                 return Err(SshError::HostCertificateInvalid(
                     "OpenSSH certificate presented under PinnedHostKey policy",
                 ));
+            }
+            let wire_key_type = validate_plain_public_key_blob(blob)?.to_owned();
+            if wire_key_type != *expected_wire_key_type {
+                return Err(SshError::HostKeyMismatch);
             }
             Ok(VerifiedHostIdentity {
                 appraisal_digest: actual,
@@ -908,6 +1143,7 @@ pub fn verify_host_identity<V: SshHostCaVerifier>(
             )?;
             ca_verifier.verify_host_cert_signature(
                 &cert.signature_key,
+                &cert.signature_algorithm,
                 &cert.signed_bytes,
                 &cert.signature,
             )?;
@@ -969,11 +1205,13 @@ mod tests {
         fn verify_host_cert_signature(
             &self,
             ca_key_blob: &[u8],
+            signature_algorithm: &str,
             signed_bytes: &[u8],
             signature: &[u8],
         ) -> Result<(), SshError> {
             if self.accept
                 && !ca_key_blob.is_empty()
+                && !signature_algorithm.is_empty()
                 && !signed_bytes.is_empty()
                 && !signature.is_empty()
             {
@@ -982,6 +1220,18 @@ mod tests {
                 Err(SshError::HostCertificateInvalid("bad CA signature"))
             }
         }
+    }
+
+    fn test_ed25519_ca_key(seed: u8) -> Vec<u8> {
+        let encoded = encode_ed25519_public_key_blob(&[seed; 32]);
+        assert!(encoded.is_ok());
+        encoded.unwrap_or_default()
+    }
+
+    fn test_ssh_sig(alg: &str, payload: &[u8]) -> Vec<u8> {
+        let encoded = encode_ssh_signature_blob(alg, payload);
+        assert!(encoded.is_ok());
+        encoded.unwrap_or_default()
     }
 
     fn runtime_test_nonce(len: usize) -> Vec<u8> {
@@ -1008,6 +1258,7 @@ mod tests {
         ca_key: &[u8],
     ) -> Vec<u8> {
         let nonce = runtime_test_nonce(32);
+        let sig = test_ssh_sig("ssh-ed25519", b"sig-bytes");
         let encoded = OpenSshCertificate::encode_ed25519_cert_v01(
             &nonce,
             &[0x22u8; 32],
@@ -1020,7 +1271,7 @@ mod tests {
             crit,
             &[("permit-pty", &[])],
             ca_key,
-            b"sig-bytes",
+            &sig,
         );
         assert!(encoded.is_ok());
         encoded.unwrap_or_default()
@@ -1039,6 +1290,7 @@ mod tests {
             return;
         };
         let policy = SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: "ssh-ed25519".to_owned(),
             expected_sha512: expected,
         };
         assert_eq!(policy.validate(), Ok(()));
@@ -1068,7 +1320,30 @@ mod tests {
             Err(SshError::HostKeyMismatch)
         );
 
-        // Malformed wire key blob (no valid leading key-type or missing payload) fails closed.
+        // Wire key type mismatch between policy and presented blob fails closed.
+        let wrong_type_policy = SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: "ecdsa-sha2-nistp384".to_owned(),
+            expected_sha512: expected,
+        };
+        assert_eq!(wrong_type_policy.validate(), Ok(()));
+        assert_eq!(
+            verify_host_identity(&wrong_type_policy, Some(&blob), 1_000, &v),
+            Err(SshError::HostKeyMismatch)
+        );
+
+        // Unsupported or certificate wire_key_type in PinnedHostKey fails validation.
+        for bad_type in ["", "ssh-dss", "ssh-ed25519-cert-v01@openssh.com"] {
+            let bad_type_policy = SshHostIdentityPolicy::PinnedHostKey {
+                wire_key_type: bad_type.to_owned(),
+                expected_sha512: expected,
+            };
+            assert!(matches!(
+                bad_type_policy.validate(),
+                Err(SshError::Validation(_))
+            ));
+        }
+
+        // Malformed wire key blob (no valid leading key-type, missing payload, or trailing bytes) fails closed.
         let mut bare_type_w = SshWireWriter::new();
         assert!(bare_type_w.write_bytes(b"ssh-ed25519").is_ok());
         let bare_type = bare_type_w.into_bytes();
@@ -1082,6 +1357,7 @@ mod tests {
         ));
         if let Ok(bare_pin) = try_sha512(&bare_type) {
             let bare_policy = SshHostIdentityPolicy::PinnedHostKey {
+                wire_key_type: "ssh-ed25519".to_owned(),
                 expected_sha512: bare_pin,
             };
             assert!(matches!(
@@ -1090,17 +1366,32 @@ mod tests {
             ));
         }
 
+        let mut trailing_blob = blob;
+        trailing_blob.push(0xFF);
+        if let Ok(trailing_pin) = try_sha512(&trailing_blob) {
+            let trailing_policy = SshHostIdentityPolicy::PinnedHostKey {
+                wire_key_type: "ssh-ed25519".to_owned(),
+                expected_sha512: trailing_pin,
+            };
+            assert!(matches!(
+                verify_host_identity(&trailing_policy, Some(&trailing_blob), 1_000, &v),
+                Err(SshError::Wire(_))
+            ));
+        }
+
         // Presenting a certificate blob under PinnedHostKey fails closed.
+        let ca_key = test_ed25519_ca_key(0xCA);
         let cert_blob = build_host_cert(
             OPENSSH_CERT_TYPE_HOST,
             &["node01.example"],
             1_000,
             4_600,
             &[],
-            b"ca",
+            &ca_key,
         );
         if let Ok(cert_pin) = try_sha512(&cert_blob) {
             let cert_as_key_policy = SshHostIdentityPolicy::PinnedHostKey {
+                wire_key_type: "ssh-ed25519".to_owned(),
                 expected_sha512: cert_pin,
             };
             assert!(matches!(
@@ -1110,6 +1401,7 @@ mod tests {
         }
 
         let zero_policy = SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: "ssh-ed25519".to_owned(),
             expected_sha512: Sha512Digest::from_bytes([0u8; 64]),
         };
         assert!(zero_policy.validate().is_err());
@@ -1117,7 +1409,9 @@ mod tests {
 
     #[test]
     fn pinned_host_ca_enforces_ca_pin_type_principal_window_critical_options_and_signature() {
-        let ca_key = b"openssh-ca-ed25519-pubkey";
+        let ca_key_vec = test_ed25519_ca_key(0xCA);
+        let ca_key = ca_key_vec.as_slice();
+        let other_ca_vec = test_ed25519_ca_key(0xCB);
         let ca_digest = try_sha512(ca_key);
         assert!(ca_digest.is_ok());
         let Ok(ca_sha512) = ca_digest else {
@@ -1261,7 +1555,7 @@ mod tests {
             1_000,
             4_600,
             &[],
-            b"other-ca",
+            &other_ca_vec,
         );
         assert_eq!(
             verify_host_identity(&policy, Some(&wrong_ca_cert), 2_000, &ok_verifier),
@@ -1361,6 +1655,8 @@ mod tests {
 
     #[test]
     fn cert_parser_covers_all_key_types_and_rejects_malformed_blobs() {
+        let ca_key = test_ed25519_ca_key(0xCA);
+        let ed_sig = test_ssh_sig("ssh-ed25519", b"sig");
         assert_eq!(MAX_HOST_CERT_BYTES, 16_384);
         assert_eq!(MAX_HOST_CERT_VALIDITY_SECS, 7_776_000);
         assert_eq!(
@@ -1402,8 +1698,8 @@ mod tests {
             20,
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
         );
         assert!(
             exact_nonce
@@ -1424,8 +1720,8 @@ mod tests {
             20,
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
         );
         assert!(short_nonce.is_ok());
         if let Ok(raw) = short_nonce {
@@ -1445,8 +1741,8 @@ mod tests {
             20,
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
         );
         assert!(wild.is_ok());
         if let Ok(raw) = wild {
@@ -1505,13 +1801,14 @@ mod tests {
             &[],
             &[("permit-pty", b"")],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(sk_ok.as_ref().is_ok_and(|b| {
             OpenSshCertificate::parse(b).is_ok_and(|c| {
                 c.cert_algorithm == "sk-ssh-ed25519-cert-v01@openssh.com"
+                    && c.signature_algorithm == "ssh-ed25519"
                     && c.extensions.len() == 1
                     && extract_ssh_key_type(&c.subject_public_key_blob)
                         == Ok("sk-ssh-ed25519@openssh.com")
@@ -1528,8 +1825,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(ecdsa256_ok.as_ref().is_ok_and(|b| {
@@ -1548,8 +1845,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(ecdsa_ok.as_ref().is_ok_and(|b| {
@@ -1568,8 +1865,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(ecdsa521_ok.as_ref().is_ok_and(|b| {
@@ -1589,8 +1886,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(sk_ecdsa_ok.as_ref().is_ok_and(|b| {
@@ -1614,14 +1911,62 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(rsa_ok.as_ref().is_ok_and(|b| {
             OpenSshCertificate::parse(b)
                 .is_ok_and(|c| extract_ssh_key_type(&c.subject_public_key_blob) == Ok("ssh-rsa"))
         }));
+
+        // Canonical 8192-bit RSA modulus (1024 magnitude bytes + leading 0x00 sign byte = 1025
+        // bytes) passes, while 8193-bit (1025 bytes with top bit 0x01) fails closed.
+        let mut rsa_8192_n = vec![0x00u8; 1025];
+        rsa_8192_n[1] = 0x80;
+        rsa_8192_n[1024] = 0x01;
+        let rsa_8192_ok = build_raw_cert(
+            "ssh-rsa-cert-v01@openssh.com",
+            &|w| {
+                w.write_bytes(&[0x01, 0x00, 0x01])?;
+                w.write_bytes(&rsa_8192_n)
+            },
+            &["rsa8192.example"],
+            &[],
+            &[],
+            &[],
+            &ca_key,
+            &ed_sig,
+            &[],
+        );
+        assert!(
+            rsa_8192_ok
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_ok())
+        );
+
+        let mut rsa_8193_n = vec![0x00u8; 1025];
+        rsa_8193_n[0] = 0x01;
+        rsa_8193_n[1024] = 0x01;
+        let rsa_8193_bad = build_raw_cert(
+            "ssh-rsa-cert-v01@openssh.com",
+            &|w| {
+                w.write_bytes(&[0x01, 0x00, 0x01])?;
+                w.write_bytes(&rsa_8193_n)
+            },
+            &["rsa8193.example"],
+            &[],
+            &[],
+            &[],
+            &ca_key,
+            &ed_sig,
+            &[],
+        );
+        assert!(
+            rsa_8193_bad
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
 
         // 2049-bit RSA modulus (257 bytes without leading zero) and minimal odd e = 3 accepted.
         let mut rsa_2049_n = vec![0x00u8; 257];
@@ -1637,8 +1982,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1660,8 +2005,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1681,8 +2026,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1707,8 +2052,8 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                b"ca",
-                b"sig",
+                &ca_key,
+                &ed_sig,
                 &[],
             );
             assert!(
@@ -1737,8 +2082,8 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                b"ca",
-                b"sig",
+                &ca_key,
+                &ed_sig,
                 &[],
             );
             assert!(
@@ -1761,8 +2106,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1809,8 +2154,8 @@ mod tests {
                     &[],
                     &[],
                     &[],
-                    b"ca",
-                    b"sig",
+                    &ca_key,
+                    &ed_sig,
                     &[],
                 );
                 assert!(
@@ -1837,8 +2182,8 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                b"ca",
-                b"sig",
+                &ca_key,
+                &ed_sig,
                 &[],
             );
             assert!(
@@ -1860,8 +2205,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1881,8 +2226,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1902,8 +2247,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1923,8 +2268,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1940,8 +2285,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1960,8 +2305,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -1980,8 +2325,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2000,8 +2345,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2020,8 +2365,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2040,8 +2385,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2060,8 +2405,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2070,7 +2415,7 @@ mod tests {
                 .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
         );
 
-        // Non-empty reserved, empty signature_key, empty signature, trailing bytes.
+        // Non-empty reserved, empty/invalid signature_key, empty/mismatched signature, trailing bytes.
         let bad_reserved = build_raw_cert(
             "ssh-ed25519-cert-v01@openssh.com",
             &|w| w.write_bytes(&[0x11; 32]),
@@ -2078,8 +2423,8 @@ mod tests {
             &[],
             &[],
             b"x",
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2096,7 +2441,7 @@ mod tests {
             &[],
             &[],
             b"",
-            b"sig",
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2112,7 +2457,7 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
+            &ca_key,
             b"",
             &[],
         );
@@ -2129,12 +2474,184 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             b"extra",
         );
         assert!(
             trailing
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // Issuing CA key and signature algorithm validation.
+        let non_wire_ca = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            b"not-a-plain-key",
+            &ed_sig,
+            &[],
+        );
+        assert!(
+            non_wire_ca
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        let non_wire_sig = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &ca_key,
+            b"raw-sig-without-alg",
+            &[],
+        );
+        assert!(
+            non_wire_sig
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // Nested certificate presented as CA signature_key fails closed.
+        let nested_cert =
+            build_host_cert(OPENSSH_CERT_TYPE_HOST, &["ca"], 1_000, 4_000, &[], &ca_key);
+        let cert_as_ca = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &nested_cert,
+            &ed_sig,
+            &[],
+        );
+        assert!(
+            cert_as_ca
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // Ed25519 CA with mismatched rsa-sha2-512 signature algorithm rejected.
+        let ed_ca_rsa_sig = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &ca_key,
+            &test_ssh_sig("rsa-sha2-512", b"sig"),
+            &[],
+        );
+        assert!(
+            ed_ca_rsa_sig
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // ECDSA P-384 CA with matching signature passes; P-256 CA (unsupported) fails closed.
+        let mut p384_ca_w = SshWireWriter::new();
+        assert!(p384_ca_w.write_bytes(b"ecdsa-sha2-nistp384").is_ok());
+        assert!(p384_ca_w.write_bytes(b"nistp384").is_ok());
+        assert!(p384_ca_w.write_bytes(&[0x04; 97]).is_ok());
+        let p384_ca_key = p384_ca_w.into_bytes();
+        let p384_ca_ok = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &p384_ca_key,
+            &test_ssh_sig("ecdsa-sha2-nistp384", b"sig"),
+            &[],
+        );
+        assert!(p384_ca_ok.as_ref().is_ok_and(|b| {
+            OpenSshCertificate::parse(b)
+                .is_ok_and(|c| c.signature_algorithm == "ecdsa-sha2-nistp384")
+        }));
+        let p384_ca_wrong_sig = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &p384_ca_key,
+            &ed_sig,
+            &[],
+        );
+        assert!(
+            p384_ca_wrong_sig
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        let mut p256_ca_w = SshWireWriter::new();
+        assert!(p256_ca_w.write_bytes(b"ecdsa-sha2-nistp256").is_ok());
+        assert!(p256_ca_w.write_bytes(b"nistp256").is_ok());
+        assert!(p256_ca_w.write_bytes(&[0x04; 65]).is_ok());
+        let p256_ca_key = p256_ca_w.into_bytes();
+        let p256_ca_bad = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &p256_ca_key,
+            &test_ssh_sig("ecdsa-sha2-nistp256", b"sig"),
+            &[],
+        );
+        assert!(
+            p256_ca_bad
+                .as_ref()
+                .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
+        );
+
+        // RSA 2048-bit CA admits rsa-sha2-512 and rsa-sha2-256, and refuses SHA-1 "ssh-rsa".
+        let mut rsa_ca_w = SshWireWriter::new();
+        assert!(rsa_ca_w.write_bytes(b"ssh-rsa").is_ok());
+        assert!(rsa_ca_w.write_bytes(&[0x01, 0x00, 0x01]).is_ok());
+        assert!(rsa_ca_w.write_bytes(&rsa_2048_n).is_ok());
+        let rsa_ca_key = rsa_ca_w.into_bytes();
+        for rsa_sig_alg in ["rsa-sha2-512", "rsa-sha2-256"] {
+            let rsa_ca_ok = build_raw_cert(
+                "ssh-ed25519-cert-v01@openssh.com",
+                &|w| w.write_bytes(&[0x11; 32]),
+                &["h"],
+                &[],
+                &[],
+                &[],
+                &rsa_ca_key,
+                &test_ssh_sig(rsa_sig_alg, b"sig"),
+                &[],
+            );
+            assert!(rsa_ca_ok.as_ref().is_ok_and(|b| {
+                OpenSshCertificate::parse(b).is_ok_and(|c| c.signature_algorithm == rsa_sig_alg)
+            }));
+        }
+        let rsa_ca_sha1 = build_raw_cert(
+            "ssh-ed25519-cert-v01@openssh.com",
+            &|w| w.write_bytes(&[0x11; 32]),
+            &["h"],
+            &[],
+            &[],
+            &[],
+            &rsa_ca_key,
+            &test_ssh_sig("ssh-rsa", b"sig"),
+            &[],
+        );
+        assert!(
+            rsa_ca_sha1
                 .as_ref()
                 .is_ok_and(|b| OpenSshCertificate::parse(b).is_err())
         );
@@ -2148,8 +2665,8 @@ mod tests {
             &[],
             &[],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2165,8 +2682,8 @@ mod tests {
             &[],
             &[("", b"v")],
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2189,8 +2706,8 @@ mod tests {
                 bad_pairs,
                 &[],
                 &[],
-                b"ca",
-                b"sig",
+                &ca_key,
+                &ed_sig,
                 &[],
             );
             assert!(
@@ -2205,8 +2722,8 @@ mod tests {
                 &[],
                 bad_pairs,
                 &[],
-                b"ca",
-                b"sig",
+                &ca_key,
+                &ed_sig,
                 &[],
             );
             assert!(
@@ -2229,8 +2746,8 @@ mod tests {
             &[],
             &exact_32_opts,
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2250,8 +2767,8 @@ mod tests {
             &[],
             &many_opts,
             &[],
-            b"ca",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         assert!(
@@ -2281,8 +2798,8 @@ mod tests {
             &[],
             &[("permit-pty", b"x")],
             &[],
-            b"ca-key",
-            b"sig",
+            &ca_key,
+            &ed_sig,
             &[],
         );
         for maybe_cert in [&ed_ok, &sk_ok, &ecdsa_ok, &rsa_ok] {
@@ -2300,5 +2817,184 @@ mod tests {
         assert!(parse_principals(&[0, 0, 0, 10, b'a']).is_err());
         assert!(parse_option_pairs(&[0, 0, 0, 10, b'a']).is_err());
         assert!(parse_option_pairs(&[0, 0, 0, 1, b'k', 0, 0, 0, 10, b'v']).is_err());
+    }
+
+    #[test]
+    fn plain_public_key_and_signature_blob_helpers_enforce_strict_wire_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Signature blob encode/decode roundtrip and rejections.
+        let sig_blob = encode_ssh_signature_blob("ssh-ed25519", &[0x55; 64])?;
+        assert_eq!(
+            parse_ssh_signature_blob(&sig_blob, 64),
+            Ok(("ssh-ed25519", [0x55; 64].as_slice()))
+        );
+        assert!(parse_ssh_signature_blob(&sig_blob, 63).is_err());
+        let mut trailing_sig = sig_blob;
+        trailing_sig.push(0x00);
+        assert!(parse_ssh_signature_blob(&trailing_sig, 64).is_err());
+        assert!(encode_ssh_signature_blob("", b"x").is_err());
+        assert!(encode_ssh_signature_blob("ssh-ed25519", b"").is_err());
+        let mut empty_payload_sig = SshWireWriter::new();
+        empty_payload_sig.write_bytes(b"ssh-ed25519")?;
+        empty_payload_sig.write_bytes(b"")?;
+        assert!(parse_ssh_signature_blob(&empty_payload_sig.into_bytes(), 64).is_err());
+
+        // Plain public key validation: empty & oversized rejected.
+        assert!(validate_plain_public_key_blob(&[]).is_err());
+        assert!(validate_plain_public_key_blob(&vec![0u8; MAX_HOST_CERT_BYTES + 1]).is_err());
+
+        // Valid plain keys across all 7 supported plain key types.
+        let ed = encode_ed25519_public_key_blob(&[0x11; 32])?;
+        assert_eq!(validate_plain_public_key_blob(&ed), Ok("ssh-ed25519"));
+        let mut bad_ed = SshWireWriter::new();
+        bad_ed.write_bytes(b"ssh-ed25519")?;
+        bad_ed.write_bytes(&[0x11; 31])?;
+        assert!(validate_plain_public_key_blob(&bad_ed.into_bytes()).is_err());
+
+        let mut sk_ed = SshWireWriter::new();
+        sk_ed.write_bytes(b"sk-ssh-ed25519@openssh.com")?;
+        sk_ed.write_bytes(&[0x22; 32])?;
+        sk_ed.write_bytes(b"ssh:munio")?;
+        assert_eq!(
+            validate_plain_public_key_blob(&sk_ed.into_bytes()),
+            Ok("sk-ssh-ed25519@openssh.com")
+        );
+        let mut bad_sk_ed = SshWireWriter::new();
+        bad_sk_ed.write_bytes(b"sk-ssh-ed25519@openssh.com")?;
+        bad_sk_ed.write_bytes(&[0x22; 32])?;
+        bad_sk_ed.write_bytes(b"")?;
+        assert!(validate_plain_public_key_blob(&bad_sk_ed.into_bytes()).is_err());
+        let mut bad_sk_ed_len = SshWireWriter::new();
+        bad_sk_ed_len.write_bytes(b"sk-ssh-ed25519@openssh.com")?;
+        bad_sk_ed_len.write_bytes(&[0x22; 31])?;
+        bad_sk_ed_len.write_bytes(b"ssh:munio")?;
+        assert!(validate_plain_public_key_blob(&bad_sk_ed_len.into_bytes()).is_err());
+
+        for (kt, curve, pt_len) in [
+            ("ecdsa-sha2-nistp256", b"nistp256".as_slice(), 65usize),
+            ("ecdsa-sha2-nistp384", b"nistp384".as_slice(), 97usize),
+            ("ecdsa-sha2-nistp521", b"nistp521".as_slice(), 133usize),
+        ] {
+            let mut w = SshWireWriter::new();
+            w.write_bytes(kt.as_bytes())?;
+            w.write_bytes(curve)?;
+            w.write_bytes(&vec![0x04; pt_len])?;
+            assert_eq!(validate_plain_public_key_blob(&w.into_bytes()), Ok(kt));
+
+            let mut bad_curve = SshWireWriter::new();
+            bad_curve.write_bytes(kt.as_bytes())?;
+            bad_curve.write_bytes(b"wrong")?;
+            bad_curve.write_bytes(&vec![0x04; pt_len])?;
+            assert!(validate_plain_public_key_blob(&bad_curve.into_bytes()).is_err());
+
+            let mut compressed = vec![0x00; pt_len];
+            compressed[0] = 0x02;
+            let mut bad_pt = SshWireWriter::new();
+            bad_pt.write_bytes(kt.as_bytes())?;
+            bad_pt.write_bytes(curve)?;
+            bad_pt.write_bytes(&compressed)?;
+            assert!(validate_plain_public_key_blob(&bad_pt.into_bytes()).is_err());
+        }
+
+        let mut sk_ec = SshWireWriter::new();
+        sk_ec.write_bytes(b"sk-ecdsa-sha2-nistp256@openssh.com")?;
+        sk_ec.write_bytes(b"nistp256")?;
+        sk_ec.write_bytes(&[0x04; 65])?;
+        sk_ec.write_bytes(b"ssh:munio")?;
+        assert_eq!(
+            validate_plain_public_key_blob(&sk_ec.into_bytes()),
+            Ok("sk-ecdsa-sha2-nistp256@openssh.com")
+        );
+        let mut bad_sk_ec_curve = SshWireWriter::new();
+        bad_sk_ec_curve.write_bytes(b"sk-ecdsa-sha2-nistp256@openssh.com")?;
+        bad_sk_ec_curve.write_bytes(b"nistp384")?;
+        bad_sk_ec_curve.write_bytes(&[0x04; 97])?;
+        bad_sk_ec_curve.write_bytes(b"ssh:munio")?;
+        assert!(validate_plain_public_key_blob(&bad_sk_ec_curve.into_bytes()).is_err());
+        let mut bad_sk_ec_pt = SshWireWriter::new();
+        bad_sk_ec_pt.write_bytes(b"sk-ecdsa-sha2-nistp256@openssh.com")?;
+        bad_sk_ec_pt.write_bytes(b"nistp256")?;
+        bad_sk_ec_pt.write_bytes(&[0x02; 65])?;
+        bad_sk_ec_pt.write_bytes(b"ssh:munio")?;
+        assert!(validate_plain_public_key_blob(&bad_sk_ec_pt.into_bytes()).is_err());
+        let mut bad_sk_ec_app = SshWireWriter::new();
+        bad_sk_ec_app.write_bytes(b"sk-ecdsa-sha2-nistp256@openssh.com")?;
+        bad_sk_ec_app.write_bytes(b"nistp256")?;
+        bad_sk_ec_app.write_bytes(&[0x04; 65])?;
+        bad_sk_ec_app.write_bytes(b"")?;
+        assert!(validate_plain_public_key_blob(&bad_sk_ec_app.into_bytes()).is_err());
+
+        // Empty and > MAX_HOST_CERT_BYTES blobs fail the ceiling guard; exact MAX_HOST_CERT_BYTES
+        // passes the ceiling guard and fails inner wire parsing.
+        assert_eq!(
+            validate_plain_public_key_blob(&[]),
+            Err(SshError::Wire(
+                "SSH public-key blob is empty or exceeds 16 KiB ceiling"
+            ))
+        );
+        assert_eq!(
+            validate_plain_public_key_blob(&vec![0u8; MAX_HOST_CERT_BYTES + 1]),
+            Err(SshError::Wire(
+                "SSH public-key blob is empty or exceeds 16 KiB ceiling"
+            ))
+        );
+        let exact_ceiling_blob = vec![0u8; MAX_HOST_CERT_BYTES];
+        let exact_ceiling_err = validate_plain_public_key_blob(&exact_ceiling_blob);
+        assert!(exact_ceiling_err.is_err());
+        assert_ne!(
+            exact_ceiling_err,
+            Err(SshError::Wire(
+                "SSH public-key blob is empty or exceeds 16 KiB ceiling"
+            ))
+        );
+
+        // Plain RSA 2048-bit & 8192-bit (including minimal odd 2-bit exponent e=3) accepted;
+        // weak, oversized, even, bad exponent rejected.
+        let mut rsa_2048 = vec![0x00u8; 257];
+        rsa_2048[1] = 0x80;
+        rsa_2048[256] = 0x01;
+        let mut rsa_8192 = vec![0x00u8; 1025];
+        rsa_8192[1] = 0x80;
+        rsa_8192[1024] = 0x01;
+        let mut rsa_8193 = vec![0x00u8; 1025];
+        rsa_8193[0] = 0x01;
+        rsa_8193[1024] = 0x01;
+        let mut rsa_even = rsa_2048.clone();
+        rsa_even[256] = 0x00;
+
+        for (good_e, good_n) in [
+            (&[0x03][..], &rsa_2048),
+            (&[0x01, 0x00, 0x01][..], &rsa_2048),
+            (&[0x01, 0x00, 0x01][..], &rsa_8192),
+        ] {
+            let mut w = SshWireWriter::new();
+            w.write_bytes(b"ssh-rsa")?;
+            w.write_bytes(good_e)?;
+            w.write_bytes(good_n)?;
+            assert_eq!(
+                validate_plain_public_key_blob(&w.into_bytes()),
+                Ok("ssh-rsa")
+            );
+        }
+        for (e, n) in [
+            (&[0x02][..], rsa_2048.as_slice()),
+            (&[0x01][..], rsa_2048.as_slice()),
+            (&[0x01, 0x00, 0x01][..], &[0x7F; 256][..]),
+            (&[0x01, 0x00, 0x01][..], rsa_8193.as_slice()),
+            (&[0x01, 0x00, 0x01][..], rsa_even.as_slice()),
+        ] {
+            let mut w = SshWireWriter::new();
+            w.write_bytes(b"ssh-rsa")?;
+            w.write_bytes(e)?;
+            w.write_bytes(n)?;
+            assert!(validate_plain_public_key_blob(&w.into_bytes()).is_err());
+        }
+
+        // Unsupported plain key type rejected.
+        let mut dss = SshWireWriter::new();
+        dss.write_bytes(b"ssh-dss")?;
+        dss.write_bytes(&[0x01; 32])?;
+        assert!(validate_plain_public_key_blob(&dss.into_bytes()).is_err());
+        Ok(())
     }
 }

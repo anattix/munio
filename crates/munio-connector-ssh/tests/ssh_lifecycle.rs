@@ -30,7 +30,8 @@ use munio_connector_ssh::{
     SshHostIdentityPolicy, SshHostPrincipalBinding, SshHostSignatureVerifier, SshKexInit,
     SshKexProbeResult, SshOperationDeadline, SshOperationTimeouts, SshPublicKeyAuth, SshTransport,
     SshTransportObservation, SshTransportPolicy, SshUserCertificateAuth, TypedSshOperation,
-    UnverifiedExchangeHashSignature, encode_ed25519_public_key_blob, is_kex_signaling_marker,
+    UnverifiedExchangeHashSignature, encode_ed25519_public_key_blob, encode_ssh_signature_blob,
+    is_kex_signaling_marker,
 };
 use munio_contracts::digest::{DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG, Sha512Digest};
 use munio_contracts::ids::TenantId;
@@ -57,10 +58,11 @@ impl SshHostCaVerifier for MockCaVerifier {
     fn verify_host_cert_signature(
         &self,
         _ca_key_blob: &[u8],
+        signature_algorithm: &str,
         _signed_bytes: &[u8],
         signature: &[u8],
     ) -> Result<(), SshError> {
-        if signature == self.expected_sig.as_slice() {
+        if signature_algorithm == "ssh-ed25519" && signature == self.expected_sig.as_slice() {
             Ok(())
         } else {
             Err(SshError::HostCertificateInvalid(
@@ -81,7 +83,8 @@ impl MockHostSigVerifier {
             .map_or(host_key_blob, |cert| cert.subject_public_key_blob);
         Self {
             expected_host_key: signer_key,
-            expected_sig: b"valid-mock-exchange-hash-sig".to_vec(),
+            expected_sig: encode_ssh_signature_blob("ssh-ed25519", b"valid-mock-exchange-hash-sig")
+                .unwrap_or_default(),
         }
     }
 }
@@ -256,11 +259,17 @@ impl SshTransport for MockSshServer {
             None => self
                 .host_key_blob
                 .as_ref()
-                .map(|_| UnverifiedExchangeHashSignature {
-                    signature_algorithm: String::from("ssh-ed25519"),
-                    exchange_hash: self.exchange_hash.clone(),
-                    signature_bytes: b"valid-mock-exchange-hash-sig".to_vec(),
-                }),
+                .map(|_| -> Result<_, SshError> {
+                    Ok(UnverifiedExchangeHashSignature {
+                        signature_algorithm: String::from("ssh-ed25519"),
+                        exchange_hash: self.exchange_hash.clone(),
+                        signature_bytes: encode_ssh_signature_blob(
+                            "ssh-ed25519",
+                            b"valid-mock-exchange-hash-sig",
+                        )?,
+                    })
+                })
+                .transpose()?,
         };
         Ok((
             self.connect_calls as u64,
@@ -504,6 +513,7 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
     let cfg = SshConnectorConfig::new(
         endpoint,
         SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
             expected_sha512: host_pin,
         },
         auth_mech,
@@ -654,6 +664,7 @@ fn classical_only_peer_fails_lim_ssh_pq_before_credential_acquisition()
     let cfg = SshConnectorConfig::new(
         endpoint,
         SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
             expected_sha512: host_pin,
         },
         auth_mech,
@@ -735,6 +746,7 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
     let cfg = SshConnectorConfig::new(
         endpoint,
         SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
             expected_sha512: host_pin,
         },
         auth_mech,
@@ -802,7 +814,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
     let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
     let ca_key_blob = encode_ed25519_public_key_blob(&[0xCA; 32])?;
     let ca_pin = try_sha512(&ca_key_blob)?;
-    let valid_sig = b"valid-ca-signature".to_vec();
+    let valid_sig = encode_ssh_signature_blob("ssh-ed25519", b"valid-ca-signature")?;
 
     let host_cert_nonce = deterministic_test_nonce(32);
     let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
@@ -834,7 +846,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         &[],
         &[],
         &user_ca_key_blob,
-        b"valid-user-ca-signature",
+        &encode_ssh_signature_blob("ssh-ed25519", b"valid-user-ca-signature")?,
     )?;
     let user_cert_sha512 = try_sha512(&user_cert_blob)?;
 
@@ -960,6 +972,7 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
     let cfg = SshConnectorConfig::new(
         endpoint,
         SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
             expected_sha512: host_pin,
         },
         auth_mech,
@@ -1008,12 +1021,16 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
         connector.execute_step(&mut session, &input),
         Err(ExecutionError::IntegrityMismatch(_))
     ));
-    assert_eq!(
-        connector.execute_step(&mut session, &input)?,
-        ConnectorStepResult::ConnectionLost
-    );
     assert!(session.is_poisoned());
     connector.release(session);
+
+    let mut session2 = connector.acquire(&appraisal, &cred)?;
+    assert_eq!(
+        connector.execute_step(&mut session2, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
+    assert!(session2.is_poisoned());
+    connector.release(session2);
     Ok(())
 }
 
@@ -1034,6 +1051,7 @@ fn strict_kex_and_exchange_hash_signature_enforced_before_authentication()
     let cfg = SshConnectorConfig::new(
         endpoint,
         SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
             expected_sha512: host_pin,
         },
         auth_mech,
@@ -1140,7 +1158,7 @@ fn strict_kex_and_exchange_hash_signature_enforced_before_authentication()
     forged_sig.override_exchange_hash_signature = Some(Some(UnverifiedExchangeHashSignature {
         signature_algorithm: String::from("ssh-ed25519"),
         exchange_hash: forged_h,
-        signature_bytes: b"forged-exchange-hash-sig".to_vec(),
+        signature_bytes: encode_ssh_signature_blob("ssh-ed25519", b"forged-exchange-hash-sig")?,
     }));
     let mut conn = SshConnector::new(
         cfg,
@@ -1179,6 +1197,7 @@ fn adapter_evidence_digest_is_domain_separated_over_contextualized_envelope()
     let cfg = SshConnectorConfig::new(
         endpoint,
         SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
             expected_sha512: host_pin,
         },
         auth_mech,
@@ -1271,7 +1290,7 @@ fn host_ca_principal_binding_and_exec_deadline_poisoning_fail_closed()
     let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
     let ca_key_blob = encode_ed25519_public_key_blob(&[0xCA; 32])?;
     let ca_pin = try_sha512(&ca_key_blob)?;
-    let valid_sig = b"valid-ca-signature".to_vec();
+    let valid_sig = encode_ssh_signature_blob("ssh-ed25519", b"valid-ca-signature")?;
     let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
         &deterministic_test_nonce(32),
         &[0x45; 32],

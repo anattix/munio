@@ -10,10 +10,19 @@ use munio_execution::BoundCredential;
 
 use crate::error::SshError;
 use crate::host_identity::{
-    MAX_HOST_CERT_BYTES, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, check_cert_validity_window,
-    extract_ssh_key_type,
+    OPENSSH_CERT_TYPE_USER, OpenSshCertificate, check_cert_validity_window,
+    validate_plain_public_key_blob,
 };
 use crate::wire::{SSH_HOST_KEY_BINDINGS, SshHostKeyBinding};
+
+/// Explicit namespace prefix isolating legacy SSH client-authentication exceptions inside
+/// [`munio_execution::VerifiedTransportAppraisal::legacy_algorithm_allowlist`] from server
+/// host-key, cipher, and MAC negotiation allowlist entries.
+///
+/// For example, authorizing legacy RSA SHA-2 client public-key authentication uses
+/// `"client-auth:rsa-sha2-512"` so that server host-key KEXINIT negotiation is never widened to
+/// accept `"rsa-sha2-512"` host keys.
+pub const SSH_LEGACY_CLIENT_AUTH_PREFIX: &str = "client-auth:";
 
 /// Maximum byte length of a validated SSH login username (`64` ASCII bytes).
 pub const MAX_SSH_USERNAME_LEN: usize = 64;
@@ -144,6 +153,25 @@ impl SshAuthMechanism {
             Self::Password | Self::KeyboardInteractive | Self::None => None,
         }
     }
+
+    /// Returns the prefixed legacy client-authentication allowlist token
+    /// (`"client-auth:<algorithm>"`) when this mechanism uses a non-default legacy algorithm from
+    /// [`SSH_HOST_KEY_BINDINGS`], or `None` for default-admitted or prohibited mechanisms.
+    pub(crate) fn legacy_client_auth_token(&self) -> Option<String> {
+        let binding = match self {
+            Self::PublicKey(pk) => find_client_auth_binding(false, &pk.key_algorithm)?,
+            Self::UserCertificate(uc) => find_client_auth_binding(true, &uc.cert_algorithm)?,
+            Self::Password | Self::KeyboardInteractive | Self::None => return None,
+        };
+        if binding.admitted_by_default {
+            None
+        } else {
+            Some(format!(
+                "{SSH_LEGACY_CLIENT_AUTH_PREFIX}{}",
+                binding.negotiated_algorithm
+            ))
+        }
+    }
 }
 
 fn find_client_auth_binding(
@@ -160,14 +188,14 @@ fn check_client_binding_admitted(
     legacy_allowlist: &[String],
 ) -> Result<(), SshError> {
     if binding.admitted_by_default
-        || legacy_allowlist
-            .iter()
-            .any(|alg| alg == binding.negotiated_algorithm)
+        || legacy_allowlist.iter().any(|entry| {
+            entry.strip_prefix(SSH_LEGACY_CLIENT_AUTH_PREFIX) == Some(binding.negotiated_algorithm)
+        })
     {
         return Ok(());
     }
     Err(SshError::LegacyMechanismRefused(
-        "legacy SSH client authentication algorithm requires an explicit LegacyMechanismException",
+        "legacy SSH client authentication algorithm requires an explicit client-auth: LegacyMechanismException",
     ))
 }
 
@@ -183,12 +211,7 @@ fn validate_public_key_structural(
             "ssh client public_key_sha512 must not be all-zero",
         ));
     }
-    if pk.public_key_blob.is_empty() || pk.public_key_blob.len() > MAX_HOST_CERT_BYTES {
-        return Err(SshError::Validation(
-            "ssh client public_key_blob must be non-empty and within 16 KiB ceiling",
-        ));
-    }
-    let wire_key_type = extract_ssh_key_type(&pk.public_key_blob)?;
+    let wire_key_type = validate_plain_public_key_blob(&pk.public_key_blob)?;
     if wire_key_type != binding.wire_key_type {
         return Err(SshError::Validation(
             "ssh client public_key_blob wire type does not match configured key_algorithm",
@@ -478,6 +501,8 @@ pub trait SshAuthProvider {
 mod tests {
     use munio_contracts::ids::TenantId;
 
+    use crate::host_identity::MAX_HOST_CERT_BYTES;
+
     use super::*;
 
     fn digest(byte: u8) -> Sha512Digest {
@@ -634,18 +659,21 @@ mod tests {
         assert!(validate_auth_mechanism(&bad_pk_alg).is_err());
         assert!(validate_auth_mechanism_with_legacy(&bad_pk_alg, &["ssh-rsa".to_owned()]).is_err());
 
-        // Exact MAX_HOST_CERT_BYTES valid-prefix blob passes structural size ceiling, while
-        // MAX_HOST_CERT_BYTES + 1 and + 2 fail closed even with valid wire prefix and matching digest.
-        let mut exact_max_blob = ed_blob.clone();
-        exact_max_blob.resize(MAX_HOST_CERT_BYTES, 0x00);
-        let exact_max_sha512 = try_sha512(&exact_max_blob)?;
-        let exact_max_pk = SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+        // Trailing bytes after an otherwise valid Ed25519 key blob must be rejected, and
+        // MAX_HOST_CERT_BYTES + 1 / + 2 blobs fail closed even with a matching digest.
+        let mut trailing_blob = ed_blob.clone();
+        trailing_blob.push(0x00);
+        let trailing_sha512 = try_sha512(&trailing_blob)?;
+        let trailing_pk = SshAuthMechanism::PublicKey(SshPublicKeyAuth {
             username: "munio_svc".to_owned(),
             key_algorithm: "ssh-ed25519".to_owned(),
-            public_key_blob: exact_max_blob,
-            public_key_sha512: exact_max_sha512,
+            public_key_blob: trailing_blob,
+            public_key_sha512: trailing_sha512,
         });
-        assert_eq!(validate_auth_mechanism(&exact_max_pk), Ok(()));
+        assert!(matches!(
+            validate_auth_mechanism(&trailing_pk),
+            Err(SshError::Wire(_))
+        ));
 
         let mut over_max_1 = ed_blob.clone();
         over_max_1.resize(MAX_HOST_CERT_BYTES + 1, 0x00);
@@ -701,12 +729,33 @@ mod tests {
             ));
         }
 
-        // Legacy client public-key algorithm (`rsa-sha2-512` with `ssh-rsa` wire blob) requires
-        // explicit legacy allowlist entry.
+        // Legacy client public-key algorithm (`rsa-sha2-512` with canonical positive odd 2048-bit
+        // `ssh-rsa` wire blob) requires an explicit `client-auth:rsa-sha2-512` allowlist entry
+        // (bare `"rsa-sha2-512"` is strictly rejected so host-key exceptions cannot silently open
+        // legacy client auth).
+        let mut bad_rsa_neg_w = crate::wire::SshWireWriter::new();
+        bad_rsa_neg_w.write_bytes(b"ssh-rsa")?;
+        bad_rsa_neg_w.write_bytes(&[0x01, 0x00, 0x01])?;
+        bad_rsa_neg_w.write_bytes(&[0x80; 256])?;
+        let bad_rsa_neg = bad_rsa_neg_w.into_bytes();
+        let bad_rsa_neg_pk = SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+            username: "munio_svc".to_owned(),
+            key_algorithm: "rsa-sha2-512".to_owned(),
+            public_key_sha512: try_sha512(&bad_rsa_neg)?,
+            public_key_blob: bad_rsa_neg,
+        });
+        assert!(matches!(
+            validate_auth_mechanism_structural(&bad_rsa_neg_pk),
+            Err(SshError::Wire(_))
+        ));
+
+        let mut rsa_2048_n = vec![0x00u8; 257];
+        rsa_2048_n[1] = 0x80;
+        rsa_2048_n[256] = 0x01;
         let mut rsa_blob_w = crate::wire::SshWireWriter::new();
         rsa_blob_w.write_bytes(b"ssh-rsa")?;
         rsa_blob_w.write_bytes(&[0x01, 0x00, 0x01])?;
-        rsa_blob_w.write_bytes(&[0x80; 256])?;
+        rsa_blob_w.write_bytes(&rsa_2048_n)?;
         let rsa_blob = rsa_blob_w.into_bytes();
         let rsa_sha512 = try_sha512(&rsa_blob)?;
         let rsa_pk = SshAuthMechanism::PublicKey(SshPublicKeyAuth {
@@ -716,17 +765,37 @@ mod tests {
             public_key_sha512: rsa_sha512,
         });
         assert_eq!(validate_auth_mechanism_structural(&rsa_pk), Ok(()));
+        assert_eq!(
+            rsa_pk.legacy_client_auth_token().as_deref(),
+            Some("client-auth:rsa-sha2-512")
+        );
+        assert_eq!(pk.legacy_client_auth_token(), None);
         assert!(matches!(
             validate_auth_mechanism(&rsa_pk),
             Err(SshError::LegacyMechanismRefused(_))
         ));
-        assert_eq!(
+        // Bare host-key entry must NOT authorize legacy client auth.
+        assert!(matches!(
             validate_auth_mechanism_with_legacy(&rsa_pk, &["rsa-sha2-512".to_owned()]),
+            Err(SshError::LegacyMechanismRefused(_))
+        ));
+        assert_eq!(
+            validate_auth_mechanism_with_legacy(&rsa_pk, &["client-auth:rsa-sha2-512".to_owned()]),
             Ok(())
         );
         let rsa_cred = sample_credential(rsa_sha512)?;
         assert!(matches!(
             verify_credential_binding(&rsa_pk, &rsa_cred, 1_700_000_500, 0, &[]),
+            Err(SshError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            verify_credential_binding(
+                &rsa_pk,
+                &rsa_cred,
+                1_700_000_500,
+                0,
+                &["rsa-sha2-512".to_owned()],
+            ),
             Err(SshError::LegacyMechanismRefused(_))
         ));
         assert_eq!(
@@ -735,13 +804,18 @@ mod tests {
                 &rsa_cred,
                 1_700_000_500,
                 0,
-                &["rsa-sha2-512".to_owned()],
+                &["client-auth:rsa-sha2-512".to_owned()],
             ),
             Ok(None)
         );
 
-        // Valid short-lived user certificate built as a real OpenSSH v01 wire blob.
-        let ca_key = b"ssh-ed25519-user-ca-key";
+        // Valid short-lived user certificate built as a real OpenSSH v01 wire blob with valid
+        // Ed25519 CA public key and canonical SSH signature wire blob.
+        let ca_key_vec = crate::host_identity::encode_ed25519_public_key_blob(&[0x77; 32])?;
+        let ca_key = ca_key_vec.as_slice();
+        let other_ca_key_vec = crate::host_identity::encode_ed25519_public_key_blob(&[0x88; 32])?;
+        let ca_sig_vec =
+            crate::host_identity::encode_ssh_signature_blob("ssh-ed25519", b"user-ca-sig")?;
         let ca_digest = try_sha512(ca_key)?;
         let make_user_cert_blob = |cert_type: u32,
                                    principals: &[&str],
@@ -771,7 +845,7 @@ mod tests {
                 crit,
                 &[],
                 issuing_ca,
-                b"user-ca-sig",
+                &ca_sig_vec,
             )
         };
         let valid_blob = make_user_cert_blob(
@@ -886,7 +960,7 @@ mod tests {
         ));
 
         // Legacy user-certificate algorithm (`ecdsa-sha2-nistp256-cert-v01@openssh.com`) requires
-        // explicit legacy allowlist entry.
+        // explicit `client-auth:` legacy allowlist entry.
         let mut p256_w = crate::wire::SshWireWriter::new();
         p256_w.write_bytes(b"ecdsa-sha2-nistp256-cert-v01@openssh.com")?;
         p256_w.write_bytes(&[0xAB; 32])?;
@@ -904,7 +978,7 @@ mod tests {
         p256_w.write_bytes(&[])?;
         p256_w.write_bytes(&[])?;
         p256_w.write_bytes(ca_key)?;
-        p256_w.write_bytes(b"sig")?;
+        p256_w.write_bytes(&ca_sig_vec)?;
         let p256_blob = p256_w.into_bytes();
         let p256_sha512 = try_sha512(&p256_blob)?;
         let p256_uc = SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
@@ -914,14 +988,26 @@ mod tests {
             ca_public_key_sha512: ca_digest,
         });
         assert_eq!(validate_auth_mechanism_structural(&p256_uc), Ok(()));
+        assert_eq!(
+            p256_uc.legacy_client_auth_token().as_deref(),
+            Some("client-auth:ecdsa-sha2-nistp256-cert-v01@openssh.com")
+        );
+        assert_eq!(uc.legacy_client_auth_token(), None);
         assert!(matches!(
             validate_auth_mechanism(&p256_uc),
+            Err(SshError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            validate_auth_mechanism_with_legacy(
+                &p256_uc,
+                &["ecdsa-sha2-nistp256-cert-v01@openssh.com".to_owned()],
+            ),
             Err(SshError::LegacyMechanismRefused(_))
         ));
         assert_eq!(
             validate_auth_mechanism_with_legacy(
                 &p256_uc,
-                &["ecdsa-sha2-nistp256-cert-v01@openssh.com".to_owned()],
+                &["client-auth:ecdsa-sha2-nistp256-cert-v01@openssh.com".to_owned()],
             ),
             Ok(())
         );
@@ -930,13 +1016,23 @@ mod tests {
             verify_credential_binding(&p256_uc, &p256_cred, 1_700_000_500, 0, &[]),
             Err(SshError::LegacyMechanismRefused(_))
         ));
-        assert_eq!(
+        assert!(matches!(
             verify_credential_binding(
                 &p256_uc,
                 &p256_cred,
                 1_700_000_500,
                 0,
                 &["ecdsa-sha2-nistp256-cert-v01@openssh.com".to_owned()],
+            ),
+            Err(SshError::LegacyMechanismRefused(_))
+        ));
+        assert_eq!(
+            verify_credential_binding(
+                &p256_uc,
+                &p256_cred,
+                1_700_000_500,
+                0,
+                &["client-auth:ecdsa-sha2-nistp256-cert-v01@openssh.com".to_owned()],
             ),
             Ok(Some((1_700_000_000, 1_700_003_600)))
         );
@@ -983,7 +1079,7 @@ mod tests {
             100,
             200,
             &[],
-            b"other-ca",
+            &other_ca_key_vec,
         )?;
         let wrong_principal_blob = make_user_cert_blob(
             OPENSSH_CERT_TYPE_USER,

@@ -20,7 +20,13 @@ pub const MAX_ADAPTER_PATH_BYTES: usize = 256;
 /// Maximum structured MCJ-1 JSON stdin payload transmitted to the fixed adapter (`256 KiB`).
 pub const MAX_SSH_STDIN_BYTES: usize = 256 * 1024;
 
-/// Minimum admitted in-box Windows OpenSSH server version (`7.9`).
+/// Minimum admitted in-box Windows OpenSSH server banner version (`7.9`).
+///
+/// The banner floor is necessary but not sufficient for admission: live handshakes independently
+/// enforce mandatory OpenSSH strict-KEX (`kex-strict-c-v00@openssh.com` /
+/// `kex-strict-s-v00@openssh.com`) and the active KEX policy (`mlkem768x25519-sha256` by default,
+/// or an explicitly authorized exception KEX floor), whose availability can vary with vendor
+/// backports and active exceptions.
 pub const MIN_WINDOWS_OPENSSH_VERSION: (u16, u16) = (7, 9);
 
 /// Target platform semantics for the remote fixed signed SSH adapter.
@@ -53,26 +59,35 @@ impl AdapterPlatform {
 ///
 /// Returns [`SshError::Validation`] if the path violates any confinement or metacharacter rule.
 pub fn validate_unix_adapter_path(path: &str) -> Result<(), SshError> {
-    if path.is_empty() || path.len() > MAX_ADAPTER_PATH_BYTES {
+    validate_unix_adapter_path_bytes(path.as_bytes())
+}
+
+fn validate_unix_adapter_path_bytes(bytes: &[u8]) -> Result<(), SshError> {
+    if bytes.is_empty() || bytes.len() > MAX_ADAPTER_PATH_BYTES {
         return Err(SshError::Validation(
             "unix fixed adapter path must be 1..=256 bytes",
         ));
     }
-    if !path.starts_with('/') || path.ends_with('/') {
+    if bytes[0] != b'/' || bytes[bytes.len() - 1] == b'/' {
         return Err(SshError::Validation(
             "unix fixed adapter path must be an absolute file path",
         ));
     }
-    if !path.bytes().all(is_safe_unix_path_byte) {
+    if !bytes.iter().all(|&b| is_safe_unix_path_byte(b)) {
         return Err(SshError::Validation(
             "unix fixed adapter path contains disallowed or shell-metacharacter bytes",
         ));
     }
-    for segment in path.as_bytes()[1..].split(|&b| b == b'/') {
-        if segment.is_empty() || segment == b"." || segment == b".." {
-            return Err(SshError::Validation(
-                "unix fixed adapter path must not contain empty, `.`, or `..` segments",
-            ));
+    let mut seg_start = 1usize;
+    for i in 1..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let segment = &bytes[seg_start..i];
+            if segment.is_empty() || segment == b"." || segment == b".." {
+                return Err(SshError::Validation(
+                    "unix fixed adapter path must not contain empty, `.`, or `..` segments",
+                ));
+            }
+            seg_start = i + 1;
         }
     }
     Ok(())
@@ -85,41 +100,83 @@ const fn is_safe_unix_path_byte(b: u8) -> bool {
 /// Validate a Windows absolute fixed signed adapter path (`<drive>:\...\.exe`).
 ///
 /// Rejects relative paths, UNC paths, whitespace/quotes/shell metacharacters, traversal
-/// segments, and non-`.exe` binaries.
+/// segments, trailing-dot or all-dot aliasing segments, Windows reserved device stems (`CON`,
+/// `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitively and with or without
+/// extensions), and non-`.exe` binaries.
 ///
 /// # Errors
 ///
-/// Returns [`SshError::Validation`] if the path violates confinement or character rules.
+/// Returns [`SshError::Validation`] if the path violates confinement, aliasing, or character
+/// rules.
 pub fn validate_windows_adapter_path(path: &str) -> Result<(), SshError> {
-    if path.len() < 8 || path.len() > MAX_ADAPTER_PATH_BYTES {
+    validate_windows_adapter_path_bytes(path.as_bytes())
+}
+
+fn validate_windows_adapter_path_bytes(bytes: &[u8]) -> Result<(), SshError> {
+    if bytes.len() < 8 || bytes.len() > MAX_ADAPTER_PATH_BYTES {
         return Err(SshError::Validation(
             "windows fixed adapter path length out of bounds",
         ));
     }
-    let bytes = path.as_bytes();
     if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err(SshError::Validation(
             "windows fixed adapter path must start with `<drive>:\\`",
         ));
     }
-    if !path[3..].bytes().all(is_safe_windows_path_byte) {
+    if !bytes[3..].iter().all(|&b| is_safe_windows_path_byte(b)) {
         return Err(SshError::Validation(
             "windows fixed adapter path contains disallowed or shell-metacharacter bytes",
         ));
     }
-    if !path.to_ascii_lowercase().ends_with(".exe") {
+    if !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         return Err(SshError::Validation(
             "windows fixed adapter path must point to a `.exe` binary",
         ));
     }
-    for segment in path[3..].split('\\') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(SshError::Validation(
-                "windows fixed adapter path must not contain empty, `.`, or `..` segments",
-            ));
+    let mut seg_start = 3usize;
+    let mut stem_end = 3usize;
+    let mut saw_dot = false;
+    for i in 3..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\\' {
+            let segment = &bytes[seg_start..i];
+            if segment.is_empty() || segment[segment.len() - 1] == b'.' {
+                return Err(SshError::Validation(
+                    "windows fixed adapter path must not contain empty, traversal, trailing-dot, or all-dot segments",
+                ));
+            }
+            let stem = &bytes[seg_start..stem_end];
+            if is_windows_reserved_device_stem(stem) {
+                return Err(SshError::Validation(
+                    "windows fixed adapter path must not use a reserved Windows device name",
+                ));
+            }
+            seg_start = i + 1;
+            stem_end = seg_start;
+            saw_dot = false;
+        } else if !saw_dot {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            } else {
+                stem_end = i + 1;
+            }
         }
     }
     Ok(())
+}
+
+fn is_windows_reserved_device_stem(stem: &[u8]) -> bool {
+    if stem.eq_ignore_ascii_case(b"CON")
+        || stem.eq_ignore_ascii_case(b"PRN")
+        || stem.eq_ignore_ascii_case(b"AUX")
+        || stem.eq_ignore_ascii_case(b"NUL")
+    {
+        return true;
+    }
+    if stem.len() == 4 && matches!(stem[3], b'1'..=b'9') {
+        let prefix = &stem[..3];
+        return prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT");
+    }
+    false
 }
 
 const fn is_safe_windows_path_byte(b: u8) -> bool {
@@ -618,7 +675,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(12)]
     fn kani_unix_adapter_path_rejects_traversal_and_shell_metacharacters() {
         let any_byte: u8 = kani::any();
         if any_byte >= 0x80
@@ -630,26 +687,100 @@ mod kani_proofs {
             assert!(!is_safe_unix_path_byte(any_byte));
         }
 
-        let b1: u8 = kani::any();
-        let b2: u8 = kani::any();
-        let b3: u8 = kani::any();
-        let b4: u8 = kani::any();
-        kani::assume(b1 < 0x80 && b2 < 0x80 && b3 < 0x80 && b4 < 0x80);
-        let raw = [b'/', b'a', b'/', b1, b2, b3, b4];
-        if let Ok(path) = std::str::from_utf8(&raw) {
-            let res = validate_unix_adapter_path(path);
-            kani::cover!(res.is_ok(), "valid unix adapter path reaches acceptance");
-            kani::cover!(res.is_err(), "invalid unix adapter path reaches rejection");
-            if res.is_ok() {
-                for &b in &raw {
-                    assert!(is_safe_unix_path_byte(b));
-                    assert!(b != b' ' && b != b';' && b != b'|' && b != b'&' && b != b'$');
-                    assert!(b != b'`' && b != b'\'' && b != b'"' && b != b'\\' && b != b'\n');
-                }
-                assert!(!path.ends_with('/'));
-                for seg in raw[1..].split(|&b| b == b'/') {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        let res = validate_unix_adapter_path_bytes(slice);
+        kani::cover!(res.is_ok(), "valid unix adapter path reaches acceptance");
+        kani::cover!(res.is_err(), "invalid unix adapter path reaches rejection");
+        if res.is_ok() {
+            assert!(len >= 2 && len <= MAX_ADAPTER_PATH_BYTES);
+            assert_eq!(slice[0], b'/');
+            assert_ne!(slice[len - 1], b'/');
+            for &b in slice {
+                assert!(is_safe_unix_path_byte(b));
+                assert!(b < 0x80);
+                assert!(b != b' ' && b != b';' && b != b'|' && b != b'&' && b != b'$');
+                assert!(b != b'`' && b != b'\'' && b != b'"' && b != b'\\' && b != b'\n');
+            }
+            let mut seg_start = 1usize;
+            let mut i = 1usize;
+            while i <= len {
+                if i == len || slice[i] == b'/' {
+                    let seg = &slice[seg_start..i];
                     assert!(!seg.is_empty() && seg != b"." && seg != b"..");
+                    seg_start = i + 1;
                 }
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(15)]
+    fn kani_windows_adapter_path_rejects_traversal_reserved_and_shell_metacharacters() {
+        let any_byte: u8 = kani::any();
+        if any_byte >= 0x80
+            || matches!(
+                any_byte,
+                b' ' | b';' | b'|' | b'&' | b'$' | b'`' | b'\'' | b'"' | b'/' | b'\n' | b'\r' | 0
+            )
+        {
+            assert!(!is_safe_windows_path_byte(any_byte));
+        }
+
+        let buf: [u8; 11] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        let res = validate_windows_adapter_path_bytes(slice);
+        kani::cover!(res.is_ok(), "valid windows adapter path reaches acceptance");
+        kani::cover!(
+            res.is_err(),
+            "invalid windows adapter path reaches rejection"
+        );
+        if res.is_ok() {
+            assert!(len >= 8 && len <= MAX_ADAPTER_PATH_BYTES);
+            assert!(slice[0].is_ascii_alphabetic());
+            assert_eq!(slice[1], b':');
+            assert_eq!(slice[2], b'\\');
+            assert!(slice[len - 4..].eq_ignore_ascii_case(b".exe"));
+            let mut seg_start = 3usize;
+            let mut stem_end = 3usize;
+            let mut saw_dot = false;
+            let mut all_dots = true;
+            let mut i = 3usize;
+            while i <= len {
+                if i == len || slice[i] == b'\\' {
+                    let seg = &slice[seg_start..i];
+                    assert!(!seg.is_empty() && seg != b"." && seg != b"..");
+                    assert!(seg[seg.len() - 1] != b'.');
+                    assert!(!all_dots);
+                    let stem = &slice[seg_start..stem_end];
+                    assert!(!is_windows_reserved_device_stem(stem));
+                    seg_start = i + 1;
+                    stem_end = seg_start;
+                    saw_dot = false;
+                    all_dots = true;
+                } else {
+                    let b = slice[i];
+                    assert!(is_safe_windows_path_byte(b));
+                    assert!(b < 0x80);
+                    assert!(b != b' ' && b != b';' && b != b'|' && b != b'&' && b != b'$');
+                    assert!(b != b'`' && b != b'\'' && b != b'"' && b != b'/' && b != b'\n');
+                    if b != b'.' {
+                        all_dots = false;
+                    }
+                    if !saw_dot {
+                        if b == b'.' {
+                            saw_dot = true;
+                        } else {
+                            stem_end = i + 1;
+                        }
+                    }
+                }
+                i += 1;
             }
         }
     }
@@ -746,10 +877,37 @@ mod tests {
             r"C:\Munio\a.bat",
             r"C:\Program Files\Munio\a.exe",
             r"C:\Munio\a.exe&calc",
+            r"C:\Munio.\a.exe",
+            r"C:\...\a.exe",
+            r"C:\....\a.exe",
+            r"C:\CON\a.exe",
+            r"C:\con.txt\a.exe",
+            r"C:\Munio\CON.exe",
+            r"C:\Munio\prn.exe",
+            r"C:\Munio\Aux.exe",
+            r"C:\Munio\nul.bin.exe",
+            r"C:\Munio\COM1.exe",
+            r"C:\Munio\com9.exe",
+            r"C:\Munio\LPT1.exe",
+            r"C:\Munio\lpt9.exe",
         ] {
             assert!(
                 validate_windows_adapter_path(bad_win).is_err(),
                 "must reject {bad_win:?}"
+            );
+        }
+
+        // Non-reserved names adjacent to reserved stems remain admitted.
+        for ok_win in [
+            r"C:\Munio\COM0.exe",
+            r"C:\Munio\LPT0.exe",
+            r"C:\Munio\COM10.exe",
+            r"C:\Munio\CONSOLE.exe",
+            r"C:\Munio\adapter.EXE",
+        ] {
+            assert!(
+                validate_windows_adapter_path(ok_win).is_ok(),
+                "must accept {ok_win:?}"
             );
         }
 

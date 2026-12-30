@@ -631,9 +631,9 @@ impl SshBanner {
             ));
         };
         let software = rest.split(' ').next().unwrap_or("");
-        if software.is_empty() {
+        if software.is_empty() || software.contains('-') {
             return Err(SshError::Wire(
-                "ssh identification banner has empty software version",
+                "ssh identification banner software version must be non-empty and must not contain `-`",
             ));
         }
         Ok(Self {
@@ -656,6 +656,12 @@ impl SshBanner {
 
     /// Extract `(major, minor)` when the peer software version identifies OpenSSH (including
     /// `OpenSSH_for_Windows_<major>.<minor>` and `OpenSSH_<major>.<minor>`).
+    ///
+    /// Requires ASCII-digit-only major and minor components (rejecting signs such as `+9.9`).
+    /// For Windows targets, passing the `>= 7.9` banner version floor is necessary but not
+    /// sufficient: live handshake verification independently enforces mandatory strict-KEX and
+    /// the active KEX policy (`mlkem768x25519-sha256` by default, or an authorized exception
+    /// floor).
     #[must_use]
     pub fn parse_openssh_version(&self) -> Option<(u16, u16)> {
         let rest = self
@@ -663,9 +669,15 @@ impl SshBanner {
             .strip_prefix("OpenSSH_for_Windows_")
             .or_else(|| self.software_version.strip_prefix("OpenSSH_"))?;
         let (maj_str, tail) = rest.split_once('.')?;
-        let min_digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if maj_str.is_empty() || !maj_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let min_len = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if min_len == 0 {
+            return None;
+        }
         let major: u16 = maj_str.parse().ok()?;
-        let minor: u16 = min_digits.parse().ok()?;
+        let minor: u16 = tail[..min_len].parse().ok()?;
         Some((major, minor))
     }
 }
@@ -1273,10 +1285,13 @@ mod kani_proofs {
         kani::assume(sk_choice < 4);
         let host_key_idx: u8 = kani::any();
         kani::assume(host_key_idx < 5);
+        let server_hk_first: bool = kani::any();
         let cipher_idx: u8 = kani::any();
         kani::assume(cipher_idx < 6);
+        let server_cipher_first: bool = kani::any();
         let mac_idx: u8 = kani::any();
         kani::assume(mac_idx < 4);
+        let server_mac_first: bool = kani::any();
 
         let client_primary = match ck_choice {
             0 => SSH_PQ_KEX_PREFERRED,
@@ -1327,28 +1342,46 @@ mod kani_proofs {
         let client_kex: &[&str] = &client_kex_arr;
         let server_kex: &[&str] = &server_kex_arr;
 
-        let hk = [host_key];
-        let c2s = [cipher];
-        let s2c = ["aes256-gcm@openssh.com"];
-        let macs = [mac];
+        // Multi-element host-key, cipher, and MAC lists exercise RFC 4253 §7.1 first-match
+        // selection (client preference order wins over server list order).
+        let client_hk = [host_key, "ssh-ed25519"];
+        let server_hk = if server_hk_first {
+            [host_key, "ecdsa-sha2-nistp384"]
+        } else {
+            ["ssh-ed25519", host_key]
+        };
+        let client_c2s = [cipher, "aes256-gcm@openssh.com"];
+        let server_c2s = if server_cipher_first {
+            [cipher, "chacha20-poly1305@openssh.com"]
+        } else {
+            ["aes256-gcm@openssh.com", cipher]
+        };
+        let client_s2c = ["aes256-gcm@openssh.com", cipher];
+        let server_s2c = [cipher, "aes256-gcm@openssh.com"];
+        let client_macs = [mac, "hmac-sha2-512-etm@openssh.com"];
+        let server_macs = if server_mac_first {
+            [mac, "hmac-sha2-256-etm@openssh.com"]
+        } else {
+            ["hmac-sha2-512-etm@openssh.com", mac]
+        };
         let comp = ["none"];
         let client_slices = KexInitSlices {
             kex: client_kex,
-            host_key: &hk,
-            enc_c2s: &c2s,
-            enc_s2c: &s2c,
-            mac_c2s: &macs,
-            mac_s2c: &macs,
+            host_key: &client_hk,
+            enc_c2s: &client_c2s,
+            enc_s2c: &client_s2c,
+            mac_c2s: &client_macs,
+            mac_s2c: &client_macs,
             comp_c2s: &comp,
             comp_s2c: &comp,
         };
         let server_slices = KexInitSlices {
             kex: server_kex,
-            host_key: &hk,
-            enc_c2s: &c2s,
-            enc_s2c: &s2c,
-            mac_c2s: &macs,
-            mac_s2c: &macs,
+            host_key: &server_hk,
+            enc_c2s: &server_c2s,
+            enc_s2c: &server_s2c,
+            mac_c2s: &server_macs,
+            mac_s2c: &server_macs,
             comp_c2s: &comp,
             comp_s2c: &comp,
         };
@@ -1377,27 +1410,33 @@ mod kani_proofs {
             assert!(server_has_strict);
             assert!(!is_kex_signaling_marker(refs.kex));
             assert!(refs.kex == SSH_PQ_KEX_PREFERRED);
+            // Client-first-match: `host_key` appears in both lists, so it always wins!
+            assert!(refs.host_key == host_key);
             assert!(refs.host_key == "ssh-ed25519" || refs.host_key == "rsa-sha2-512");
+            assert!(refs.enc_c2s == cipher);
             assert!(refs.enc_c2s != "aes128-cbc" && refs.enc_c2s != "none");
+            assert!(refs.enc_s2c == "aes256-gcm@openssh.com");
             if is_aead_cipher(refs.enc_c2s) {
                 assert!(refs.mac_c2s.is_none());
             } else {
+                assert!(refs.mac_c2s == Some(mac));
                 assert!(
                     refs.mac_c2s == Some("hmac-sha2-512-etm@openssh.com")
                         || refs.mac_c2s == Some("hmac-sha2-256")
                 );
             }
+            assert!(refs.mac_s2c.is_none());
         }
         kani::cover!(
-            accepted && host_key_idx == 0 && cipher_idx == 0,
-            "strict-kex pq negotiation with modern aead cipher reaches acceptance"
+            accepted && host_key_idx == 0 && cipher_idx == 0 && !server_hk_first,
+            "strict-kex pq negotiation with modern aead cipher and reversed server host-key list reaches acceptance"
         );
         kani::cover!(
-            accepted && host_key_idx == 1 && cipher_idx == 2,
+            accepted && host_key_idx == 1 && cipher_idx == 2 && !server_cipher_first,
             "strict-kex pq negotiation with permitted legacy host key and legacy aead cipher reaches acceptance"
         );
         kani::cover!(
-            accepted && cipher_idx == 3 && mac_idx == 1,
+            accepted && cipher_idx == 3 && mac_idx == 1 && !server_mac_first,
             "strict-kex pq negotiation with permitted legacy ctr cipher and sha2 mac reaches acceptance"
         );
         kani::cover!(
@@ -1568,6 +1607,7 @@ mod tests {
         assert!(SshBanner::parse("SSH-1.99-OpenSSH_8.0").is_err());
         assert!(SshBanner::parse("SSH-2.0-").is_err());
         assert!(SshBanner::parse("SSH-2.0- OpenSSH").is_err());
+        assert!(SshBanner::parse("SSH-2.0-OpenSSH-9.9").is_err());
         assert!(SshBanner::parse("SSH-2.0-OpenSSH\x00").is_err());
         assert!(SshBanner::parse("SSH-2.0-OpenSSH\x7f").is_err());
 
@@ -1585,6 +1625,16 @@ mod tests {
         let bad_ver2 = SshBanner::parse("SSH-2.0-OpenSSH_.9");
         assert!(bad_ver2.is_ok());
         if let Ok(banner) = bad_ver2 {
+            assert_eq!(banner.parse_openssh_version(), None);
+        }
+        let bad_ver3 = SshBanner::parse("SSH-2.0-OpenSSH_+9.9");
+        assert!(bad_ver3.is_ok());
+        if let Ok(banner) = bad_ver3 {
+            assert_eq!(banner.parse_openssh_version(), None);
+        }
+        let bad_ver4 = SshBanner::parse("SSH-2.0-OpenSSH_9.+5");
+        assert!(bad_ver4.is_ok());
+        if let Ok(banner) = bad_ver4 {
             assert_eq!(banner.parse_openssh_version(), None);
         }
     }

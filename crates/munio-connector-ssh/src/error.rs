@@ -59,9 +59,8 @@ impl SshError {
                 reason,
             },
             Self::UnknownHostIdentity => ExecutionError::UnknownHostIdentity,
-            Self::HostKeyMismatch | Self::HostCertificateInvalid(_) => {
-                ExecutionError::HostKeyMismatch
-            }
+            Self::HostKeyMismatch => ExecutionError::HostKeyMismatch,
+            Self::HostCertificateInvalid(msg) => ExecutionError::HostCertificateInvalid(msg),
             Self::AuthFailed(msg) => ExecutionError::AuthDenied(msg),
             Self::Integrity(msg) => ExecutionError::IntegrityMismatch(msg),
             Self::Wire(msg)
@@ -122,7 +121,8 @@ mod tests {
     use munio_contracts::ids::MunioExitCode;
     use munio_execution::{
         REFUSAL_CAPABILITY_UNAVAILABLE, REFUSAL_CRYPTO_PROFILE_UNAVAILABLE,
-        REFUSAL_HOST_KEY_MISMATCH, REFUSAL_INTEGRITY_MISMATCH, REFUSAL_UNKNOWN_HOST_IDENTITY,
+        REFUSAL_HOST_CERTIFICATE_INVALID, REFUSAL_HOST_KEY_MISMATCH, REFUSAL_INTEGRITY_MISMATCH,
+        REFUSAL_UNKNOWN_HOST_IDENTITY,
     };
 
     use super::*;
@@ -150,7 +150,13 @@ mod tests {
         assert_eq!(mismatch.refusal_code(), Some(REFUSAL_HOST_KEY_MISMATCH));
 
         let bad_cert: ExecutionError = SshError::HostCertificateInvalid("expired").into();
-        assert_eq!(bad_cert.refusal_code(), Some(REFUSAL_HOST_KEY_MISMATCH));
+        assert_eq!(bad_cert.exit_code(), MunioExitCode::AuthDenied);
+        assert_eq!(
+            bad_cert.refusal_code(),
+            Some(REFUSAL_HOST_CERTIFICATE_INVALID)
+        );
+        assert_ne!(bad_cert.refusal_code(), Some(REFUSAL_HOST_KEY_MISMATCH));
+        assert_eq!(bad_cert, ExecutionError::HostCertificateInvalid("expired"));
 
         let auth: ExecutionError = SshError::AuthFailed("bad key").into();
         assert_eq!(auth.exit_code(), MunioExitCode::AuthDenied);
