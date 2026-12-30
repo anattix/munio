@@ -2028,6 +2028,48 @@ mod tests {
             Err(PgStoreError::ConnectionPoisoned)
         );
 
+        let mut pid_only_drifted = MockProbeConn {
+            health: ConnectionHealth::Healthy,
+            responses: vec![
+                ok_rows(vec![]),
+                ok_rows(vec![PgRow::new(vec![
+                    Some("4242".to_owned()),
+                    Some("9001".to_owned()),
+                ])]),
+                ok_rows(vec![PgRow::new(vec![
+                    Some("4243".to_owned()),
+                    Some("9001".to_owned()),
+                ])]),
+                ok_rows(vec![]),
+            ],
+        };
+        assert_eq!(
+            probe_connection_pooling(&mut pid_only_drifted),
+            Err(PgStoreError::StatementPoolingRefused)
+        );
+        assert_eq!(pid_only_drifted.health(), ConnectionHealth::Poisoned);
+
+        let mut txid_only_drifted = MockProbeConn {
+            health: ConnectionHealth::Healthy,
+            responses: vec![
+                ok_rows(vec![]),
+                ok_rows(vec![PgRow::new(vec![
+                    Some("4242".to_owned()),
+                    Some("9001".to_owned()),
+                ])]),
+                ok_rows(vec![PgRow::new(vec![
+                    Some("4242".to_owned()),
+                    Some("9002".to_owned()),
+                ])]),
+                ok_rows(vec![]),
+            ],
+        };
+        assert_eq!(
+            probe_connection_pooling(&mut txid_only_drifted),
+            Err(PgStoreError::StatementPoolingRefused)
+        );
+        assert_eq!(txid_only_drifted.health(), ConnectionHealth::Poisoned);
+
         let mut query_err = MockProbeConn {
             health: ConnectionHealth::Healthy,
             responses: vec![
@@ -2580,6 +2622,67 @@ mod tests {
             assert_eq!(
                 conn.server_version().map(|v| (v.major, v.minor)),
                 Some((17, 12))
+            );
+        }
+
+        // 2b. PgStreamConnection::mark_poisoned transitions health and blocks subsequent queries,
+        //     and Drop emits a PostgreSQL Terminate ('X') frame to the underlying stream.
+        {
+            struct SharedTxStream {
+                rx: std::io::Cursor<Vec<u8>>,
+                tx: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            }
+            impl Read for SharedTxStream {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    self.rx.read(buf)
+                }
+            }
+            impl Write for SharedTxStream {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if let Ok(mut guard) = self.tx.lock() {
+                        guard.extend_from_slice(buf);
+                    }
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let mut rx = Vec::new();
+            push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
+            push_backend_frame(&mut rx, b'S', b"server_version\x0017.12\0");
+            push_backend_frame(&mut rx, b'Z', b"I");
+            let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session = VerifiedTlsSession::new(
+                SharedTxStream {
+                    rx: std::io::Cursor::new(rx),
+                    tx: std::sync::Arc::clone(&shared_tx),
+                },
+                None,
+            );
+            let mut conn = PgStreamConnection::from_verified_tls_stream(
+                session,
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+            )?;
+            assert_eq!(conn.health(), ConnectionHealth::Healthy);
+            conn.mark_poisoned();
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+            assert_eq!(
+                conn.query_simple("SELECT 1"),
+                Err(PgStoreError::ConnectionPoisoned)
+            );
+            drop(conn);
+            let tx_bytes = shared_tx
+                .lock()
+                .map_err(|_| PgStoreError::TransportIo("tx lock poisoned".to_owned()))?
+                .clone();
+            assert!(
+                tx_bytes.ends_with(&encode_terminate()),
+                "Drop must emit Terminate frame on wire"
             );
         }
         {

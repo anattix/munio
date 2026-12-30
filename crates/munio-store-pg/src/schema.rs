@@ -1028,6 +1028,7 @@ pub fn validate_schema_admission(
             .extend(roles.iter().cloned());
     }
 
+    let mut any_posture_failed = false;
     for &table in protected_tables {
         let lower_table = table.to_ascii_lowercase();
         let rls_state = rls_states.get(&lower_table).copied().unwrap_or_default();
@@ -1075,6 +1076,7 @@ pub fn validate_schema_admission(
                 has_fallback_predicate: has_fallback,
                 predicate_matches: pred_matches,
             }) {
+                any_posture_failed = true;
                 if !has_r {
                     violations.push(SchemaAdmissionViolation::MissingRestrictivePolicy {
                         table: lower_table.clone(),
@@ -1103,7 +1105,7 @@ pub fn validate_schema_admission(
         }
     }
 
-    if violations.is_empty() {
+    if violations.is_empty() && !any_posture_failed {
         Ok(())
     } else {
         Err(PgStoreError::SchemaAdmissionFailed(violations))

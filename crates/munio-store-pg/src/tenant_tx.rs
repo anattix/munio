@@ -2016,6 +2016,15 @@ mod tests {
         )?;
         tx_rb.conn.conn_mut().mark_poisoned();
         assert_eq!(tx_rb.rollback(), Err(PgStoreError::ConnectionPoisoned));
+
+        // 13. pre_commit_guc_reread_sql emits canonical COALESCE(current_setting(...), '')
+        //     projections for every ContextGucStatement in canonical order.
+        let reread_sql = pre_commit_guc_reread_sql();
+        let expected_cols: Vec<String> = ContextGucStatement::ALL
+            .iter()
+            .map(|stmt| format!("COALESCE(current_setting('{}', true), '')", stmt.guc_name()))
+            .collect();
+        assert_eq!(reread_sql, format!("SELECT {}", expected_cols.join(", ")));
         Ok(())
     }
 }
