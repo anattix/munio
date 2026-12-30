@@ -570,7 +570,8 @@ pub(super) struct WorkflowJob {
 
 const MUTATION_SHARDS_MAX_PARALLEL_JOB_ID: &str = "mutation-shards";
 const MUTATION_SHARDS_MAX_PARALLEL_PREFIX: &str = "${{ github.event_name == 'pull_request' && ";
-const MUTATION_SHARDS_MAX_PARALLEL_SUFFIX: &str = " || 64 }}";
+const MUTATION_SHARDS_MAX_PARALLEL_FALLBACK_SEP: &str = " || ";
+const MUTATION_SHARDS_MAX_PARALLEL_CLOSE: &str = " }}";
 
 pub(super) fn parse_canonical_mutation_max_parallel(raw: &str) -> Option<u32> {
     if raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -581,14 +582,23 @@ pub(super) fn parse_canonical_mutation_max_parallel(raw: &str) -> Option<u32> {
 }
 
 pub(super) fn parse_pinned_mutation_shards_max_parallel_expr(expr: &str) -> Option<u32> {
-    let cap_str = expr
+    let body = expr
         .strip_prefix(MUTATION_SHARDS_MAX_PARALLEL_PREFIX)?
-        .strip_suffix(MUTATION_SHARDS_MAX_PARALLEL_SUFFIX)?;
+        .strip_suffix(MUTATION_SHARDS_MAX_PARALLEL_CLOSE)?;
+    let (cap_str, fallback_str) = body.split_once(MUTATION_SHARDS_MAX_PARALLEL_FALLBACK_SEP)?;
+    if parse_canonical_mutation_max_parallel(fallback_str)?
+        != crate::cli::DEFAULT_FULL_MUTANT_SHARDS
+    {
+        return None;
+    }
     parse_canonical_mutation_max_parallel(cap_str)
 }
 
 pub(super) fn render_pinned_mutation_shards_max_parallel_expr(cap: u32) -> String {
-    format!("{MUTATION_SHARDS_MAX_PARALLEL_PREFIX}{cap}{MUTATION_SHARDS_MAX_PARALLEL_SUFFIX}")
+    format!(
+        "{MUTATION_SHARDS_MAX_PARALLEL_PREFIX}{cap}{MUTATION_SHARDS_MAX_PARALLEL_FALLBACK_SEP}{}{MUTATION_SHARDS_MAX_PARALLEL_CLOSE}",
+        crate::cli::DEFAULT_FULL_MUTANT_SHARDS
+    )
 }
 
 pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
@@ -11470,6 +11480,7 @@ jobs:
             "${{ github.event_name == 'pull_request' && 65 || 64 }}",
             "${{ github.event_name == 'pull_request' && 012 || 64 }}",
             "${{ github.event_name == 'pull_request' && 36 || 32 }}",
+            "${{ github.event_name == 'pull_request' && 36 || 064 }}",
             "${{ github.event_name == 'push' && 36 || 64 }}",
         ] {
             assert_eq!(

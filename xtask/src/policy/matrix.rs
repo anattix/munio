@@ -209,7 +209,13 @@ fn collect_governed_packages(gates_toml: &str) -> Result<BTreeSet<String>, Strin
     Ok(packages)
 }
 
+fn toml_first_segment_is_ci_capacity(raw: &str) -> bool {
+    let head = raw.trim().split('.').next().unwrap_or("").trim();
+    matches!(head, "ci_capacity" | "\"ci_capacity\"" | "'ci_capacity'")
+}
+
 fn parse_ci_capacity_pr_mutation_max_parallel(gates_toml: &str) -> Result<u32, String> {
+    let mut in_any_table = false;
     let mut in_ci_capacity = false;
     let mut seen_ci_capacity = false;
     let mut pr_mutation_max_parallel: Option<u32> = None;
@@ -220,14 +226,15 @@ fn parse_ci_capacity_pr_mutation_max_parallel(gates_toml: &str) -> Result<u32, S
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
+            in_any_table = true;
             let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
-            if inner == "ci_capacity" {
-                if line != "[ci_capacity]" || seen_ci_capacity {
+            if line == "[ci_capacity]" {
+                if seen_ci_capacity {
                     return Err("invalid-ci-capacity".to_owned());
                 }
                 seen_ci_capacity = true;
                 in_ci_capacity = true;
-            } else if inner.starts_with("ci_capacity.") {
+            } else if toml_first_segment_is_ci_capacity(inner) {
                 return Err("invalid-ci-capacity".to_owned());
             } else {
                 in_ci_capacity = false;
@@ -244,6 +251,11 @@ fn parse_ci_capacity_pr_mutation_max_parallel(gates_toml: &str) -> Result<u32, S
             let cap = parse_canonical_mutation_max_parallel(rhs.trim())
                 .ok_or_else(|| "invalid-ci-capacity".to_owned())?;
             pr_mutation_max_parallel = Some(cap);
+        } else if !in_any_table
+            && let Some((lhs, _)) = line.split_once('=')
+            && toml_first_segment_is_ci_capacity(lhs)
+        {
+            return Err("invalid-ci-capacity".to_owned());
         }
     }
 
@@ -6371,7 +6383,7 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
         // Direct parser boundary checks: valid caps, trailing section isolation, and rejections.
         assert_eq!(
             parse_ci_capacity_pr_mutation_max_parallel(
-                "[ci_capacity]\npr_mutation_max_parallel = 12 # comment\n[other]\nkey = 999\n"
+                "schema_version = 1\n[other]\nci_capacity = 99\n[ci_capacity]\npr_mutation_max_parallel = 12 # comment\n[trailing]\nkey = 999\n"
             ),
             Ok(12)
         );
@@ -6398,8 +6410,18 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
         for bad_toml in [
             "[[ci_capacity]]\npr_mutation_max_parallel = 36\n",
             "[ ci_capacity ]\npr_mutation_max_parallel = 36\n",
+            "[\"ci_capacity\"]\npr_mutation_max_parallel = 36\n",
+            "['ci_capacity']\npr_mutation_max_parallel = 36\n",
             "[ci_capacity]\npr_mutation_max_parallel = 36\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[\"ci_capacity\"]\npr_mutation_max_parallel = 12\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n['ci_capacity']\npr_mutation_max_parallel = 12\n",
             "[ci_capacity]\npr_mutation_max_parallel = 36\n[ci_capacity.nested]\nfoo = 1\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[\"ci_capacity\".nested]\nfoo = 1\n",
+            "ci_capacity.pr_mutation_max_parallel = 36\n",
+            "ci_capacity.pr_mutation_max_parallel = 12\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "\"ci_capacity\".pr_mutation_max_parallel = 12\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "'ci_capacity'.pr_mutation_max_parallel = 12\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "ci_capacity = { pr_mutation_max_parallel = 12 }\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
             "[ci_capacity]\nnot_a_kv_line\n",
             "[ci_capacity]\nunknown_key = 36\n",
             "[ci_capacity]\npr_mutation_max_parallel = 36\npr_mutation_max_parallel = 36\n",
