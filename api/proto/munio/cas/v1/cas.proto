@@ -17,6 +17,12 @@ message CanonicalCarrier {
 }
 
 // Structured application error carrier wrapping canonical MCJ-1 ErrorDetail bytes.
+//
+// Tags 1..=6 are reserved at the schema level to prevent accidental reuse of
+// `CanonicalCarrier` field numbers. Per Proto3 unknown-field semantics, decoders
+// preserve any unrecognized tags (including 1..=6) losslessly as inert unknown
+// fields within bounded unknown-field budgets rather than rejecting them on the
+// wire.
 message ErrorCarrier {
   reserved 1 to 6;
   bytes error_detail_bytes = 7;

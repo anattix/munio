@@ -125,7 +125,7 @@ impl fmt::Display for WireCounter {
 
 /// Transport-authenticated peer identity derived from verified mTLS / SPIFFE credentials outside
 /// the untrusted `AgentHello` payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AuthenticatedPeerIdentity {
     /// Authenticated tenant identifier bound to the peer's transport identity.
     pub tenant_id: String,

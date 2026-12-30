@@ -16,8 +16,9 @@ use crate::error::ProtoError;
 use crate::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
 use crate::session::AuthenticatedPeerIdentity;
 use crate::wire::{
-    CanonicalCarrier, DigestAlgorithm, ErrorCarrier, ErrorDetail, UnknownField, WireType,
-    ct_eq_bytes, decode_key, encode_bytes_field, push_unknown_field, read_wire_value,
+    CanonicalCarrier, DigestAlgorithm, ErrorCarrier, ErrorDetail, ProtoFieldCursor,
+    RawResponseOutcome, UnknownField, WireType, ct_eq_bytes, decode_response_outcome_fields,
+    encode_bytes_field, push_unknown_field,
 };
 
 /// Canonical `CanonicalCarrier.schema_id` for [`CasChunkCarrier::metadata_carrier`].
@@ -47,8 +48,20 @@ pub const MAX_MERKLE_NODE_CHILDREN: usize = 1024;
 /// Maximum permitted [`CasMerkleNode::level`] depth (`1..=16`).
 pub const MAX_MERKLE_TREE_DEPTH: u16 = 16;
 
-/// Maximum peer entries tracked simultaneously by [`CasPeerQuarantine`].
+/// Maximum distinct offending peer entries tracked simultaneously by [`CasPeerQuarantine`].
 pub const MAX_TRACKED_CAS_PEERS: usize = 4096;
+
+/// Maximum distinct healthy admitted peers retained simultaneously by [`CasPeerQuarantine`].
+pub const MAX_ADMITTED_CAS_PEERS: usize = 4096;
+
+/// Default maximum validity window (in seconds) permitted by [`CasCapabilityScope::verify_token`]
+/// (`1 hour`).
+pub const DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS: u64 = 3_600;
+
+/// Hard upper ceiling (in seconds) on any configurable capability validity window passed to
+/// [`CasCapabilityScope::verify_token_with_max_lifetime`] (`24 hours`), preventing practically
+/// unbounded capability tokens (such as `u64::MAX` expiries).
+pub const MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS: u64 = 86_400;
 
 /// Maximum raw byte length of a serialized CAS capability token passed to
 /// [`CasCapabilityScope::verify_token`] (`16 KiB`).
@@ -1179,13 +1192,8 @@ impl CasChunkCarrier {
         let mut unknown_fields: Vec<UnknownField> = Vec::new();
         let mut unknown_bytes: usize = 0;
 
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
-
+        let mut cursor = ProtoFieldCursor::new(bytes);
+        while let Some((tag, wire_type, raw)) = cursor.next_field()? {
             match tag {
                 1 => {
                     if wire_type != WireType::LengthDelimited {
@@ -1395,64 +1403,9 @@ impl CasChunkResponseCarrier {
         max_bytes: u32,
         supported_critical_extensions: &[&str],
     ) -> Result<Self, ProtoError> {
-        if bytes.len() > max_bytes as usize {
-            return Err(ProtoError::MessageTooLarge {
-                actual: bytes.len(),
-                limit: max_bytes,
-            });
-        }
-
-        let mut success_raw: Option<&[u8]> = None;
-        let mut error_raw: Option<&[u8]> = None;
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
-        let mut unknown_bytes: usize = 0;
-
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
-
-            match tag {
-                1 => {
-                    if wire_type != WireType::LengthDelimited {
-                        return Err(ProtoError::MalformedProtobuf {
-                            reason: "unexpected_wire_type",
-                        });
-                    }
-                    if success_raw.is_some() {
-                        return Err(ProtoError::DuplicateCarrierField { tag: 1 });
-                    }
-                    success_raw = Some(raw);
-                }
-                2 => {
-                    if wire_type != WireType::LengthDelimited {
-                        return Err(ProtoError::MalformedProtobuf {
-                            reason: "unexpected_wire_type",
-                        });
-                    }
-                    if error_raw.is_some() {
-                        return Err(ProtoError::DuplicateCarrierField { tag: 2 });
-                    }
-                    error_raw = Some(raw);
-                }
-                _ => {
-                    push_unknown_field(
-                        &mut unknown_fields,
-                        &mut unknown_bytes,
-                        tag,
-                        wire_type,
-                        raw,
-                    )?;
-                }
-            }
-        }
-
-        let outcome = match (success_raw, error_raw) {
-            (None, None) => return Err(ProtoError::EmptyResponseOutcome),
-            (Some(_), Some(_)) => return Err(ProtoError::AmbiguousResponseOutcome),
-            (Some(raw), None) => {
+        let (raw_outcome, unknown_fields) = decode_response_outcome_fields(bytes, max_bytes)?;
+        let outcome = match raw_outcome {
+            RawResponseOutcome::Success(raw) => {
                 let carrier = CasChunkCarrier::decode_and_verify(
                     raw,
                     max_bytes,
@@ -1460,7 +1413,7 @@ impl CasChunkResponseCarrier {
                 )?;
                 CasChunkResponseOutcome::Success(carrier)
             }
-            (None, Some(raw)) => {
+            RawResponseOutcome::Error(raw) => {
                 let (carrier, detail) = ErrorCarrier::decode_and_verify(raw, max_bytes)?;
                 CasChunkResponseOutcome::Error { carrier, detail }
             }
@@ -1494,9 +1447,10 @@ impl CasChunkResponseCarrier {
 /// # Holder- and Audience-Bound Semantics
 ///
 /// These claims bind every capability to a specific `(tenant_id, holder_agent_id,
-/// audience_peer_id, object_digest)` tuple until `expires_at_unix_secs`, preventing both
-/// cross-tenant probing and replay of a leaked token by another agent within the same tenant or
-/// against a different serving CAS peer.
+/// audience_peer_id, object_digest)` tuple over the explicit bounded window
+/// `[not_before_unix_secs, expires_at_unix_secs)`, preventing both cross-tenant probing and
+/// replay of a leaked token by another agent within the same tenant, against a different serving
+/// CAS peer, before activation, or with an unbounded lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCasCapabilityClaims {
     /// Key identifier of the signing issuer whose signature was cryptographically verified.
@@ -1509,7 +1463,10 @@ pub struct VerifiedCasCapabilityClaims {
     pub audience_peer_id: String,
     /// Authorized CAS object digest bound inside the signed token.
     pub object_digest: Sha256Digest,
-    /// Exclusive expiry timestamp in Unix seconds bound inside the signed token.
+    /// Inclusive activation timestamp in Unix seconds bound inside the signed token (`> 0`).
+    pub not_before_unix_secs: u64,
+    /// Exclusive expiry timestamp in Unix seconds bound inside the signed token
+    /// (`not_before_unix_secs < expires_at_unix_secs` with bounded lifetime).
     pub expires_at_unix_secs: u64,
 }
 
@@ -1554,24 +1511,60 @@ pub struct CasCapabilityScope {
     holder_agent_id: String,
     audience_peer_id: String,
     object_digest: Sha256Digest,
+    not_before_unix_secs: u64,
     expires_at_unix_secs: u64,
 }
 
 impl CasCapabilityScope {
     /// Verify `token_bytes` through `verifier`, enforce that the verified issuer is present in
-    /// `admitted_issuers`, and construct a validated [`CasCapabilityScope`].
+    /// `admitted_issuers`, enforce the default maximum capability lifetime
+    /// ([`DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS`]), and construct a validated
+    /// [`CasCapabilityScope`].
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError::CasCapabilityDenied`] if `token_bytes` is empty or exceeds
     /// [`MAX_CAS_CAPABILITY_TOKEN_BYTES`], `admitted_issuers` is empty/invalid, signature
-    /// verification fails, claims are malformed or expired (`expires_at_unix_secs == 0`), or the
-    /// token issuer is not in `admitted_issuers`.
+    /// verification fails, claims are malformed, the validity window is invalid or exceeds
+    /// [`DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS`], or the token issuer is not in
+    /// `admitted_issuers`.
     pub fn verify_token<V: CasCapabilityVerifier>(
         verifier: &V,
         token_bytes: &[u8],
         admitted_issuers: &[&str],
     ) -> Result<Self, ProtoError> {
+        Self::verify_token_with_max_lifetime(
+            verifier,
+            token_bytes,
+            admitted_issuers,
+            DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS,
+        )
+    }
+
+    /// Verify `token_bytes` through `verifier` with an explicit caller-selected maximum
+    /// capability validity window `max_lifetime_secs` (`1..=MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS`).
+    ///
+    /// Enforces `not_before_unix_secs > 0`, `expires_at_unix_secs > not_before_unix_secs`, and
+    /// `expires_at_unix_secs - not_before_unix_secs <= max_lifetime_secs` using checked
+    /// arithmetic so practically unrestricted expiries (such as `u64::MAX`) are rejected
+    /// fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasCapabilityDenied`] if `max_lifetime_secs` is zero or exceeds
+    /// [`MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS`], or if token, issuer, scope, or window
+    /// validation fails.
+    pub fn verify_token_with_max_lifetime<V: CasCapabilityVerifier>(
+        verifier: &V,
+        token_bytes: &[u8],
+        admitted_issuers: &[&str],
+        max_lifetime_secs: u64,
+    ) -> Result<Self, ProtoError> {
+        if max_lifetime_secs == 0 || max_lifetime_secs > MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_max_lifetime_policy",
+            });
+        }
         if token_bytes.is_empty() || token_bytes.len() > MAX_CAS_CAPABILITY_TOKEN_BYTES {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_capability_token_length",
@@ -1608,9 +1601,27 @@ impl CasCapabilityScope {
                 reason: "invalid_audience_scope",
             });
         }
-        if claims.expires_at_unix_secs == 0 {
+        if claims.not_before_unix_secs == 0 {
             return Err(ProtoError::CasCapabilityDenied {
-                reason: "capability_expired",
+                reason: "invalid_capability_window",
+            });
+        }
+        let Some(lifetime_secs) = claims
+            .expires_at_unix_secs
+            .checked_sub(claims.not_before_unix_secs)
+        else {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_window",
+            });
+        };
+        if lifetime_secs == 0 {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_window",
+            });
+        }
+        if lifetime_secs > max_lifetime_secs {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "capability_lifetime_exceeded",
             });
         }
         Ok(Self {
@@ -1619,6 +1630,7 @@ impl CasCapabilityScope {
             holder_agent_id: claims.holder_agent_id,
             audience_peer_id: claims.audience_peer_id,
             object_digest: claims.object_digest,
+            not_before_unix_secs: claims.not_before_unix_secs,
             expires_at_unix_secs: claims.expires_at_unix_secs,
         })
     }
@@ -1651,6 +1663,12 @@ impl CasCapabilityScope {
     #[must_use]
     pub const fn object_digest(&self) -> &Sha256Digest {
         &self.object_digest
+    }
+
+    /// Inclusive activation timestamp in Unix seconds.
+    #[must_use]
+    pub const fn not_before_unix_secs(&self) -> u64 {
+        self.not_before_unix_secs
     }
 
     /// Exclusive expiry timestamp in Unix seconds.
@@ -1706,6 +1724,11 @@ impl CasCapabilityScope {
                 reason: "invalid_audience_scope",
             });
         }
+        if now_unix_secs < self.not_before_unix_secs {
+            return Err(ProtoError::CasCapabilityDenied {
+                reason: "capability_not_yet_active",
+            });
+        }
         if now_unix_secs >= self.expires_at_unix_secs {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "capability_expired",
@@ -1758,54 +1781,128 @@ impl CasCapabilityScope {
     }
 }
 
-/// Fail-closed quarantine ledger for CAS peers that serve cryptographically corrupt chunks or
-/// manifests.
+fn format_peer_label(peer: &AuthenticatedPeerIdentity) -> String {
+    alloc::format!("{}/{}", peer.tenant_id, peer.agent_id)
+}
+
+/// Fail-closed quarantine and bounded admission ledger for transport-authenticated CAS peers.
 ///
-/// Any verified cryptographic integrity mismatch immediately quarantines the offending peer and
-/// records its violation count, capped at [`MAX_TRACKED_CAS_PEERS`]. If distinct offending peers
-/// ever overflow [`MAX_TRACKED_CAS_PEERS`], the ledger latches into fail-closed saturation denial
-/// so unrecorded malicious peers cannot bypass quarantine under Sybil flooding.
+/// Every entry point requires a validated [`AuthenticatedPeerIdentity`] derived from verified
+/// transport credentials (mTLS / SPIFFE), preventing unauthenticated wire strings from polluting
+/// the ledger.
 ///
-/// Operators can recover without discarding unrelated quarantines by reclaiming capacity with
-/// [`Self::release_peer`] and then calling [`Self::clear_saturation`], or perform a full reset
-/// via [`Self::clear_all`].
+/// - **Quarantine:** Any verified cryptographic integrity mismatch immediately revokes any prior
+///   admission for that peer, quarantines the offending peer, and increments its violation count
+///   (capped at [`MAX_TRACKED_CAS_PEERS`]).
+/// - **Bounded Healthy Admission:** Transport-authenticated peers previously accepted via
+///   [`Self::admit_peer`] are tracked in a separate bounded set (capped at
+///   [`MAX_ADMITTED_CAS_PEERS`]).
+/// - **Saturation Overflow Policy:** If distinct offending peers overflow
+///   [`MAX_TRACKED_CAS_PEERS`], the ledger latches into [`Self::is_saturated`] fail-closed mode:
+///   - Known offenders continue returning [`ProtoError::PeerQuarantined`].
+///   - Previously admitted healthy peers remain usable ([`Self::check_peer`] returns `Ok(())`),
+///     preventing offender-ledger overflow from causing an availability outage against healthy
+///     peers.
+///   - Unadmitted / newly arriving identities fail closed on both [`Self::check_peer`] and
+///     [`Self::admit_peer`] with `Err(ProtoError::LimitExceeded { limit: "quarantine_ledger_saturated" })`.
+///   - If a previously admitted peer serves corrupt data even while saturated,
+///     [`Self::record_corruption`] revokes its admission immediately so it is never left usable.
+///
+/// Operators can recover without discarding unrelated quarantines or admitted peers by reclaiming
+/// offender capacity with [`Self::release_peer`] and calling [`Self::clear_saturation`], or
+/// perform a full reset via [`Self::clear_all`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CasPeerQuarantine {
-    quarantined: BTreeSet<String>,
-    violation_counts: BTreeMap<String, u32>,
+    admitted: BTreeSet<AuthenticatedPeerIdentity>,
+    quarantined: BTreeSet<AuthenticatedPeerIdentity>,
+    violation_counts: BTreeMap<AuthenticatedPeerIdentity, u32>,
     saturated_denial: bool,
 }
 
 impl CasPeerQuarantine {
-    /// Construct an empty quarantine ledger.
+    /// Construct an empty quarantine and admission ledger.
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            admitted: BTreeSet::new(),
             quarantined: BTreeSet::new(),
             violation_counts: BTreeMap::new(),
             saturated_denial: false,
         }
     }
 
-    /// Record a cryptographic corruption event from `peer_id` and immediately quarantine the peer.
+    /// Record a transport-authenticated healthy `peer` in the bounded admitted-peer set so it
+    /// remains usable if the offender quarantine ledger later saturates.
     ///
-    /// If `peer_id` is unseen and tracking it would exceed [`MAX_TRACKED_CAS_PEERS`], latches
-    /// [`Self::is_saturated`] fail-closed and returns
+    /// Re-admitting an already-admitted peer is idempotent and succeeds even while saturated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::MissingRequiredField`] or [`ProtoError::LimitExceeded`] if `peer`
+    /// fails identity validation, [`ProtoError::PeerQuarantined`] if `peer` is currently
+    /// quarantined, or [`ProtoError::LimitExceeded`] (`"quarantine_ledger_saturated"` or
+    /// `"max_admitted_cas_peers"`) when rejecting a new identity under saturation or full
+    /// admission capacity.
+    pub fn admit_peer(&mut self, peer: &AuthenticatedPeerIdentity) -> Result<(), ProtoError> {
+        peer.validate()?;
+        if self.quarantined.contains(peer) {
+            return Err(ProtoError::PeerQuarantined(format_peer_label(peer)));
+        }
+        if self.admitted.contains(peer) {
+            return Ok(());
+        }
+        if self.saturated_denial {
+            return Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated",
+            });
+        }
+        if self.admitted.len() >= MAX_ADMITTED_CAS_PEERS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_admitted_cas_peers",
+            });
+        }
+        self.admitted.insert(peer.clone());
+        Ok(())
+    }
+
+    /// Remove `peer` from the admitted-peer set and reclaim its admission slot, returning `true`
+    /// if it was admitted.
+    pub fn revoke_admitted_peer(&mut self, peer: &AuthenticatedPeerIdentity) -> bool {
+        self.admitted.remove(peer)
+    }
+
+    /// Whether `peer` is currently retained in the bounded admitted-peer set.
+    #[must_use]
+    pub fn is_admitted(&self, peer: &AuthenticatedPeerIdentity) -> bool {
+        self.admitted.contains(peer)
+    }
+
+    /// Number of distinct healthy peers currently retained in the admitted-peer set.
+    #[must_use]
+    pub fn admitted_peer_count(&self) -> usize {
+        self.admitted.len()
+    }
+
+    /// Record a cryptographic corruption event from `peer`, immediately revoke any prior
+    /// admission, and quarantine the peer.
+    ///
+    /// If `peer` is unseen in the offender ledger and tracking it would exceed
+    /// [`MAX_TRACKED_CAS_PEERS`], revokes any prior admission for `peer`, latches
+    /// [`Self::is_saturated`] fail-closed, and returns
     /// `Err(ProtoError::LimitExceeded { limit: "max_tracked_cas_peers" })`.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::MissingRequiredField`] for an empty peer ID or
-    /// [`ProtoError::LimitExceeded`] if `peer_id` exceeds [`MAX_FIELD_STRING_BYTES`] or tracking
-    /// a new peer overflows [`MAX_TRACKED_CAS_PEERS`].
-    pub fn record_corruption(&mut self, peer_id: &str) -> Result<u32, ProtoError> {
-        if peer_id.is_empty() {
-            return Err(ProtoError::MissingRequiredField { field: "peer_id" });
-        }
-        if peer_id.len() > MAX_FIELD_STRING_BYTES {
-            return Err(ProtoError::LimitExceeded { limit: "peer_id" });
-        }
-        if !self.violation_counts.contains_key(peer_id)
+    /// Returns [`ProtoError::MissingRequiredField`] or [`ProtoError::LimitExceeded`] if `peer`
+    /// fails identity validation or if tracking a new offender overflows
+    /// [`MAX_TRACKED_CAS_PEERS`].
+    pub fn record_corruption(
+        &mut self,
+        peer: &AuthenticatedPeerIdentity,
+    ) -> Result<u32, ProtoError> {
+        peer.validate()?;
+        self.admitted.remove(peer);
+        if !self.violation_counts.contains_key(peer)
             && self.violation_counts.len() >= MAX_TRACKED_CAS_PEERS
         {
             self.saturated_denial = true;
@@ -1815,27 +1912,32 @@ impl CasPeerQuarantine {
         }
         let next = self
             .violation_counts
-            .get(peer_id)
+            .get(peer)
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
-        self.violation_counts.insert(peer_id.to_string(), next);
-        self.quarantined.insert(peer_id.to_string());
+        self.violation_counts.insert(peer.clone(), next);
+        self.quarantined.insert(peer.clone());
         Ok(next)
     }
 
-    /// Reject requests to a quarantined peer, or fail closed for all peers when the quarantine
-    /// ledger has latched into saturation denial.
+    /// Check whether `peer` is permitted to serve CAS traffic.
+    ///
+    /// - Quarantined offenders always fail with [`ProtoError::PeerQuarantined`].
+    /// - When [`Self::is_saturated`] is set, previously admitted healthy peers succeed while
+    ///   unadmitted identities fail closed with
+    ///   `Err(ProtoError::LimitExceeded { limit: "quarantine_ledger_saturated" })`.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::PeerQuarantined`] if `peer_id` is quarantined, or
-    /// [`ProtoError::LimitExceeded`] (`"quarantine_ledger_saturated"`) when saturated.
-    pub fn check_peer(&self, peer_id: &str) -> Result<(), ProtoError> {
-        if self.quarantined.contains(peer_id) {
-            return Err(ProtoError::PeerQuarantined(peer_id.to_string()));
+    /// Returns [`ProtoError`] if `peer` fails identity validation, is quarantined, or is an
+    /// unadmitted identity while the quarantine ledger is saturated.
+    pub fn check_peer(&self, peer: &AuthenticatedPeerIdentity) -> Result<(), ProtoError> {
+        peer.validate()?;
+        if self.quarantined.contains(peer) {
+            return Err(ProtoError::PeerQuarantined(format_peer_label(peer)));
         }
-        if self.saturated_denial {
+        if self.saturated_denial && !self.admitted.contains(peer) {
             return Err(ProtoError::LimitExceeded {
                 limit: "quarantine_ledger_saturated",
             });
@@ -1844,24 +1946,25 @@ impl CasPeerQuarantine {
     }
 
     /// Release a previously quarantined peer after operator/health remediation and reclaim its
-    /// ledger capacity, returning its recorded violation count if it was tracked.
+    /// offender-ledger capacity, returning its recorded violation count if it was tracked.
     ///
-    /// Does not automatically clear [`Self::is_saturated`]; call [`Self::clear_saturation`] once
-    /// sufficient capacity has been reclaimed to restore service while preserving all remaining
-    /// quarantines, or [`Self::clear_all`] for a full reset.
-    pub fn release_peer(&mut self, peer_id: &str) -> Option<u32> {
-        self.quarantined.remove(peer_id);
-        self.violation_counts.remove(peer_id)
+    /// Does not automatically re-admit the peer or clear [`Self::is_saturated`]; call
+    /// [`Self::clear_saturation`] once sufficient capacity has been reclaimed to restore service
+    /// for new identities while preserving all remaining quarantines and admitted peers, or
+    /// [`Self::clear_all`] for a full reset.
+    pub fn release_peer(&mut self, peer: &AuthenticatedPeerIdentity) -> Option<u32> {
+        self.quarantined.remove(peer);
+        self.violation_counts.remove(peer)
     }
 
-    /// Clear fail-closed saturation denial after operator triage **without** discarding retained
-    /// peer quarantines, provided at least one ledger slot has been reclaimed below
-    /// [`MAX_TRACKED_CAS_PEERS`].
+    /// Clear fail-closed saturation denial for new identities after operator triage **without**
+    /// discarding retained peer quarantines or admitted peers, provided at least one offender
+    /// ledger slot has been reclaimed below [`MAX_TRACKED_CAS_PEERS`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if the ledger is
-    /// still at or above [`MAX_TRACKED_CAS_PEERS`].
+    /// Returns [`ProtoError::LimitExceeded`] (`"quarantine_ledger_at_capacity"`) if the offender
+    /// ledger is still at or above [`MAX_TRACKED_CAS_PEERS`].
     pub fn clear_saturation(&mut self) -> Result<(), ProtoError> {
         if self.violation_counts.len() >= MAX_TRACKED_CAS_PEERS {
             return Err(ProtoError::LimitExceeded {
@@ -1872,14 +1975,14 @@ impl CasPeerQuarantine {
         Ok(())
     }
 
-    /// Whether the quarantine ledger has overflowed [`MAX_TRACKED_CAS_PEERS`] and latched into
-    /// fail-closed saturation denial.
+    /// Whether the offender quarantine ledger has overflowed [`MAX_TRACKED_CAS_PEERS`] and
+    /// latched into fail-closed saturation mode for new/unadmitted identities.
     #[must_use]
     pub const fn is_saturated(&self) -> bool {
         self.saturated_denial
     }
 
-    /// Number of distinct peers currently tracked in the quarantine ledger.
+    /// Number of distinct offending peers currently tracked in the quarantine ledger.
     #[must_use]
     pub fn tracked_peer_count(&self) -> usize {
         self.violation_counts.len()
@@ -1891,18 +1994,19 @@ impl CasPeerQuarantine {
         self.quarantined.len()
     }
 
-    /// Clear all quarantine entries, violation counts, and saturation denial after explicit
-    /// operator recovery.
+    /// Clear all admitted peers, quarantine entries, violation counts, and saturation denial
+    /// after explicit operator recovery.
     pub fn clear_all(&mut self) {
+        self.admitted.clear();
         self.quarantined.clear();
         self.violation_counts.clear();
         self.saturated_denial = false;
     }
 
-    /// Cumulative corruption count observed for `peer_id`.
+    /// Cumulative corruption count observed for `peer`.
     #[must_use]
-    pub fn violation_count(&self, peer_id: &str) -> u32 {
-        self.violation_counts.get(peer_id).copied().unwrap_or(0)
+    pub fn violation_count(&self, peer: &AuthenticatedPeerIdentity) -> u32 {
+        self.violation_counts.get(peer).copied().unwrap_or(0)
     }
 }
 
@@ -1980,6 +2084,39 @@ mod tests {
         }
     }
 
+    fn auth_peer(tenant: &str, agent: &str) -> AuthenticatedPeerIdentity {
+        AuthenticatedPeerIdentity {
+            tenant_id: tenant.to_string(),
+            agent_id: agent.to_string(),
+        }
+    }
+
+    fn verify_test_cap_window(
+        object_digest: Sha256Digest,
+        not_before_unix_secs: u64,
+        expires_at_unix_secs: u64,
+        max_lifetime_secs: u64,
+    ) -> Result<CasCapabilityScope, ProtoError> {
+        let verifier = StubCapabilityVerifier {
+            expected_token: b"signed-cap-token".to_vec(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: "iss".to_string(),
+                tenant_id: "t".to_string(),
+                holder_agent_id: "h".to_string(),
+                audience_peer_id: "aud".to_string(),
+                object_digest,
+                not_before_unix_secs,
+                expires_at_unix_secs,
+            },
+        };
+        CasCapabilityScope::verify_token_with_max_lifetime(
+            &verifier,
+            b"signed-cap-token",
+            &["iss"],
+            max_lifetime_secs,
+        )
+    }
+
     fn verify_test_cap(
         issuer_key_id: &str,
         tenant_id: &str,
@@ -1989,6 +2126,9 @@ mod tests {
         expires_at_unix_secs: u64,
         admitted_issuers: &[&str],
     ) -> Result<CasCapabilityScope, ProtoError> {
+        let not_before_unix_secs = expires_at_unix_secs
+            .saturating_sub(DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS)
+            .max(1);
         let verifier = StubCapabilityVerifier {
             expected_token: b"signed-cap-token".to_vec(),
             claims: VerifiedCasCapabilityClaims {
@@ -1997,6 +2137,7 @@ mod tests {
                 holder_agent_id: holder_agent_id.to_string(),
                 audience_peer_id: audience_peer_id.to_string(),
                 object_digest,
+                not_before_unix_secs,
                 expires_at_unix_secs,
             },
         };
@@ -2233,7 +2374,35 @@ mod tests {
                     assert_eq!(cap.holder_agent_id(), "agent-1");
                     assert_eq!(cap.audience_peer_id(), "cas-peer-eu-1");
                     assert_eq!(cap.object_digest(), &fd);
+                    assert_eq!(
+                        cap.not_before_unix_secs(),
+                        1_800_000_000 - DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS
+                    );
                     assert_eq!(cap.expires_at_unix_secs(), 1_800_000_000);
+                    assert_eq!(
+                        cap.authorize(
+                            &admitted,
+                            "tenant-a",
+                            "agent-1",
+                            "cas-peer-eu-1",
+                            &fd,
+                            cap.not_before_unix_secs() - 1
+                        ),
+                        Err(ProtoError::CasCapabilityDenied {
+                            reason: "capability_not_yet_active"
+                        })
+                    );
+                    assert_eq!(
+                        cap.authorize(
+                            &admitted,
+                            "tenant-a",
+                            "agent-1",
+                            "cas-peer-eu-1",
+                            &fd,
+                            cap.not_before_unix_secs()
+                        ),
+                        Ok(())
+                    );
                     assert_eq!(
                         cap.authorize(
                             &admitted,
@@ -2384,21 +2553,32 @@ mod tests {
             })
         );
 
-        // Corrupt-peer quarantine.
+        // Corrupt-peer quarantine keyed by validated transport-authenticated peer identity.
         let mut q = CasPeerQuarantine::new();
+        let peer1 = auth_peer("tenant-a", "peer-1");
         assert!(!q.is_saturated());
-        assert_eq!(q.check_peer("peer-1"), Ok(()));
-        assert_eq!(q.record_corruption("peer-1"), Ok(1));
-        assert_eq!(q.violation_count("peer-1"), 1);
+        assert!(!q.is_admitted(&peer1));
+        assert_eq!(q.check_peer(&peer1), Ok(()));
+        assert_eq!(q.admit_peer(&peer1), Ok(()));
+        assert!(q.is_admitted(&peer1));
+        assert_eq!(q.admitted_peer_count(), 1);
+        assert_eq!(q.record_corruption(&peer1), Ok(1));
+        assert!(!q.is_admitted(&peer1));
+        assert_eq!(q.admitted_peer_count(), 0);
+        assert_eq!(q.violation_count(&peer1), 1);
         assert_eq!(
-            q.check_peer("peer-1"),
-            Err(ProtoError::PeerQuarantined("peer-1".to_string()))
+            q.check_peer(&peer1),
+            Err(ProtoError::PeerQuarantined("tenant-a/peer-1".to_string()))
         );
-        assert_eq!(q.record_corruption("peer-1"), Ok(2));
-        assert_eq!(q.release_peer("peer-1"), Some(2));
-        assert_eq!(q.release_peer("peer-1"), None);
-        assert_eq!(q.check_peer("peer-1"), Ok(()));
-        assert_eq!(q.violation_count("peer-1"), 0);
+        assert_eq!(
+            q.admit_peer(&peer1),
+            Err(ProtoError::PeerQuarantined("tenant-a/peer-1".to_string()))
+        );
+        assert_eq!(q.record_corruption(&peer1), Ok(2));
+        assert_eq!(q.release_peer(&peer1), Some(2));
+        assert_eq!(q.release_peer(&peer1), None);
+        assert_eq!(q.check_peer(&peer1), Ok(()));
+        assert_eq!(q.violation_count(&peer1), 0);
     }
 
     #[test]
@@ -2495,7 +2675,8 @@ mod tests {
         );
 
         // CasCapabilityScope verified-token validation (token length, verifier signature,
-        // issuer allowlist, tenant, holder, audience, expiry) & authorize bounds.
+        // issuer allowlist, tenant, holder, audience, activation/expiry window, max lifetime) &
+        // authorize bounds.
         let valid_verifier = StubCapabilityVerifier {
             expected_token: b"signed-cap-token".to_vec(),
             claims: VerifiedCasCapabilityClaims {
@@ -2504,6 +2685,7 @@ mod tests {
                 holder_agent_id: "h".to_string(),
                 audience_peer_id: "aud".to_string(),
                 object_digest: dummy_digest,
+                not_before_unix_secs: 10,
                 expires_at_unix_secs: 100,
             },
         };
@@ -2640,7 +2822,96 @@ mod tests {
         assert_eq!(
             verify_test_cap("iss", "t", "h", "aud", dummy_digest, 0, &["iss"]),
             Err(ProtoError::CasCapabilityDenied {
-                reason: "capability_expired"
+                reason: "invalid_capability_window"
+            })
+        );
+        // Activation, ordering, and lifetime ceiling policy boundaries.
+        assert_eq!(
+            verify_test_cap_window(
+                dummy_digest,
+                0,
+                100,
+                DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_window"
+            })
+        );
+        assert_eq!(
+            verify_test_cap_window(
+                dummy_digest,
+                100,
+                100,
+                DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_window"
+            })
+        );
+        assert_eq!(
+            verify_test_cap_window(
+                dummy_digest,
+                101,
+                100,
+                DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_capability_window"
+            })
+        );
+        assert_eq!(
+            verify_test_cap_window(dummy_digest, 10, 20, 0),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_max_lifetime_policy"
+            })
+        );
+        assert_eq!(
+            verify_test_cap_window(
+                dummy_digest,
+                10,
+                20,
+                MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS + 1
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "invalid_max_lifetime_policy"
+            })
+        );
+        assert!(verify_test_cap_window(dummy_digest, 10, 11, 1).is_ok());
+        assert_eq!(
+            verify_test_cap_window(dummy_digest, 10, 12, 1),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "capability_lifetime_exceeded"
+            })
+        );
+        assert!(
+            verify_test_cap_window(
+                dummy_digest,
+                100,
+                100 + MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS,
+                MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            verify_test_cap_window(
+                dummy_digest,
+                100,
+                100 + MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS + 1,
+                MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS,
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "capability_lifetime_exceeded"
+            })
+        );
+        assert_eq!(
+            verify_test_cap_window(
+                dummy_digest,
+                1,
+                u64::MAX,
+                MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "capability_lifetime_exceeded"
             })
         );
         if let Ok(valid_cap) = verify_test_cap("iss", "t", "h", "aud", dummy_digest, 100, &["iss"])
@@ -2689,37 +2960,68 @@ mod tests {
             );
         }
 
-        // CasPeerQuarantine empty, oversized, tracked-peer cap, fail-closed saturation denial,
-        // capacity reclamation via release_peer, non-destructive clear_saturation, and clear_all.
+        // CasPeerQuarantine validation, bounded admission set, offender-ledger saturation
+        // preserving admitted healthy peers while denying known offenders and unknown peers,
+        // corrupt admitted-peer revocation under saturation, capacity reclamation, non-destructive
+        // clear_saturation, and clear_all.
         let mut q = CasPeerQuarantine::default();
+        assert_eq!(q.admitted_peer_count(), 0);
         assert_eq!(q.tracked_peer_count(), 0);
         assert_eq!(q.quarantined_peer_count(), 0);
+        let empty_agent = auth_peer("tenant-a", "");
+        let empty_tenant = auth_peer("", "peer-1");
+        let oversized_peer = auth_peer("tenant-a", &oversized_str);
         assert_eq!(
-            q.record_corruption(""),
-            Err(ProtoError::MissingRequiredField { field: "peer_id" })
+            q.admit_peer(&empty_agent),
+            Err(ProtoError::MissingRequiredField { field: "agent_id" })
         );
         assert_eq!(
-            q.record_corruption(&oversized_str),
-            Err(ProtoError::LimitExceeded { limit: "peer_id" })
+            q.check_peer(&empty_tenant),
+            Err(ProtoError::MissingRequiredField { field: "tenant_id" })
         );
+        assert_eq!(
+            q.record_corruption(&empty_agent),
+            Err(ProtoError::MissingRequiredField { field: "agent_id" })
+        );
+        assert_eq!(
+            q.record_corruption(&oversized_peer),
+            Err(ProtoError::LimitExceeded { limit: "agent_id" })
+        );
+
+        // Admit two healthy authenticated peers before saturating the offender ledger.
+        let healthy_keep = auth_peer("tenant-a", "healthy-keep");
+        let healthy_turns_bad = auth_peer("tenant-a", "healthy-turns-bad");
+        let unseen_peer = auth_peer("tenant-a", "unseen-peer");
+        assert_eq!(q.admit_peer(&healthy_keep), Ok(()));
+        assert_eq!(q.admit_peer(&healthy_keep), Ok(()));
+        assert_eq!(q.admit_peer(&healthy_turns_bad), Ok(()));
+        assert_eq!(q.admitted_peer_count(), 2);
+        assert!(q.is_admitted(&healthy_keep));
+
         for i in 0..MAX_TRACKED_CAS_PEERS {
-            let pid = alloc::format!("peer-{i}");
+            let pid = auth_peer("tenant-offender", &alloc::format!("peer-{i}"));
             assert_eq!(q.record_corruption(&pid), Ok(1));
         }
         assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS);
         assert_eq!(q.quarantined_peer_count(), MAX_TRACKED_CAS_PEERS);
         assert!(!q.is_saturated());
-        assert_eq!(q.check_peer("unseen-peer"), Ok(()));
+        assert_eq!(q.check_peer(&unseen_peer), Ok(()));
 
         // Releasing one peer reclaims capacity before saturation.
-        assert_eq!(q.release_peer("peer-0"), Some(1));
+        let peer0 = auth_peer("tenant-offender", "peer-0");
+        let peer1 = auth_peer("tenant-offender", "peer-1");
+        let peer2 = auth_peer("tenant-offender", "peer-2");
+        let peer_reclaimed = auth_peer("tenant-offender", "peer-reclaimed");
+        let peer_overflow = auth_peer("tenant-offender", "peer-overflow");
+        assert_eq!(q.release_peer(&peer0), Some(1));
         assert_eq!(q.tracked_peer_count(), MAX_TRACKED_CAS_PEERS - 1);
-        assert_eq!(q.record_corruption("peer-reclaimed"), Ok(1));
+        assert_eq!(q.record_corruption(&peer_reclaimed), Ok(1));
         assert!(!q.is_saturated());
 
-        // Overflow latches saturation denial fail-closed.
+        // Overflow latches saturation fail-closed for new identities while preserving admitted
+        // healthy peers and keeping known offenders quarantined.
         assert_eq!(
-            q.record_corruption("peer-overflow"),
+            q.record_corruption(&peer_overflow),
             Err(ProtoError::LimitExceeded {
                 limit: "max_tracked_cas_peers"
             })
@@ -2733,46 +3035,103 @@ mod tests {
             })
         );
         assert!(q.is_saturated());
-        // Quarantined peer still reports PeerQuarantined; unseen peer fails closed with saturation.
+        // Admitted healthy peers remain usable during offender-ledger saturation, and idempotent
+        // re-admission succeeds.
+        assert_eq!(q.check_peer(&healthy_keep), Ok(()));
+        assert_eq!(q.admit_peer(&healthy_keep), Ok(()));
+        assert_eq!(q.check_peer(&healthy_turns_bad), Ok(()));
+        // Quarantined offender still reports PeerQuarantined; unseen peer fails closed on both
+        // check_peer and admit_peer.
         assert_eq!(
-            q.check_peer("peer-1"),
-            Err(ProtoError::PeerQuarantined("peer-1".to_string()))
+            q.check_peer(&peer1),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-offender/peer-1".to_string()
+            ))
         );
         assert_eq!(
-            q.check_peer("unseen-peer"),
+            q.check_peer(&unseen_peer),
             Err(ProtoError::LimitExceeded {
                 limit: "quarantine_ledger_saturated"
             })
         );
-        // Existing peer can still increment even at capacity.
-        assert_eq!(q.record_corruption("peer-1"), Ok(2));
-        // release_peer does NOT automatically clear saturation latch.
-        assert_eq!(q.release_peer("peer-1"), Some(2));
+        assert_eq!(
+            q.admit_peer(&unseen_peer),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated"
+            })
+        );
+        // If a previously admitted peer serves corrupt data while the offender ledger is saturated,
+        // its admission MUST be revoked immediately so it cannot keep serving traffic.
+        assert_eq!(
+            q.record_corruption(&healthy_turns_bad),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_tracked_cas_peers"
+            })
+        );
+        assert!(!q.is_admitted(&healthy_turns_bad));
+        assert_eq!(
+            q.check_peer(&healthy_turns_bad),
+            Err(ProtoError::LimitExceeded {
+                limit: "quarantine_ledger_saturated"
+            })
+        );
+        assert_eq!(q.check_peer(&healthy_keep), Ok(()));
+
+        // Existing offender can still increment even at capacity.
+        assert_eq!(q.record_corruption(&peer1), Ok(2));
+        // release_peer does NOT automatically clear saturation latch or re-admit.
+        assert_eq!(q.release_peer(&peer1), Some(2));
         assert!(q.is_saturated());
         assert_eq!(
-            q.check_peer("peer-1"),
+            q.check_peer(&peer1),
             Err(ProtoError::LimitExceeded {
                 limit: "quarantine_ledger_saturated"
             })
         );
         // Once capacity is reclaimed below MAX_TRACKED_CAS_PEERS, clear_saturation restores
-        // service for clean peers while preserving all retained quarantines (e.g. peer-2).
+        // service for clean/new peers while preserving both retained quarantines (peer2) and
+        // retained admitted peers (healthy_keep).
         assert_eq!(q.clear_saturation(), Ok(()));
         assert!(!q.is_saturated());
-        assert_eq!(q.check_peer("unseen-peer"), Ok(()));
-        assert_eq!(q.check_peer("peer-1"), Ok(()));
+        assert!(q.is_admitted(&healthy_keep));
+        assert_eq!(q.check_peer(&unseen_peer), Ok(()));
+        assert_eq!(q.check_peer(&peer1), Ok(()));
         assert_eq!(
-            q.check_peer("peer-2"),
-            Err(ProtoError::PeerQuarantined("peer-2".to_string()))
+            q.check_peer(&peer2),
+            Err(ProtoError::PeerQuarantined(
+                "tenant-offender/peer-2".to_string()
+            ))
         );
-        assert_eq!(q.violation_count("peer-2"), 1);
+        assert_eq!(q.violation_count(&peer2), 1);
+        // Revoking an admitted peer frees its slot cleanly.
+        assert!(q.revoke_admitted_peer(&healthy_keep));
+        assert!(!q.revoke_admitted_peer(&healthy_keep));
+        assert_eq!(q.admitted_peer_count(), 0);
         // Operator clear_all recovers cleanly.
         q.clear_all();
         assert!(!q.is_saturated());
+        assert_eq!(q.admitted_peer_count(), 0);
         assert_eq!(q.tracked_peer_count(), 0);
         assert_eq!(q.quarantined_peer_count(), 0);
-        assert_eq!(q.check_peer("unseen-peer"), Ok(()));
-        assert_eq!(q.violation_count("peer-2"), 0);
+        assert_eq!(q.check_peer(&unseen_peer), Ok(()));
+        assert_eq!(q.violation_count(&peer2), 0);
+
+        // Admitted-peer set enforces MAX_ADMITTED_CAS_PEERS cap and reclaims slots on revocation.
+        for i in 0..MAX_ADMITTED_CAS_PEERS {
+            let p = auth_peer("tenant-admitted", &alloc::format!("healthy-{i}"));
+            assert_eq!(q.admit_peer(&p), Ok(()));
+        }
+        assert_eq!(q.admitted_peer_count(), MAX_ADMITTED_CAS_PEERS);
+        let extra_admitted = auth_peer("tenant-admitted", "healthy-overflow");
+        assert_eq!(
+            q.admit_peer(&extra_admitted),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_admitted_cas_peers"
+            })
+        );
+        let first_admitted = auth_peer("tenant-admitted", "healthy-0");
+        assert!(q.revoke_admitted_peer(&first_admitted));
+        assert_eq!(q.admit_peer(&extra_admitted), Ok(()));
     }
 
     #[test]
@@ -3072,6 +3431,7 @@ mod tests {
                 holder_agent_id: max_str.clone(),
                 audience_peer_id: max_str.clone(),
                 object_digest: dummy_digest,
+                not_before_unix_secs: 1,
                 expires_at_unix_secs: 100,
             },
         };
@@ -3104,9 +3464,11 @@ mod tests {
             );
         }
 
-        // Exact MAX_FIELD_STRING_BYTES on CasPeerQuarantine peer_id succeeds.
+        // Exact MAX_FIELD_STRING_BYTES on CasPeerQuarantine authenticated peer identity succeeds.
         let mut q = CasPeerQuarantine::new();
-        assert_eq!(q.record_corruption(&max_str), Ok(1));
+        let max_peer = auth_peer(&max_str, &max_str);
+        assert_eq!(q.admit_peer(&max_peer), Ok(()));
+        assert_eq!(q.record_corruption(&max_peer), Ok(1));
     }
 
     #[test]

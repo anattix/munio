@@ -1,9 +1,10 @@
 //! Proto3 wire codec, canonical `CanonicalCarrier` / `ErrorCarrier` / `ResponseCarrier`,
 //! MCJ-1 `ErrorDetail`, and `google.rpc.Status` (`grpc-status-details-bin`) support.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::fmt;
 use core::hint::black_box;
 
@@ -288,6 +289,100 @@ pub(crate) fn push_unknown_field(
     )
 }
 
+/// Decoded `(field_tag, wire_type, raw_value_slice)` tuple yielded by [`ProtoFieldCursor`].
+pub(crate) type RawProtoField<'a> = (u32, WireType, &'a [u8]);
+
+/// Sequential Proto3 field decoder yielding [`RawProtoField`] tuples over a wire buffer
+/// without repeating key/value slice advancement across message decoders.
+pub(crate) struct ProtoFieldCursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> ProtoFieldCursor<'a> {
+    #[must_use]
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    pub(crate) fn next_field(&mut self) -> Result<Option<RawProtoField<'a>>, ProtoError> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let (tag, wire_type, key_len) = decode_key(self.rest)?;
+        self.rest = &self.rest[key_len..];
+        let (raw, val_len) = read_wire_value(self.rest, wire_type)?;
+        self.rest = &self.rest[val_len..];
+        Ok(Some((tag, wire_type, raw)))
+    }
+}
+
+/// Raw exclusive oneof outcome (`tag 1 = success`, `tag 2 = error`) extracted from a Proto3
+/// response carrier envelope before inner-message verification.
+pub(crate) enum RawResponseOutcome<'a> {
+    Success(&'a [u8]),
+    Error(&'a [u8]),
+}
+
+/// Decode the outer oneof envelope shared by [`ResponseCarrier`] and
+/// [`crate::cas::CasChunkResponseCarrier`], enforcing `max_bytes`, duplicate-tag rejection,
+/// unknown-field budgets, and exclusive non-empty `success` vs `error` presence.
+pub(crate) fn decode_response_outcome_fields(
+    bytes: &[u8],
+    max_bytes: u32,
+) -> Result<(RawResponseOutcome<'_>, Vec<UnknownField>), ProtoError> {
+    if bytes.len() > max_bytes as usize {
+        return Err(ProtoError::MessageTooLarge {
+            actual: bytes.len(),
+            limit: max_bytes,
+        });
+    }
+
+    let mut success_raw: Option<&[u8]> = None;
+    let mut error_raw: Option<&[u8]> = None;
+    let mut unknown_fields: Vec<UnknownField> = Vec::new();
+    let mut unknown_bytes: usize = 0;
+
+    let mut cursor = ProtoFieldCursor::new(bytes);
+    while let Some((tag, wire_type, raw)) = cursor.next_field()? {
+        match tag {
+            1 => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(ProtoError::MalformedProtobuf {
+                        reason: "unexpected_wire_type",
+                    });
+                }
+                if success_raw.is_some() {
+                    return Err(ProtoError::DuplicateCarrierField { tag: 1 });
+                }
+                success_raw = Some(raw);
+            }
+            2 => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(ProtoError::MalformedProtobuf {
+                        reason: "unexpected_wire_type",
+                    });
+                }
+                if error_raw.is_some() {
+                    return Err(ProtoError::DuplicateCarrierField { tag: 2 });
+                }
+                error_raw = Some(raw);
+            }
+            _ => {
+                push_unknown_field(&mut unknown_fields, &mut unknown_bytes, tag, wire_type, raw)?;
+            }
+        }
+    }
+
+    let raw_outcome = match (success_raw, error_raw) {
+        (None, None) => return Err(ProtoError::EmptyResponseOutcome),
+        (Some(_), Some(_)) => return Err(ProtoError::AmbiguousResponseOutcome),
+        (Some(raw), None) => RawResponseOutcome::Success(raw),
+        (None, Some(raw)) => RawResponseOutcome::Error(raw),
+    };
+
+    Ok((raw_outcome, unknown_fields))
+}
+
 fn parse_utf8_bounded(bytes: &[u8], field: &'static str) -> Result<String, ProtoError> {
     if bytes.len() > MAX_FIELD_STRING_BYTES {
         return Err(ProtoError::LimitExceeded { limit: field });
@@ -461,13 +556,18 @@ impl CanonicalCarrier {
     /// Canonicalize `raw_json` under MCJ-1, compute its unkeyed structural integrity digest, and
     /// build a [`CanonicalCarrier`].
     ///
+    /// `critical_extensions` has set semantics represented in strict ascending byte-lexicographic
+    /// order so equivalent extension sets always yield identical canonical carrier representations
+    /// and metadata-bound digests; duplicate or non-ascending entries are rejected fail-closed.
+    ///
     /// This digest does not authenticate sender origin; see [`CanonicalCarrier`] for the security
     /// boundary.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::MissingRequiredField`], [`ProtoError::LimitExceeded`], or
-    /// [`ProtoError::InvalidCanonicalJson`] when inputs violate carrier or MCJ-1 constraints.
+    /// Returns [`ProtoError::MissingRequiredField`], [`ProtoError::LimitExceeded`],
+    /// [`ProtoError::MalformedProtobuf`], or [`ProtoError::InvalidCanonicalJson`] when inputs
+    /// violate carrier, extension-ordering, or MCJ-1 constraints.
     pub fn build_verified(
         schema_id: &str,
         raw_json: &str,
@@ -496,8 +596,7 @@ impl CanonicalCarrier {
                 limit: "critical_extensions",
             });
         }
-        let mut ext_owned = Vec::with_capacity(critical_extensions.len());
-        let mut seen_ext = BTreeSet::new();
+        let mut ext_owned: Vec<String> = Vec::with_capacity(critical_extensions.len());
         for &ext in critical_extensions {
             if ext.is_empty() {
                 return Err(ProtoError::MissingRequiredField {
@@ -509,10 +608,20 @@ impl CanonicalCarrier {
                     limit: "critical_extensions",
                 });
             }
-            if !seen_ext.insert(ext) {
-                return Err(ProtoError::MalformedProtobuf {
-                    reason: "duplicate_critical_extension",
-                });
+            if let Some(prev) = ext_owned.last() {
+                match prev.as_bytes().cmp(ext.as_bytes()) {
+                    Ordering::Equal => {
+                        return Err(ProtoError::MalformedProtobuf {
+                            reason: "duplicate_critical_extension",
+                        });
+                    }
+                    Ordering::Greater => {
+                        return Err(ProtoError::MalformedProtobuf {
+                            reason: "unsorted_critical_extensions",
+                        });
+                    }
+                    Ordering::Less => {}
+                }
             }
             ext_owned.push(ext.to_string());
         }
@@ -620,17 +729,11 @@ impl CanonicalCarrier {
         let mut digest_bytes: Option<Vec<u8>> = None;
         let mut request_id: Option<String> = None;
         let mut critical_extensions: Vec<String> = Vec::new();
-        let mut seen_ext: BTreeSet<String> = BTreeSet::new();
         let mut unknown_fields: Vec<UnknownField> = Vec::new();
         let mut unknown_bytes: usize = 0;
 
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
-
+        let mut cursor = ProtoFieldCursor::new(bytes);
+        while let Some((tag, wire_type, raw)) = cursor.next_field()? {
             match tag {
                 1 => {
                     if wire_type != WireType::LengthDelimited {
@@ -704,10 +807,20 @@ impl CanonicalCarrier {
                             field: "critical_extensions",
                         });
                     }
-                    if !seen_ext.insert(ext.clone()) {
-                        return Err(ProtoError::MalformedProtobuf {
-                            reason: "duplicate_critical_extension",
-                        });
+                    if let Some(prev) = critical_extensions.last() {
+                        match prev.as_bytes().cmp(ext.as_bytes()) {
+                            Ordering::Equal => {
+                                return Err(ProtoError::MalformedProtobuf {
+                                    reason: "duplicate_critical_extension",
+                                });
+                            }
+                            Ordering::Greater => {
+                                return Err(ProtoError::MalformedProtobuf {
+                                    reason: "unsorted_critical_extensions",
+                                });
+                            }
+                            Ordering::Less => {}
+                        }
                     }
                     critical_extensions.push(ext);
                 }
@@ -1177,13 +1290,8 @@ impl ErrorCarrier {
         let mut unknown_fields: Vec<UnknownField> = Vec::new();
         let mut unknown_bytes: usize = 0;
 
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
-
+        let mut cursor = ProtoFieldCursor::new(bytes);
+        while let Some((tag, wire_type, raw)) = cursor.next_field()? {
             if tag == 7 {
                 if wire_type != WireType::LengthDelimited {
                     return Err(ProtoError::MalformedProtobuf {
@@ -1311,64 +1419,9 @@ impl ResponseCarrier {
         expected_schema: &'static str,
         supported_critical_extensions: &[&str],
     ) -> Result<Self, ProtoError> {
-        if bytes.len() > max_bytes as usize {
-            return Err(ProtoError::MessageTooLarge {
-                actual: bytes.len(),
-                limit: max_bytes,
-            });
-        }
-
-        let mut success_raw: Option<&[u8]> = None;
-        let mut error_raw: Option<&[u8]> = None;
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
-        let mut unknown_bytes: usize = 0;
-
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
-
-            match tag {
-                1 => {
-                    if wire_type != WireType::LengthDelimited {
-                        return Err(ProtoError::MalformedProtobuf {
-                            reason: "unexpected_wire_type",
-                        });
-                    }
-                    if success_raw.is_some() {
-                        return Err(ProtoError::DuplicateCarrierField { tag: 1 });
-                    }
-                    success_raw = Some(raw);
-                }
-                2 => {
-                    if wire_type != WireType::LengthDelimited {
-                        return Err(ProtoError::MalformedProtobuf {
-                            reason: "unexpected_wire_type",
-                        });
-                    }
-                    if error_raw.is_some() {
-                        return Err(ProtoError::DuplicateCarrierField { tag: 2 });
-                    }
-                    error_raw = Some(raw);
-                }
-                _ => {
-                    push_unknown_field(
-                        &mut unknown_fields,
-                        &mut unknown_bytes,
-                        tag,
-                        wire_type,
-                        raw,
-                    )?;
-                }
-            }
-        }
-
-        let outcome = match (success_raw, error_raw) {
-            (None, None) => return Err(ProtoError::EmptyResponseOutcome),
-            (Some(_), Some(_)) => return Err(ProtoError::AmbiguousResponseOutcome),
-            (Some(raw), None) => {
+        let (raw_outcome, unknown_fields) = decode_response_outcome_fields(bytes, max_bytes)?;
+        let outcome = match raw_outcome {
+            RawResponseOutcome::Success(raw) => {
                 let carrier = CanonicalCarrier::decode_and_verify(
                     raw,
                     max_bytes,
@@ -1377,7 +1430,7 @@ impl ResponseCarrier {
                 )?;
                 ResponseOutcome::Success(carrier)
             }
-            (None, Some(raw)) => {
+            RawResponseOutcome::Error(raw) => {
                 let (carrier, detail) = ErrorCarrier::decode_and_verify(raw, max_bytes)?;
                 ResponseOutcome::Error { carrier, detail }
             }
@@ -1468,12 +1521,8 @@ impl ProtobufAny {
         let mut type_url: Option<String> = None;
         let mut value: Option<Vec<u8>> = None;
         let mut unknown_fields: Vec<UnknownField> = Vec::new();
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
+        let mut cursor = ProtoFieldCursor::new(bytes);
+        while let Some((tag, wire_type, raw)) = cursor.next_field()? {
             match tag {
                 1 => {
                     if wire_type != WireType::LengthDelimited {
@@ -1619,12 +1668,8 @@ impl GoogleRpcStatus {
         let mut unknown_fields: Vec<UnknownField> = Vec::new();
         let mut total_unknown_count: usize = 0;
         let mut total_unknown_bytes: usize = 0;
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let (tag, wire_type, key_len) = decode_key(rest)?;
-            rest = &rest[key_len..];
-            let (raw, val_len) = read_wire_value(rest, wire_type)?;
-            rest = &rest[val_len..];
+        let mut cursor = ProtoFieldCursor::new(bytes);
+        while let Some((tag, wire_type, raw)) = cursor.next_field()? {
             match tag {
                 1 => {
                     if wire_type != WireType::Varint {
@@ -1978,14 +2023,38 @@ mod tests {
                     Err(ProtoError::DigestMismatch)
                 );
 
+                // Non-ascending extension order is rejected even with a matching recomputed digest.
                 let mut reordered_ext = ext_carrier.clone();
                 reordered_ext.critical_extensions =
                     alloc::vec!["ext.b".to_string(), "ext.a".to_string()];
+                reordered_ext.digest_bytes = DigestAlgorithm::Sha256
+                    .compute_carrier_digest(
+                        "AgentHello",
+                        "req-1",
+                        &["ext.b", "ext.a"],
+                        reordered_ext.canonical_bytes(),
+                    )
+                    .unwrap_or_default();
                 assert_eq!(
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &reordered_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &["ext.a", "ext.b"],
+                    ),
+                    Err(ProtoError::MalformedProtobuf {
+                        reason: "unsorted_critical_extensions",
+                    })
+                );
+
+                // Substituting a different valid ascending extension set fails digest verification.
+                let mut swapped_ext = ext_carrier.clone();
+                swapped_ext.critical_extensions =
+                    alloc::vec!["ext.a".to_string(), "ext.c".to_string()];
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &swapped_ext.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &["ext.a", "ext.b", "ext.c"],
                     ),
                     Err(ProtoError::DigestMismatch)
                 );
@@ -2429,6 +2498,30 @@ mod tests {
             })
         );
         assert_eq!(
+            CanonicalCarrier::build_verified(
+                "S",
+                "{}",
+                DigestAlgorithm::Sha256,
+                "r",
+                &["ext.a", "ext.a"]
+            ),
+            Err(ProtoError::MalformedProtobuf {
+                reason: "duplicate_critical_extension"
+            })
+        );
+        assert_eq!(
+            CanonicalCarrier::build_verified(
+                "S",
+                "{}",
+                DigestAlgorithm::Sha256,
+                "r",
+                &["ext.b", "ext.a"]
+            ),
+            Err(ProtoError::MalformedProtobuf {
+                reason: "unsorted_critical_extensions"
+            })
+        );
+        assert_eq!(
             CanonicalCarrier::build_verified("S", "{bad", DigestAlgorithm::Sha256, "r", &[]),
             Err(ProtoError::InvalidCanonicalJson {
                 reason: "mcj1_parse_failed"
@@ -2519,7 +2612,7 @@ mod tests {
             );
             let mut too_many_ext_wire = base.encode();
             for i in 0..=MAX_CRITICAL_EXTENSIONS {
-                encode_string_field(6, &alloc::format!("e{i}"), &mut too_many_ext_wire);
+                encode_string_field(6, &alloc::format!("e{i:02}"), &mut too_many_ext_wire);
             }
             assert_eq!(
                 CanonicalCarrier::decode_any_schema_and_verify(
@@ -3182,7 +3275,7 @@ mod tests {
                 if i == 0 {
                     max_str.clone()
                 } else {
-                    alloc::format!("ext-{i}")
+                    alloc::format!("ext-{i:02}")
                 }
             })
             .collect();

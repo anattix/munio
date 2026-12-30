@@ -1,7 +1,5 @@
 //! Registered RPC catalogs for `munio.agent.v1.AgentService` and `munio.cas.v1.CasService`.
 
-use alloc::string::ToString;
-
 use crate::error::ProtoError;
 use crate::limits::AgentWireLimits;
 
@@ -327,6 +325,11 @@ impl RpcDescriptor {
 
 /// Resolve a gRPC `:path` into its registered [`RpcDescriptor`].
 ///
+/// Unrecognized paths are truncated to at most
+/// [`crate::error::MAX_DIAGNOSTIC_VALUE_BYTES`] UTF-8 bytes before constructing
+/// [`ProtoError::UnknownRpcPath`] so oversized untrusted `:path` inputs cannot trigger
+/// unbounded diagnostic allocations.
+///
 /// # Errors
 ///
 /// Returns [`ProtoError::UnknownRpcPath`] for any unregistered or malformed path.
@@ -343,12 +346,15 @@ pub fn resolve_rpc_path(path: &str) -> Result<RpcDescriptor, ProtoError> {
             return Ok(desc);
         }
     }
-    Err(ProtoError::UnknownRpcPath(path.to_string()))
+    Err(ProtoError::UnknownRpcPath(
+        crate::error::bound_diagnostic_string(path),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
+    use alloc::string::ToString;
 
     use super::*;
 
@@ -436,5 +442,21 @@ mod tests {
                 "/munio.cas.v1.CasService/SubmitPlan".to_string()
             ))
         );
+
+        // Oversized unrecognized RPC paths are bounded before allocation.
+        let huge_path = alloc::format!("/{}", "a".repeat(10_000));
+        match resolve_rpc_path(&huge_path) {
+            Err(ProtoError::UnknownRpcPath(bounded)) => {
+                assert_eq!(bounded.len(), crate::error::MAX_DIAGNOSTIC_VALUE_BYTES);
+                assert!(bounded.starts_with("/aaa"));
+                assert!(bounded.ends_with("..."));
+            }
+            other => {
+                assert_eq!(
+                    other,
+                    Err(ProtoError::UnknownRpcPath(alloc::string::String::new()))
+                );
+            }
+        }
     }
 }
