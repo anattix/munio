@@ -1,4 +1,5 @@
-//! Protected-origin classification and fail-closed custody interception for application payloads.
+//! Protected-origin classification, payload-bound admission, and fail-closed custody interception
+//! for application payloads.
 //!
 //! `munio-app` is the registered origin boundary for four protected payload classes:
 //! - [`SealedResourceValue`] (`sealed-resource-value`)
@@ -9,10 +10,12 @@
 //! Every protected payload is routed exclusively to
 //! [`munio_custody::protection::seal_protected_payload`] behind [`ProductionHqcStopGate`], which
 //! fails closed with `LIM-PROTECTED-CLASS-HQC` (`crypto_profile_unavailable`, exit code `8`) until
-//! HQC-3 production qualification completes. Only payloads whose [`PayloadFeatures`] classify as
-//! [`PayloadClass::Unprotected`] may enter a [`Clear<T>`] carrier.
+//! HQC-3 production qualification completes. Only statically typed [`Clear<T>`] (`T: Unprotected`)
+//! values and inspected zero-extension canonical plans may enter [`AdmittedUnprotectedPayload`],
+//! binding classification strictly to the payload bytes actually exported or sealed.
 
-use munio_contracts::ids::TenantId;
+use munio_contracts::digest::{Sha3_512Digest, Sha256Digest, Sha384Digest, Sha512Digest};
+use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::protection::{
     Backup, Clear, EvidenceWithPii, PayloadClass, PayloadMode, PlanWithSealedRefs, ProtectedClass,
     RequiredSuite, Sealed, SealedResourceValue, Unprotected,
@@ -24,9 +27,320 @@ use munio_crypto::registry::{
 use munio_custody::keyset::RecipientCustodyStore;
 use munio_custody::mne::EncryptedEnvelope;
 use munio_custody::protection::{ProductionHqcStopGate, seal_protected_payload};
+use munio_kernel::planner::validate_plan_bytes;
 use munio_kernel::protection::{PayloadFeatures, classify, payload_mode, required_suite};
 
 use crate::error::AppError;
+
+mod sealed {
+    pub trait CanonicalUnprotectedSealed {}
+}
+
+/// Sealed canonical byte encoder for [`Unprotected`] contract types admitted into
+/// [`AdmittedUnprotectedPayload`].
+///
+/// Downstream crates cannot implement `CanonicalUnprotectedValue` for arbitrary or secret-bearing
+/// types:
+///
+/// ```compile_fail
+/// use munio_app::protection::CanonicalUnprotectedValue;
+///
+/// struct SecretBlob(Vec<u8>);
+/// impl CanonicalUnprotectedValue for SecretBlob {
+///     fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+///         self.0.clone()
+///     }
+/// }
+/// ```
+pub trait CanonicalUnprotectedValue: Unprotected + sealed::CanonicalUnprotectedSealed {
+    /// Deterministically encode this unprotected contract value into domain-tagged canonical bytes.
+    #[must_use]
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8>;
+}
+
+impl sealed::CanonicalUnprotectedSealed for TenantId {}
+impl CanonicalUnprotectedValue for TenantId {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:tenant-id:{}", self.as_str()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for PrincipalId {}
+impl CanonicalUnprotectedValue for PrincipalId {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:principal-id:{}", self.as_str()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for Sha256Digest {}
+impl CanonicalUnprotectedValue for Sha256Digest {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:sha256:{}", self.to_hex()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for Sha384Digest {}
+impl CanonicalUnprotectedValue for Sha384Digest {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:sha384:{}", self.to_hex()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for Sha512Digest {}
+impl CanonicalUnprotectedValue for Sha512Digest {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:sha512:{}", self.to_hex()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for Sha3_512Digest {}
+impl CanonicalUnprotectedValue for Sha3_512Digest {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:sha3-512:{}", self.to_hex()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for PayloadClass {}
+impl CanonicalUnprotectedValue for PayloadClass {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:payload-class:{}", self.as_str()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for PayloadMode {}
+impl CanonicalUnprotectedValue for PayloadMode {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:payload-mode:{}", self.as_str()).into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for RequiredSuite {}
+impl CanonicalUnprotectedValue for RequiredSuite {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!(
+            "munio:clear:required-suite:{}",
+            self.suite_id().unwrap_or("none")
+        )
+        .into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for u64 {}
+impl CanonicalUnprotectedValue for u64 {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:u64:{self}").into_bytes()
+    }
+}
+
+impl sealed::CanonicalUnprotectedSealed for bool {}
+impl CanonicalUnprotectedValue for bool {
+    fn encode_canonical_unprotected_bytes(&self) -> Vec<u8> {
+        format!("munio:clear:bool:{self}").into_bytes()
+    }
+}
+
+/// Authoritative typed application origin payload whose protection class is derived strictly from
+/// the typed object itself inside `munio-app` rather than from caller-supplied flags paired with
+/// arbitrary bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginPayload<'a> {
+    /// Typed unprotected tenant identifier.
+    ClearTenantId(Clear<TenantId>),
+    /// Typed unprotected principal identifier.
+    ClearPrincipalId(Clear<PrincipalId>),
+    /// Typed unprotected SHA-256 digest.
+    ClearSha256(Clear<Sha256Digest>),
+    /// Typed unprotected SHA-384 digest.
+    ClearSha384(Clear<Sha384Digest>),
+    /// Typed unprotected SHA-512 digest.
+    ClearSha512(Clear<Sha512Digest>),
+    /// Typed unprotected SHA3-512 digest.
+    ClearSha3_512(Clear<Sha3_512Digest>),
+    /// Typed unprotected payload-class token.
+    ClearPayloadClass(Clear<PayloadClass>),
+    /// Typed unprotected payload-mode token.
+    ClearPayloadMode(Clear<PayloadMode>),
+    /// Typed unprotected required-suite token.
+    ClearRequiredSuite(Clear<RequiredSuite>),
+    /// Typed unprotected unsigned integer metadata.
+    ClearU64(Clear<u64>),
+    /// Typed unprotected boolean metadata.
+    ClearBool(Clear<bool>),
+    /// Raw canonical plan bytes inspected inside `munio-app` (rejected as
+    /// [`PayloadClass::PlanWithSealedRefs`] whenever any top-level or action extension field is
+    /// present).
+    PlanBytes(&'a [u8]),
+    /// Protected escrowed secret material ([`PayloadClass::EscrowSecret`]).
+    EscrowSecret(&'a [u8]),
+    /// Protected sealed resource value ([`PayloadClass::SealedResourceValue`]).
+    SealedResourceValue(&'a [u8]),
+    /// Protected offline bundle at rest ([`PayloadClass::BundleAtRest`]).
+    BundleAtRest(&'a [u8]),
+    /// Protected backup payload ([`PayloadClass::Backup`]).
+    Backup(&'a [u8]),
+    /// Protected evidence record containing PII ([`PayloadClass::EvidenceWithPii`]).
+    EvidenceWithPii(&'a [u8]),
+    /// Protected plan referencing sealed payloads ([`PayloadClass::PlanWithSealedRefs`]).
+    PlanWithSealedRefs(&'a [u8]),
+}
+
+/// Payload-bound admitted carrier whose inner bytes are strictly produced inside `munio-app` from
+/// either a statically [`Unprotected`] [`Clear<T>`] value or an inspected zero-extension canonical
+/// v1 plan.
+///
+/// Direct struct-literal construction from arbitrary bytes is rejected at compile time:
+///
+/// ```compile_fail
+/// use munio_app::protection::AdmittedUnprotectedPayload;
+///
+/// let _forged = AdmittedUnprotectedPayload {
+///     bytes: b"secret-material".to_vec(),
+/// };
+/// ```
+///
+/// Protected contract marker types cannot enter [`AdmittedUnprotectedPayload::from_clear`]:
+///
+/// ```compile_fail
+/// use munio_app::protection::AdmittedUnprotectedPayload;
+/// use munio_contracts::protection::{Clear, EscrowSecret};
+///
+/// let _forbidden = AdmittedUnprotectedPayload::from_clear(&Clear::new(EscrowSecret));
+/// ```
+///
+/// Arbitrary byte buffers cannot enter [`AdmittedUnprotectedPayload::from_clear`]:
+///
+/// ```compile_fail
+/// use munio_app::protection::AdmittedUnprotectedPayload;
+/// use munio_contracts::protection::Clear;
+///
+/// let _forbidden = AdmittedUnprotectedPayload::from_clear(&Clear::new(vec![1u8, 2, 3]));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedUnprotectedPayload {
+    bytes: Vec<u8>,
+}
+
+impl AdmittedUnprotectedPayload {
+    /// Admit a statically [`Unprotected`] [`Clear<T>`] value by canonically serializing its exact
+    /// inner value inside `munio-app`.
+    #[must_use]
+    pub fn from_clear<T: CanonicalUnprotectedValue>(value: &Clear<T>) -> Self {
+        Self {
+            bytes: value.get().encode_canonical_unprotected_bytes(),
+        }
+    }
+
+    /// Inspect raw canonical plan bytes inside `munio-app` and admit their exact normalized MCJ-1
+    /// bytes only when the plan is strictly closed schema v1 with zero unknown top-level or action
+    /// extension fields (which may carry sealed references or sealed resource values).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] if `raw_plan_bytes` fails canonical plan validation, or
+    /// [`AppError::CryptoProfileUnavailable`] (`LIM-PROTECTED-CLASS-HQC`, exit code `8`) if any
+    /// top-level or action extension field is present.
+    pub fn from_clear_plan(raw_plan_bytes: &[u8]) -> Result<Self, AppError> {
+        let compiled =
+            validate_plan_bytes(raw_plan_bytes).map_err(|err| AppError::from_kernel_error(&err))?;
+        let has_plan_extensions = !compiled.snapshot().extra_fields.is_empty()
+            || compiled
+                .snapshot()
+                .actions
+                .iter()
+                .any(|action| !action.extra_fields.is_empty());
+        let features = PayloadFeatures {
+            has_plan_sealed_refs: has_plan_extensions,
+            ..PayloadFeatures::default()
+        };
+        let classification = OriginClassification::from_features(&features);
+        if classification.is_protected() {
+            return Err(AppError::protected_class_stop_gate(format!(
+                "plan carrying extension fields classifies as `{}` and cannot enter an unprotected carrier",
+                classification.payload_class.as_str()
+            )));
+        }
+        Ok(Self {
+            bytes: compiled.canonical_bytes().to_vec(),
+        })
+    }
+
+    /// Derive payload classification directly from a typed [`OriginPayload`] and admit its exact
+    /// canonical bytes if and only if the derived class is [`PayloadClass::Unprotected`].
+    ///
+    /// Every protected [`OriginPayload`] variant and any plan carrying extension fields fails
+    /// closed with `LIM-PROTECTED-CLASS-HQC` (exit code `8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::CryptoProfileUnavailable`] for every protected payload class or
+    /// [`AppError::Validation`] if [`OriginPayload::PlanBytes`] is not a valid canonical plan.
+    pub fn admit_origin(payload: &OriginPayload<'_>) -> Result<Self, AppError> {
+        match payload {
+            OriginPayload::ClearTenantId(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearPrincipalId(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearSha256(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearSha384(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearSha512(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearSha3_512(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearPayloadClass(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearPayloadMode(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearRequiredSuite(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearU64(v) => Ok(Self::from_clear(v)),
+            OriginPayload::ClearBool(v) => Ok(Self::from_clear(v)),
+            OriginPayload::PlanBytes(raw) => Self::from_clear_plan(raw),
+            OriginPayload::EscrowSecret(_) => Err(protected_origin_stop_gate(&PayloadFeatures {
+                has_escrow_secret: true,
+                ..PayloadFeatures::default()
+            })),
+            OriginPayload::SealedResourceValue(_) => {
+                Err(protected_origin_stop_gate(&PayloadFeatures {
+                    has_sealed_resource_value: true,
+                    ..PayloadFeatures::default()
+                }))
+            }
+            OriginPayload::BundleAtRest(_) => Err(protected_origin_stop_gate(&PayloadFeatures {
+                is_bundle_at_rest: true,
+                ..PayloadFeatures::default()
+            })),
+            OriginPayload::Backup(_) => Err(protected_origin_stop_gate(&PayloadFeatures {
+                is_backup: true,
+                ..PayloadFeatures::default()
+            })),
+            OriginPayload::EvidenceWithPii(_) => {
+                Err(protected_origin_stop_gate(&PayloadFeatures {
+                    has_evidence_pii: true,
+                    ..PayloadFeatures::default()
+                }))
+            }
+            OriginPayload::PlanWithSealedRefs(_) => {
+                Err(protected_origin_stop_gate(&PayloadFeatures {
+                    has_plan_sealed_refs: true,
+                    ..PayloadFeatures::default()
+                }))
+            }
+        }
+    }
+
+    /// Borrow the admitted canonical unprotected payload bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Guaranteed payload protection class of this admitted carrier (`PayloadClass::Unprotected`).
+    #[must_use]
+    pub const fn payload_class(&self) -> PayloadClass {
+        PayloadClass::Unprotected
+    }
+}
+
+fn protected_origin_stop_gate(features: &PayloadFeatures) -> AppError {
+    let classification = OriginClassification::from_features(features);
+    AppError::protected_class_stop_gate(format!(
+        "protected origin payload `{}` cannot enter an unprotected carrier and requires sealed mne3 custody",
+        classification.payload_class.as_str()
+    ))
+}
 
 /// Derived classification, carrier mode, and required suite for an application origin payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +752,155 @@ mod tests {
                 return Err("expected synthetic classification mismatch refusal".into());
             };
             assert_eq!(cls_err.code(), "protected_origin_class_mismatch");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_unprotected_payload_binds_all_clear_contract_values_and_refuses_protected_origins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant_id = test_tenant()?;
+        let principal_id = PrincipalId::parse("operator-01")?;
+        let d256 = Sha256Digest::from_bytes([0x11; 32]);
+        let d384 = Sha384Digest::from_bytes([0x22; 48]);
+        let d512 = Sha512Digest::from_bytes([0x33; 64]);
+        let d3_512 = Sha3_512Digest::from_bytes([0x44; 64]);
+
+        let cases = [
+            (
+                OriginPayload::ClearTenantId(Clear::new(tenant_id.clone())),
+                format!("munio:clear:tenant-id:{}", tenant_id.as_str()),
+            ),
+            (
+                OriginPayload::ClearPrincipalId(Clear::new(principal_id.clone())),
+                format!("munio:clear:principal-id:{}", principal_id.as_str()),
+            ),
+            (
+                OriginPayload::ClearSha256(Clear::new(d256)),
+                format!("munio:clear:sha256:{}", d256.to_hex()),
+            ),
+            (
+                OriginPayload::ClearSha384(Clear::new(d384)),
+                format!("munio:clear:sha384:{}", d384.to_hex()),
+            ),
+            (
+                OriginPayload::ClearSha512(Clear::new(d512)),
+                format!("munio:clear:sha512:{}", d512.to_hex()),
+            ),
+            (
+                OriginPayload::ClearSha3_512(Clear::new(d3_512)),
+                format!("munio:clear:sha3-512:{}", d3_512.to_hex()),
+            ),
+            (
+                OriginPayload::ClearPayloadClass(Clear::new(PayloadClass::Unprotected)),
+                "munio:clear:payload-class:unprotected".to_owned(),
+            ),
+            (
+                OriginPayload::ClearPayloadMode(Clear::new(PayloadMode::Clear)),
+                "munio:clear:payload-mode:clear".to_owned(),
+            ),
+            (
+                OriginPayload::ClearRequiredSuite(Clear::new(RequiredSuite::None)),
+                "munio:clear:required-suite:none".to_owned(),
+            ),
+            (
+                OriginPayload::ClearRequiredSuite(Clear::new(RequiredSuite::Mne3)),
+                format!(
+                    "munio:clear:required-suite:{}",
+                    munio_contracts::protection::MNE3_SUITE_ID
+                ),
+            ),
+            (
+                OriginPayload::ClearU64(Clear::new(42)),
+                "munio:clear:u64:42".to_owned(),
+            ),
+            (
+                OriginPayload::ClearBool(Clear::new(true)),
+                "munio:clear:bool:true".to_owned(),
+            ),
+        ];
+
+        for (origin, expected) in &cases {
+            let admitted = AdmittedUnprotectedPayload::admit_origin(origin)?;
+            assert_eq!(admitted.payload_class(), PayloadClass::Unprotected);
+            assert_eq!(admitted.as_bytes(), expected.as_bytes());
+        }
+
+        // Strict schema-v1 clear plan (zero unknown extension fields) is admitted with exact
+        // normalized canonical MCJ-1 bytes.
+        let clear_plan_raw = concat!(
+            r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","#,
+            r#""plan_id":"plan-clear-01","actions":[{"action_id":"a1","target":"host-1","kind":"verify","priority":1}]}"#
+        );
+        let admitted_plan = AdmittedUnprotectedPayload::admit_origin(&OriginPayload::PlanBytes(
+            clear_plan_raw.as_bytes(),
+        ))?;
+        assert_eq!(admitted_plan.payload_class(), PayloadClass::Unprotected);
+        assert!(
+            std::str::from_utf8(admitted_plan.as_bytes())?
+                .contains("\"plan_id\":\"plan-clear-01\"")
+        );
+
+        // Plans with top-level or action-level extension fields fail closed with
+        // LIM-PROTECTED-CLASS-HQC because extension fields may carry sealed references.
+        let top_ext_plan = concat!(
+            r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","#,
+            r#""plan_id":"plan-ext-01","sealed_refs":["env-1"],"actions":[{"action_id":"a1","target":"host-1","kind":"verify","priority":1}]}"#
+        );
+        let Err(top_ext_err) = AdmittedUnprotectedPayload::from_clear_plan(top_ext_plan.as_bytes())
+        else {
+            return Err("expected top-level plan extension refusal".into());
+        };
+        assert_eq!(
+            top_ext_err.exit_code(),
+            MunioExitCode::CryptoProfileUnavailable
+        );
+        assert_eq!(top_ext_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        assert!(top_ext_err.to_string().contains("plan-with-sealed-refs"));
+
+        let action_ext_plan = concat!(
+            r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","#,
+            r#""plan_id":"plan-ext-02","actions":[{"action_id":"a1","target":"host-1","kind":"verify","priority":1,"sealed_value":"enc:1"}]}"#
+        );
+        let Err(action_ext_err) =
+            AdmittedUnprotectedPayload::from_clear_plan(action_ext_plan.as_bytes())
+        else {
+            return Err("expected action-level plan extension refusal".into());
+        };
+        assert_eq!(
+            action_ext_err.exit_code(),
+            MunioExitCode::CryptoProfileUnavailable
+        );
+        assert_eq!(action_ext_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+
+        // Malformed plan bytes map to ValidationError.
+        let Err(bad_plan) = AdmittedUnprotectedPayload::from_clear_plan(b"{bad") else {
+            return Err("expected malformed plan validation error".into());
+        };
+        assert_eq!(bad_plan.exit_code(), MunioExitCode::ValidationError);
+        assert_eq!(bad_plan.code(), "invalid_plan");
+
+        // All six protected origin payload variants fail closed with LIM-PROTECTED-CLASS-HQC.
+        for (origin, expected_class) in [
+            (OriginPayload::EscrowSecret(b"secret"), "escrow-secret"),
+            (
+                OriginPayload::SealedResourceValue(b"val"),
+                "sealed-resource-value",
+            ),
+            (OriginPayload::BundleAtRest(b"bundle"), "bundle-at-rest"),
+            (OriginPayload::Backup(b"backup"), "backup"),
+            (OriginPayload::EvidenceWithPii(b"pii"), "evidence-with-PII"),
+            (
+                OriginPayload::PlanWithSealedRefs(b"plan"),
+                "plan-with-sealed-refs",
+            ),
+        ] {
+            let Err(err) = AdmittedUnprotectedPayload::admit_origin(&origin) else {
+                return Err(format!("expected refusal for {expected_class}").into());
+            };
+            assert_eq!(err.exit_code(), MunioExitCode::CryptoProfileUnavailable);
+            assert_eq!(err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+            assert!(err.to_string().contains(expected_class));
         }
         Ok(())
     }

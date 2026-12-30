@@ -178,6 +178,28 @@ pub fn inspect_plan(raw: &[u8]) -> Result<PlanInspection, AppError> {
     })
 }
 
+fn validate_plan_schema_inspection(
+    raw: &[u8],
+    expected_sha512: Option<Sha512Digest>,
+) -> Result<PlanInspection, AppError> {
+    let inspection = inspect_plan(raw)?;
+
+    if let Some(expected) = expected_sha512
+        && inspection.plan_canonical_sha512 != expected
+    {
+        return Err(AppError::validation(
+            "plan_digest_mismatch",
+            format!(
+                "canonical SHA-512 digest mismatch (expected {}, got {})",
+                expected.to_hex(),
+                inspection.plan_canonical_sha512.to_hex()
+            ),
+        ));
+    }
+
+    Ok(inspection)
+}
+
 /// Validate raw plan bytes against an optional expected canonical SHA-512 digest and an optional
 /// digest-pinned caller-attested authorization preflight, returning an explicit
 /// [`PlanValidationOutcome`] so callers cannot mistake schema-only validation
@@ -198,20 +220,7 @@ pub fn evaluate_plan_validation(
     expected_sha512: Option<Sha512Digest>,
     authz: Option<PlanAuthzPreflight>,
 ) -> Result<PlanValidationOutcome, AppError> {
-    let inspection = inspect_plan(raw)?;
-
-    if let Some(expected) = expected_sha512
-        && inspection.plan_canonical_sha512 != expected
-    {
-        return Err(AppError::validation(
-            "plan_digest_mismatch",
-            format!(
-                "canonical SHA-512 digest mismatch (expected {}, got {})",
-                expected.to_hex(),
-                inspection.plan_canonical_sha512.to_hex()
-            ),
-        ));
-    }
+    let inspection = validate_plan_schema_inspection(raw, expected_sha512)?;
 
     let Some(mut preflight) = authz else {
         return Ok(PlanValidationOutcome::SchemaValid(PlanValidationReport {
@@ -306,13 +315,13 @@ pub fn validate_plan_schema(
     raw: &[u8],
     expected_sha512: Option<Sha512Digest>,
 ) -> Result<PlanValidationReport, AppError> {
-    match evaluate_plan_validation(raw, expected_sha512, None)? {
-        PlanValidationOutcome::SchemaValid(report) => Ok(report),
-        PlanValidationOutcome::Allowed(report) => Ok(report),
-        PlanValidationOutcome::Denied { code, detail, .. } => {
-            Err(AppError::auth_denied(code, detail))
-        }
-    }
+    let inspection = validate_plan_schema_inspection(raw, expected_sha512)?;
+    Ok(PlanValidationReport {
+        tenant_id: inspection.tenant_id,
+        plan_id: inspection.plan_id,
+        plan_canonical_sha512: inspection.plan_canonical_sha512,
+        authz: None,
+    })
 }
 
 /// Validate a plan against a mandatory digest-pinned authorization preflight and fail closed with

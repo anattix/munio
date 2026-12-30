@@ -2858,7 +2858,7 @@ fn verified_freshness_anchor_client_idempotent_retry_incomplete_or_mismatched_re
             return Err("expected uncertain ack refusal preserving pending intent".into());
         };
         assert_eq!(app_err.code(), "anchor_commit_unknown");
-        assert_eq!(app_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert_eq!(app_err.exit_code(), MunioExitCode::GeneralError);
         assert_eq!(store.pending, vec![p1.clone()]);
         assert!(store.floors.is_empty());
     }
@@ -3048,7 +3048,7 @@ fn verified_freshness_anchor_client_idempotent_retry_incomplete_or_mismatched_re
         return Err("superseded committed pending intent must return uncertain refusal".into());
     };
     assert_eq!(superseded_err.code(), "anchor_commit_unknown");
-    assert_eq!(superseded_err.exit_code(), MunioExitCode::PolicyRefused);
+    assert_eq!(superseded_err.exit_code(), MunioExitCode::GeneralError);
     assert_eq!(superseded_store.pending, vec![p1.clone()]);
     assert!(superseded_store.floors.is_empty());
 
@@ -3173,7 +3173,7 @@ fn verified_freshness_anchor_client_idempotent_retry_incomplete_or_mismatched_re
             );
         };
         assert_eq!(hist_err.code(), "anchor_commit_unknown");
-        assert_eq!(hist_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert_eq!(hist_err.exit_code(), MunioExitCode::GeneralError);
         assert_eq!(hist_store.pending, vec![p1.clone()]);
         assert!(hist_store.floors.is_empty());
         let hist_ack = FreshnessAnchor::acknowledge_pending(&mut hist_client, &p1)?;
@@ -3387,7 +3387,7 @@ fn app_floor_advance_preserves_pending_intent_on_post_append_ack_validation_erro
         (
             AckPostAppendFault::OversizedCanonicalSubject,
             "anchor_commit_unknown",
-            MunioExitCode::PolicyRefused,
+            MunioExitCode::GeneralError,
         ),
         (
             AckPostAppendFault::MalformedCanonicalSubject,

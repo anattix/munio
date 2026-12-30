@@ -86,7 +86,8 @@ fn validate_pending_matches_candidate(
 }
 
 /// Evaluate `commit_advance` and fail closed on any non-`Committed` outcome, preserving
-/// [`AppError::Conflict`] for anchor digest equivocation.
+/// [`AppError::Conflict`] for anchor digest equivocation and [`AppError::Storage`] for uncertain
+/// or absent acknowledgements.
 fn confirm_anchor_commit(
     pending: &PendingAdvance,
     ack: &AnchorAckState,
@@ -101,11 +102,11 @@ fn confirm_anchor_commit(
             "anchor_commit_mismatch",
             "anchor acknowledgement coordinate did not match the pending floor advance",
         )),
-        AdvanceOutcome::Pending => Err(AppError::policy_refused(
+        AdvanceOutcome::Pending => Err(AppError::storage(
             "anchor_commit_pending",
-            "anchor acknowledgement is absent; local floor commit refused",
+            "anchor acknowledgement is absent; local floor commit refused until idempotent retry confirms acknowledgement",
         )),
-        AdvanceOutcome::Unknown => Err(AppError::policy_refused(
+        AdvanceOutcome::Unknown => Err(AppError::storage(
             "anchor_commit_unknown",
             "anchor acknowledgement state is uncertain; retry idempotently before local commit",
         )),
@@ -194,8 +195,8 @@ where
         ));
     }
     if anchor_cp.state_digest != candidate.state_digest {
-        return Err(AppError::policy_refused(
-            "anchor_recovery_digest_mismatch",
+        return Err(AppError::conflict(
+            "anchor_recovery_digest_conflict",
             "fresh anchor checkpoint digest disagrees with already-committed local floor",
         ));
     }
@@ -276,9 +277,12 @@ where
 /// # Errors
 ///
 /// Returns [`AppError::Validation`] if `pending` and `candidate` disagree,
-/// [`AppError::Conflict`] on anchor digest conflict, [`AppError::PolicyRefused`] if monotonicity,
-/// anchor pre-commit policy refusal, or acknowledgement coordinate/state checks fail, or
-/// [`AppError::Storage`] if the store fails or the anchor returns an uncertain/transport error.
+/// [`AppError::Conflict`] on anchor digest conflict (including recovery digest disagreement),
+/// [`AppError::PolicyRefused`] if monotonicity, anchor pre-commit policy refusal, or
+/// acknowledgement coordinate checks fail, or [`AppError::Storage`] if the store fails or the
+/// anchor returns an uncertain, absent, or transport error
+/// ([`FreshnessAnchorErrorKind::Uncertain`], [`AdvanceOutcome::Unknown`],
+/// [`AdvanceOutcome::Pending`]).
 pub fn advance_trust_floor_anchor_first<S, A>(
     store: &mut S,
     anchor: &mut A,
@@ -930,27 +934,29 @@ mod tests {
         store.fail_withdraw = false;
         anchor.fail_ack_err = None;
 
-        // Absent acknowledgement fails closed as pending AND preserves the pending intent.
+        // Absent acknowledgement fails closed as Storage (`GeneralError`) AND preserves pending.
         anchor.override_ack = Some(AnchorAckState::absent());
         let Err(pending_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
         else {
-            return Err("expected absent ack refusal".into());
+            return Err("expected absent ack error".into());
         };
+        assert!(matches!(pending_err, AppError::Storage { .. }));
         assert_eq!(pending_err.code(), "anchor_commit_pending");
-        assert_eq!(pending_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert_eq!(pending_err.exit_code(), MunioExitCode::GeneralError);
         assert!(store.floors.is_empty());
         assert_eq!(store.pending, vec![pending1.clone()]);
 
-        // Uncertain acknowledgement fails closed as unknown AND preserves the pending intent.
+        // Uncertain acknowledgement fails closed as Storage (`GeneralError`) AND preserves pending.
         anchor.override_ack = Some(AnchorAckState::uncertain());
         let Err(unknown_err) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
         else {
-            return Err("expected uncertain ack refusal".into());
+            return Err("expected uncertain ack error".into());
         };
+        assert!(matches!(unknown_err, AppError::Storage { .. }));
         assert_eq!(unknown_err.code(), "anchor_commit_unknown");
-        assert_eq!(unknown_err.exit_code(), MunioExitCode::PolicyRefused);
+        assert_eq!(unknown_err.exit_code(), MunioExitCode::GeneralError);
         assert!(store.floors.is_empty());
         assert_eq!(store.pending, vec![pending1.clone()]);
         anchor = MemAnchor::default();
@@ -1249,7 +1255,7 @@ mod tests {
         assert_eq!(behind.code(), "anchor_recovery_behind_local");
         assert_eq!(behind.exit_code(), MunioExitCode::PolicyRefused);
 
-        // 3. Anchor at same epoch with conflicting digest refuses recovery.
+        // 3. Anchor at same epoch with conflicting digest reports Conflict.
         anchor.floors.insert(
             tid.clone(),
             FloorCheckpoint {
@@ -1261,10 +1267,11 @@ mod tests {
         let Err(digest_mismatch) =
             advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending2, cp2.clone())
         else {
-            return Err("expected digest mismatch refusal".into());
+            return Err("expected digest conflict error".into());
         };
-        assert_eq!(digest_mismatch.code(), "anchor_recovery_digest_mismatch");
-        assert_eq!(digest_mismatch.exit_code(), MunioExitCode::PolicyRefused);
+        assert!(matches!(digest_mismatch, AppError::Conflict { .. }));
+        assert_eq!(digest_mismatch.code(), "anchor_recovery_digest_conflict");
+        assert_eq!(digest_mismatch.exit_code(), MunioExitCode::Conflict);
 
         // 4. Anchor returning a foreign tenant checkpoint refuses recovery.
         struct WrongTenantAnchor {
@@ -1786,6 +1793,110 @@ mod tests {
         assert_eq!(report.committed_epoch, 1);
         assert_eq!(report.state_digest, d1);
         assert_eq!(report.outcome, AdvanceOutcome::Committed);
+        Ok(())
+    }
+
+    #[test]
+    fn post_append_uncertain_ack_maps_to_storage_preserves_pending_and_recovers_on_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Mirrors a verified freshness-anchor transport client that converts a post-append
+        // transport timeout into `Ok(AnchorAckState::uncertain())` after the remote anchor has
+        // already persisted the checkpoint.
+        struct PostAppendTimeoutAnchor {
+            inner: MemAnchor,
+            timeout_once: bool,
+        }
+
+        impl FreshnessAnchor for PostAppendTimeoutAnchor {
+            type Error = MemAnchorError;
+
+            fn latest_anchor(
+                &self,
+                tenant_id: &TenantId,
+            ) -> Result<Option<AssertedAnchorCheckpoint>, Self::Error> {
+                self.inner.latest_anchor(tenant_id)
+            }
+
+            fn acknowledge_pending(
+                &mut self,
+                pending: &PendingAdvance,
+            ) -> Result<AnchorAckState, Self::Error> {
+                let verified_ack = self.inner.acknowledge_pending(pending)?;
+                if self.timeout_once {
+                    self.timeout_once = false;
+                    return Ok(AnchorAckState::uncertain());
+                }
+                Ok(verified_ack)
+            }
+        }
+
+        let tid = tenant("777777777777")?;
+        let d1 = Sha512Digest::from_bytes([0x61; 64]);
+        let pending1 = PendingAdvance {
+            tenant_id: tid.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            sequence: 1,
+            checkpoint_digest: d1,
+        };
+        let cp1 = FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 1,
+            state_digest: d1,
+        };
+
+        let mut store = MemFloorStore::default();
+        let mut anchor = PostAppendTimeoutAnchor {
+            inner: MemAnchor::default(),
+            timeout_once: true,
+        };
+
+        // First attempt: anchor persisted epoch 1 but response timed out -> Storage (exit code 1)
+        // with local floor uncommitted and pending intent strictly retained for retry.
+        let Err(uncertain_err) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected uncertain outcome error on post-append timeout".into());
+        };
+        assert!(matches!(uncertain_err, AppError::Storage { .. }));
+        assert_eq!(uncertain_err.code(), "anchor_commit_unknown");
+        assert_eq!(uncertain_err.exit_code(), MunioExitCode::GeneralError);
+        assert!(store.floors.is_empty());
+        assert_eq!(store.pending, vec![pending1.clone()]);
+        assert_eq!(anchor.inner.floors.get(&tid), Some(&cp1));
+
+        // Second attempt: idempotent retry observes the verified acknowledgement and commits
+        // locally, clearing the pending intent.
+        let committed =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())?;
+        assert_eq!(committed.previous_epoch, 0);
+        assert_eq!(committed.committed_epoch, 1);
+        assert_eq!(committed.state_digest, d1);
+        assert_eq!(committed.outcome, AdvanceOutcome::Committed);
+        assert_eq!(store.floors.get(&tid), Some(&cp1));
+        assert!(store.pending.is_empty());
+
+        // Already-committed recovery hitting uncertain or absent acknowledgement also reports
+        // `AppError::Storage` (`GeneralError`) consistently.
+        anchor.inner.override_ack = Some(AnchorAckState::uncertain());
+        let Err(rec_unknown) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1.clone())
+        else {
+            return Err("expected uncertain ack error during already-committed recovery".into());
+        };
+        assert!(matches!(rec_unknown, AppError::Storage { .. }));
+        assert_eq!(rec_unknown.code(), "anchor_commit_unknown");
+        assert_eq!(rec_unknown.exit_code(), MunioExitCode::GeneralError);
+
+        anchor.inner.override_ack = Some(AnchorAckState::absent());
+        let Err(rec_pending) =
+            advance_trust_floor_anchor_first(&mut store, &mut anchor, &pending1, cp1)
+        else {
+            return Err("expected absent ack error during already-committed recovery".into());
+        };
+        assert!(matches!(rec_pending, AppError::Storage { .. }));
+        assert_eq!(rec_pending.code(), "anchor_commit_pending");
+        assert_eq!(rec_pending.exit_code(), MunioExitCode::GeneralError);
         Ok(())
     }
 }

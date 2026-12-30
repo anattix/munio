@@ -1,22 +1,31 @@
 //! Mode-neutral `MNB-1` bundle export, verification, verify-before-commit import, lossless
 //! re-export, and non-protected `mne2` recipient envelope operations.
 
+use std::collections::BTreeMap;
+
 use munio_bundle::{
-    BundleImportSink, BundleLimits, CommittedBundleRecord, ExportRequest, ExportedBundle,
-    ImportPolicy, RoundTripReport, StagedBundlePayload, VerifiedImportPlanInput,
-    compare_round_trip, export_bundle, reexport_committed_bundle, verify_and_import_bundle,
+    ArtifactClass, BundleImportSink, BundleLimits, BundleManifest, CommittedBundleRecord,
+    EntryContentKind, ExportObject, ExportRequest, ExportedBundle, ImportPolicy,
+    ObjectDigestAlgorithm, RoleSigningKey, RoundTripReport, StagedBundlePayload, TenantProvenance,
+    TufRootMetadata, VerifiedImportPlanInput, compare_round_trip, export_bundle,
+    reexport_committed_bundle, verify_and_import_bundle,
 };
+use munio_contracts::digest::Sha512Digest;
+use munio_contracts::ids::TenantId;
+use munio_contracts::ports::FloorCheckpoint;
 use munio_contracts::protection::PayloadClass;
-use munio_crypto::registry::EnvelopeSuite;
+use munio_crypto::registry::{CryptoProfile, EnvelopeSuite};
+use munio_crypto::roles::SignatureVerifier;
 use munio_custody::mne::{
     AeadCipher, EncryptedEnvelope, KemComponent, RecipientPublicComponent,
     RecipientSecretComponent, open_envelope, seal_envelope,
 };
 use munio_custody::secret::SecretVec;
+use munio_custody::sign::SignatureSigner;
 use munio_kernel::protection::PayloadFeatures;
 
 use crate::error::AppError;
-use crate::protection::OriginClassification;
+use crate::protection::{AdmittedUnprotectedPayload, OriginClassification};
 
 /// Authenticated public-header domain prefix bound into every non-protected `mne2` envelope sealed
 /// by [`seal_unprotected_recipient_envelope`] and required by
@@ -28,11 +37,116 @@ use crate::protection::OriginClassification;
 pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] =
     munio_contracts::digest::DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG.as_bytes();
 
+/// Intended persistence posture for an `MNB-1` bundle exported via [`export_mnb1_bundle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BundleStoragePosture {
+    /// Ephemeral transfer or verification payload (`PayloadClass::Unprotected` when the artifact
+    /// class is also non-protected).
+    EphemeralTransit,
+    /// Offline bundle stored at rest (`PayloadClass::BundleAtRest`, stop-gated behind
+    /// `LIM-PROTECTED-CLASS-HQC` until HQC-3 qualification).
+    AtRest,
+}
+
+/// Payload-bound unprotected object admitted for `MNB-1` bundle export.
+///
+/// Its inner [`AdmittedUnprotectedPayload`] is private and always serialized verbatim as
+/// [`EntryContentKind::Object`], preventing arbitrary unverified byte slices or protected sealed
+/// envelopes from entering [`export_mnb1_bundle`]:
+///
+/// ```compile_fail
+/// use munio_app::bundle::UnprotectedExportObject;
+/// use munio_bundle::ObjectDigestAlgorithm;
+///
+/// let _forged = UnprotectedExportObject::new(ObjectDigestAlgorithm::Sha256, b"secret".to_vec());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnprotectedExportObject {
+    algorithm: ObjectDigestAlgorithm,
+    payload: AdmittedUnprotectedPayload,
+}
+
+impl UnprotectedExportObject {
+    /// Wrap an already-admitted [`AdmittedUnprotectedPayload`] under `algorithm`.
+    #[must_use]
+    pub const fn new(
+        algorithm: ObjectDigestAlgorithm,
+        payload: AdmittedUnprotectedPayload,
+    ) -> Self {
+        Self { algorithm, payload }
+    }
+
+    /// Digest algorithm naming `objects/<algorithm>/<hex>`.
+    #[must_use]
+    pub const fn algorithm(&self) -> ObjectDigestAlgorithm {
+        self.algorithm
+    }
+
+    /// Borrow the payload-bound unprotected bytes that will be exported verbatim.
+    #[must_use]
+    pub const fn payload(&self) -> &AdmittedUnprotectedPayload {
+        &self.payload
+    }
+}
+
+/// Payload-bound parameters for deterministic `MNB-1` bundle export through [`export_mnb1_bundle`].
+///
+/// Unlike raw [`ExportRequest`], callers cannot supply an arbitrary `payload_class`, raw
+/// untyped object bytes, `EntryContentKind::SealedEnvelope`, or arbitrary manifest extension
+/// fields. Protection classification is derived directly inside [`export_mnb1_bundle`] from
+/// [`Self::storage_posture`], [`Self::artifact_class`], and the already-admitted
+/// [`UnprotectedExportObject`] payloads.
+pub struct UnprotectedExportRequest<'a> {
+    /// Logical bundle identifier.
+    pub bundle_id: String,
+    /// Functional artifact class (`StateSnapshot` and `EvidenceExport` derive protected classes
+    /// and fail closed with `LIM-PROTECTED-CLASS-HQC`).
+    pub artifact_class: ArtifactClass,
+    /// Persistence posture (`AtRest` derives `PayloadClass::BundleAtRest` and fails closed with
+    /// `LIM-PROTECTED-CLASS-HQC`).
+    pub storage_posture: BundleStoragePosture,
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Creation timestamp (Unix epoch seconds, `>= 1`).
+    pub created_at_epoch_secs: u64,
+    /// Cryptographic profile governing signature suites.
+    pub crypto_profile: CryptoProfile,
+    /// Cryptographic profile epoch (`0` at genesis).
+    pub crypto_profile_epoch: u64,
+    /// Optional profile-selection reference.
+    pub crypto_selection_ref: Option<Sha512Digest>,
+    /// Contiguous chain of TUF root metadata (`[v, v+1, ..., v+k]`); the final entry is active.
+    pub root_chain: Vec<TufRootMetadata>,
+    /// Timestamp metadata version (`>= 1`).
+    pub timestamp_version: u64,
+    /// Timestamp metadata expiry (Unix epoch seconds).
+    pub timestamp_expires_at_epoch_secs: u64,
+    /// Snapshot metadata version (`>= 1`).
+    pub snapshot_version: u64,
+    /// Snapshot metadata expiry (Unix epoch seconds).
+    pub snapshot_expires_at_epoch_secs: u64,
+    /// Targets metadata version (`>= 1`).
+    pub targets_version: u64,
+    /// Targets metadata expiry (Unix epoch seconds).
+    pub targets_expires_at_epoch_secs: u64,
+    /// Payload-bound unprotected objects to embed under `objects/<algorithm>/<hex>`.
+    pub objects: Vec<UnprotectedExportObject>,
+    /// Archive and manifest bounds enforced during export.
+    pub limits: BundleLimits,
+    /// Role signing keys used to produce detached signatures.
+    pub role_signers: &'a [RoleSigningKey],
+    /// Pure-Rust custody signature signer.
+    pub signer: &'a dyn SignatureSigner,
+    /// Pure-Rust signature verifier used to self-verify every generated detached signature.
+    pub verifier: &'a dyn SignatureVerifier,
+}
+
 /// Result of read-only offline `MNB-1` bundle verification via [`verify_mnb1_bundle`].
 ///
 /// Distinguishes read-only verification (`STORAGE_MUTATED == false`) at the type level from
-/// sink-backed durable import ([`ImportedBundleReport`]). Its inner [`VerifiedImportPlanInput`] is
-/// private so external callers cannot forge or mutate a verification report:
+/// sink-backed durable import ([`ImportedBundleReport`]) and never exposes a raw
+/// [`VerifiedImportPlanInput`] or [`CommittedImportPlanInput`], preserving verification-versus-
+/// import provenance even across owned return values:
 ///
 /// ```compile_fail
 /// use munio_app::bundle::VerifiedBundleReport;
@@ -40,6 +154,28 @@ pub const UNPROTECTED_ENVELOPE_HEADER_PREFIX: &[u8] =
 ///
 /// fn forge(verified_input: VerifiedImportPlanInput) -> VerifiedBundleReport {
 ///     VerifiedBundleReport { verified_input }
+/// }
+/// ```
+///
+/// A [`VerifiedBundleReport`] cannot be passed where an [`ImportedBundleReport`] is required:
+///
+/// ```compile_fail
+/// use munio_app::bundle::{ImportedBundleReport, VerifiedBundleReport};
+///
+/// fn require_imported(_report: ImportedBundleReport) {}
+/// fn misuse(verified: VerifiedBundleReport) {
+///     require_imported(verified);
+/// }
+/// ```
+///
+/// A [`VerifiedBundleReport`] cannot yield a [`VerifiedImportPlanInput`] or
+/// [`CommittedImportPlanInput`]:
+///
+/// ```compile_fail
+/// use munio_app::bundle::VerifiedBundleReport;
+///
+/// fn erase_provenance(verified: VerifiedBundleReport) {
+///     let _ = verified.into_verified_input();
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,13 +187,125 @@ impl VerifiedBundleReport {
     /// Type-level proof that [`verify_mnb1_bundle`] performed zero durable storage mutations.
     pub const STORAGE_MUTATED: bool = false;
 
-    /// Returns the verified non-executing import plan input produced by `munio-bundle`.
+    /// Returns the verified bundle manifest.
+    #[must_use]
+    pub const fn manifest(&self) -> &BundleManifest {
+        self.verified_input.manifest()
+    }
+
+    /// Returns the SHA-512 digest of `manifest.json`.
+    #[must_use]
+    pub const fn manifest_sha512(&self) -> &Sha512Digest {
+        self.verified_input.manifest_sha512()
+    }
+
+    /// Returns the active TUF root after any verified `N -> N+1` rotations.
+    #[must_use]
+    pub const fn active_root(&self) -> &TufRootMetadata {
+        self.verified_input.active_root()
+    }
+
+    /// Returns the SHA-512 digest of canonical verified active root bytes.
+    #[must_use]
+    pub const fn active_root_sha512(&self) -> &Sha512Digest {
+        self.verified_input.active_root_sha512()
+    }
+
+    /// Returns the final verified local trust-floor checkpoint bound to `active_root`.
+    #[must_use]
+    pub const fn final_floor_checkpoint(&self) -> &FloorCheckpoint {
+        self.verified_input.final_floor_checkpoint()
+    }
+
+    /// Returns the verified timestamp metadata version.
+    #[must_use]
+    pub const fn timestamp_version(&self) -> u64 {
+        self.verified_input.timestamp_version()
+    }
+
+    /// Returns the SHA-512 digest of canonical verified `trust/timestamp.json` bytes.
+    #[must_use]
+    pub const fn timestamp_sha512(&self) -> &Sha512Digest {
+        self.verified_input.timestamp_sha512()
+    }
+
+    /// Returns the verified snapshot metadata version.
+    #[must_use]
+    pub const fn snapshot_version(&self) -> u64 {
+        self.verified_input.snapshot_version()
+    }
+
+    /// Returns the SHA-512 digest of canonical verified `trust/snapshot.json` bytes.
+    #[must_use]
+    pub const fn snapshot_sha512(&self) -> &Sha512Digest {
+        self.verified_input.snapshot_sha512()
+    }
+
+    /// Returns the verified targets metadata version.
+    #[must_use]
+    pub const fn targets_version(&self) -> u64 {
+        self.verified_input.targets_version()
+    }
+
+    /// Returns the SHA-512 digest of canonical verified `trust/targets.json` bytes.
+    #[must_use]
+    pub const fn targets_sha512(&self) -> &Sha512Digest {
+        self.verified_input.targets_sha512()
+    }
+
+    /// Returns the verified tenant provenance.
+    #[must_use]
+    pub const fn provenance(&self) -> &TenantProvenance {
+        self.verified_input.provenance()
+    }
+
+    /// Returns the verified content-addressed object SHA-512 digests keyed by canonical archive
+    /// path.
+    #[must_use]
+    pub const fn verified_object_digests(&self) -> &BTreeMap<String, Sha512Digest> {
+        self.verified_input.verified_object_digests()
+    }
+
+    /// Returns the number of embedded evidence records validated via `munio-evidence`.
+    #[must_use]
+    pub const fn verified_evidence_count(&self) -> usize {
+        self.verified_input.verified_evidence_count()
+    }
+}
+
+/// Owned provenance-preserving wrapper around a [`VerifiedImportPlanInput`] that completed a
+/// sink-backed [`import_mnb1_bundle`] commit.
+///
+/// External callers cannot construct this wrapper directly or forge it from a
+/// [`VerifiedBundleReport`]:
+///
+/// ```compile_fail
+/// use munio_app::bundle::CommittedImportPlanInput;
+/// use munio_bundle::VerifiedImportPlanInput;
+///
+/// fn forge(verified_input: VerifiedImportPlanInput) -> CommittedImportPlanInput {
+///     CommittedImportPlanInput { verified_input }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedImportPlanInput {
+    verified_input: VerifiedImportPlanInput,
+}
+
+impl CommittedImportPlanInput {
+    /// Type-level marker proving this input originated from a sink-committed [`import_mnb1_bundle`]
+    /// call rather than read-only [`verify_mnb1_bundle`].
+    pub const STORAGE_MUTATED: bool = true;
+
+    /// Borrow the underlying verified non-executing import plan input committed through a
+    /// [`BundleImportSink`].
     #[must_use]
     pub const fn verified_input(&self) -> &VerifiedImportPlanInput {
         &self.verified_input
     }
 
-    /// Consumes this report and returns the verified non-executing import plan input.
+    /// Consume this committed wrapper and return the underlying [`VerifiedImportPlanInput`] for
+    /// downstream `munio-bundle` consumers.
     #[must_use]
     pub fn into_verified_input(self) -> VerifiedImportPlanInput {
         self.verified_input
@@ -68,34 +316,37 @@ impl VerifiedBundleReport {
 ///
 /// Durability of the committed bundle depends strictly on the caller-supplied
 /// [`BundleImportSink`] implementation's `stage_bundle`, `fsync_staged`, and `commit_staged`
-/// guarantees. Its inner [`VerifiedImportPlanInput`] is private so external callers cannot forge
+/// guarantees. Its inner [`CommittedImportPlanInput`] is private so external callers cannot forge
 /// an imported report without completing [`import_mnb1_bundle`]:
 ///
 /// ```compile_fail
-/// use munio_app::bundle::ImportedBundleReport;
-/// use munio_bundle::VerifiedImportPlanInput;
+/// use munio_app::bundle::{CommittedImportPlanInput, ImportedBundleReport};
 ///
-/// fn forge(verified_input: VerifiedImportPlanInput) -> ImportedBundleReport {
-///     ImportedBundleReport { verified_input }
+/// fn forge(committed_input: CommittedImportPlanInput) -> ImportedBundleReport {
+///     ImportedBundleReport { committed_input }
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedBundleReport {
-    verified_input: VerifiedImportPlanInput,
+    committed_input: CommittedImportPlanInput,
 }
 
 impl ImportedBundleReport {
-    /// Returns the verified non-executing import plan input committed through the supplied
+    /// Type-level marker proving [`import_mnb1_bundle`] committed through the caller-supplied
     /// [`BundleImportSink`].
+    pub const STORAGE_MUTATED: bool = true;
+
+    /// Borrow the provenance-preserving [`CommittedImportPlanInput`] produced by
+    /// [`import_mnb1_bundle`].
     #[must_use]
-    pub const fn verified_input(&self) -> &VerifiedImportPlanInput {
-        &self.verified_input
+    pub const fn committed_input(&self) -> &CommittedImportPlanInput {
+        &self.committed_input
     }
 
-    /// Consumes this report and returns the verified non-executing import plan input.
+    /// Consume this report and return the provenance-preserving [`CommittedImportPlanInput`].
     #[must_use]
-    pub fn into_verified_input(self) -> VerifiedImportPlanInput {
-        self.verified_input
+    pub fn into_committed_input(self) -> CommittedImportPlanInput {
+        self.committed_input
     }
 }
 
@@ -143,48 +394,71 @@ impl BundleImportSink for NoopVerifySink {
     fn abort_staged(&mut self, _token: Self::StagedToken) {}
 }
 
-/// Export a deterministic `MNB-1` bundle after deriving payload protection classification from
-/// trusted origin [`PayloadFeatures`] and verifying agreement with `request.payload_class`.
+/// Export a deterministic `MNB-1` bundle after deriving payload protection classification strictly
+/// from the typed [`UnprotectedExportRequest`] (`storage_posture`, `artifact_class`, and
+/// payload-bound [`UnprotectedExportObject`] carriers).
 ///
-/// Any derived protected [`PayloadClass`] (including [`PayloadClass::BundleAtRest`]) fails closed
-/// with `LIM-PROTECTED-CLASS-HQC` (exit code `8`) before `munio-bundle` is invoked. Any
-/// disagreement between `request.payload_class` and the derived origin class fails closed with
-/// [`AppError::PolicyRefused`] (`payload_class_mismatch`).
-///
-/// # Origin Trust Boundary
-///
-/// `features` must be populated by the trusted application origin boundary that produced the
-/// bundle objects (never deserialized from untrusted peer input). Caller-supplied features alone
-/// do not independently inspect arbitrary object bytes.
+/// Any derived protected [`PayloadClass`] — including [`BundleStoragePosture::AtRest`]
+/// (`BundleAtRest`), [`ArtifactClass::StateSnapshot`] (`Backup`), and
+/// [`ArtifactClass::EvidenceExport`] (`EvidenceWithPii`) — fails closed with
+/// `LIM-PROTECTED-CLASS-HQC` (exit code `8`) before `munio-bundle` is invoked. Every embedded
+/// object is serialized directly from its [`AdmittedUnprotectedPayload`] as
+/// [`EntryContentKind::Object`] with derived `payload_class == PayloadClass::Unprotected`.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::CryptoProfileUnavailable`] when `features` classify as any protected
-/// class, [`AppError::PolicyRefused`] (`payload_class_mismatch`) when `request.payload_class`
-/// disagrees with the derived class, or mapped [`AppError`] variants from
-/// [`munio_bundle::export_bundle`].
+/// Returns [`AppError::CryptoProfileUnavailable`] when `request` derives any protected payload
+/// class, or mapped [`AppError`] variants from [`munio_bundle::export_bundle`].
 pub fn export_mnb1_bundle(
-    features: &PayloadFeatures,
-    request: &ExportRequest<'_>,
+    request: &UnprotectedExportRequest<'_>,
 ) -> Result<ExportedBundle, AppError> {
-    let classification = OriginClassification::from_features(features);
+    let derived_features = PayloadFeatures {
+        is_bundle_at_rest: matches!(request.storage_posture, BundleStoragePosture::AtRest),
+        is_backup: matches!(request.artifact_class, ArtifactClass::StateSnapshot),
+        has_evidence_pii: matches!(request.artifact_class, ArtifactClass::EvidenceExport),
+        ..PayloadFeatures::default()
+    };
+    let classification = OriginClassification::from_features(&derived_features);
     if classification.is_protected() {
         return Err(AppError::protected_class_stop_gate(format!(
             "MNB-1 export for protected payload class `{}` is blocked pending HQC-3 qualification",
             classification.payload_class.as_str()
         )));
     }
-    if request.payload_class != classification.payload_class {
-        return Err(AppError::policy_refused(
-            "payload_class_mismatch",
-            format!(
-                "declared payload class `{}` disagrees with derived origin class `{}`",
-                request.payload_class.as_str(),
-                classification.payload_class.as_str()
-            ),
-        ));
-    }
-    export_bundle(request).map_err(AppError::from_bundle_error)
+    let objects: Vec<ExportObject> = request
+        .objects
+        .iter()
+        .map(|obj| ExportObject {
+            algorithm: obj.algorithm(),
+            content_kind: EntryContentKind::Object,
+            data: obj.payload().as_bytes().to_vec(),
+            extra_fields: BTreeMap::new(),
+        })
+        .collect();
+    let inner_request = ExportRequest {
+        bundle_id: request.bundle_id.clone(),
+        artifact_class: request.artifact_class,
+        tenant_id: request.tenant_id.clone(),
+        created_at_epoch_secs: request.created_at_epoch_secs,
+        crypto_profile: request.crypto_profile,
+        crypto_profile_epoch: request.crypto_profile_epoch,
+        crypto_selection_ref: request.crypto_selection_ref,
+        payload_class: classification.payload_class,
+        root_chain: request.root_chain.clone(),
+        timestamp_version: request.timestamp_version,
+        timestamp_expires_at_epoch_secs: request.timestamp_expires_at_epoch_secs,
+        snapshot_version: request.snapshot_version,
+        snapshot_expires_at_epoch_secs: request.snapshot_expires_at_epoch_secs,
+        targets_version: request.targets_version,
+        targets_expires_at_epoch_secs: request.targets_expires_at_epoch_secs,
+        objects,
+        manifest_extra_fields: BTreeMap::new(),
+        limits: request.limits,
+        role_signers: request.role_signers,
+        signer: request.signer,
+        verifier: request.verifier,
+    };
+    export_bundle(&inner_request).map_err(AppError::from_bundle_error)
 }
 
 /// Verify an `MNB-1` bundle offline against `policy` with zero storage mutation.
@@ -201,10 +475,9 @@ pub fn verify_mnb1_bundle(
     policy: &ImportPolicy<'_>,
 ) -> Result<VerifiedBundleReport, AppError> {
     let mut sink = NoopVerifySink;
-    let imported = import_mnb1_bundle(archive_bytes, policy, &mut sink)?;
-    Ok(VerifiedBundleReport {
-        verified_input: imported.verified_input,
-    })
+    let verified_input = verify_and_import_bundle(archive_bytes, policy, &mut sink)
+        .map_err(AppError::from_bundle_error)?;
+    Ok(VerifiedBundleReport { verified_input })
 }
 
 /// Verify an `MNB-1` bundle against `policy` and atomically stage, fsync, and commit into `sink`
@@ -226,7 +499,9 @@ pub fn import_mnb1_bundle<S: BundleImportSink>(
 ) -> Result<ImportedBundleReport, AppError> {
     let verified_input = verify_and_import_bundle(archive_bytes, policy, sink)
         .map_err(AppError::from_bundle_error)?;
-    Ok(ImportedBundleReport { verified_input })
+    Ok(ImportedBundleReport {
+        committed_input: CommittedImportPlanInput { verified_input },
+    })
 }
 
 /// Deterministically re-export a previously committed `MNB-1` bundle without signing keys.
@@ -254,47 +529,56 @@ pub fn verify_mnb1_round_trip(
     compare_round_trip(original, reexported, &limits).map_err(AppError::from_bundle_error)
 }
 
-/// Seal a non-protected payload under `mne2-x25519-mlkem768-01` to named recipient keys after
-/// deriving its [`PayloadClass`] from origin [`PayloadFeatures`].
+/// Seal a payload-bound [`AdmittedUnprotectedPayload`] under `mne2-x25519-mlkem768-01` to named
+/// recipient keys.
 ///
-/// Derives classification through [`OriginClassification::from_features`] and refuses every
-/// protected class with `LIM-PROTECTED-CLASS-HQC` (exit code `8`) so `mne2` can never be used as
-/// a downgrade or bypass path for protected classes. Prepends
-/// [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] to `public_header` before calling `seal_envelope`,
-/// cryptographically binding the `Unprotected` payload class into the envelope transcript digest
-/// and every chunk's AEAD AAD.
+/// Accepts strictly [`AdmittedUnprotectedPayload`] (never arbitrary raw byte slices paired with
+/// caller-supplied [`PayloadFeatures`]) so protected origin objects cannot bypass `mne3` custody
+/// by forging unprotected flags. Prepends [`UNPROTECTED_ENVELOPE_HEADER_PREFIX`] to
+/// `public_header` before calling `seal_envelope`, cryptographically binding the `Unprotected`
+/// payload class into the envelope transcript digest and every chunk's AEAD AAD.
 ///
-/// # Origin Trust Boundary
+/// Raw byte slices and protected sealed carriers are rejected at compile time:
 ///
-/// `features` must be populated by the trusted application origin boundary that produced
-/// `plaintext` (never deserialized from untrusted peer input).
+/// ```compile_fail
+/// use munio_app::bundle::seal_unprotected_recipient_envelope;
+/// use munio_custody::mne::{AeadCipher, KemComponent, RecipientPublicComponent};
+///
+/// fn misuse(
+///     keys: &[RecipientPublicComponent],
+///     kems: &[&dyn KemComponent],
+///     aead: &dyn AeadCipher,
+/// ) {
+///     let _ = seal_unprotected_recipient_envelope(
+///         b"raw-secret-bytes",
+///         "sender-1",
+///         "receiver-1",
+///         b"hdr",
+///         keys,
+///         kems,
+///         aead,
+///         1024,
+///     );
+/// }
+/// ```
 ///
 /// # Errors
 ///
-/// Returns [`AppError::CryptoProfileUnavailable`] when `features` classify as any protected
-/// class, or [`AppError::PolicyRefused`] if envelope sealing fails.
+/// Returns [`AppError::PolicyRefused`] if envelope sealing fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit non-protected envelope boundary prevents ambient key or class defaults"
 )]
 pub fn seal_unprotected_recipient_envelope(
-    features: &PayloadFeatures,
+    payload: &AdmittedUnprotectedPayload,
     sender_id: &str,
     receiver_id: &str,
     public_header: &[u8],
     recipient_keys: &[RecipientPublicComponent],
     kem_providers: &[&dyn KemComponent],
     aead: &dyn AeadCipher,
-    plaintext: &[u8],
     chunk_size: usize,
 ) -> Result<EncryptedEnvelope, AppError> {
-    let classification = OriginClassification::from_features(features);
-    if classification.is_protected() {
-        return Err(AppError::protected_class_stop_gate(format!(
-            "protected payload class `{}` cannot use mne2 and requires mne3 custody",
-            classification.payload_class.as_str()
-        )));
-    }
     let mut bound_header =
         Vec::with_capacity(UNPROTECTED_ENVELOPE_HEADER_PREFIX.len() + public_header.len());
     bound_header.extend_from_slice(UNPROTECTED_ENVELOPE_HEADER_PREFIX);
@@ -307,7 +591,7 @@ pub fn seal_unprotected_recipient_envelope(
         recipient_keys,
         kem_providers,
         aead,
-        plaintext,
+        payload.as_bytes(),
         chunk_size,
     )
     .map_err(|err| AppError::policy_refused("envelope_seal_failed", err.to_string()))
@@ -370,12 +654,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use munio_bundle::{
-        ArtifactClass, BundleRole, EntryContentKind, ExportObject, MNB1_SCHEMA_VERSION,
-        ObjectDigestAlgorithm, PinnedTrustRoot, RoleSigningKey, TufKeySpec, TufRoleSpec,
-        TufRootMetadata,
+        ArtifactClass, BundleRole, MNB1_SCHEMA_VERSION, ObjectDigestAlgorithm, PinnedTrustRoot,
+        RoleSigningKey, TufKeySpec, TufRoleSpec, TufRootMetadata,
     };
     use munio_contracts::digest::Sha512Digest;
     use munio_contracts::ids::{MunioExitCode, TenantId};
+    use munio_contracts::protection::Clear;
     use munio_crypto::digest::{try_sha512, try_sha512_parts};
     use munio_crypto::registry::{CryptoProfile, SignatureSuite};
     use munio_crypto::roles::SignatureVerifier;
@@ -387,6 +671,8 @@ mod tests {
     };
     use munio_custody::secret::SecretBytes;
     use munio_custody::sign::{CustodySignError, SignatureSigner, SigningComponentKey};
+
+    use crate::protection::OriginPayload;
 
     use super::*;
 
@@ -636,106 +922,96 @@ mod tests {
         let root_sha512: Sha512Digest = try_sha512(&root_bytes)?;
 
         let sig = DeterministicTestSig;
-        let req = ExportRequest {
+        let clear_plan_raw = concat!(
+            r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","#,
+            r#""plan_id":"plan-bundle-01","actions":[{"action_id":"a1","target":"host-1","kind":"verify","priority":1}]}"#
+        );
+        let plan_payload = AdmittedUnprotectedPayload::from_clear_plan(clear_plan_raw.as_bytes())?;
+        let obj = UnprotectedExportObject::new(ObjectDigestAlgorithm::Sha256, plan_payload.clone());
+        assert_eq!(obj.algorithm(), ObjectDigestAlgorithm::Sha256);
+        assert_eq!(obj.payload(), &plan_payload);
+
+        let req = UnprotectedExportRequest {
             bundle_id: "bundle-app-01".to_owned(),
             artifact_class: ArtifactClass::PolicyBundle,
+            storage_posture: BundleStoragePosture::EphemeralTransit,
             tenant_id: tenant_id.clone(),
             created_at_epoch_secs: 1_750_000_000,
             crypto_profile: CryptoProfile::HybridDefenseInDepth,
             crypto_profile_epoch: 0,
             crypto_selection_ref: None,
-            payload_class: PayloadClass::Unprotected,
             root_chain: vec![root.clone()],
-            timestamp_version: 1,
+            timestamp_version: 7,
             timestamp_expires_at_epoch_secs: 2_000_000_000,
-            snapshot_version: 1,
+            snapshot_version: 5,
             snapshot_expires_at_epoch_secs: 2_000_000_000,
-            targets_version: 1,
+            targets_version: 3,
             targets_expires_at_epoch_secs: 2_000_000_000,
-            objects: vec![ExportObject {
-                algorithm: ObjectDigestAlgorithm::Sha256,
-                content_kind: EntryContentKind::Object,
-                data: b"plan-payload-bytes".to_vec(),
-                extra_fields: BTreeMap::new(),
-            }],
-            manifest_extra_fields: BTreeMap::new(),
+            objects: vec![obj],
             limits: BundleLimits::default(),
             role_signers: &signers,
             signer: &sig,
             verifier: &sig,
         };
 
-        let exported = export_mnb1_bundle(&PayloadFeatures::default(), &req)?;
+        let exported = export_mnb1_bundle(&req)?;
 
-        // Every protected origin indicator must fail closed with exit code 8 even when the caller
-        // declares `PayloadClass::Unprotected`.
-        for features in [
-            PayloadFeatures {
-                has_escrow_secret: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                has_sealed_resource_value: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                is_bundle_at_rest: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                is_backup: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                has_evidence_pii: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                has_plan_sealed_refs: true,
-                ..PayloadFeatures::default()
-            },
-        ] {
-            let Err(prot_err) = export_mnb1_bundle(&features, &req) else {
-                return Err(
-                    "expected protected origin indicator export to fail closed despite unprotected declaration".into(),
-                );
-            };
-            assert_eq!(
-                prot_err.exit_code(),
-                MunioExitCode::CryptoProfileUnavailable
-            );
-            assert_eq!(prot_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
-        }
-
-        // Disagreement between a declared protected class and unprotected origin features must
-        // fail closed with `payload_class_mismatch`, while matching protected features still fail
-        // closed with the HQC-3 stop-gate.
-        let mut protected_req = req;
-        protected_req.payload_class = PayloadClass::BundleAtRest;
-        let Err(mismatch_err) = export_mnb1_bundle(&PayloadFeatures::default(), &protected_req)
-        else {
-            return Err("expected declared/derived payload class mismatch to fail closed".into());
+        // At-rest bundle posture, state-snapshot (backup), and evidence-export artifact classes
+        // derive protected classes directly from the typed request and fail closed with exit code 8.
+        let mut at_rest_req = UnprotectedExportRequest {
+            bundle_id: req.bundle_id.clone(),
+            artifact_class: ArtifactClass::PolicyBundle,
+            storage_posture: BundleStoragePosture::AtRest,
+            tenant_id: tenant_id.clone(),
+            created_at_epoch_secs: req.created_at_epoch_secs,
+            crypto_profile: req.crypto_profile,
+            crypto_profile_epoch: req.crypto_profile_epoch,
+            crypto_selection_ref: req.crypto_selection_ref,
+            root_chain: req.root_chain.clone(),
+            timestamp_version: req.timestamp_version,
+            timestamp_expires_at_epoch_secs: req.timestamp_expires_at_epoch_secs,
+            snapshot_version: req.snapshot_version,
+            snapshot_expires_at_epoch_secs: req.snapshot_expires_at_epoch_secs,
+            targets_version: req.targets_version,
+            targets_expires_at_epoch_secs: req.targets_expires_at_epoch_secs,
+            objects: req.objects.clone(),
+            limits: req.limits,
+            role_signers: req.role_signers,
+            signer: req.signer,
+            verifier: req.verifier,
         };
-        assert_eq!(mismatch_err.exit_code(), MunioExitCode::PolicyRefused);
-        assert_eq!(mismatch_err.code(), "payload_class_mismatch");
-
-        let Err(aligned_prot_err) = export_mnb1_bundle(
-            &PayloadFeatures {
-                is_bundle_at_rest: true,
-                ..PayloadFeatures::default()
-            },
-            &protected_req,
-        ) else {
-            return Err("expected aligned protected class export to fail closed".into());
+        let Err(at_rest_err) = export_mnb1_bundle(&at_rest_req) else {
+            return Err("expected at-rest bundle export to fail closed".into());
         };
         assert_eq!(
-            aligned_prot_err.exit_code(),
+            at_rest_err.exit_code(),
             MunioExitCode::CryptoProfileUnavailable
         );
+        assert_eq!(at_rest_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        assert!(at_rest_err.to_string().contains("bundle-at-rest"));
+
+        at_rest_req.storage_posture = BundleStoragePosture::EphemeralTransit;
+        at_rest_req.artifact_class = ArtifactClass::StateSnapshot;
+        let Err(backup_err) = export_mnb1_bundle(&at_rest_req) else {
+            return Err("expected state-snapshot bundle export to fail closed".into());
+        };
         assert_eq!(
-            aligned_prot_err.limitation(),
-            Some("LIM-PROTECTED-CLASS-HQC")
+            backup_err.exit_code(),
+            MunioExitCode::CryptoProfileUnavailable
         );
+        assert_eq!(backup_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        assert!(backup_err.to_string().contains("backup"));
+
+        at_rest_req.artifact_class = ArtifactClass::EvidenceExport;
+        let Err(evidence_err) = export_mnb1_bundle(&at_rest_req) else {
+            return Err("expected evidence-export bundle export to fail closed".into());
+        };
+        assert_eq!(
+            evidence_err.exit_code(),
+            MunioExitCode::CryptoProfileUnavailable
+        );
+        assert_eq!(evidence_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+        assert!(evidence_err.to_string().contains("evidence-with-PII"));
 
         let mut pinned_roots = BTreeMap::new();
         pinned_roots.insert(
@@ -773,29 +1049,50 @@ mod tests {
 
         let verified_only = verify_mnb1_bundle(&exported.archive_bytes, &policy)?;
         const { assert!(!VerifiedBundleReport::STORAGE_MUTATED) };
+        const { assert!(ImportedBundleReport::STORAGE_MUTATED) };
+        const { assert!(CommittedImportPlanInput::STORAGE_MUTATED) };
         const { assert!(!VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
         const { assert!(VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
-        assert_eq!(
-            verified_only.verified_input().manifest().bundle_id,
-            "bundle-app-01"
-        );
+        assert_eq!(verified_only.manifest().bundle_id, "bundle-app-01");
+        assert_eq!(verified_only.active_root().version, 1);
+        assert_eq!(verified_only.active_root_sha512(), &root_sha512);
+        assert_eq!(verified_only.final_floor_checkpoint().epoch, 1);
+        assert_eq!(verified_only.timestamp_version(), 7);
+        assert_eq!(verified_only.snapshot_version(), 5);
+        assert_eq!(verified_only.targets_version(), 3);
+        assert_eq!(verified_only.verified_object_digests().len(), 1);
+        assert_eq!(verified_only.verified_evidence_count(), 0);
 
         let mut noop = NoopVerifySink;
         noop.abort_staged(VerifiedToken);
 
         let mut sink = MemBundleSink { committed: None };
         let imported = import_mnb1_bundle(&exported.archive_bytes, &policy, &mut sink)?;
+        let committed_ref = imported.committed_input().verified_input();
+        assert_eq!(committed_ref.manifest().bundle_id, "bundle-app-01");
         assert_eq!(
-            imported.verified_input().manifest().bundle_id,
-            "bundle-app-01"
+            committed_ref.manifest_sha512(),
+            verified_only.manifest_sha512()
         );
         assert_eq!(
-            imported.verified_input().manifest_sha512(),
-            verified_only.verified_input().manifest_sha512()
+            committed_ref.timestamp_sha512(),
+            verified_only.timestamp_sha512()
         );
         assert_eq!(
-            imported.into_verified_input().manifest_sha512(),
-            verified_only.into_verified_input().manifest_sha512()
+            committed_ref.snapshot_sha512(),
+            verified_only.snapshot_sha512()
+        );
+        assert_eq!(
+            committed_ref.targets_sha512(),
+            verified_only.targets_sha512()
+        );
+        assert_eq!(committed_ref.provenance(), verified_only.provenance());
+        assert_eq!(
+            imported
+                .into_committed_input()
+                .into_verified_input()
+                .manifest_sha512(),
+            verified_only.manifest_sha512()
         );
         let committed = sink
             .committed
@@ -859,15 +1156,16 @@ mod tests {
             },
         ];
 
+        let tenant_id = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let admitted_payload = AdmittedUnprotectedPayload::from_clear(&Clear::new(tenant_id));
         let env = seal_unprotected_recipient_envelope(
-            &PayloadFeatures::default(),
+            &admitted_payload,
             "sender-1",
             "receiver-1",
             b"hdr",
             &pub_keys,
             &kems,
             &aead,
-            b"non-protected-envelope-body",
             1024,
         )?;
         assert!(
@@ -885,54 +1183,31 @@ mod tests {
         )?;
         assert_eq!(opened.payload_class, PayloadClass::Unprotected);
         assert_eq!(opened.public_header, b"hdr");
-        assert_eq!(opened.plaintext.as_slice(), b"non-protected-envelope-body");
+        assert_eq!(opened.plaintext.as_slice(), admitted_payload.as_bytes());
 
-        // Any protected origin feature must fail closed with exit code 8 on seal.
-        let protected_cases = [
-            PayloadFeatures {
-                has_escrow_secret: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                is_backup: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                has_sealed_resource_value: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                has_evidence_pii: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                has_plan_sealed_refs: true,
-                ..PayloadFeatures::default()
-            },
-            PayloadFeatures {
-                is_bundle_at_rest: true,
-                ..PayloadFeatures::default()
-            },
-        ];
-        for features in &protected_cases {
-            let Err(seal_err) = seal_unprotected_recipient_envelope(
-                features,
-                "sender-1",
-                "receiver-1",
-                b"hdr",
-                &pub_keys,
-                &kems,
-                &aead,
-                b"protected",
-                1024,
-            ) else {
-                return Err("expected protected seal refusal".into());
+        // Protected origin payloads and plans with extension fields cannot be admitted into
+        // `AdmittedUnprotectedPayload`, preventing them from ever reaching `mne2` sealing.
+        let sealed_ref_plan = concat!(
+            r#"{"schema_version":1,"tenant_id":"0193a8b2-7c4d-7e01-8a9b-0123456789ab","#,
+            r#""plan_id":"plan-sealed-01","sealed_refs":["env-1"],"actions":[{"action_id":"a1","target":"host-1","kind":"verify","priority":1}]}"#
+        );
+        for origin in [
+            OriginPayload::EscrowSecret(b"protected"),
+            OriginPayload::Backup(b"protected"),
+            OriginPayload::SealedResourceValue(b"protected"),
+            OriginPayload::EvidenceWithPii(b"protected"),
+            OriginPayload::PlanWithSealedRefs(b"protected"),
+            OriginPayload::BundleAtRest(b"protected"),
+            OriginPayload::PlanBytes(sealed_ref_plan.as_bytes()),
+        ] {
+            let Err(admit_err) = AdmittedUnprotectedPayload::admit_origin(&origin) else {
+                return Err("expected protected origin admission refusal".into());
             };
             assert_eq!(
-                seal_err.exit_code(),
+                admit_err.exit_code(),
                 MunioExitCode::CryptoProfileUnavailable
             );
-            assert_eq!(seal_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
+            assert_eq!(admit_err.limitation(), Some("LIM-PROTECTED-CLASS-HQC"));
         }
 
         // An untagged mne2 envelope (sealed without UNPROTECTED_ENVELOPE_HEADER_PREFIX) must fail
@@ -1059,20 +1334,121 @@ mod tests {
 
         // Underlying seal_envelope validation failure (zero chunk size) maps to PolicyRefused.
         let Err(bad_chunk) = seal_unprotected_recipient_envelope(
-            &PayloadFeatures::default(),
+            &admitted_payload,
             "sender-1",
             "receiver-1",
             b"hdr",
             &pub_keys,
             &kems,
             &aead,
-            b"body",
             0,
         ) else {
             return Err("expected zero-chunk-size seal failure".into());
         };
         assert_eq!(bad_chunk.code(), "envelope_seal_failed");
         assert_eq!(bad_chunk.exit_code(), MunioExitCode::PolicyRefused);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_mnb1_bundle_reports_non_zero_verified_evidence_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use munio_evidence::verifier::{
+            EvidenceError, EvidenceSignatureVerifier, SignatureContext, SignatureEnvelope,
+        };
+
+        struct AcceptEvidenceVerifier;
+
+        impl EvidenceSignatureVerifier for AcceptEvidenceVerifier {
+            fn verify_signature(
+                &self,
+                _context: SignatureContext,
+                _signing_payload: &[u8],
+                _signature: &SignatureEnvelope,
+            ) -> Result<(), EvidenceError> {
+                Ok(())
+            }
+        }
+
+        let tenant_id = TenantId::parse("01941000-0000-7000-8000-000000000001")?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let (mut root, signers) = build_role_keys(suite);
+        root.artifact_class = ArtifactClass::EvidenceExport;
+        let root_bytes = root.to_mcj1_bytes()?;
+        let root_sha512: Sha512Digest = try_sha512(&root_bytes)?;
+        let sig = DeterministicTestSig;
+
+        let evidence_bytes = br#"{"schema_version":"0.2","record_id":"rec-app-ev-01","tenant_id":"01941000-0000-7000-8000-000000000001","authority":{"source":"server","executed_via":"server-agent","origin":"native","import_ref":null,"recovery_generation":1},"critical_extensions":[],"signature":{"signer":"agent-01","algorithm":"mns3","digest":"sha256:4444444444444444444444444444444444444444444444444444444444444444"},"subject":{"kind":"asset","id":"asset-01"},"profile":"inventory-observation","observation":{"method":"agent","collected_at":"2026-12-01T00:00:00Z"},"inventory_schema_version":"0.2","snapshot_digest":"sha256:6666666666666666666666666666666666666666666666666666666666666666","result":{"status":"collected"}}"#.to_vec();
+
+        let exported = export_bundle(&ExportRequest {
+            bundle_id: "bundle-app-ev-01".to_owned(),
+            artifact_class: ArtifactClass::EvidenceExport,
+            tenant_id: tenant_id.clone(),
+            created_at_epoch_secs: 1_750_000_000,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            crypto_profile_epoch: 0,
+            crypto_selection_ref: None,
+            payload_class: PayloadClass::Unprotected,
+            root_chain: vec![root.clone()],
+            timestamp_version: 9,
+            timestamp_expires_at_epoch_secs: 2_000_000_000,
+            snapshot_version: 8,
+            snapshot_expires_at_epoch_secs: 2_000_000_000,
+            targets_version: 4,
+            targets_expires_at_epoch_secs: 2_000_000_000,
+            objects: vec![ExportObject {
+                algorithm: ObjectDigestAlgorithm::Sha256,
+                content_kind: EntryContentKind::EvidenceRecord,
+                data: evidence_bytes,
+                extra_fields: BTreeMap::new(),
+            }],
+            manifest_extra_fields: BTreeMap::new(),
+            limits: BundleLimits::default(),
+            role_signers: &signers,
+            signer: &sig,
+            verifier: &sig,
+        })?;
+
+        let mut pinned_roots = BTreeMap::new();
+        pinned_roots.insert(
+            ArtifactClass::EvidenceExport,
+            PinnedTrustRoot {
+                root,
+                root_sha512,
+                local_floor_checkpoint: None,
+                anchor_floor_checkpoint: None,
+                last_timestamp_version: 0,
+                last_timestamp_sha512: None,
+                last_snapshot_version: 0,
+                last_snapshot_sha512: None,
+                last_targets_version: 0,
+                last_targets_sha512: None,
+                last_crypto_profile_epoch: 0,
+            },
+        );
+        let ev_verifier = AcceptEvidenceVerifier;
+        let policy = ImportPolicy {
+            destination_tenant_id: tenant_id,
+            pinned_roots,
+            limits: BundleLimits::default(),
+            now_epoch_secs: 1_750_000_010,
+            max_clock_skew_secs: 300,
+            adoption: None,
+            adoption_authority_keys: BTreeMap::new(),
+            verifier: &sig,
+            evidence_verifier: Some(&ev_verifier),
+            expected_governance_trust_root: None,
+            verified_profile_selection: None,
+            verified_profile_exceptions: &[],
+            expected_crypto_profile: None,
+            min_crypto_profile_epoch: 0,
+        };
+
+        let verified = verify_mnb1_bundle(&exported.archive_bytes, &policy)?;
+        assert_eq!(verified.timestamp_version(), 9);
+        assert_eq!(verified.snapshot_version(), 8);
+        assert_eq!(verified.targets_version(), 4);
+        assert_eq!(verified.verified_evidence_count(), 1);
         Ok(())
     }
 }
