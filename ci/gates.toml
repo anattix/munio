@@ -14,6 +14,7 @@ paths = [
     "xtask/src/policy/dependency_firewalls/source_scan.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/io_boundary.rs",
+    "xtask/src/policy/labels.rs",
     "xtask/src/policy/legal.rs",
     "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene/mod.rs",
@@ -567,3 +568,6 @@ cover_exempt_harnesses = []
 schedule = "weekly"
 minimum_publish_age_days = 7
 pending_vet_stubs_are_approval = false
+
+[ci_capacity]
+pr_mutation_max_parallel = 36

@@ -483,6 +483,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}
       matrix:
         shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}
     steps:
