@@ -99,18 +99,55 @@ pub fn encode_ed25519_public_key_blob(pubkey: &[u8; 32]) -> Result<Vec<u8>, SshE
     Ok(w.into_bytes())
 }
 
-/// Encode a canonical RFC 4253 / RFC 8332 SSH signature wire blob
+/// OpenSSH `PROTOCOL.u2f` security-key (FIDO2/U2F) signature trailer metadata (`byte flags ||
+/// uint32 counter`) appended after `string <signature_payload>` in `sk-ssh-ed25519@openssh.com`
+/// and `sk-ecdsa-sha2-nistp256@openssh.com` signature wire blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshSkSignatureMetadata {
+    /// FIDO2/U2F authenticator assertion flags byte (`user presence`, `user verified`, etc.).
+    pub flags: u8,
+    /// Monotonic big-endian 32-bit authenticator signature counter.
+    pub counter: u32,
+}
+
+/// Returns `true` iff `alg` uses OpenSSH `PROTOCOL.u2f` security-key signature framing
+/// (`string <alg> || string <payload> || byte <flags> || uint32 <counter>`).
+#[must_use]
+pub(crate) fn is_sk_signature_algorithm(alg: &str) -> bool {
+    matches!(
+        alg,
+        "sk-ssh-ed25519@openssh.com" | "sk-ecdsa-sha2-nistp256@openssh.com"
+    )
+}
+
+/// Decoded SSH signature wire blob with optional OpenSSH `PROTOCOL.u2f` SK trailer metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedSshSignature<'a> {
+    pub algorithm: &'a str,
+    pub payload: &'a [u8],
+    pub sk_metadata: Option<SshSkSignatureMetadata>,
+}
+
+/// Encode a canonical non-SK RFC 4253 / RFC 8332 SSH signature wire blob
 /// (`string <signature_algorithm> || string <signature_payload>`).
+///
+/// For OpenSSH `PROTOCOL.u2f` security-key signature algorithms (`sk-ssh-ed25519@openssh.com`,
+/// `sk-ecdsa-sha2-nistp256@openssh.com`), use [`encode_ssh_sk_signature_blob`].
 ///
 /// # Errors
 ///
-/// Returns [`SshError::Wire`] if `signature_algorithm` is not a valid SSH algorithm name, if
-/// `signature_payload` is empty, or if encoding fails.
+/// Returns [`SshError::Wire`] if `signature_algorithm` is not a valid non-SK SSH algorithm name,
+/// if `signature_payload` is empty, or if encoding fails.
 pub fn encode_ssh_signature_blob(
     signature_algorithm: &str,
     signature_payload: &[u8],
 ) -> Result<Vec<u8>, SshError> {
     validate_algorithm_name(signature_algorithm)?;
+    if is_sk_signature_algorithm(signature_algorithm) {
+        return Err(SshError::Wire(
+            "OpenSSH SK signature blobs require flags and counter via encode_ssh_sk_signature_blob",
+        ));
+    }
     if signature_payload.is_empty() {
         return Err(SshError::Wire("SSH signature payload must not be empty"));
     }
@@ -120,13 +157,43 @@ pub fn encode_ssh_signature_blob(
     Ok(w.into_bytes())
 }
 
-/// Decode and structurally validate an RFC 4253 / RFC 8332 SSH signature wire blob
-/// (`string <signature_algorithm> || string <signature_payload>`), returning
-/// `(signature_algorithm, signature_payload)` and rejecting empty payloads or trailing bytes.
+/// Encode a canonical OpenSSH `PROTOCOL.u2f` security-key SSH signature wire blob
+/// (`string <signature_algorithm> || string <signature_payload> || byte <flags> || uint32 <counter>`).
+///
+/// # Errors
+///
+/// Returns [`SshError::Wire`] if `signature_algorithm` is not a supported OpenSSH SK signature
+/// algorithm (`sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`), if
+/// `signature_payload` is empty, or if encoding fails.
+pub fn encode_ssh_sk_signature_blob(
+    signature_algorithm: &str,
+    signature_payload: &[u8],
+    sk_metadata: SshSkSignatureMetadata,
+) -> Result<Vec<u8>, SshError> {
+    if !is_sk_signature_algorithm(signature_algorithm) {
+        return Err(SshError::Wire(
+            "encode_ssh_sk_signature_blob requires an OpenSSH SK signature algorithm",
+        ));
+    }
+    if signature_payload.is_empty() {
+        return Err(SshError::Wire("SSH signature payload must not be empty"));
+    }
+    let mut w = SshWireWriter::new();
+    w.write_bytes(signature_algorithm.as_bytes())?;
+    w.write_bytes(signature_payload)?;
+    w.write_u8(sk_metadata.flags);
+    w.write_u32(sk_metadata.counter);
+    Ok(w.into_bytes())
+}
+
+/// Decode and structurally validate an RFC 4253 / RFC 8332 / OpenSSH `PROTOCOL.u2f` SSH signature
+/// wire blob, enforcing the mandatory `byte flags || uint32 counter` trailer for OpenSSH SK
+/// signature algorithms (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) and
+/// strict 2-string framing for all non-SK algorithms.
 pub(crate) fn parse_ssh_signature_blob(
     raw: &[u8],
     max_payload_bytes: usize,
-) -> Result<(&str, &[u8]), SshError> {
+) -> Result<ParsedSshSignature<'_>, SshError> {
     let mut r = SshWireReader::new(raw);
     let alg = r
         .read_utf8_bounded(64)
@@ -138,9 +205,24 @@ pub(crate) fn parse_ssh_signature_blob(
     if payload.is_empty() {
         return Err(SshError::Wire("SSH signature payload must not be empty"));
     }
+    let sk_metadata = if is_sk_signature_algorithm(alg) {
+        let flags = r
+            .read_u8()
+            .map_err(|_| SshError::Wire("malformed OpenSSH SK signature flags"))?;
+        let counter = r
+            .read_u32()
+            .map_err(|_| SshError::Wire("malformed OpenSSH SK signature counter"))?;
+        Some(SshSkSignatureMetadata { flags, counter })
+    } else {
+        None
+    };
     r.finish()
         .map_err(|_| SshError::Wire("trailing bytes in SSH signature blob"))?;
-    Ok((alg, payload))
+    Ok(ParsedSshSignature {
+        algorithm: alg,
+        payload,
+        sk_metadata,
+    })
 }
 
 /// Validate a plain (non-certificate) SSH public-key wire blob against strict RFC 4253 / RFC 5656 /
@@ -595,9 +677,10 @@ impl OpenSshCertificate {
                 "OpenSSH certificate signature must not be empty",
             ));
         }
-        let (ca_sig_alg, _) = parse_ssh_signature_blob(&signature, 2048).map_err(|_| {
+        let parsed_ca_sig = parse_ssh_signature_blob(&signature, 2048).map_err(|_| {
             SshError::HostCertificateInvalid("malformed OpenSSH certificate signature blob")
         })?;
+        let ca_sig_alg = parsed_ca_sig.algorithm;
         let ca_sig_allowed = match ca_key_type {
             "ssh-ed25519" => ca_sig_alg == "ssh-ed25519",
             "ecdsa-sha2-nistp384" => ca_sig_alg == "ecdsa-sha2-nistp384",
@@ -2822,22 +2905,103 @@ mod tests {
     #[test]
     fn plain_public_key_and_signature_blob_helpers_enforce_strict_wire_rules()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Signature blob encode/decode roundtrip and rejections.
+        // Signature blob encode/decode roundtrip and rejections (non-SK and OpenSSH PROTOCOL.u2f SK).
         let sig_blob = encode_ssh_signature_blob("ssh-ed25519", &[0x55; 64])?;
         assert_eq!(
             parse_ssh_signature_blob(&sig_blob, 64),
-            Ok(("ssh-ed25519", [0x55; 64].as_slice()))
+            Ok(ParsedSshSignature {
+                algorithm: "ssh-ed25519",
+                payload: [0x55; 64].as_slice(),
+                sk_metadata: None,
+            })
         );
         assert!(parse_ssh_signature_blob(&sig_blob, 63).is_err());
-        let mut trailing_sig = sig_blob;
+        let mut trailing_sig = sig_blob.clone();
         trailing_sig.push(0x00);
         assert!(parse_ssh_signature_blob(&trailing_sig, 64).is_err());
+        // Non-SK signature must reject an appended 5-byte SK trailer (flags || counter).
+        let mut non_sk_with_sk_suffix = sig_blob;
+        non_sk_with_sk_suffix.push(0x01);
+        non_sk_with_sk_suffix.extend_from_slice(&42u32.to_be_bytes());
+        assert!(parse_ssh_signature_blob(&non_sk_with_sk_suffix, 64).is_err());
         assert!(encode_ssh_signature_blob("", b"x").is_err());
         assert!(encode_ssh_signature_blob("ssh-ed25519", b"").is_err());
+        assert!(encode_ssh_signature_blob("sk-ssh-ed25519@openssh.com", b"sig").is_err());
+        assert!(encode_ssh_signature_blob("sk-ecdsa-sha2-nistp256@openssh.com", b"sig").is_err());
         let mut empty_payload_sig = SshWireWriter::new();
         empty_payload_sig.write_bytes(b"ssh-ed25519")?;
         empty_payload_sig.write_bytes(b"")?;
         assert!(parse_ssh_signature_blob(&empty_payload_sig.into_bytes(), 64).is_err());
+
+        // OpenSSH PROTOCOL.u2f SK signature framing for both admitted SK algorithms.
+        for (sk_alg, payload, meta) in [
+            (
+                "sk-ssh-ed25519@openssh.com",
+                [0x66u8; 64].as_slice(),
+                SshSkSignatureMetadata {
+                    flags: 0x01,
+                    counter: 0x0102_0304,
+                },
+            ),
+            (
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                [0x77u8; 72].as_slice(),
+                SshSkSignatureMetadata {
+                    flags: 0x05,
+                    counter: 0x0A0B_0C0D,
+                },
+            ),
+        ] {
+            let sk_blob = encode_ssh_sk_signature_blob(sk_alg, payload, meta)?;
+            assert_eq!(
+                parse_ssh_signature_blob(&sk_blob, 128),
+                Ok(ParsedSshSignature {
+                    algorithm: sk_alg,
+                    payload,
+                    sk_metadata: Some(meta),
+                })
+            );
+            // Missing 5-byte SK trailer (2-string only) rejected.
+            let mut two_string_only = SshWireWriter::new();
+            two_string_only.write_bytes(sk_alg.as_bytes())?;
+            two_string_only.write_bytes(payload)?;
+            let two_string_bytes = two_string_only.into_bytes();
+            assert!(parse_ssh_signature_blob(&two_string_bytes, 128).is_err());
+            // Only flags byte without uint32 counter rejected.
+            let mut flags_only = two_string_bytes.clone();
+            flags_only.push(meta.flags);
+            assert!(parse_ssh_signature_blob(&flags_only, 128).is_err());
+            // Truncated counter (flags + 3 bytes) rejected.
+            let mut trunc_counter = flags_only;
+            trunc_counter.extend_from_slice(&[0x01, 0x02, 0x03]);
+            assert!(parse_ssh_signature_blob(&trunc_counter, 128).is_err());
+            // Trailing extra byte after counter rejected.
+            let mut sk_trailing = sk_blob;
+            sk_trailing.push(0x00);
+            assert!(parse_ssh_signature_blob(&sk_trailing, 128).is_err());
+        }
+        assert!(
+            encode_ssh_sk_signature_blob(
+                "ssh-ed25519",
+                b"sig",
+                SshSkSignatureMetadata {
+                    flags: 0x01,
+                    counter: 1,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            encode_ssh_sk_signature_blob(
+                "sk-ssh-ed25519@openssh.com",
+                b"",
+                SshSkSignatureMetadata {
+                    flags: 0x01,
+                    counter: 1,
+                }
+            )
+            .is_err()
+        );
 
         // Plain public key validation: empty & oversized rejected.
         assert!(validate_plain_public_key_blob(&[]).is_err());

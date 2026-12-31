@@ -4,12 +4,15 @@
 //! - Non-secret `SSH_MSG_KEXINIT` capability probing prior to credential acquisition;
 //! - RFC 10042 `mlkem768x25519-sha256` hybrid-PQ KEX floor enforcement and refusal of classical
 //!   peers without an authorized exception (`LIM-SSH-PQ`);
-//! - `sntrup761x25519-sha512` never offered by default and explicitly tagged `lattice_only_pq`;
+//! - `sntrup761x25519-sha512` never offered by default and unconditionally refused on live
+//!   handshakes (while still tagged `lattice_only_pq` during probe appraisal);
 //! - Zero-TOFU host identity verification via both pre-enrolled host public-key SHA-512 pins and
 //!   pinned OpenSSH Host CA roots (`SSH_CERT_TYPE_HOST`, exact principal, conservative clock
-//!   uncertainty window, fail-closed critical options, cryptographic CA verification);
-//! - Short-lived OpenSSH user certificate and public-key client authentication bound to
-//!   `BoundCredential` and live `session_id_sha512`, plus unconditional refusal of password,
+//!   uncertainty window, fail-closed critical options, cryptographic CA verification), plus
+//!   OpenSSH `PROTOCOL.u2f` security-key signature framing (`flags || counter`);
+//! - Short-lived OpenSSH user certificate (cryptographically verified via `SshUserCaVerifier`)
+//!   and public-key client authentication bound to `BoundCredential` and raw `SshSessionId`
+//!   (`build_rfc4252_publickey_signing_payload`), plus unconditional refusal of password,
 //!   keyboard-interactive, and `none` methods;
 //! - Windows in-box OpenSSH `>= 7.9` floor enforcement with explicit `is_jea_equivalent() == false`;
 //! - Fixed signed adapter execution over canonical MCJ-1 structured stdin/stdout (zero shell
@@ -28,9 +31,11 @@ use munio_connector_ssh::{
     SSH_STRICT_KEX_SERVER_EXT, SshAuthMechanism, SshAuthProvider, SshAuthToken, SshClock,
     SshConnector, SshConnectorConfig, SshEndpoint, SshError, SshHostCaPolicy, SshHostCaVerifier,
     SshHostIdentityPolicy, SshHostPrincipalBinding, SshHostSignatureVerifier, SshKexInit,
-    SshKexProbeResult, SshOperationDeadline, SshOperationTimeouts, SshPublicKeyAuth, SshTransport,
-    SshTransportObservation, SshTransportPolicy, SshUserCertificateAuth, TypedSshOperation,
-    UnverifiedExchangeHashSignature, encode_ed25519_public_key_blob, encode_ssh_signature_blob,
+    SshKexProbeResult, SshOperationDeadline, SshOperationTimeouts, SshPublicKeyAuth, SshSessionId,
+    SshSkSignatureMetadata, SshTransport, SshTransportObservation, SshTransportPolicy,
+    SshUserCaVerifier, SshUserCertificateAuth, SshWireWriter, TypedSshOperation,
+    UnverifiedExchangeHashSignature, build_rfc4252_publickey_signing_payload,
+    encode_ed25519_public_key_blob, encode_ssh_signature_blob, encode_ssh_sk_signature_blob,
     is_kex_signaling_marker,
 };
 use munio_contracts::digest::{DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG, Sha512Digest};
@@ -72,8 +77,49 @@ impl SshHostCaVerifier for MockCaVerifier {
     }
 }
 
+fn compute_mock_user_ca_sig(ca_key_blob: &[u8], signed_bytes: &[u8]) -> Result<Vec<u8>, SshError> {
+    let mut msg = Vec::with_capacity(ca_key_blob.len() + signed_bytes.len());
+    msg.extend_from_slice(ca_key_blob);
+    msg.extend_from_slice(signed_bytes);
+    let mac = try_sha512(&msg)
+        .map_err(|_| SshError::AuthFailed("failed to compute mock user CA signature"))?;
+    encode_ssh_signature_blob("ssh-ed25519", mac.as_bytes())
+}
+
+fn sign_mock_user_cert(raw_blob: &[u8]) -> Result<Vec<u8>, SshError> {
+    let parsed = OpenSshCertificate::parse(raw_blob)?;
+    let sig = compute_mock_user_ca_sig(&parsed.signature_key, &parsed.signed_bytes)?;
+    let mut w = SshWireWriter::new();
+    w.write_raw(&parsed.signed_bytes);
+    w.write_bytes(&sig)?;
+    Ok(w.into_bytes())
+}
+
+struct MockUserCaVerifier;
+
+impl SshUserCaVerifier for MockUserCaVerifier {
+    fn verify_user_cert_signature(
+        &self,
+        ca_key_blob: &[u8],
+        signature_algorithm: &str,
+        signed_bytes: &[u8],
+        signature: &[u8],
+    ) -> Result<(), SshError> {
+        if signature_algorithm != "ssh-ed25519" {
+            return Err(SshError::AuthFailed("unexpected mock User CA sig alg"));
+        }
+        let expected = compute_mock_user_ca_sig(ca_key_blob, signed_bytes)?;
+        if signature == expected.as_slice() {
+            Ok(())
+        } else {
+            Err(SshError::AuthFailed("mock User CA signature mismatch"))
+        }
+    }
+}
+
 struct MockHostSigVerifier {
     expected_host_key: Vec<u8>,
+    expected_alg: String,
     expected_sig: Vec<u8>,
 }
 
@@ -83,8 +129,19 @@ impl MockHostSigVerifier {
             .map_or(host_key_blob, |cert| cert.subject_public_key_blob);
         Self {
             expected_host_key: signer_key,
+            expected_alg: String::from("ssh-ed25519"),
             expected_sig: encode_ssh_signature_blob("ssh-ed25519", b"valid-mock-exchange-hash-sig")
                 .unwrap_or_default(),
+        }
+    }
+
+    fn with_expected(host_key_blob: Vec<u8>, expected_alg: &str, expected_sig: Vec<u8>) -> Self {
+        let signer_key = OpenSshCertificate::parse(&host_key_blob)
+            .map_or(host_key_blob, |cert| cert.subject_public_key_blob);
+        Self {
+            expected_host_key: signer_key,
+            expected_alg: expected_alg.to_owned(),
+            expected_sig,
         }
     }
 }
@@ -93,11 +150,12 @@ impl SshHostSignatureVerifier for MockHostSigVerifier {
     fn verify_exchange_hash_signature(
         &self,
         expected_host_key_blob: &[u8],
-        _signature_algorithm: &str,
+        signature_algorithm: &str,
         exchange_hash: &[u8],
         signature_bytes: &[u8],
     ) -> Result<(), SshError> {
         if expected_host_key_blob == self.expected_host_key.as_slice()
+            && signature_algorithm == self.expected_alg
             && !exchange_hash.is_empty()
             && signature_bytes == self.expected_sig.as_slice()
         {
@@ -127,6 +185,7 @@ fn make_client_pk_auth(
 
 struct MockAuthProvider {
     calls: usize,
+    last_session_id_raw: Option<Vec<u8>>,
     last_session_id: Option<Sha512Digest>,
 }
 
@@ -134,6 +193,7 @@ impl MockAuthProvider {
     const fn new() -> Self {
         Self {
             calls: 0,
+            last_session_id_raw: None,
             last_session_id: None,
         }
     }
@@ -143,21 +203,14 @@ impl SshAuthProvider for MockAuthProvider {
     fn acquire_auth_token(
         &mut self,
         mechanism: &SshAuthMechanism,
-        session_id_sha512: Sha512Digest,
-        credential: &BoundCredential,
+        session_id: &SshSessionId,
+        _credential: &BoundCredential,
     ) -> Result<SshAuthToken, SshError> {
         self.calls += 1;
-        self.last_session_id = Some(session_id_sha512);
-        let mut payload = Vec::new();
-        payload.extend_from_slice(
-            mechanism
-                .username()
-                .ok_or(SshError::LegacyMechanismRefused("no username"))?
-                .as_bytes(),
-        );
-        payload.extend_from_slice(session_id_sha512.as_bytes());
-        payload.extend_from_slice(credential.material_digest().as_bytes());
-        SshAuthToken::new(payload)
+        self.last_session_id_raw = Some(session_id.as_bytes().to_vec());
+        self.last_session_id = Some(session_id.sha512());
+        let signing_payload = build_rfc4252_publickey_signing_payload(session_id, mechanism)?;
+        SshAuthToken::new(signing_payload)
     }
 }
 
@@ -171,6 +224,7 @@ struct MockSshServer {
     exchange_hash: Vec<u8>,
     session_id_sha512: Sha512Digest,
     client_kex_offers_captured: Vec<Vec<String>>,
+    captured_auth_tokens: Vec<Vec<u8>>,
     captured_exec_commands: Vec<String>,
     captured_stdins: Vec<Vec<u8>>,
     scripted_outputs: VecDeque<Result<ChannelOutput, SshError>>,
@@ -193,6 +247,7 @@ impl MockSshServer {
             exchange_hash,
             session_id_sha512,
             client_kex_offers_captured: Vec::new(),
+            captured_auth_tokens: Vec::new(),
             captured_exec_commands: Vec::new(),
             captured_stdins: Vec::new(),
             scripted_outputs: VecDeque::new(),
@@ -289,10 +344,18 @@ impl SshTransport for MockSshServer {
     fn authenticate(
         &mut self,
         _conn: &mut Self::Connection,
-        _mechanism: &SshAuthMechanism,
-        _token: &SshAuthToken,
+        mechanism: &SshAuthMechanism,
+        token: &SshAuthToken,
         _deadline: SshOperationDeadline,
     ) -> Result<(), SshError> {
+        let expected_sid = SshSessionId::from_raw(self.exchange_hash.clone())?;
+        let expected_payload = build_rfc4252_publickey_signing_payload(&expected_sid, mechanism)?;
+        if token.as_bytes() != expected_payload.as_slice() {
+            return Err(SshError::AuthFailed(
+                "mock SSH server rejected RFC 4252 publickey signing payload mismatch",
+            ));
+        }
+        self.captured_auth_tokens.push(token.as_bytes().to_vec());
         self.auth_calls += 1;
         Ok(())
     }
@@ -526,6 +589,7 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
         &[SSH_PQ_KEX_PREFERRED, "curve25519-sha256"],
         Some(host_key_blob.clone()),
     );
+    let expected_raw_h = server.exchange_hash.clone();
     let expected_session_id = server.session_id_sha512;
     server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", &[]));
     server.push_json_stdout(adapter_json(
@@ -559,6 +623,7 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob),
         FixedClock(1_700_000_100),
     );
@@ -587,9 +652,18 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
     let mut session = connector.acquire(&appraisal, &cred)?;
     assert_eq!(connector.auth_provider_ref().calls, 1);
     assert_eq!(
+        connector.auth_provider_ref().last_session_id_raw.as_deref(),
+        Some(expected_raw_h.as_slice())
+    );
+    assert_eq!(
         connector.auth_provider_ref().last_session_id,
         Some(expected_session_id)
     );
+    assert_eq!(
+        session.handshake().session_id().as_bytes(),
+        expected_raw_h.as_slice()
+    );
+    assert_eq!(connector.transport_ref().captured_auth_tokens.len(), 1);
     assert_eq!(
         connector.transport_ref().client_kex_offers_captured[0],
         vec![
@@ -597,7 +671,6 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
             SSH_STRICT_KEX_CLIENT_EXT.to_owned(),
         ]
     );
-    assert!(!session.handshake().lattice_only_pq);
     let props = connector.negotiated_properties(&session)?;
     assert_eq!(props.host_endpoint, "linux01.example:22");
     assert_eq!(
@@ -683,6 +756,7 @@ fn classical_only_peer_fails_lim_ssh_pq_before_credential_acquisition()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob),
         FixedClock(1_700_000_100),
     );
@@ -765,6 +839,7 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob),
         FixedClock(1_700_000_100),
     );
@@ -834,7 +909,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
 
     let user_ca_key_blob = encode_ed25519_public_key_blob(&[0xCB; 32])?;
     let user_ca_pin = try_sha512(&user_ca_key_blob)?;
-    let user_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
+    let user_cert_blob = sign_mock_user_cert(&OpenSshCertificate::encode_ed25519_cert_v01(
         &deterministic_test_nonce(32),
         &[0x52; 32],
         77,
@@ -846,8 +921,8 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         &[],
         &[],
         &user_ca_key_blob,
-        &encode_ssh_signature_blob("ssh-ed25519", b"valid-user-ca-signature")?,
-    )?;
+        &encode_ssh_signature_blob("ssh-ed25519", b"placeholder-user-ca-signature")?,
+    )?)?;
     let user_cert_sha512 = try_sha512(&user_cert_blob)?;
 
     let bin_digest = digest(0x44);
@@ -910,6 +985,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         MockCaVerifier {
             expected_sig: valid_sig.clone(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_cert_blob.clone()),
         FixedClock(1_700_000_500),
     );
@@ -935,6 +1011,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         MockCaVerifier {
             expected_sig: valid_sig,
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_cert_blob),
         FixedClock(1_700_000_500),
     );
@@ -997,6 +1074,7 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob),
         FixedClock(1_700_000_100),
     );
@@ -1090,6 +1168,7 @@ fn strict_kex_and_exchange_hash_signature_enforced_before_authentication()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob.clone()),
         FixedClock(1_700_000_100),
     );
@@ -1114,6 +1193,7 @@ fn strict_kex_and_exchange_hash_signature_enforced_before_authentication()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob.clone()),
         FixedClock(1_700_000_100),
     );
@@ -1138,6 +1218,7 @@ fn strict_kex_and_exchange_hash_signature_enforced_before_authentication()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob.clone()),
         FixedClock(1_700_000_100),
     );
@@ -1167,6 +1248,7 @@ fn strict_kex_and_exchange_hash_signature_enforced_before_authentication()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob),
         FixedClock(1_700_000_100),
     );
@@ -1254,6 +1336,7 @@ fn adapter_evidence_digest_is_domain_separated_over_contextualized_envelope()
         MockCaVerifier {
             expected_sig: Vec::new(),
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_key_blob),
         FixedClock(1_700_000_100),
     );
@@ -1380,6 +1463,7 @@ fn host_ca_principal_binding_and_exec_deadline_poisoning_fail_closed()
         MockCaVerifier {
             expected_sig: valid_sig,
         },
+        MockUserCaVerifier,
         MockHostSigVerifier::for_key(host_cert_blob),
         SequenceClock::new(&[
             1_700_000_100, // acquire before connect
@@ -1419,6 +1503,213 @@ fn host_ca_principal_binding_and_exec_deadline_poisoning_fail_closed()
         PostconditionResult::ConnectionLost
     );
     assert_eq!(connector.transport_ref().captured_exec_commands.len(), 1);
+    connector.release(session);
+    Ok(())
+}
+
+#[test]
+fn tampered_user_certificate_signature_fails_closed_before_auth_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let host_key_blob = encode_ed25519_public_key_blob(&[0x71; 32])?;
+    let host_pin = try_sha512(&host_key_blob)?;
+    let user_ca_key_blob = encode_ed25519_public_key_blob(&[0xCD; 32])?;
+    let user_ca_pin = try_sha512(&user_ca_key_blob)?;
+
+    let valid_user_cert = sign_mock_user_cert(&OpenSshCertificate::encode_ed25519_cert_v01(
+        &deterministic_test_nonce(32),
+        &[0x53; 32],
+        91,
+        OPENSSH_CERT_TYPE_USER,
+        "munio-user-cert",
+        &["munio_svc"],
+        1_700_000_000,
+        1_700_003_600,
+        &[],
+        &[],
+        &user_ca_key_blob,
+        &encode_ssh_signature_blob("ssh-ed25519", b"placeholder")?,
+    )?)?;
+    let parsed = OpenSshCertificate::parse(&valid_user_cert)?;
+
+    // Case 1: forged signature bytes over intact signed_bytes.
+    let mut forged_sig_w = SshWireWriter::new();
+    forged_sig_w.write_raw(&parsed.signed_bytes);
+    forged_sig_w.write_bytes(&encode_ssh_signature_blob(
+        "ssh-ed25519",
+        b"forged-user-ca",
+    )?)?;
+    let forged_sig_cert = forged_sig_w.into_bytes();
+
+    // Case 2: mutated certificate body (serial bumped) keeping original signature.
+    let tampered_body_cert = OpenSshCertificate::encode_ed25519_cert_v01(
+        &parsed.nonce,
+        &[0x53; 32],
+        92,
+        OPENSSH_CERT_TYPE_USER,
+        "munio-user-cert",
+        &["munio_svc"],
+        1_700_000_000,
+        1_700_003_600,
+        &[],
+        &[],
+        &user_ca_key_blob,
+        &parsed.signature,
+    )?;
+
+    let profile = build_profile(&tenant, "linux05.example:22", host_pin)?;
+    let appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+            presented_host_identity: Some(host_pin),
+        },
+        1_700_000_100,
+    )?;
+
+    for bad_cert in [forged_sig_cert, tampered_body_cert] {
+        let cert_sha512 = try_sha512(&bad_cert)?;
+        let cfg = SshConnectorConfig::new(
+            SshEndpoint::parse("linux05.example:22")?,
+            SshHostIdentityPolicy::PinnedHostKey {
+                wire_key_type: String::from("ssh-ed25519"),
+                expected_sha512: host_pin,
+            },
+            SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
+                username: String::from("munio_svc"),
+                cert_algorithm: String::from("ssh-ed25519-cert-v01@openssh.com"),
+                cert_blob: bad_cert,
+                ca_public_key_sha512: user_ca_pin,
+            }),
+            FixedSignedAdapter::new(
+                AdapterPlatform::Unix,
+                "/usr/libexec/munio/munio-ssh-adapter",
+                digest(0x44),
+            )?,
+            ChannelLimits::default(),
+        )?;
+        let server = MockSshServer::new(
+            "SSH-2.0-OpenSSH_10.0",
+            &[SSH_PQ_KEX_PREFERRED],
+            Some(host_key_blob.clone()),
+        );
+        let mut connector = SshConnector::new(
+            cfg,
+            server,
+            MockAuthProvider::new(),
+            MockCaVerifier {
+                expected_sig: Vec::new(),
+            },
+            MockUserCaVerifier,
+            MockHostSigVerifier::for_key(host_key_blob.clone()),
+            FixedClock(1_700_000_100),
+        );
+        let cred = make_cred(&tenant, cert_sha512)?;
+        assert!(matches!(
+            connector.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(connector.auth_provider_ref().calls, 0);
+        assert_eq!(connector.transport_ref().auth_calls, 0);
+        assert_eq!(connector.transport_ref().close_calls, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn openssh_sk_host_key_signature_framing_verified_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let mut sk_key_w = SshWireWriter::new();
+    sk_key_w.write_bytes(b"sk-ssh-ed25519@openssh.com")?;
+    sk_key_w.write_bytes(&[0x3A; 32])?;
+    sk_key_w.write_bytes(b"ssh:")?;
+    let sk_host_key_blob = sk_key_w.into_bytes();
+    let sk_host_pin = try_sha512(&sk_host_key_blob)?;
+
+    let expected_meta = SshSkSignatureMetadata {
+        flags: 0x01,
+        counter: 7,
+    };
+    let sk_sig_bytes = encode_ssh_sk_signature_blob(
+        "sk-ssh-ed25519@openssh.com",
+        b"valid-sk-exchange-hash-sig",
+        expected_meta,
+    )?;
+
+    let (auth_mech, client_pk_pin) = make_client_pk_auth("munio_svc", 0x55)?;
+    let cfg = SshConnectorConfig::new(
+        SshEndpoint::parse("fido01.example:22")?,
+        SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("sk-ssh-ed25519@openssh.com"),
+            expected_sha512: sk_host_pin,
+        },
+        auth_mech,
+        FixedSignedAdapter::new(
+            AdapterPlatform::Unix,
+            "/usr/libexec/munio/munio-ssh-adapter",
+            digest(0x44),
+        )?,
+        ChannelLimits::default(),
+    )?;
+
+    let mut server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_10.0",
+        &[SSH_PQ_KEX_PREFERRED],
+        Some(sk_host_key_blob.clone()),
+    );
+    server.server_kexinit.server_host_key_algorithms =
+        vec!["sk-ssh-ed25519@openssh.com".to_owned()];
+    let expected_raw_h = server.exchange_hash.clone();
+    server.override_exchange_hash_signature = Some(Some(UnverifiedExchangeHashSignature {
+        signature_algorithm: String::from("sk-ssh-ed25519@openssh.com"),
+        exchange_hash: expected_raw_h.clone(),
+        signature_bytes: sk_sig_bytes.clone(),
+    }));
+
+    let mut connector = SshConnector::new(
+        cfg,
+        server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        MockUserCaVerifier,
+        MockHostSigVerifier::with_expected(
+            sk_host_key_blob,
+            "sk-ssh-ed25519@openssh.com",
+            sk_sig_bytes,
+        ),
+        FixedClock(1_700_000_100),
+    );
+    let profile = build_profile(&tenant, "fido01.example:22", sk_host_pin)?;
+    let appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+            presented_host_identity: Some(sk_host_pin),
+        },
+        1_700_000_100,
+    )?;
+    let cred = make_cred(&tenant, client_pk_pin)?;
+    let session = connector.acquire(&appraisal, &cred)?;
+    assert_eq!(
+        session.handshake().exchange_hash_signature().sk_metadata(),
+        Some(expected_meta)
+    );
+    assert_eq!(
+        session.handshake().session_id().as_bytes(),
+        expected_raw_h.as_slice()
+    );
+    assert_eq!(connector.transport_ref().captured_auth_tokens.len(), 1);
     connector.release(session);
     Ok(())
 }

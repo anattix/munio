@@ -14,8 +14,8 @@ use crate::auth::{SSH_LEGACY_CLIENT_AUTH_PREFIX, SshAuthMechanism, SshAuthToken}
 use crate::channel::{ChannelLimits, ChannelOutput};
 use crate::error::SshError;
 use crate::host_identity::{
-    SshHostCaVerifier, SshHostIdentityPolicy, check_cert_validity_window, parse_ssh_signature_blob,
-    verify_host_identity,
+    SshHostCaVerifier, SshHostIdentityPolicy, SshSkSignatureMetadata, check_cert_validity_window,
+    parse_ssh_signature_blob, verify_host_identity,
 };
 use crate::wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,
@@ -694,6 +694,47 @@ pub struct UnverifiedExchangeHashSignature {
     pub signature_bytes: Vec<u8>,
 }
 
+/// Raw negotiated SSH session identifier (`H`, RFC 4253 §7.2) paired with its canonical
+/// `SHA-512(H)` digest.
+///
+/// Supplies [`crate::auth::SshAuthProvider`] implementations with the exact raw `session_id`
+/// bytes required to build RFC 4252 §7 `SSH_MSG_USERAUTH_REQUEST` public-key signing payloads
+/// while preserving the fixed-width `SHA-512(H)` digest for evidence and audit binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshSessionId {
+    raw: Vec<u8>,
+    sha512: Sha512Digest,
+}
+
+impl SshSessionId {
+    /// Construct a validated [`SshSessionId`] from raw exchange-hash (`H`) bytes (`1..=256`
+    /// bytes) and compute `SHA-512(H)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Wire`] if `raw` is empty or exceeds `256` bytes.
+    pub fn from_raw(raw: Vec<u8>) -> Result<Self, SshError> {
+        if raw.is_empty() || raw.len() > MAX_EXCHANGE_HASH_BYTES {
+            return Err(SshError::Wire("ssh exchange hash must be 1..=256 bytes"));
+        }
+        let sha512 =
+            try_sha512(&raw).map_err(|_| SshError::Wire("failed to hash SSH exchange hash"))?;
+        Ok(Self { raw, sha512 })
+    }
+
+    /// Raw SSH session identifier (`H`) bytes for RFC 4252 §7 `publickey` signing payloads.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    /// Canonical `SHA-512(H)` digest of the raw session identifier.
+    #[must_use]
+    pub const fn sha512(&self) -> Sha512Digest {
+        self.sha512
+    }
+}
+
 /// Cryptographically verified SSH exchange-hash (`H`) host signature.
 ///
 /// Constructible only via [`VerifiedExchangeHashSignature::verify`] using an
@@ -712,12 +753,14 @@ pub struct UnverifiedExchangeHashSignature {
 pub struct VerifiedExchangeHashSignature {
     signature_algorithm: String,
     signer_public_key_blob: Vec<u8>,
-    exchange_hash_sha512: Sha512Digest,
+    session_id: SshSessionId,
+    sk_metadata: Option<SshSkSignatureMetadata>,
 }
 
 impl VerifiedExchangeHashSignature {
     /// Cryptographically verify `raw` against `expected_signer_blob` using `verifier` and return
-    /// a sealed [`VerifiedExchangeHashSignature`] bound to `SHA-512(raw.exchange_hash)`.
+    /// a sealed [`VerifiedExchangeHashSignature`] carrying the validated raw [`SshSessionId`],
+    /// its `SHA-512(H)` digest, and any OpenSSH `PROTOCOL.u2f` security-key trailer metadata.
     ///
     /// # Errors
     ///
@@ -732,31 +775,28 @@ impl VerifiedExchangeHashSignature {
             return Err(SshError::HostKeyMismatch);
         }
         validate_algorithm_name(&raw.signature_algorithm)?;
-        if raw.exchange_hash.is_empty() || raw.exchange_hash.len() > MAX_EXCHANGE_HASH_BYTES {
-            return Err(SshError::Wire("ssh exchange hash must be 1..=256 bytes"));
-        }
+        let session_id = SshSessionId::from_raw(raw.exchange_hash.clone())?;
         if raw.signature_bytes.len() > MAX_EXCHANGE_HASH_SIGNATURE_BYTES {
             return Err(SshError::Wire(
                 "ssh exchange-hash signature blob exceeds 4096-byte ceiling",
             ));
         }
-        let (embedded_alg, _) =
+        let parsed_sig =
             parse_ssh_signature_blob(&raw.signature_bytes, MAX_EXCHANGE_HASH_SIGNATURE_BYTES)?;
-        if embedded_alg != raw.signature_algorithm {
+        if parsed_sig.algorithm != raw.signature_algorithm {
             return Err(SshError::HostKeyMismatch);
         }
         verifier.verify_exchange_hash_signature(
             expected_signer_blob,
             &raw.signature_algorithm,
-            &raw.exchange_hash,
+            session_id.as_bytes(),
             &raw.signature_bytes,
         )?;
-        let exchange_hash_sha512 = try_sha512(&raw.exchange_hash)
-            .map_err(|_| SshError::Wire("failed to hash SSH exchange hash"))?;
         Ok(Self {
             signature_algorithm: raw.signature_algorithm.clone(),
             signer_public_key_blob: expected_signer_blob.to_vec(),
-            exchange_hash_sha512,
+            session_id,
+            sk_metadata: parsed_sig.sk_metadata,
         })
     }
 
@@ -773,10 +813,29 @@ impl VerifiedExchangeHashSignature {
         &self.signer_public_key_blob
     }
 
+    /// Validated raw SSH session identifier (`H`) and its `SHA-512(H)` digest.
+    #[must_use]
+    pub const fn session_id(&self) -> &SshSessionId {
+        &self.session_id
+    }
+
+    /// Raw verified SSH exchange-hash (`H`) bytes.
+    #[must_use]
+    pub fn exchange_hash(&self) -> &[u8] {
+        self.session_id.as_bytes()
+    }
+
     /// SHA-512 digest of the verified SSH exchange hash (`H`).
     #[must_use]
     pub const fn exchange_hash_sha512(&self) -> Sha512Digest {
-        self.exchange_hash_sha512
+        self.session_id.sha512()
+    }
+
+    /// Parsed OpenSSH `PROTOCOL.u2f` security-key trailer metadata (`flags`, `counter`) when
+    /// verified under an SK signature algorithm, or `None` for non-SK algorithms.
+    #[must_use]
+    pub const fn sk_metadata(&self) -> Option<SshSkSignatureMetadata> {
+        self.sk_metadata
     }
 }
 
@@ -846,10 +905,9 @@ fn verify_host_key_and_signature_binding(
 pub struct VerifiedSshHandshake {
     /// Validated peer `SSH-2.0` banner.
     pub banner: SshBanner,
-    /// Actual observed and verified KEX algorithm.
+    /// Actual observed and verified KEX algorithm (`sntrup761x25519-sha512` is unconditionally
+    /// refused on live handshakes).
     pub observed_ssh_kex: String,
-    /// `true` iff `observed_ssh_kex == "sntrup761x25519-sha512"`.
-    pub lattice_only_pq: bool,
     /// Verified host identity SHA-512 digest matching `VerifiedTransportAppraisal`.
     pub verified_host_identity: Sha512Digest,
     /// Any non-KEX legacy algorithms negotiated under `legacy_non_kex_allowlist`.
@@ -868,9 +926,11 @@ impl VerifiedSshHandshake {
     /// **Residual transport trust boundary:** This policy verifier cryptographically verifies the
     /// Host CA certificate signature (via `ca_verifier`) and the server's exchange-hash (`H`)
     /// signature (via `host_sig_verifier`), checks exact client/server `SSH_MSG_KEXINIT`
-    /// negotiation, and binds `session_id_sha512 == SHA-512(H)`. The concrete [`SshTransport`]
-    /// backend remains responsible for faithfully reporting the wire packets observed on the
-    /// network socket and enforcing strict-KEX sequence resets prior to `NEWKEYS`.
+    /// negotiation, unconditionally refuses `sntrup761x25519-sha512` on live handshakes, and
+    /// binds `session_id_sha512 == SHA-512(H)`. Reconstructing raw `H` from the live wire
+    /// transcript (`V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K`), faithfully reporting
+    /// observed socket packets, and enforcing strict-KEX sequence resets prior to `NEWKEYS`
+    /// remain the explicit responsibility of the concrete [`SshTransport`] backend.
     ///
     /// # Errors
     ///
@@ -908,6 +968,11 @@ impl VerifiedSshHandshake {
         if obs.session_id_sha512.as_bytes().iter().all(|&b| b == 0) {
             return Err(SshError::Wire(
                 "ssh handshake session_id_sha512 must not be all-zero",
+            ));
+        }
+        if obs.observed_ssh_kex == SSH_PQ_KEX_LATTICE_ONLY {
+            return Err(SshError::TransportFloorRefused(
+                "sntrup761x25519-sha512 is unconditionally refused on live SSH handshakes",
             ));
         }
 
@@ -978,13 +1043,18 @@ impl VerifiedSshHandshake {
         Ok(Self {
             banner,
             observed_ssh_kex: obs.observed_ssh_kex.clone(),
-            lattice_only_pq: negotiated.lattice_only_pq,
             verified_host_identity: verified_host.appraisal_digest,
             negotiated_legacy_algorithms: negotiated.legacy_algorithms_used,
             session_id_sha512: obs.session_id_sha512,
             exchange_hash_signature,
             cert_validity_window: verified_host.cert_validity_window,
         })
+    }
+
+    /// Validated raw SSH session identifier (`H`) and its `SHA-512(H)` digest.
+    #[must_use]
+    pub const fn session_id(&self) -> &SshSessionId {
+        self.exchange_hash_signature.session_id()
     }
 
     /// Cryptographically verified exchange-hash (`H`) host signature proof.
@@ -1068,9 +1138,11 @@ pub trait SshTransport {
     /// Establish TCP + SSH-2.0 banner + KEX handshake using `policy` bounded by `deadline` and
     /// return the unauthenticated connection alongside its live [`SshTransportObservation`].
     ///
-    /// **Residual transport trust boundary:** Concrete implementations must truthfully report the
-    /// raw server banner, client/server `SSH_MSG_KEXINIT` payloads, raw exchange hash `H`, server
-    /// signature bytes, and strict-KEX packet framing state actually enforced on the socket.
+    /// **Residual transport trust boundary:** Concrete implementations must faithfully
+    /// reconstruct raw `H` from the live wire transcript (`V_C || V_S || I_C || I_S || K_S ||
+    /// Q_C || Q_S || K`) and truthfully report the raw server banner, client/server
+    /// `SSH_MSG_KEXINIT` payloads, raw exchange hash `H`, server signature bytes, and strict-KEX
+    /// packet framing state actually enforced on the socket.
     ///
     /// # Errors
     ///
@@ -1623,7 +1695,7 @@ mod tests {
 
         use crate::host_identity::{
             SshHostCaPolicy, SshHostPrincipalBinding, encode_ed25519_public_key_blob,
-            encode_ssh_signature_blob,
+            encode_ssh_signature_blob, encode_ssh_sk_signature_blob,
         };
         use crate::wire::SSH_STRICT_KEX_SERVER_EXT;
 
@@ -2299,6 +2371,67 @@ mod tests {
             VerifiedExchangeHashSignature::verify(&host_blob, &max_sig, &max_sig_verifier).is_ok()
         );
 
+        // SshSessionId::from_raw boundaries and accessors.
+        assert!(matches!(
+            SshSessionId::from_raw(Vec::new()),
+            Err(SshError::Wire(_))
+        ));
+        assert!(matches!(
+            SshSessionId::from_raw(vec![0xAB; MAX_EXCHANGE_HASH_BYTES + 1]),
+            Err(SshError::Wire(_))
+        ));
+        let sid_1 = SshSessionId::from_raw(vec![0x42])?;
+        assert_eq!(sid_1.as_bytes(), &[0x42]);
+        assert_eq!(sid_1.sha512(), try_sha512(&[0x42])?);
+        let sid_max = SshSessionId::from_raw(vec![0xCD; MAX_EXCHANGE_HASH_BYTES])?;
+        assert_eq!(sid_max.as_bytes().len(), MAX_EXCHANGE_HASH_BYTES);
+        assert_eq!(
+            sid_max.sha512(),
+            try_sha512(&[0xCD; MAX_EXCHANGE_HASH_BYTES])?
+        );
+
+        // OpenSSH PROTOCOL.u2f SK signature framing (`sk-ssh-ed25519@openssh.com` and
+        // `sk-ecdsa-sha2-nistp256@openssh.com`) parses `flags`/`counter` into `sk_metadata()`
+        // and forwards the full raw signature blob (including the 5-byte trailer) to the verifier.
+        for (sk_alg, sk_meta) in [
+            (
+                "sk-ssh-ed25519@openssh.com",
+                SshSkSignatureMetadata {
+                    flags: 0x01,
+                    counter: 7,
+                },
+            ),
+            (
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                SshSkSignatureMetadata {
+                    flags: 0x05,
+                    counter: 0x0102_0304,
+                },
+            ),
+        ] {
+            let sk_sig_bytes = encode_ssh_sk_signature_blob(sk_alg, b"sk-raw-payload", sk_meta)?;
+            let sk_verifier = MatchingHostSigVerifier {
+                expected_key: host_blob.clone(),
+                expected_alg: sk_alg,
+                expected_sig: sk_sig_bytes.clone(),
+            };
+            let sk_raw = UnverifiedExchangeHashSignature {
+                signature_algorithm: sk_alg.to_owned(),
+                exchange_hash: exchange_hash.clone(),
+                signature_bytes: sk_sig_bytes,
+            };
+            let verified_sk =
+                VerifiedExchangeHashSignature::verify(&host_blob, &sk_raw, &sk_verifier)?;
+            assert_eq!(verified_sk.signature_algorithm(), sk_alg);
+            assert_eq!(verified_sk.sk_metadata(), Some(sk_meta));
+            assert_eq!(verified_sk.exchange_hash(), exchange_hash.as_slice());
+            assert_eq!(
+                verified_sk.session_id().as_bytes(),
+                exchange_hash.as_slice()
+            );
+            assert_eq!(verified_sk.exchange_hash_sha512(), exchange_hash_digest);
+        }
+
         let base_obs = SshTransportObservation {
             server_banner: "SSH-2.0-OpenSSH_for_Windows_7.9".to_owned(),
             client_kexinit: client_kex,
@@ -2320,6 +2453,11 @@ mod tests {
         )?;
         assert_eq!(verified_win.observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
         assert_eq!(
+            verified_win.session_id().as_bytes(),
+            exchange_hash.as_slice()
+        );
+        assert_eq!(verified_win.session_id().sha512(), exchange_hash_digest);
+        assert_eq!(
             verified_win.exchange_hash_signature().signature_algorithm(),
             "ssh-ed25519"
         );
@@ -2330,15 +2468,38 @@ mod tests {
             host_blob.as_slice()
         );
         assert_eq!(
+            verified_win.exchange_hash_signature().exchange_hash(),
+            exchange_hash.as_slice()
+        );
+        assert_eq!(
             verified_win
                 .exchange_hash_signature()
                 .exchange_hash_sha512(),
             exchange_hash_digest
         );
+        assert_eq!(verified_win.exchange_hash_signature().sk_metadata(), None);
         assert_eq!(verified_win.host_cert_expiry_cap_unix(), None);
         assert_eq!(verified_win.revalidate_host_cert_at(1_700_000_100), Ok(()));
         let props = verified_win.to_negotiated_properties(&endpoint);
         assert_eq!(props.host_endpoint, "linux01.example:22");
+
+        // sntrup761x25519-sha512 is unconditionally refused on live handshakes.
+        let mut sntrup_obs = base_obs.clone();
+        sntrup_obs.observed_ssh_kex = SSH_PQ_KEX_LATTICE_ONLY.to_owned();
+        assert_eq!(
+            VerifiedSshHandshake::verify(
+                &sntrup_obs,
+                &policy,
+                &host_policy,
+                AdapterPlatform::Unix,
+                1_700_000_100,
+                &NoopCaVerifier,
+                &host_sig_verifier,
+            ),
+            Err(SshError::TransportFloorRefused(
+                "sntrup761x25519-sha512 is unconditionally refused on live SSH handshakes",
+            ))
+        );
 
         // Strict-KEX enforcement disabled rejected.
         let mut no_strict_flag = base_obs.clone();

@@ -17,9 +17,9 @@ use crate::adapter::{
     parse_adapter_response,
 };
 use crate::auth::{
-    MAX_USER_CERT_LIFETIME_SECS, SshAuthMechanism, SshAuthProvider, validate_auth_mechanism,
-    validate_auth_mechanism_structural, validate_auth_mechanism_with_legacy,
-    verify_credential_binding,
+    MAX_USER_CERT_LIFETIME_SECS, SshAuthMechanism, SshAuthProvider, SshUserCaVerifier,
+    validate_auth_mechanism, validate_auth_mechanism_structural,
+    validate_auth_mechanism_with_legacy, verify_credential_binding,
 };
 use crate::channel::{ChannelLimits, ChannelOutput, ExitOutcome};
 use crate::error::SshError;
@@ -250,8 +250,8 @@ pub struct SshSession<C> {
 }
 
 impl<C> SshSession<C> {
-    /// Verified live SSH handshake parameters (banner, KEX, lattice-only flag, pinned host
-    /// identity, session hash).
+    /// Verified live SSH handshake parameters (banner, KEX, pinned host identity, raw session ID
+    /// and `SHA-512(H)`).
     #[must_use]
     pub const fn handshake(&self) -> &VerifiedSshHandshake {
         &self.handshake
@@ -281,26 +281,29 @@ impl<C> SshSession<C> {
 }
 
 /// SSH-2.0 [`AgentlessConnector`] policy layer parameterized by pluggable transport,
-/// session-bound auth provider, Host CA signature verifier, host exchange-hash signature
-/// verifier, and trusted fresh clock source.
-pub struct SshConnector<T, A, V, S, C = SystemSshClock> {
+/// session-bound auth provider, Host CA signature verifier, User CA signature verifier, host
+/// exchange-hash signature verifier, and trusted fresh clock source.
+pub struct SshConnector<T, A, V, U, S, C = SystemSshClock> {
     config: SshConnectorConfig,
     transport: T,
     auth_provider: A,
     ca_verifier: V,
+    user_ca_verifier: U,
     host_sig_verifier: S,
     clock: C,
 }
 
-impl<T, A, V, S, C> SshConnector<T, A, V, S, C> {
+impl<T, A, V, U, S, C> SshConnector<T, A, V, U, S, C> {
     /// Construct a new [`SshConnector`] with a validated [`SshConnectorConfig`], cryptographic
-    /// host/CA signature verifiers, and fresh [`SshClock`] time source.
+    /// Host CA, User CA, and host exchange-hash signature verifiers, and fresh [`SshClock`] time
+    /// source.
     #[must_use]
     pub const fn new(
         config: SshConnectorConfig,
         transport: T,
         auth_provider: A,
         ca_verifier: V,
+        user_ca_verifier: U,
         host_sig_verifier: S,
         clock: C,
     ) -> Self {
@@ -309,6 +312,7 @@ impl<T, A, V, S, C> SshConnector<T, A, V, S, C> {
             transport,
             auth_provider,
             ca_verifier,
+            user_ca_verifier,
             host_sig_verifier,
             clock,
         }
@@ -350,6 +354,12 @@ impl<T, A, V, S, C> SshConnector<T, A, V, S, C> {
         &self.auth_provider
     }
 
+    /// Borrow the OpenSSH user-certificate User CA signature verifier.
+    #[must_use]
+    pub const fn user_ca_verifier_ref(&self) -> &U {
+        &self.user_ca_verifier
+    }
+
     /// Borrow the host exchange-hash signature verifier.
     #[must_use]
     pub const fn host_sig_verifier_ref(&self) -> &S {
@@ -357,7 +367,7 @@ impl<T, A, V, S, C> SshConnector<T, A, V, S, C> {
     }
 }
 
-impl<T, A, V, S, C> SshConnector<T, A, V, S, C>
+impl<T, A, V, U, S, C> SshConnector<T, A, V, U, S, C>
 where
     T: SshTransport,
     C: SshClock,
@@ -493,11 +503,12 @@ where
     }
 }
 
-impl<T, A, V, S, C> AgentlessConnector for SshConnector<T, A, V, S, C>
+impl<T, A, V, U, S, C> AgentlessConnector for SshConnector<T, A, V, U, S, C>
 where
     T: SshTransport,
     A: SshAuthProvider,
     V: SshHostCaVerifier,
+    U: SshUserCaVerifier,
     S: SshHostSignatureVerifier,
     C: SshClock,
 {
@@ -578,6 +589,7 @@ where
             now_after_connect,
             self.config.clock_uncertainty_secs(),
             appraisal.legacy_algorithm_allowlist(),
+            &self.user_ca_verifier,
         ) {
             Ok(bounds) => bounds,
             Err(err) => {
@@ -588,7 +600,7 @@ where
 
         let auth_token = match self.auth_provider.acquire_auth_token(
             self.config.auth_mechanism(),
-            handshake.session_id_sha512,
+            handshake.session_id(),
             credential,
         ) {
             Ok(tok) => tok,
@@ -619,6 +631,7 @@ where
             now_before_auth,
             self.config.clock_uncertainty_secs(),
             appraisal.legacy_algorithm_allowlist(),
+            &self.user_ca_verifier,
         ) {
             drop(auth_token);
             self.transport.close(conn);
@@ -678,6 +691,7 @@ where
             now_after_auth,
             self.config.clock_uncertainty_secs(),
             appraisal.legacy_algorithm_allowlist(),
+            &self.user_ca_verifier,
         ) {
             self.transport.close(conn);
             return Err(err.into_execution_error());
@@ -804,7 +818,9 @@ mod tests {
         OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
         SshHostPrincipalBinding, encode_ed25519_public_key_blob, encode_ssh_signature_blob,
     };
-    use crate::transport::{SshTransportObservation, UnverifiedExchangeHashSignature};
+    use crate::transport::{
+        SshSessionId, SshTransportObservation, UnverifiedExchangeHashSignature,
+    };
     use crate::wire::{SSH_STRICT_KEX_SERVER_EXT, SshKexInit};
 
     struct StubClock {
@@ -880,6 +896,33 @@ mod tests {
         }
     }
 
+    struct StubUserCaVerifier {
+        fail: bool,
+    }
+    impl StubUserCaVerifier {
+        const fn ok() -> Self {
+            Self { fail: false }
+        }
+    }
+    impl SshUserCaVerifier for StubUserCaVerifier {
+        fn verify_user_cert_signature(
+            &self,
+            ca_key_blob: &[u8],
+            _: &str,
+            signed_bytes: &[u8],
+            signature: &[u8],
+        ) -> Result<(), SshError> {
+            if self.fail
+                || ca_key_blob.is_empty()
+                || signed_bytes.is_empty()
+                || signature.is_empty()
+            {
+                return Err(SshError::AuthFailed("stub user CA signature rejected"));
+            }
+            Ok(())
+        }
+    }
+
     struct StubHostSigVerifier {
         fail: bool,
     }
@@ -915,11 +958,11 @@ mod tests {
         fn acquire_auth_token(
             &mut self,
             _: &SshAuthMechanism,
-            _: Sha512Digest,
+            session_id: &SshSessionId,
             _: &BoundCredential,
         ) -> Result<SshAuthToken, SshError> {
             self.calls += 1;
-            if self.fail {
+            if self.fail || session_id.as_bytes().is_empty() {
                 return Err(SshError::AuthFailed("signer refused"));
             }
             SshAuthToken::new(b"bound-session-signature".to_vec())
@@ -1160,10 +1203,12 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_000_100),
         );
         assert_eq!(conn_bad.transport(), ConnectorTransport::Ssh);
+        assert!(!conn_bad.user_ca_verifier_ref().fail);
         assert!(!conn_bad.host_sig_verifier_ref().fail);
         assert!(conn_bad.probe_kexinit().is_ok());
         assert_eq!(conn_bad.auth_provider_ref().calls, 0);
@@ -1194,6 +1239,7 @@ mod tests {
                     fail: false,
                 },
                 StubCaVerifier,
+                StubUserCaVerifier::ok(),
                 StubHostSigVerifier::ok(),
                 StubClock::fixed(1_700_000_100),
             );
@@ -1214,6 +1260,7 @@ mod tests {
                     fail: true,
                 },
                 StubCaVerifier,
+                StubUserCaVerifier::ok(),
                 StubHostSigVerifier::ok(),
                 StubClock::fixed(1_700_000_100),
             );
@@ -1235,6 +1282,7 @@ mod tests {
                     fail: false,
                 },
                 StubCaVerifier,
+                StubUserCaVerifier::ok(),
                 StubHostSigVerifier::ok(),
                 StubClock::fixed(1_700_000_100),
             );
@@ -1270,6 +1318,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_000_100),
         );
@@ -1479,6 +1528,28 @@ mod tests {
             cfg.adapter().clone(),
             *cfg.channel_limits(),
         )?;
+        // Failing User CA signature verifier aborts UserCertificate acquire before auth_provider.
+        let mut rejected_user_ca = SshConnector::new(
+            advancing_cfg.clone(),
+            StubTransport::new(good_obs.clone(), Err(SshError::Transport("unused"))),
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            StubUserCaVerifier { fail: true },
+            StubHostSigVerifier::ok(),
+            StubClock::fixed(1_700_000_100),
+        );
+        assert!(rejected_user_ca.user_ca_verifier_ref().fail);
+        assert!(matches!(
+            rejected_user_ca.acquire(&appraisal, &user_cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(rejected_user_ca.auth_provider_ref().calls, 0);
+        assert_eq!(rejected_user_ca.transport_ref().auth_calls, 0);
+        assert_eq!(rejected_user_ca.transport_ref().closed, 1);
+
         // Call 0 (before connect) = 100, call 1 (after connect) = 101 (valid), call 2 (pre-auth)
         // = 3_600 (expired) -> must reject BEFORE transport.authenticate and close conn.
         let mut mid_acquire_expiring = SshConnector::new(
@@ -1489,6 +1560,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_000_100, 1_700_000_101, 1_700_003_600]),
         );
@@ -1559,6 +1631,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_000_100, 1_700_000_101, 1_700_003_600]),
         );
@@ -1579,6 +1652,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_002_990, 1_700_002_991, 1_700_002_992, 1_700_003_000]),
         );
@@ -1600,6 +1674,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_003_000),
         );
@@ -1619,6 +1694,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_002_998, 1_700_002_999, 1_700_003_000]),
         );
@@ -1668,6 +1744,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_002_998, 1_700_002_999, 1_700_003_000]),
         );
@@ -1705,6 +1782,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_002_970),
         );
@@ -1725,6 +1803,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_002_969),
         );
@@ -1748,6 +1827,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_000_100),
         );
@@ -1808,6 +1888,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_000_100, 1_700_000_105]),
         );
@@ -1825,6 +1906,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_000_100, 1_700_000_110]),
         );
@@ -1843,6 +1925,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[1_700_000_100, 1_700_000_101, 1_700_000_102, 1_700_000_112]),
         );
@@ -1870,6 +1953,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[
                 1_700_000_100,
@@ -1919,6 +2003,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[
                 1_700_002_960,
@@ -1971,6 +2056,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[
                 1_700_002_960,
@@ -2006,6 +2092,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::sequence(&[
                 1_700_002_990,
@@ -2063,6 +2150,7 @@ mod tests {
                 fail: false,
             },
             StubCaVerifier,
+            StubUserCaVerifier::ok(),
             StubHostSigVerifier::ok(),
             StubClock::fixed(1_700_000_100),
         );
@@ -2082,6 +2170,7 @@ mod tests {
                     fail: false,
                 },
                 StubCaVerifier,
+                StubUserCaVerifier::ok(),
                 StubHostSigVerifier::ok(),
                 StubClock::failing_at(fail_idx, 1_700_000_100),
             );
