@@ -733,7 +733,7 @@ mod tests {
             public_key_sha512: ed_sha512,
         });
         assert_eq!(validate_auth_mechanism(&pk), Ok(()));
-        assert_eq!(validate_auth_mechanism_structural(&pk), Ok(()));
+        assert_eq!(validate_auth_mechanism_structural(&pk), Ok(None));
         assert_eq!(pk.username(), Some("munio_svc"));
         assert_eq!(pk.expected_material_digest(), Some(ed_sha512));
         let pk_cred = sample_credential(ed_sha512)?;
@@ -916,7 +916,7 @@ mod tests {
             public_key_blob: rsa_blob,
             public_key_sha512: rsa_sha512,
         });
-        assert_eq!(validate_auth_mechanism_structural(&rsa_pk), Ok(()));
+        assert_eq!(validate_auth_mechanism_structural(&rsa_pk), Ok(None));
         assert_eq!(
             rsa_pk.legacy_client_auth_token().as_deref(),
             Some("client-auth:rsa-sha2-512")
@@ -1027,7 +1027,10 @@ mod tests {
             ca_public_key_sha512: ca_digest,
         });
         assert_eq!(validate_auth_mechanism(&uc), Ok(()));
-        assert_eq!(validate_auth_mechanism_structural(&uc), Ok(()));
+        assert_eq!(
+            validate_auth_mechanism_structural(&uc),
+            Ok(Some(MAX_USER_CERT_LIFETIME_SECS))
+        );
         assert_eq!(uc.username(), Some("munio_svc"));
         assert_eq!(uc.expected_material_digest(), Some(valid_blob_sha512));
         let cred_long = BoundCredential::new(
@@ -1217,7 +1220,10 @@ mod tests {
             cert_blob: p256_blob,
             ca_public_key_sha512: ca_digest,
         });
-        assert_eq!(validate_auth_mechanism_structural(&p256_uc), Ok(()));
+        assert_eq!(
+            validate_auth_mechanism_structural(&p256_uc),
+            Ok(Some(3_600))
+        );
         assert_eq!(
             p256_uc.legacy_client_auth_token().as_deref(),
             Some("client-auth:ecdsa-sha2-nistp256-cert-v01@openssh.com")

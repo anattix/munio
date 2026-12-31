@@ -1489,8 +1489,7 @@ mod tests {
         ] {
             kex.kex_algorithms = peer_list;
             if let Ok(bytes) = kex.encode() {
-                let probe =
-                    SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
+                let probe = SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
                 assert!(probe.is_ok());
                 if let Ok(p) = probe {
                     assert_eq!(
@@ -2525,15 +2524,11 @@ mod tests {
             assert_eq!(verified_sk.signature_algorithm(), sk_alg);
             assert_eq!(verified_sk.sk_metadata(), Some(sk_meta));
             assert_eq!(
-                verified_sk
-                    .sk_metadata()
-                    .map(SshSkSignatureMetadata::user_presence),
+                verified_sk.sk_metadata().map(|m| m.user_presence()),
                 Some(expected_up)
             );
             assert_eq!(
-                verified_sk
-                    .sk_metadata()
-                    .map(SshSkSignatureMetadata::user_verification),
+                verified_sk.sk_metadata().map(|m| m.user_verification()),
                 Some(expected_uv)
             );
             assert_eq!(verified_sk.exchange_hash(), exchange_hash.as_slice());
@@ -2557,10 +2552,7 @@ mod tests {
             ) -> Result<(), SshError> {
                 let parsed =
                     parse_ssh_signature_blob(signature_bytes, MAX_EXCHANGE_HASH_SIGNATURE_BYTES)?;
-                if parsed
-                    .sk_metadata
-                    .is_some_and(SshSkSignatureMetadata::user_presence)
-                {
+                if parsed.sk_metadata.is_some_and(|m| m.user_presence()) {
                     Ok(())
                 } else {
                     Err(SshError::HostKeyMismatch)
@@ -2627,7 +2619,7 @@ mod tests {
             &host_sig_verifier,
         )?;
         assert_eq!(
-            verified_win.banner().raw(),
+            verified_win.banner().as_str(),
             "SSH-2.0-OpenSSH_for_Windows_7.9"
         );
         assert_eq!(verified_win.observed_ssh_kex(), SSH_PQ_KEX_PREFERRED);
