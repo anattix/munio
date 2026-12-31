@@ -71,6 +71,12 @@ pub struct SshHostKeyBinding {
 
 /// Single source of truth for every SSH host-key and host-certificate algorithm supported by
 /// Munio (both modern defaults and bounded legacy peer exceptions).
+///
+/// For OpenSSH FIDO2/U2F security-key (`sk-*`) host keys and host certificates, unattended server
+/// host keys are typically provisioned with `no-touch-required` (`flags == 0x00` in the
+/// `PROTOCOL.u2f` trailer); concrete [`crate::transport::SshHostSignatureVerifier`] backends are
+/// responsible for verifying the FIDO2 `application` digest, `flags` (`user_presence` /
+/// `user_verification`), and `counter` over the exchange hash according to deployment policy.
 pub const SSH_HOST_KEY_BINDINGS: [SshHostKeyBinding; 16] = [
     SshHostKeyBinding {
         negotiated_algorithm: "ssh-ed25519-cert-v01@openssh.com",

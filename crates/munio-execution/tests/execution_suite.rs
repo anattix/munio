@@ -6587,6 +6587,14 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         ),
         Err(ExecutionError::AuthDenied(_))
     ));
+    // Read-only scope accessors expose every bound execution coordinate.
+    assert_eq!(cred.tenant_id(), &t);
+    assert_eq!(cred.operation_id(), "op-cred");
+    assert_eq!(cred.lease_id(), "lease-cred");
+    assert_eq!(cred.plan_digest(), plan_d);
+    assert_eq!(cred.step_id(), "s-1");
+    assert_eq!(cred.target_id(), "host-01");
+
     // Direct validity-window helper enforces exact half-open [issued_at, expires_at) boundaries
     // and fail-closed checked arithmetic under clock uncertainty.
     assert!(

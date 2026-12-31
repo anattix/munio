@@ -1348,6 +1348,12 @@ impl BoundCredential {
         })
     }
 
+    /// Bound tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
     /// Bound logical operation identifier.
     #[must_use]
     pub fn operation_id(&self) -> &str {
@@ -1358,6 +1364,24 @@ impl BoundCredential {
     #[must_use]
     pub fn lease_id(&self) -> &str {
         &self.lease_id
+    }
+
+    /// Bound canonical execution plan SHA-512 digest.
+    #[must_use]
+    pub const fn plan_digest(&self) -> Sha512Digest {
+        self.plan_digest
+    }
+
+    /// Bound plan step identifier.
+    #[must_use]
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    /// Bound target canonical identifier.
+    #[must_use]
+    pub fn target_id(&self) -> &str {
+        &self.target_id
     }
 
     /// Verify that this credential is bound to the exact

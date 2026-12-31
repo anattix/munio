@@ -4,8 +4,11 @@
 //! - Non-secret `SSH_MSG_KEXINIT` capability probing prior to credential acquisition;
 //! - RFC 10042 `mlkem768x25519-sha256` hybrid-PQ KEX floor enforcement and refusal of classical
 //!   peers without an authorized exception (`LIM-SSH-PQ`);
-//! - `sntrup761x25519-sha512` never offered by default and unconditionally refused on live
-//!   handshakes (while still tagged `lattice_only_pq` during probe appraisal);
+//! - `sntrup761x25519-sha512` is never offered by default, is skipped by `probe_kexinit` in favor
+//!   of offerable KEX algorithms (preventing false-positive appraisal when a peer offers both
+//!   `sntrup761x25519-sha512` and a classical KEX), and is unconditionally refused on live
+//!   handshakes (while direct appraisal with `sntrup761x25519-sha512` still tags
+//!   `lattice_only_pq`);
 //! - Zero-TOFU host identity verification via both pre-enrolled host public-key SHA-512 pins and
 //!   pinned OpenSSH Host CA roots (`SSH_CERT_TYPE_HOST`, exact principal, conservative clock
 //!   uncertainty window, fail-closed critical options, cryptographic CA verification), plus
@@ -845,25 +848,101 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
     );
 
     let probe = connector.probe_kexinit()?;
+    // Probe skips sntrup761x25519-sha512 because the connector never offers it, surfacing the
+    // offerable classical KEX so pre-dial appraisal fails closed (or matches an exception) cleanly.
     assert_eq!(
         probe.preferred_offered_kex.as_deref(),
-        Some(SSH_PQ_KEX_LATTICE_ONLY)
+        Some("curve25519-sha256")
     );
     let profile = build_profile(&tenant, "sntrup01.example:22", host_pin)?;
-    let appraisal = appraise_ssh(
+    let probe_appraisal_err = appraise_ssh(
         &tenant,
         &profile,
         CryptoProfile::HybridDefenseInDepth,
         &probe.to_appraisal_input(),
         1_700_000_100,
-    )?;
-    // Execution appraisal tags sntrup explicitly as lattice-only PQ.
-    assert!(appraisal.lattice_only_pq());
+    );
+    assert!(matches!(
+        probe_appraisal_err,
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert_eq!(connector.transport_ref().connect_calls, 0);
+    assert_eq!(connector.auth_provider_ref().calls, 0);
 
-    // Connector policy STILL never offers sntrup761x25519-sha512 by default, so wire negotiation
-    // fails closed without authenticating.
+    // A peer offering ONLY sntrup761x25519-sha512 yields no offerable KEX during probing and
+    // fails closed at appraisal before dialing.
+    let sntrup_only_host_key = encode_ed25519_public_key_blob(&[0x34; 32])?;
+    let sntrup_only_pin = try_sha512(&sntrup_only_host_key)?;
+    let (only_auth, _) = make_client_pk_auth("munio_svc", 0x56)?;
+    let only_cfg = SshConnectorConfig::new(
+        SshEndpoint::parse("sntrup-only.example:22")?,
+        SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
+            expected_sha512: sntrup_only_pin,
+        },
+        only_auth,
+        FixedSignedAdapter::new(
+            AdapterPlatform::Unix,
+            "/usr/libexec/munio/munio-ssh-adapter",
+            digest(0x44),
+        )?,
+        ChannelLimits::default(),
+    )?;
+    let mut sntrup_only_connector = SshConnector::new(
+        only_cfg,
+        MockSshServer::new(
+            "SSH-2.0-OpenSSH_9.6",
+            &[SSH_PQ_KEX_LATTICE_ONLY],
+            Some(sntrup_only_host_key.clone()),
+        ),
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        MockUserCaVerifier,
+        MockHostSigVerifier::for_key(sntrup_only_host_key),
+        FixedClock(1_700_000_100),
+    );
+    let only_probe = sntrup_only_connector.probe_kexinit()?;
+    assert_eq!(only_probe.preferred_offered_kex, None);
+    let only_profile = build_profile(&tenant, "sntrup-only.example:22", sntrup_only_pin)?;
+    assert!(matches!(
+        appraise_ssh(
+            &tenant,
+            &only_profile,
+            CryptoProfile::HybridDefenseInDepth,
+            &only_probe.to_appraisal_input(),
+            1_700_000_100,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert_eq!(sntrup_only_connector.transport_ref().connect_calls, 0);
+
+    // Even if a caller supplies sntrup761x25519-sha512 directly to execution appraisal, it is
+    // tagged as lattice-only PQ and the connector STILL never offers it on the wire, failing
+    // closed without authenticating.
+    let direct_appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_LATTICE_ONLY.to_owned()),
+            presented_host_identity: Some(host_pin),
+        },
+        1_700_000_100,
+    )?;
+    assert!(direct_appraisal.lattice_only_pq());
+
     let cred = make_cred(&tenant, client_pk_pin)?;
-    let acquire_res = connector.acquire(&appraisal, &cred);
+    let acquire_res = connector.acquire(&direct_appraisal, &cred);
     assert!(matches!(
         acquire_res,
         Err(ExecutionError::CryptoProfileUnavailable {
@@ -1017,7 +1096,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
     );
     let mut session = good_win_conn.acquire(&appraisal, &cred)?;
     assert!(!session.is_jea_equivalent());
-    assert_eq!(session.handshake().verified_host_identity, ca_pin);
+    assert_eq!(session.handshake().verified_host_identity(), ca_pin);
     assert!(matches!(
         good_win_conn.execute_step(&mut session, &make_input())?,
         ConnectorStepResult::Applied { .. }
@@ -1095,11 +1174,33 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
     let mut session = connector.acquire(&appraisal, &cred)?;
 
     let input = make_input();
+    // Scope mismatch against the session's bound credential fails closed before hitting the
+    // transport and does not poison the healthy session.
+    let mut wrong_step_input = make_input();
+    wrong_step_input.step_id = String::from("action-other-step");
+    assert!(matches!(
+        connector.execute_step(&mut session, &wrong_step_input),
+        Err(ExecutionError::IntegrityMismatch(_))
+    ));
+    assert!(!session.is_poisoned());
+    assert!(connector.transport_ref().captured_exec_commands.is_empty());
+
     assert!(matches!(
         connector.execute_step(&mut session, &input),
         Err(ExecutionError::IntegrityMismatch(_))
     ));
     assert!(session.is_poisoned());
+    assert!(matches!(
+        session.poison_reason(),
+        Some(SshError::Integrity(_))
+    ));
+    // Reusing a session poisoned by an integrity failure preserves IntegrityMismatch (never
+    // masking it as ConnectionLost) and never touches the transport again.
+    assert!(matches!(
+        connector.verify_postcondition(&mut session, &input),
+        Err(ExecutionError::IntegrityMismatch(_))
+    ));
+    assert_eq!(connector.transport_ref().captured_exec_commands.len(), 1);
     connector.release(session);
 
     let mut session2 = connector.acquire(&appraisal, &cred)?;
@@ -1108,6 +1209,15 @@ fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
         ConnectorStepResult::ConnectionLost
     );
     assert!(session2.is_poisoned());
+    assert!(matches!(
+        session2.poison_reason(),
+        Some(SshError::ConnectionLost(_))
+    ));
+    assert_eq!(
+        connector.verify_postcondition(&mut session2, &input)?,
+        PostconditionResult::ConnectionLost
+    );
+    assert_eq!(connector.transport_ref().captured_exec_commands.len(), 2);
     connector.release(session2);
     Ok(())
 }

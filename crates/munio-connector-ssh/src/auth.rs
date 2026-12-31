@@ -285,14 +285,17 @@ fn parse_and_validate_user_cert(
 }
 
 /// Validate structural integrity of `mechanism` against [`SSH_HOST_KEY_BINDINGS`] without
-/// enforcing the default-vs-legacy allowlist gate.
+/// enforcing the default-vs-legacy allowlist gate, returning the parsed user-certificate validity
+/// span in seconds (`Some(valid_before - valid_after)`) for [`SshAuthMechanism::UserCertificate`]
+/// or `None` for [`SshAuthMechanism::PublicKey`].
 ///
-/// Used by [`crate::connector::SshConnectorConfig::new_with_legacy_client_auth`] prior to
-/// acquiring a live [`munio_execution::VerifiedTransportAppraisal`]; live acquisition still
-/// enforces [`validate_auth_mechanism_with_legacy`] against `appraisal.legacy_algorithm_allowlist()`.
+/// Used by [`crate::connector::SshConnectorConfig`] constructors to validate both structural
+/// integrity and clock-uncertainty compatibility prior to acquiring a live
+/// [`munio_execution::VerifiedTransportAppraisal`]; live acquisition still enforces
+/// [`validate_auth_mechanism_with_legacy`] against `appraisal.legacy_algorithm_allowlist()`.
 pub(crate) fn validate_auth_mechanism_structural(
     mechanism: &SshAuthMechanism,
-) -> Result<(), SshError> {
+) -> Result<Option<u64>, SshError> {
     match mechanism {
         SshAuthMechanism::Password => Err(SshError::LegacyMechanismRefused(
             "SSH password authentication is prohibited",
@@ -305,11 +308,11 @@ pub(crate) fn validate_auth_mechanism_structural(
         )),
         SshAuthMechanism::PublicKey(pk) => {
             validate_public_key_structural(pk)?;
-            Ok(())
+            Ok(None)
         }
         SshAuthMechanism::UserCertificate(uc) => {
-            parse_and_validate_user_cert(uc)?;
-            Ok(())
+            let (_, cert, _) = parse_and_validate_user_cert(uc)?;
+            Ok(Some(cert.valid_before - cert.valid_after))
         }
     }
 }
@@ -328,6 +331,12 @@ pub fn validate_auth_mechanism(mechanism: &SshAuthMechanism) -> Result<(), SshEr
     validate_auth_mechanism_with_legacy(mechanism, &[])
 }
 
+pub(crate) fn validate_auth_mechanism_default_with_span(
+    mechanism: &SshAuthMechanism,
+) -> Result<Option<u64>, SshError> {
+    validate_auth_mechanism_with_legacy_inner(mechanism, &[])
+}
+
 /// Validate `mechanism` against [`SSH_HOST_KEY_BINDINGS`] and `legacy_allowlist`, failing closed
 /// on password, keyboard-interactive, `none`, and any legacy algorithm not explicitly present in
 /// `legacy_allowlist`.
@@ -340,6 +349,13 @@ pub fn validate_auth_mechanism_with_legacy(
     mechanism: &SshAuthMechanism,
     legacy_allowlist: &[String],
 ) -> Result<(), SshError> {
+    validate_auth_mechanism_with_legacy_inner(mechanism, legacy_allowlist).map(|_| ())
+}
+
+fn validate_auth_mechanism_with_legacy_inner(
+    mechanism: &SshAuthMechanism,
+    legacy_allowlist: &[String],
+) -> Result<Option<u64>, SshError> {
     match mechanism {
         SshAuthMechanism::Password => Err(SshError::LegacyMechanismRefused(
             "SSH password authentication is prohibited",
@@ -353,12 +369,12 @@ pub fn validate_auth_mechanism_with_legacy(
         SshAuthMechanism::PublicKey(pk) => {
             let binding = validate_public_key_structural(pk)?;
             check_client_binding_admitted(binding, legacy_allowlist)?;
-            Ok(())
+            Ok(None)
         }
         SshAuthMechanism::UserCertificate(uc) => {
-            let (binding, _, _) = parse_and_validate_user_cert(uc)?;
+            let (binding, cert, _) = parse_and_validate_user_cert(uc)?;
             check_client_binding_admitted(binding, legacy_allowlist)?;
-            Ok(())
+            Ok(Some(cert.valid_before - cert.valid_after))
         }
     }
 }

@@ -22,6 +22,20 @@ pub const MAX_HOST_CERT_PRINCIPALS: usize = 32;
 /// Hard ceiling on configured OpenSSH host certificate validity window (`90` days).
 pub const MAX_HOST_CERT_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
 
+/// Hard ceiling on conservative clock-uncertainty margin (`15` minutes / `900` seconds).
+///
+/// Bounding uncertainty at `900` seconds keeps conservative validity checks strictly below half
+/// of the `1`-hour [`crate::auth::MAX_USER_CERT_LIFETIME_SECS`] and
+/// [`munio_execution::MAX_BOUND_CREDENTIAL_LIFETIME_SECS`] ceilings while preventing timestamp
+/// underflow or impossible validity windows on realistic deployments.
+pub const MAX_CLOCK_UNCERTAINTY_SECS: u64 = 900;
+
+/// OpenSSH `PROTOCOL.u2f` authenticator assertion flag bit: User Presence (`UP`, `0x01`).
+pub const SSH_SK_FLAG_USER_PRESENCE: u8 = 0x01;
+
+/// OpenSSH `PROTOCOL.u2f` authenticator assertion flag bit: User Verification (`UV`, `0x04`).
+pub const SSH_SK_FLAG_USER_VERIFICATION: u8 = 0x04;
+
 /// Maximum key-id or principal string length inside an OpenSSH certificate (`256` bytes).
 const MAX_CERT_TEXT_BYTES: usize = 256;
 
@@ -102,12 +116,41 @@ pub fn encode_ed25519_public_key_blob(pubkey: &[u8; 32]) -> Result<Vec<u8>, SshE
 /// OpenSSH `PROTOCOL.u2f` security-key (FIDO2/U2F) signature trailer metadata (`byte flags ||
 /// uint32 counter`) appended after `string <signature_payload>` in `sk-ssh-ed25519@openssh.com`
 /// and `sk-ecdsa-sha2-nistp256@openssh.com` signature wire blobs.
+///
+/// **Security-key user-presence policy contract:**
+/// The shared policy layer parses and exposes `flags` and `counter` on every verified SK host
+/// exchange-hash signature, and **deliberately does not mandate [`SSH_SK_FLAG_USER_PRESENCE`]
+/// (`0x01`) for SSH server host signatures** so unattended servers provisioned with
+/// `no-touch-required` hardware-backed SK host keys remain supported. Concrete
+/// [`crate::transport::SshHostSignatureVerifier`] backends receive the complete OpenSSH SK
+/// signature wire blob (including `flags` and `counter`) and remain responsible for:
+/// 1. Binding `flags` and `counter` into the OpenSSH `PROTOCOL.u2f` signed assertion transcript
+///    (`SHA-256(application) || flags || counter || SHA-256(exchange_hash)`);
+/// 2. Cryptographically verifying the underlying Ed25519 or ECDSA signature over that transcript;
+/// 3. Enforcing any deployment-specific `UP` (`0x01`), `UV` (`0x04`), or monotonic counter
+///    requirements beyond the shared unattended-host baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SshSkSignatureMetadata {
     /// FIDO2/U2F authenticator assertion flags byte (`user presence`, `user verified`, etc.).
     pub flags: u8,
     /// Monotonic big-endian 32-bit authenticator signature counter.
     pub counter: u32,
+}
+
+impl SshSkSignatureMetadata {
+    /// Returns `true` iff the FIDO2/U2F User Presence (`UP`, [`SSH_SK_FLAG_USER_PRESENCE`]) bit
+    /// is set in `self.flags`.
+    #[must_use]
+    pub const fn user_presence(&self) -> bool {
+        (self.flags & SSH_SK_FLAG_USER_PRESENCE) != 0
+    }
+
+    /// Returns `true` iff the FIDO2/U2F User Verification (`UV`,
+    /// [`SSH_SK_FLAG_USER_VERIFICATION`]) bit is set in `self.flags`.
+    #[must_use]
+    pub const fn user_verification(&self) -> bool {
+        (self.flags & SSH_SK_FLAG_USER_VERIFICATION) != 0
+    }
 }
 
 /// Returns `true` iff `alg` uses OpenSSH `PROTOCOL.u2f` security-key signature framing
@@ -902,7 +945,9 @@ pub struct SshHostCaPolicy {
     pub principal_binding: SshHostPrincipalBinding,
     /// Maximum permitted certificate validity duration (`<= MAX_HOST_CERT_VALIDITY_SECS`).
     pub max_cert_validity_secs: u64,
-    /// Conservative clock uncertainty margin in seconds applied at both window boundaries.
+    /// Conservative clock uncertainty margin in seconds applied at both window boundaries
+    /// (`<= MAX_CLOCK_UNCERTAINTY_SECS` and strictly satisfying
+    /// `2 * clock_uncertainty_secs < max_cert_validity_secs`).
     pub clock_uncertainty_secs: u64,
 }
 
@@ -912,7 +957,9 @@ impl SshHostCaPolicy {
     /// # Errors
     ///
     /// Returns [`SshError::Validation`] if the CA digest is all-zero, the principal or explicit
-    /// alias host is invalid, or validity duration exceeds [`MAX_HOST_CERT_VALIDITY_SECS`].
+    /// alias host is invalid, validity duration exceeds [`MAX_HOST_CERT_VALIDITY_SECS`], or
+    /// `clock_uncertainty_secs` exceeds [`MAX_CLOCK_UNCERTAINTY_SECS`] or makes every permitted
+    /// certificate window unsatisfiable (`2 * clock_uncertainty_secs >= max_cert_validity_secs`).
     pub fn validate(&self) -> Result<(), SshError> {
         if self.ca_key_sha512.as_bytes().iter().all(|&b| b == 0) {
             return Err(SshError::Validation(
@@ -952,6 +999,16 @@ impl SshHostCaPolicy {
         {
             return Err(SshError::Validation(
                 "SSH Host CA max_cert_validity_secs must be within 1..=MAX_HOST_CERT_VALIDITY_SECS",
+            ));
+        }
+        if self.clock_uncertainty_secs > MAX_CLOCK_UNCERTAINTY_SECS {
+            return Err(SshError::Validation(
+                "SSH Host CA clock_uncertainty_secs must not exceed MAX_CLOCK_UNCERTAINTY_SECS",
+            ));
+        }
+        if self.clock_uncertainty_secs.saturating_mul(2) >= self.max_cert_validity_secs {
+            return Err(SshError::Validation(
+                "SSH Host CA 2 * clock_uncertainty_secs must be strictly less than max_cert_validity_secs",
             ));
         }
         Ok(())
@@ -1065,8 +1122,15 @@ impl SshHostIdentityPolicy {
         }
     }
 
-    /// Returns the configured conservative clock-uncertainty margin in seconds (`0` for direct
-    /// host-key pins, or `ca.clock_uncertainty_secs` for Host CA policies).
+    /// Returns the configured conservative clock-uncertainty margin in seconds (`0` default for
+    /// direct host-key pins because plain host keys have no certificate validity window, or
+    /// `ca.clock_uncertainty_secs` for Host CA policies).
+    ///
+    /// When configuring [`crate::connector::SshConnectorConfig`] with a direct host-key pin,
+    /// callers that require a non-zero conservative skew budget for step-bound credentials or
+    /// short-lived user certificates should supply it explicitly via
+    /// [`crate::connector::SshConnectorConfig::new_with_clock_uncertainty`] or
+    /// [`crate::connector::SshConnectorConfig::with_clock_uncertainty_secs`].
     #[must_use]
     pub const fn clock_uncertainty_secs(&self) -> u64 {
         match self {
@@ -1122,29 +1186,78 @@ pub fn check_cert_validity_window(
     Ok(())
 }
 
-/// Verified SSH host identity produced by [`verify_host_identity`].
+/// Sealed verified SSH host identity produced exclusively by [`verify_host_identity`].
+///
+/// All fields are private so callers outside this crate cannot construct or mutate a verified
+/// host identity without passing through [`verify_host_identity`]:
+///
+/// ```compile_fail
+/// use munio_connector_ssh::VerifiedHostIdentity;
+/// use munio_contracts::digest::Sha512Digest;
+///
+/// let _forged = VerifiedHostIdentity {
+///     appraisal_digest: Sha512Digest::from_bytes([1u8; 64]),
+///     wire_key_type: String::from("ssh-ed25519"),
+///     exchange_hash_signer_blob: vec![1, 2, 3],
+///     cert_validity_window: None,
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use munio_connector_ssh::VerifiedHostIdentity;
+///
+/// fn cannot_mutate(mut v: VerifiedHostIdentity) {
+///     v.wire_key_type = String::from("ssh-ed25519");
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedHostIdentity {
+    appraisal_digest: Sha512Digest,
+    wire_key_type: String,
+    exchange_hash_signer_blob: Vec<u8>,
+    cert_validity_window: Option<(u64, u64, u64, u64)>,
+}
+
+impl VerifiedHostIdentity {
     /// Verified host identity SHA-512 digest matching
     /// [`SshHostIdentityPolicy::appraisal_identity_digest`].
-    pub appraisal_digest: Sha512Digest,
+    #[must_use]
+    pub const fn appraisal_digest(&self) -> Sha512Digest {
+        self.appraisal_digest
+    }
+
     /// Leading SSH wire key or certificate type extracted from the presented blob.
-    pub wire_key_type: String,
+    #[must_use]
+    pub fn wire_key_type(&self) -> &str {
+        &self.wire_key_type
+    }
+
     /// Public-key wire blob that must sign the SSH exchange hash (`H`).
     ///
     /// For [`SshHostIdentityPolicy::PinnedHostKey`], this equals the presented host key blob;
     /// for [`SshHostIdentityPolicy::PinnedHostCa`], this equals the certificate's reconstructed
     /// subject public-key wire blob.
-    pub exchange_hash_signer_blob: Vec<u8>,
+    #[must_use]
+    pub fn exchange_hash_signer_blob(&self) -> &[u8] {
+        &self.exchange_hash_signer_blob
+    }
+
     /// Certificate validity bounds `(valid_after, valid_before, max_validity_secs,
-    /// clock_uncertainty_secs)` when verified under [`SshHostIdentityPolicy::PinnedHostCa`].
-    pub cert_validity_window: Option<(u64, u64, u64, u64)>,
+    /// clock_uncertainty_secs)` when verified under [`SshHostIdentityPolicy::PinnedHostCa`], or
+    /// `None` for direct host-key pins.
+    #[must_use]
+    pub const fn cert_validity_window(&self) -> Option<(u64, u64, u64, u64)> {
+        self.cert_validity_window
+    }
 }
 
 /// Verify a peer's presented SSH host key or host certificate blob against `policy` and return
-/// the [`VerifiedHostIdentity`] binding the appraisal digest, leading wire key type, exchange-hash
-/// signer key blob, and (for Host CA certs) validity window.
+/// a sealed [`VerifiedHostIdentity`] binding the appraisal digest, leading wire key type,
+/// exchange-hash signer key blob, and (for Host CA certs) validity window.
 ///
+/// Always validates `policy` first via [`SshHostIdentityPolicy::validate`] so misconfigured
+/// policies fail closed even on direct public verification calls:
+/// - Invalid `policy` returns [`SshError::Validation`].
 /// - Missing or empty `presented_blob` returns [`SshError::UnknownHostIdentity`].
 /// - Under [`SshHostIdentityPolicy::PinnedHostKey`], digest mismatch returns
 ///   [`SshError::HostKeyMismatch`], malformed leading wire type returns [`SshError::Wire`], and
@@ -1156,14 +1269,15 @@ pub struct VerifiedHostIdentity {
 ///
 /// # Errors
 ///
-/// Returns [`SshError::UnknownHostIdentity`], [`SshError::HostKeyMismatch`],
-/// [`SshError::HostCertificateInvalid`], or [`SshError::Wire`].
+/// Returns [`SshError::Validation`], [`SshError::UnknownHostIdentity`],
+/// [`SshError::HostKeyMismatch`], [`SshError::HostCertificateInvalid`], or [`SshError::Wire`].
 pub fn verify_host_identity<V: SshHostCaVerifier>(
     policy: &SshHostIdentityPolicy,
     presented_blob: Option<&[u8]>,
     now_unix: u64,
     ca_verifier: &V,
 ) -> Result<VerifiedHostIdentity, SshError> {
+    policy.validate()?;
     let Some(blob) = presented_blob.filter(|b| !b.is_empty()) else {
         return Err(SshError::UnknownHostIdentity);
     };
@@ -1390,6 +1504,12 @@ mod tests {
                 cert_validity_window: None,
             })
         );
+        if let Ok(vh) = verified {
+            assert_eq!(vh.appraisal_digest(), expected);
+            assert_eq!(vh.wire_key_type(), "ssh-ed25519");
+            assert_eq!(vh.exchange_hash_signer_blob(), blob.as_slice());
+            assert_eq!(vh.cert_validity_window(), None);
+        }
         assert_eq!(
             verify_host_identity(&policy, None, 1_000, &v),
             Err(SshError::UnknownHostIdentity)
@@ -1488,6 +1608,11 @@ mod tests {
             expected_sha512: Sha512Digest::from_bytes([0u8; 64]),
         };
         assert!(zero_policy.validate().is_err());
+        // Direct calls to verify_host_identity also enforce policy.validate() before matching.
+        assert!(matches!(
+            verify_host_identity(&zero_policy, Some(&[0x01; 32]), 1_000, &v),
+            Err(SshError::Validation(_))
+        ));
     }
 
     #[test]
@@ -1606,10 +1731,17 @@ mod tests {
             exchange_hash_signer_blob: subject_blob,
             cert_validity_window: Some((1_000, 4_600, 3_600, 30)),
         };
-        assert_eq!(
-            verify_host_identity(&policy, Some(&valid_cert), 1_030, &ok_verifier),
-            Ok(expected_verified.clone())
-        );
+        let verified_ca = verify_host_identity(&policy, Some(&valid_cert), 1_030, &ok_verifier);
+        assert_eq!(verified_ca, Ok(expected_verified.clone()));
+        if let Ok(vh) = verified_ca {
+            assert_eq!(vh.appraisal_digest(), ca_sha512);
+            assert_eq!(vh.wire_key_type(), "ssh-ed25519-cert-v01@openssh.com");
+            assert_eq!(
+                vh.exchange_hash_signer_blob(),
+                expected_verified.exchange_hash_signer_blob()
+            );
+            assert_eq!(vh.cert_validity_window(), Some((1_000, 4_600, 3_600, 30)));
+        }
         // Exact boundary: latest == valid_before - 1 passes, latest == valid_before fails.
         assert_eq!(
             verify_host_identity(&policy, Some(&valid_cert), 4_569, &ok_verifier),
@@ -1731,9 +1863,79 @@ mod tests {
         bad_long_p2.expected_principal = "a".repeat(MAX_CERT_TEXT_BYTES + 2);
         assert!(bad_long_p2.validate().is_err());
 
-        let mut bad_p4 = ca_policy;
+        let mut bad_p4 = ca_policy.clone();
         bad_p4.max_cert_validity_secs = MAX_HOST_CERT_VALIDITY_SECS + 1;
         assert!(bad_p4.validate().is_err());
+
+        // Clock uncertainty ceiling (`MAX_CLOCK_UNCERTAINTY_SECS`) and validity window margin
+        // (`2 * clock_uncertainty_secs < max_cert_validity_secs`) boundaries.
+        assert_eq!(MAX_CLOCK_UNCERTAINTY_SECS, 900);
+        let mut max_skew_ok = ca_policy.clone();
+        max_skew_ok.clock_uncertainty_secs = MAX_CLOCK_UNCERTAINTY_SECS;
+        max_skew_ok.max_cert_validity_secs = MAX_CLOCK_UNCERTAINTY_SECS * 2 + 1;
+        assert_eq!(max_skew_ok.validate(), Ok(()));
+
+        let mut max_skew_too_high = ca_policy.clone();
+        max_skew_too_high.clock_uncertainty_secs = MAX_CLOCK_UNCERTAINTY_SECS + 1;
+        max_skew_too_high.max_cert_validity_secs = MAX_HOST_CERT_VALIDITY_SECS;
+        assert!(matches!(
+            max_skew_too_high.validate(),
+            Err(SshError::Validation(_))
+        ));
+
+        let mut empty_window_eq = ca_policy.clone();
+        empty_window_eq.clock_uncertainty_secs = 30;
+        empty_window_eq.max_cert_validity_secs = 60;
+        assert!(matches!(
+            empty_window_eq.validate(),
+            Err(SshError::Validation(_))
+        ));
+
+        let mut empty_window_ok = ca_policy.clone();
+        empty_window_ok.clock_uncertainty_secs = 30;
+        empty_window_ok.max_cert_validity_secs = 61;
+        assert_eq!(empty_window_ok.validate(), Ok(()));
+
+        // Direct call to verify_host_identity rejects an invalid PinnedHostCa policy up front.
+        let invalid_ca_policy = SshHostIdentityPolicy::PinnedHostCa(max_skew_too_high);
+        assert!(matches!(
+            verify_host_identity(&invalid_ca_policy, Some(&valid_cert), 2_000, &ok_verifier),
+            Err(SshError::Validation(_))
+        ));
+
+        // SK metadata flag accessors (`user_presence`, `user_verification`).
+        assert_eq!(SSH_SK_FLAG_USER_PRESENCE, 0x01);
+        assert_eq!(SSH_SK_FLAG_USER_VERIFICATION, 0x04);
+        let sk_none = SshSkSignatureMetadata {
+            flags: 0x00,
+            counter: 0,
+        };
+        assert!(!sk_none.user_presence());
+        assert!(!sk_none.user_verification());
+        let sk_up = SshSkSignatureMetadata {
+            flags: SSH_SK_FLAG_USER_PRESENCE,
+            counter: 1,
+        };
+        assert!(sk_up.user_presence());
+        assert!(!sk_up.user_verification());
+        let sk_uv = SshSkSignatureMetadata {
+            flags: SSH_SK_FLAG_USER_VERIFICATION,
+            counter: 2,
+        };
+        assert!(!sk_uv.user_presence());
+        assert!(sk_uv.user_verification());
+        let sk_both = SshSkSignatureMetadata {
+            flags: SSH_SK_FLAG_USER_PRESENCE | SSH_SK_FLAG_USER_VERIFICATION,
+            counter: 3,
+        };
+        assert!(sk_both.user_presence());
+        assert!(sk_both.user_verification());
+        let sk_other_bits = SshSkSignatureMetadata {
+            flags: 0xFA,
+            counter: 4,
+        };
+        assert!(!sk_other_bits.user_presence());
+        assert!(!sk_other_bits.user_verification());
     }
 
     #[test]

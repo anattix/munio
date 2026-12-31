@@ -305,7 +305,9 @@ pub struct SshKexProbeResult {
     pub server_banner: SshBanner,
     /// Parsed peer `SSH_MSG_KEXINIT` algorithm offers.
     pub server_kexinit: SshKexInit,
-    /// Best KEX offered by the peer from Munio's preference order, if any.
+    /// Best offerable KEX advertised by the peer from Munio's preference order
+    /// (`mlkem768x25519-sha256` first, otherwise the peer's first non-marker algorithm excluding
+    /// `sntrup761x25519-sha512`), if any.
     pub preferred_offered_kex: Option<String>,
     /// Optional host key or Host CA identity digest observed during probing (never trusted
     /// without zero-TOFU verification).
@@ -348,18 +350,17 @@ impl SshKexProbeResult {
 }
 
 fn select_probe_kex(server_kex: &[String]) -> Option<String> {
-    // Prefer RFC 10042 hybrid-PQ KEX, then sntrup (which execution labels lattice-only PQ), then
-    // the peer's first offered non-marker classical KEX so centralized floor appraisal can report
-    // exact refusal or evaluate an authorized AgentlessTransportException.
+    // Prefer RFC 10042 hybrid-PQ KEX, otherwise skip both signaling markers and
+    // `sntrup761x25519-sha512` (which Munio never offers or accepts on live handshakes) and
+    // select the peer's first offerable classical KEX so centralized floor appraisal evaluates
+    // the exact algorithm Munio would negotiate under default policy or an authorized
+    // `AgentlessTransportException`.
     if server_kex.iter().any(|k| k == SSH_PQ_KEX_PREFERRED) {
         return Some(SSH_PQ_KEX_PREFERRED.to_owned());
     }
-    if server_kex.iter().any(|k| k == SSH_PQ_KEX_LATTICE_ONLY) {
-        return Some(SSH_PQ_KEX_LATTICE_ONLY.to_owned());
-    }
     server_kex
         .iter()
-        .find(|k| !is_kex_signaling_marker(k))
+        .find(|k| !is_kex_signaling_marker(k) && k.as_str() != SSH_PQ_KEX_LATTICE_ONLY)
         .cloned()
 }
 
@@ -367,6 +368,7 @@ fn select_probe_kex(server_kex: &[String]) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshTransportPolicy {
     endpoint: SshEndpoint,
+    host_identity_policy: SshHostIdentityPolicy,
     offered_kex: Vec<&'static str>,
     admitted_kex: Vec<&'static str>,
     legacy_non_kex_allowlist: Vec<String>,
@@ -456,6 +458,7 @@ impl SshTransportPolicy {
 
         Ok(Self {
             endpoint: endpoint.clone(),
+            host_identity_policy: host_identity_policy.clone(),
             offered_kex,
             admitted_kex,
             legacy_non_kex_allowlist,
@@ -473,6 +476,12 @@ impl SshTransportPolicy {
     #[must_use]
     pub const fn endpoint(&self) -> &SshEndpoint {
         &self.endpoint
+    }
+
+    /// Validated zero-TOFU host identity policy bound to this transport policy.
+    #[must_use]
+    pub const fn host_identity_policy(&self) -> &SshHostIdentityPolicy {
+        &self.host_identity_policy
     }
 
     /// Concrete KEX algorithms offered by the client in `SSH_MSG_KEXINIT`.
@@ -660,6 +669,15 @@ fn build_kexinit_for_policy(
 /// Implementations must verify `signature_bytes` over `exchange_hash` using
 /// `expected_host_key_blob` under `signature_algorithm`, failing closed on any algorithm
 /// mismatch, malformed key/signature encoding, or invalid cryptographic signature.
+///
+/// For OpenSSH FIDO2/U2F security-key (`sk-*`) host keys, `signature_bytes` preserves the full
+/// `PROTOCOL.u2f` wire blob (`string alg || string raw_sig || byte flags || uint32 counter`).
+/// Unattended server host keys are typically provisioned with `no-touch-required` (`flags == 0x00`),
+/// so this policy layer parses and exposes `flags`/`counter` without mandating the user-presence
+/// bit globally. Concrete verifier backends MUST cryptographically verify the signed message
+/// `SHA-256(application) || flags || counter || SHA-256(exchange_hash)` against the `application`
+/// string embedded in `expected_host_key_blob` and enforce any deployment-specific
+/// [`SshSkSignatureMetadata::user_presence`] / [`SshSkSignatureMetadata::user_verification`] policy.
 pub trait SshHostSignatureVerifier {
     /// Verify `signature_bytes` over `exchange_hash` using `expected_host_key_blob` and
     /// `signature_algorithm`.
@@ -762,6 +780,11 @@ impl VerifiedExchangeHashSignature {
     /// a sealed [`VerifiedExchangeHashSignature`] carrying the validated raw [`SshSessionId`],
     /// its `SHA-512(H)` digest, and any OpenSSH `PROTOCOL.u2f` security-key trailer metadata.
     ///
+    /// For `sk-*` algorithms, the full `PROTOCOL.u2f` signature blob (including `flags` and
+    /// `counter`) is passed verbatim to `verifier`; unattended host keys may legitimately carry
+    /// `flags == 0x00` (`no-touch-required`), and `verifier` is responsible for enforcing FIDO2
+    /// `application` and `user_presence`/`user_verification` policy.
+    ///
     /// # Errors
     ///
     /// Returns [`SshError::HostKeyMismatch`] if `expected_signer_blob` is empty or cryptographic
@@ -833,6 +856,10 @@ impl VerifiedExchangeHashSignature {
 
     /// Parsed OpenSSH `PROTOCOL.u2f` security-key trailer metadata (`flags`, `counter`) when
     /// verified under an SK signature algorithm, or `None` for non-SK algorithms.
+    ///
+    /// Callers inspecting host-key attestation posture can query
+    /// [`SshSkSignatureMetadata::user_presence`] and [`SshSkSignatureMetadata::user_verification`];
+    /// note that unattended server SK host keys commonly use `no-touch-required` (`flags == 0x00`).
     #[must_use]
     pub const fn sk_metadata(&self) -> Option<SshSkSignatureMetadata> {
         self.sk_metadata
@@ -901,27 +928,45 @@ fn verify_host_key_and_signature_binding(
 }
 
 /// Verified post-handshake transport summary bound to an active SSH session.
+///
+/// Constructible only via [`VerifiedSshHandshake::verify`] so callers outside this crate cannot
+/// forge or mutate verified handshake properties:
+///
+/// ```compile_fail
+/// use munio_connector_ssh::{SshBanner, VerifiedSshHandshake};
+/// use munio_contracts::digest::Sha512Digest;
+///
+/// fn forge(banner: SshBanner) -> VerifiedSshHandshake {
+///     VerifiedSshHandshake {
+///         banner,
+///         observed_ssh_kex: String::from("mlkem768x25519-sha256"),
+///         verified_host_identity: Sha512Digest::from_bytes([1u8; 64]),
+///         negotiated_legacy_algorithms: Vec::new(),
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use munio_connector_ssh::VerifiedSshHandshake;
+///
+/// fn mutate(mut handshake: VerifiedSshHandshake) {
+///     handshake.observed_ssh_kex = String::from("curve25519-sha256");
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSshHandshake {
-    /// Validated peer `SSH-2.0` banner.
-    pub banner: SshBanner,
-    /// Actual observed and verified KEX algorithm (`sntrup761x25519-sha512` is unconditionally
-    /// refused on live handshakes).
-    pub observed_ssh_kex: String,
-    /// Verified host identity SHA-512 digest matching `VerifiedTransportAppraisal`.
-    pub verified_host_identity: Sha512Digest,
-    /// Any non-KEX legacy algorithms negotiated under `legacy_non_kex_allowlist`.
-    pub negotiated_legacy_algorithms: Vec<String>,
-    /// Verified session identifier digest (`SHA-512(H)`).
-    pub session_id_sha512: Sha512Digest,
+    banner: SshBanner,
+    observed_ssh_kex: String,
+    verified_host_identity: Sha512Digest,
+    negotiated_legacy_algorithms: Vec<String>,
     exchange_hash_signature: VerifiedExchangeHashSignature,
     cert_validity_window: Option<(u64, u64, u64, u64)>,
 }
 
 impl VerifiedSshHandshake {
-    /// Validate a live [`SshTransportObservation`] against `policy`, `host_identity_policy`,
-    /// `platform`, `ca_verifier`, and `host_sig_verifier` **before** any credential acquisition or
-    /// transmission.
+    /// Validate a live [`SshTransportObservation`] against `policy` (including its bound
+    /// [`SshHostIdentityPolicy`]), `platform`, `ca_verifier`, and `host_sig_verifier` **before**
+    /// any credential acquisition or transmission.
     ///
     /// **Residual transport trust boundary:** This policy verifier cryptographically verifies the
     /// Host CA certificate signature (via `ca_verifier`) and the server's exchange-hash (`H`)
@@ -941,7 +986,6 @@ impl VerifiedSshHandshake {
     pub fn verify<V: SshHostCaVerifier, S: SshHostSignatureVerifier>(
         obs: &SshTransportObservation,
         policy: &SshTransportPolicy,
-        host_identity_policy: &SshHostIdentityPolicy,
         platform: AdapterPlatform,
         now_unix: u64,
         ca_verifier: &V,
@@ -1004,14 +1048,11 @@ impl VerifiedSshHandshake {
         }
 
         let verified_host = verify_host_identity(
-            host_identity_policy,
+            policy.host_identity_policy(),
             obs.presented_host_key_blob.as_deref(),
             now_unix,
             ca_verifier,
         )?;
-        if verified_host.appraisal_digest != policy.pinned_host_identity() {
-            return Err(SshError::HostKeyMismatch);
-        }
 
         let Some(raw_sig) = obs.exchange_hash_signature.as_ref() else {
             return Err(SshError::Wire(
@@ -1021,7 +1062,7 @@ impl VerifiedSshHandshake {
         verify_host_key_and_signature_binding(
             policy.expects_host_certificate(),
             &negotiated.server_host_key,
-            &verified_host.wire_key_type,
+            verified_host.wire_key_type(),
             &raw_sig.signature_algorithm,
         )?;
         if expected_exchange_hash_len(&negotiated.kex) != Some(raw_sig.exchange_hash.len()) {
@@ -1030,7 +1071,7 @@ impl VerifiedSshHandshake {
             ));
         }
         let exchange_hash_signature = VerifiedExchangeHashSignature::verify(
-            &verified_host.exchange_hash_signer_blob,
+            verified_host.exchange_hash_signer_blob(),
             raw_sig,
             host_sig_verifier,
         )?;
@@ -1043,12 +1084,43 @@ impl VerifiedSshHandshake {
         Ok(Self {
             banner,
             observed_ssh_kex: obs.observed_ssh_kex.clone(),
-            verified_host_identity: verified_host.appraisal_digest,
+            verified_host_identity: verified_host.appraisal_digest(),
             negotiated_legacy_algorithms: negotiated.legacy_algorithms_used,
-            session_id_sha512: obs.session_id_sha512,
             exchange_hash_signature,
-            cert_validity_window: verified_host.cert_validity_window,
+            cert_validity_window: verified_host.cert_validity_window(),
         })
+    }
+
+    /// Validated peer `SSH-2.0` identification banner.
+    #[must_use]
+    pub const fn banner(&self) -> &SshBanner {
+        &self.banner
+    }
+
+    /// Actual observed and verified KEX algorithm (`sntrup761x25519-sha512` is unconditionally
+    /// refused on live handshakes).
+    #[must_use]
+    pub fn observed_ssh_kex(&self) -> &str {
+        &self.observed_ssh_kex
+    }
+
+    /// Verified host identity SHA-512 digest matching `VerifiedTransportAppraisal`.
+    #[must_use]
+    pub const fn verified_host_identity(&self) -> Sha512Digest {
+        self.verified_host_identity
+    }
+
+    /// Any non-KEX legacy algorithms negotiated under `legacy_non_kex_allowlist`.
+    #[must_use]
+    pub fn negotiated_legacy_algorithms(&self) -> &[String] {
+        &self.negotiated_legacy_algorithms
+    }
+
+    /// Verified session identifier digest (`SHA-512(H)`), sourced directly from the verified
+    /// exchange-hash signature proof.
+    #[must_use]
+    pub const fn session_id_sha512(&self) -> Sha512Digest {
+        self.exchange_hash_signature.exchange_hash_sha512()
     }
 
     /// Validated raw SSH session identifier (`H`) and its `SHA-512(H)` digest.
@@ -1367,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn kex_probe_selects_pq_first_then_sntrup_then_classical() {
+    fn kex_probe_selects_pq_first_and_skips_sntrup_and_markers() {
         let mut kex = SshKexInit {
             cookie: [0x55; 16],
             kex_algorithms: vec![
@@ -1398,34 +1470,47 @@ mod tests {
             }
         }
 
+        // Probe skips sntrup761x25519-sha512 in favor of an offerable classical KEX, regardless of
+        // peer order or leading signaling markers.
+        for peer_list in [
+            vec![
+                SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+                "curve25519-sha256".to_owned(),
+            ],
+            vec![
+                "curve25519-sha256".to_owned(),
+                SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+            ],
+            vec![
+                crate::wire::SSH_STRICT_KEX_SERVER_EXT.to_owned(),
+                SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+                "curve25519-sha256".to_owned(),
+            ],
+        ] {
+            kex.kex_algorithms = peer_list;
+            if let Ok(bytes) = kex.encode() {
+                let probe =
+                    SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
+                assert!(probe.is_ok());
+                if let Ok(p) = probe {
+                    assert_eq!(
+                        p.preferred_offered_kex.as_deref(),
+                        Some("curve25519-sha256")
+                    );
+                }
+            }
+        }
+
+        // Peer advertising only signaling markers and sntrup761x25519-sha512 has no offerable KEX.
         kex.kex_algorithms = vec![
-            "curve25519-sha256".to_owned(),
+            crate::wire::SSH_STRICT_KEX_SERVER_EXT.to_owned(),
             SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
         ];
         if let Ok(bytes) = kex.encode() {
             let probe = SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
             assert!(probe.is_ok());
             if let Ok(p) = probe {
-                assert_eq!(
-                    p.preferred_offered_kex.as_deref(),
-                    Some(SSH_PQ_KEX_LATTICE_ONLY)
-                );
-            }
-        }
-
-        kex.kex_algorithms = vec![
-            crate::wire::SSH_STRICT_KEX_SERVER_EXT.to_owned(),
-            "curve25519-sha256".to_owned(),
-        ];
-        if let Ok(bytes) = kex.encode() {
-            let probe =
-                SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_for_Windows_8.1", &bytes, None);
-            assert!(probe.is_ok());
-            if let Ok(p) = probe {
-                assert_eq!(
-                    p.preferred_offered_kex.as_deref(),
-                    Some("curve25519-sha256")
-                );
+                assert_eq!(p.preferred_offered_kex, None);
             }
         }
     }
@@ -1849,6 +1934,7 @@ mod tests {
 
         let policy = SshTransportPolicy::from_appraisal(&endpoint, &ssh_appraisal, &host_policy)?;
         assert_eq!(policy.endpoint(), &endpoint);
+        assert_eq!(policy.host_identity_policy(), &host_policy);
         assert_eq!(policy.offered_kex(), &[SSH_PQ_KEX_PREFERRED]);
         assert!(policy.admitted_kex().contains(&SSH_PQ_KEX_PREFERRED));
         assert!(policy.legacy_non_kex_allowlist().is_empty());
@@ -2392,14 +2478,26 @@ mod tests {
 
         // OpenSSH PROTOCOL.u2f SK signature framing (`sk-ssh-ed25519@openssh.com` and
         // `sk-ecdsa-sha2-nistp256@openssh.com`) parses `flags`/`counter` into `sk_metadata()`
-        // and forwards the full raw signature blob (including the 5-byte trailer) to the verifier.
-        for (sk_alg, sk_meta) in [
+        // (including `flags == 0x00` for unattended `no-touch-required` host keys) and forwards
+        // the full raw signature blob (including the 5-byte trailer) to the verifier.
+        for (sk_alg, sk_meta, expected_up, expected_uv) in [
+            (
+                "sk-ssh-ed25519@openssh.com",
+                SshSkSignatureMetadata {
+                    flags: 0x00,
+                    counter: 3,
+                },
+                false,
+                false,
+            ),
             (
                 "sk-ssh-ed25519@openssh.com",
                 SshSkSignatureMetadata {
                     flags: 0x01,
                     counter: 7,
                 },
+                true,
+                false,
             ),
             (
                 "sk-ecdsa-sha2-nistp256@openssh.com",
@@ -2407,6 +2505,8 @@ mod tests {
                     flags: 0x05,
                     counter: 0x0102_0304,
                 },
+                true,
+                true,
             ),
         ] {
             let sk_sig_bytes = encode_ssh_sk_signature_blob(sk_alg, b"sk-raw-payload", sk_meta)?;
@@ -2424,6 +2524,18 @@ mod tests {
                 VerifiedExchangeHashSignature::verify(&host_blob, &sk_raw, &sk_verifier)?;
             assert_eq!(verified_sk.signature_algorithm(), sk_alg);
             assert_eq!(verified_sk.sk_metadata(), Some(sk_meta));
+            assert_eq!(
+                verified_sk
+                    .sk_metadata()
+                    .map(SshSkSignatureMetadata::user_presence),
+                Some(expected_up)
+            );
+            assert_eq!(
+                verified_sk
+                    .sk_metadata()
+                    .map(SshSkSignatureMetadata::user_verification),
+                Some(expected_uv)
+            );
             assert_eq!(verified_sk.exchange_hash(), exchange_hash.as_slice());
             assert_eq!(
                 verified_sk.session_id().as_bytes(),
@@ -2431,6 +2543,70 @@ mod tests {
             );
             assert_eq!(verified_sk.exchange_hash_sha512(), exchange_hash_digest);
         }
+
+        // A deployment-strict SK backend enforcing user-presence rejects `flags == 0x00`
+        // (`no-touch-required`) while accepting `flags == 0x01`.
+        struct RequireUserPresenceSkVerifier;
+        impl SshHostSignatureVerifier for RequireUserPresenceSkVerifier {
+            fn verify_exchange_hash_signature(
+                &self,
+                _: &[u8],
+                _: &str,
+                _: &[u8],
+                signature_bytes: &[u8],
+            ) -> Result<(), SshError> {
+                let parsed =
+                    parse_ssh_signature_blob(signature_bytes, MAX_EXCHANGE_HASH_SIGNATURE_BYTES)?;
+                if parsed
+                    .sk_metadata
+                    .is_some_and(SshSkSignatureMetadata::user_presence)
+                {
+                    Ok(())
+                } else {
+                    Err(SshError::HostKeyMismatch)
+                }
+            }
+        }
+        let no_touch_raw = UnverifiedExchangeHashSignature {
+            signature_algorithm: "sk-ssh-ed25519@openssh.com".to_owned(),
+            exchange_hash: exchange_hash.clone(),
+            signature_bytes: encode_ssh_sk_signature_blob(
+                "sk-ssh-ed25519@openssh.com",
+                b"sk-raw-payload",
+                SshSkSignatureMetadata {
+                    flags: 0x00,
+                    counter: 1,
+                },
+            )?,
+        };
+        assert_eq!(
+            VerifiedExchangeHashSignature::verify(
+                &host_blob,
+                &no_touch_raw,
+                &RequireUserPresenceSkVerifier,
+            ),
+            Err(SshError::HostKeyMismatch)
+        );
+        let touch_raw = UnverifiedExchangeHashSignature {
+            signature_algorithm: "sk-ssh-ed25519@openssh.com".to_owned(),
+            exchange_hash: exchange_hash.clone(),
+            signature_bytes: encode_ssh_sk_signature_blob(
+                "sk-ssh-ed25519@openssh.com",
+                b"sk-raw-payload",
+                SshSkSignatureMetadata {
+                    flags: 0x01,
+                    counter: 2,
+                },
+            )?,
+        };
+        assert!(
+            VerifiedExchangeHashSignature::verify(
+                &host_blob,
+                &touch_raw,
+                &RequireUserPresenceSkVerifier,
+            )
+            .is_ok()
+        );
 
         let base_obs = SshTransportObservation {
             server_banner: "SSH-2.0-OpenSSH_for_Windows_7.9".to_owned(),
@@ -2445,13 +2621,19 @@ mod tests {
         let verified_win = VerifiedSshHandshake::verify(
             &base_obs,
             &policy,
-            &host_policy,
             AdapterPlatform::WindowsOpenSsh,
             1_700_000_100,
             &NoopCaVerifier,
             &host_sig_verifier,
         )?;
-        assert_eq!(verified_win.observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
+        assert_eq!(
+            verified_win.banner().raw(),
+            "SSH-2.0-OpenSSH_for_Windows_7.9"
+        );
+        assert_eq!(verified_win.observed_ssh_kex(), SSH_PQ_KEX_PREFERRED);
+        assert_eq!(verified_win.verified_host_identity(), host_pin);
+        assert!(verified_win.negotiated_legacy_algorithms().is_empty());
+        assert_eq!(verified_win.session_id_sha512(), exchange_hash_digest);
         assert_eq!(
             verified_win.session_id().as_bytes(),
             exchange_hash.as_slice()
@@ -2483,6 +2665,24 @@ mod tests {
         let props = verified_win.to_negotiated_properties(&endpoint);
         assert_eq!(props.host_endpoint, "linux01.example:22");
 
+        // Negotiated legacy algorithms are surfaced verbatim through `negotiated_legacy_algorithms()`.
+        let mut legacy_obs = base_obs.clone();
+        legacy_obs.client_kexinit = ok_leg_policy.build_client_kexinit([0x11; 16]);
+        legacy_obs.server_kexinit.encryption_c2s = vec!["aes128-ctr".to_owned()];
+        legacy_obs.server_kexinit.encryption_s2c = vec!["aes128-ctr".to_owned()];
+        let verified_legacy = VerifiedSshHandshake::verify(
+            &legacy_obs,
+            &ok_leg_policy,
+            AdapterPlatform::Unix,
+            1_700_000_100,
+            &NoopCaVerifier,
+            &host_sig_verifier,
+        )?;
+        assert_eq!(
+            verified_legacy.negotiated_legacy_algorithms(),
+            &["aes128-ctr".to_owned()]
+        );
+
         // sntrup761x25519-sha512 is unconditionally refused on live handshakes.
         let mut sntrup_obs = base_obs.clone();
         sntrup_obs.observed_ssh_kex = SSH_PQ_KEX_LATTICE_ONLY.to_owned();
@@ -2490,7 +2690,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &sntrup_obs,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2508,7 +2707,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &no_strict_flag,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2527,7 +2725,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &drifted_client,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2543,7 +2740,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &missing_sig,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2562,7 +2758,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &bad_sig_bytes,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2584,7 +2779,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &wrong_hash_len,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2603,7 +2797,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &wrong_sig_alg,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2619,7 +2812,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &mismatched_session_id,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2662,7 +2854,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &non_openssh,
                 &policy,
-                &host_policy,
                 AdapterPlatform::WindowsOpenSsh,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2678,7 +2869,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &old_win,
                 &policy,
-                &host_policy,
                 AdapterPlatform::WindowsOpenSsh,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2694,7 +2884,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &zero_sid,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2710,7 +2899,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &bad_obs_kex,
                 &policy,
-                &host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2719,13 +2907,8 @@ mod tests {
             Err(SshError::TransportFloorRefused(_))
         ));
 
-        // Verified host identity differs from policy.pinned_host_identity() rejected.
+        // Presented host key differing from policy.host_identity_policy() is rejected.
         let alt_blob = encode_ed25519_public_key_blob(&[0x7C; 32])?;
-        let alt_pin = try_sha512(&alt_blob)?;
-        let alt_host_policy = SshHostIdentityPolicy::PinnedHostKey {
-            wire_key_type: "ssh-ed25519".to_owned(),
-            expected_sha512: alt_pin,
-        };
         let alt_sig_verifier = MatchingHostSigVerifier {
             expected_key: alt_blob.clone(),
             expected_alg: "ssh-ed25519",
@@ -2737,7 +2920,6 @@ mod tests {
             VerifiedSshHandshake::verify(
                 &alt_obs,
                 &policy,
-                &alt_host_policy,
                 AdapterPlatform::Unix,
                 1_700_000_100,
                 &NoopCaVerifier,
@@ -2851,7 +3033,6 @@ mod tests {
         let verified_ca = VerifiedSshHandshake::verify(
             &ca_obs,
             &ca_transport_policy,
-            &ca_host_policy,
             AdapterPlatform::Unix,
             1_700_000_100,
             &NoopCaVerifier,

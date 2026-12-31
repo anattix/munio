@@ -36,8 +36,10 @@
 //!   `kex-strict-s-v00@openssh.com`) signaling and transport framing verification, and
 //!   `SSH_MSG_KEXINIT` first-match negotiation enforcing the RFC 10042
 //!   `mlkem768x25519-sha256` hybrid-PQ KEX floor while unconditionally refusing
-//!   `sntrup761x25519-sha512` on live handshakes (probes and low-level [`negotiate_kexinit`]
-//!   still identify and tag `sntrup761x25519-sha512` as `lattice_only_pq`) ([`wire`]).
+//!   `sntrup761x25519-sha512` on live handshakes (probes skip `sntrup761x25519-sha512` so
+//!   centralized floor appraisal evaluates an offerable KEX algorithm, while low-level
+//!   [`negotiate_kexinit`] still identifies and tags `sntrup761x25519-sha512` as
+//!   `lattice_only_pq`) ([`wire`]).
 //! - Zero-TOFU host identity verification requiring either a pre-enrolled host public-key
 //!   SHA-512 pin (bound to its declared plain wire key type and strictly structurally validated)
 //!   or a pinned OpenSSH Host CA root with clean-room OpenSSH certificate v01 wire parsing
@@ -48,8 +50,11 @@
 //!   cryptographic CA signature verification, and cryptographically verified exchange-hash (`H`)
 //!   host signature binding (verifying digest length against the negotiated KEX, supporting both
 //!   RFC 4253/8332 2-string signatures and OpenSSH `PROTOCOL.u2f` security-key `flags || counter`
-//!   framing via [`SshSkSignatureMetadata`], and matching the embedded SSH signature-blob
-//!   algorithm before invoking [`SshHostSignatureVerifier`]) ([`host_identity`], [`transport`]).
+//!   framing via [`SshSkSignatureMetadata`], where unattended SK host keys may carry
+//!   `no-touch-required` (`flags == 0x00`) and concrete [`SshHostSignatureVerifier`] backends
+//!   enforce FIDO2 `application`, `user_presence`, and `user_verification` policy, and matching
+//!   the embedded SSH signature-blob algorithm before invoking [`SshHostSignatureVerifier`])
+//!   ([`host_identity`], [`transport`]).
 //! - Client authentication policy governed uniformly by [`SSH_HOST_KEY_BINDINGS`] permitting only
 //!   public-key (with strict plain public-key wire validation and digest verification) and
 //!   short-lived OpenSSH user certificate blobs (parsed directly from wire bytes for type, CA
@@ -108,8 +113,9 @@ pub use channel::{
 pub use connector::{SshClock, SshConnector, SshConnectorConfig, SshSession, SystemSshClock};
 pub use error::SshError;
 pub use host_identity::{
-    MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS, MAX_HOST_CERT_VALIDITY_SECS,
-    OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
+    MAX_CLOCK_UNCERTAINTY_SECS, MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS,
+    MAX_HOST_CERT_VALIDITY_SECS, OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER,
+    OpenSshCertificate, SSH_SK_FLAG_USER_PRESENCE, SSH_SK_FLAG_USER_VERIFICATION, SshHostCaPolicy,
     SshHostCaVerifier, SshHostIdentityPolicy, SshHostPrincipalBinding, SshSkSignatureMetadata,
     VerifiedHostIdentity, encode_ed25519_public_key_blob, encode_ssh_signature_blob,
     encode_ssh_sk_signature_blob, extract_ssh_key_type, host_matches_principal,

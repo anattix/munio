@@ -5,11 +5,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use munio_contracts::digest::Sha512Digest;
 use munio_crypto::digest::try_sha512;
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
-    ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
-    RebootBootObservation, VerifiedTransportAppraisal,
+    ConnectorTransport, ExecutionError, MAX_BOUND_CREDENTIAL_LIFETIME_SECS,
+    NegotiatedTransportProperties, PostconditionResult, RebootBootObservation,
+    VerifiedTransportAppraisal,
 };
 
 use crate::adapter::{
@@ -18,16 +20,21 @@ use crate::adapter::{
 };
 use crate::auth::{
     MAX_USER_CERT_LIFETIME_SECS, SshAuthMechanism, SshAuthProvider, SshUserCaVerifier,
-    validate_auth_mechanism, validate_auth_mechanism_structural,
+    validate_auth_mechanism_default_with_span, validate_auth_mechanism_structural,
     validate_auth_mechanism_with_legacy, verify_credential_binding,
 };
 use crate::channel::{ChannelLimits, ChannelOutput, ExitOutcome};
 use crate::error::SshError;
-use crate::host_identity::{SshHostCaVerifier, SshHostIdentityPolicy, check_cert_validity_window};
+use crate::host_identity::{
+    MAX_CLOCK_UNCERTAINTY_SECS, SshHostCaVerifier, SshHostIdentityPolicy,
+    check_cert_validity_window,
+};
 use crate::transport::{
     SshEndpoint, SshHostSignatureVerifier, SshKexProbeResult, SshOperationDeadline,
     SshOperationTimeouts, SshTransport, SshTransportPolicy, VerifiedSshHandshake,
 };
+
+const _: () = assert!(MAX_CLOCK_UNCERTAINTY_SECS * 2 < MAX_BOUND_CREDENTIAL_LIFETIME_SECS);
 
 /// Trusted Unix time source queried freshly on every [`SshConnector::acquire`] call.
 ///
@@ -66,10 +73,36 @@ pub struct SshConnectorConfig {
     endpoint: SshEndpoint,
     host_identity_policy: SshHostIdentityPolicy,
     auth_mechanism: SshAuthMechanism,
+    user_cert_validity_span: Option<u64>,
     adapter: FixedSignedAdapter,
     channel_limits: ChannelLimits,
     operation_timeouts: SshOperationTimeouts,
     clock_uncertainty_secs: u64,
+}
+
+fn validate_connector_clock_uncertainty(
+    host_identity_policy: &SshHostIdentityPolicy,
+    user_cert_validity_span: Option<u64>,
+    clock_uncertainty_secs: u64,
+) -> Result<(), SshError> {
+    if clock_uncertainty_secs < host_identity_policy.clock_uncertainty_secs() {
+        return Err(SshError::Validation(
+            "connector clock_uncertainty_secs must not be smaller than host identity policy floor",
+        ));
+    }
+    if clock_uncertainty_secs > MAX_CLOCK_UNCERTAINTY_SECS {
+        return Err(SshError::Validation(
+            "connector clock_uncertainty_secs exceeds MAX_CLOCK_UNCERTAINTY_SECS ceiling",
+        ));
+    }
+    if let Some(span) = user_cert_validity_span
+        && clock_uncertainty_secs.saturating_mul(2) >= span
+    {
+        return Err(SshError::Validation(
+            "connector clock_uncertainty_secs leaves no valid window for configured user certificate",
+        ));
+    }
+    Ok(())
 }
 
 impl SshConnectorConfig {
@@ -84,9 +117,11 @@ impl SshConnectorConfig {
     /// - Bounded RFC 4254 channel stdout/stderr ceilings and default per-phase operation timeouts.
     ///
     /// Initializes the conservative credential clock-uncertainty margin from
-    /// [`SshHostIdentityPolicy::clock_uncertainty_secs`]. Call
-    /// [`Self::with_clock_uncertainty_secs`] to raise this margin further when using direct host
-    /// key pins or stricter credential skew budgets.
+    /// [`SshHostIdentityPolicy::clock_uncertainty_secs`] (`0` seconds for direct
+    /// [`SshHostIdentityPolicy::PinnedHostKey`] pins, or the Host CA policy's configured margin
+    /// for [`SshHostIdentityPolicy::PinnedHostCa`]). Callers using direct host-key pins that want
+    /// non-zero credential/user-cert skew protection should construct with
+    /// [`Self::new_with_clock_uncertainty`] or call [`Self::with_clock_uncertainty_secs`].
     ///
     /// # Errors
     ///
@@ -99,14 +134,47 @@ impl SshConnectorConfig {
         adapter: FixedSignedAdapter,
         channel_limits: ChannelLimits,
     ) -> Result<Self, SshError> {
-        host_identity_policy.validate_for_endpoint_host(endpoint.host())?;
-        validate_auth_mechanism(&auth_mechanism)?;
-        channel_limits.validate()?;
         let clock_uncertainty_secs = host_identity_policy.clock_uncertainty_secs();
+        Self::new_with_clock_uncertainty(
+            endpoint,
+            host_identity_policy,
+            auth_mechanism,
+            adapter,
+            channel_limits,
+            clock_uncertainty_secs,
+        )
+    }
+
+    /// Construct a validated SSH connector configuration under default modern-only client
+    /// authentication policy with an explicit validated `clock_uncertainty_secs` margin
+    /// (`host_identity_policy.clock_uncertainty_secs()..=MAX_CLOCK_UNCERTAINTY_SECS` and strictly
+    /// less than half of any configured user certificate validity span).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
+    /// [`SshError::Wire`], or [`SshError::Validation`].
+    pub fn new_with_clock_uncertainty(
+        endpoint: SshEndpoint,
+        host_identity_policy: SshHostIdentityPolicy,
+        auth_mechanism: SshAuthMechanism,
+        adapter: FixedSignedAdapter,
+        channel_limits: ChannelLimits,
+        clock_uncertainty_secs: u64,
+    ) -> Result<Self, SshError> {
+        host_identity_policy.validate_for_endpoint_host(endpoint.host())?;
+        let user_cert_validity_span = validate_auth_mechanism_default_with_span(&auth_mechanism)?;
+        channel_limits.validate()?;
+        validate_connector_clock_uncertainty(
+            &host_identity_policy,
+            user_cert_validity_span,
+            clock_uncertainty_secs,
+        )?;
         Ok(Self {
             endpoint,
             host_identity_policy,
             auth_mechanism,
+            user_cert_validity_span,
             adapter,
             channel_limits,
             operation_timeouts: SshOperationTimeouts::default(),
@@ -135,13 +203,19 @@ impl SshConnectorConfig {
         channel_limits: ChannelLimits,
     ) -> Result<Self, SshError> {
         host_identity_policy.validate_for_endpoint_host(endpoint.host())?;
-        validate_auth_mechanism_structural(&auth_mechanism)?;
+        let user_cert_validity_span = validate_auth_mechanism_structural(&auth_mechanism)?;
         channel_limits.validate()?;
         let clock_uncertainty_secs = host_identity_policy.clock_uncertainty_secs();
+        validate_connector_clock_uncertainty(
+            &host_identity_policy,
+            user_cert_validity_span,
+            clock_uncertainty_secs,
+        )?;
         Ok(Self {
             endpoint,
             host_identity_policy,
             auth_mechanism,
+            user_cert_validity_span,
             adapter,
             channel_limits,
             operation_timeouts: SshOperationTimeouts::default(),
@@ -210,22 +284,24 @@ impl SshConnectorConfig {
     /// Override the conservative clock-uncertainty margin applied to step-bound credential and
     /// user-certificate validity checks.
     ///
-    /// The margin may be increased above [`SshHostIdentityPolicy::clock_uncertainty_secs`], but
-    /// may never be lowered below the host identity policy's configured floor.
+    /// The margin may be increased above [`SshHostIdentityPolicy::clock_uncertainty_secs`] up to
+    /// [`MAX_CLOCK_UNCERTAINTY_SECS`], provided it still leaves a non-empty validity window for
+    /// any configured user certificate (`2 * clock_uncertainty_secs < valid_before - valid_after`).
     ///
     /// # Errors
     ///
     /// Returns [`SshError::Validation`] if `clock_uncertainty_secs` is smaller than
-    /// `self.host_identity_policy.clock_uncertainty_secs()`.
+    /// `self.host_identity_policy.clock_uncertainty_secs()`, exceeds
+    /// [`MAX_CLOCK_UNCERTAINTY_SECS`], or exhausts a configured user certificate's validity window.
     pub fn with_clock_uncertainty_secs(
         mut self,
         clock_uncertainty_secs: u64,
     ) -> Result<Self, SshError> {
-        if clock_uncertainty_secs < self.host_identity_policy.clock_uncertainty_secs() {
-            return Err(SshError::Validation(
-                "connector clock_uncertainty_secs must not be smaller than host identity policy floor",
-            ));
-        }
+        validate_connector_clock_uncertainty(
+            &self.host_identity_policy,
+            self.user_cert_validity_span,
+            clock_uncertainty_secs,
+        )?;
         self.clock_uncertainty_secs = clock_uncertainty_secs;
         Ok(self)
     }
@@ -241,11 +317,14 @@ pub struct SshSession<C> {
     endpoint: SshEndpoint,
     handshake: VerifiedSshHandshake,
     host_identity_kind: &'static str,
+    credential_plan_digest: Sha512Digest,
+    credential_step_id: String,
+    credential_target_id: String,
     credential_validity_window: (u64, u64, u64),
     user_cert_validity_window: Option<(u64, u64, u64)>,
     cert_expiry_cap_unix: Option<u64>,
     negotiated_client_auth_legacy: Option<String>,
-    poisoned: bool,
+    poison_reason: Option<SshError>,
     last_channel_output: Option<ChannelOutput>,
 }
 
@@ -269,7 +348,15 @@ impl<C> SshSession<C> {
     /// adapter response) has permanently poisoned this session against further reuse.
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.poison_reason.is_some()
+    }
+
+    /// Original [`SshError`] that permanently poisoned this session, preserving the exact failure
+    /// category (for example [`SshError::Integrity`] vs [`SshError::Channel`] vs
+    /// [`SshError::ConnectionLost`]) on subsequent reuse attempts.
+    #[must_use]
+    pub const fn poison_reason(&self) -> Option<&SshError> {
+        self.poison_reason.as_ref()
     }
 
     /// Returns `false` unconditionally: SSH targets (including Windows in-box OpenSSH) never claim
@@ -403,9 +490,15 @@ where
         operation: TypedSshOperation,
         input: &AgentlessStepInput,
     ) -> Result<AdapterResponse, SshError> {
-        if session.poisoned {
-            return Err(SshError::ConnectionLost(
-                "ssh session is poisoned after prior post-execution failure",
+        if let Some(reason) = session.poison_reason.as_ref() {
+            return Err(reason.clone());
+        }
+        if input.plan_digest != session.credential_plan_digest
+            || input.step_id != session.credential_step_id
+            || input.target_id != session.credential_target_id
+        {
+            return Err(SshError::Integrity(
+                "agentless step input does not match session BoundCredential scope",
             ));
         }
 
@@ -472,9 +565,9 @@ where
 
             let evidence_ctx = AdapterEvidenceContext {
                 request_sha512,
-                session_id_sha512: session.handshake.session_id_sha512,
+                session_id_sha512: session.handshake.session_id_sha512(),
                 host_identity_kind: session.host_identity_kind,
-                host_identity_sha512: session.handshake.verified_host_identity,
+                host_identity_sha512: session.handshake.verified_host_identity(),
             };
 
             match &output.exit {
@@ -496,8 +589,8 @@ where
                 )),
             }
         })();
-        if res.is_err() {
-            session.poisoned = true;
+        if let Err(ref err) = res {
+            session.poison_reason = Some(err.clone());
         }
         res
     }
@@ -570,7 +663,6 @@ where
         let handshake = match VerifiedSshHandshake::verify(
             &obs,
             &policy,
-            self.config.host_identity_policy(),
             self.config.adapter().platform(),
             now_after_connect,
             &self.ca_verifier,
@@ -723,11 +815,14 @@ where
             endpoint: self.config.endpoint().clone(),
             handshake,
             host_identity_kind,
+            credential_plan_digest: credential.plan_digest(),
+            credential_step_id: credential.step_id().to_owned(),
+            credential_target_id: credential.target_id().to_owned(),
             credential_validity_window,
             user_cert_validity_window,
             cert_expiry_cap_unix,
             negotiated_client_auth_legacy,
-            poisoned: false,
+            poison_reason: None,
             last_channel_output: None,
         })
     }
@@ -974,6 +1069,7 @@ mod tests {
         next_output: Result<ChannelOutput, SshError>,
         auth_fail: bool,
         auth_calls: usize,
+        exec_calls: usize,
         closed: usize,
         last_deadline: Option<SshOperationDeadline>,
     }
@@ -985,6 +1081,7 @@ mod tests {
                 next_output,
                 auth_fail: false,
                 auth_calls: 0,
+                exec_calls: 0,
                 closed: 0,
                 last_deadline: None,
             }
@@ -1039,6 +1136,7 @@ mod tests {
             deadline: SshOperationDeadline,
         ) -> Result<ChannelOutput, SshError> {
             self.last_deadline = Some(deadline);
+            self.exec_calls += 1;
             self.next_output.clone()
         }
 
@@ -1328,10 +1426,37 @@ mod tests {
         let mut sess = c.acquire(&appraisal, &cred)?;
         assert!(!sess.is_jea_equivalent());
         assert!(!sess.is_poisoned());
-        assert_eq!(sess.handshake().observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
+        assert_eq!(sess.poison_reason(), None);
+        assert_eq!(sess.handshake().observed_ssh_kex(), SSH_PQ_KEX_PREFERRED);
         assert!(c.negotiated_properties(&sess).is_ok());
 
-        // Truncated stdout fails closed even on exit 0 and permanently poisons the session.
+        // Mismatched BoundCredential scope (plan_digest, step_id, target_id) fails closed with
+        // IntegrityMismatch BEFORE touching the transport and without poisoning the session.
+        let exec_calls_before_scope = c.transport_ref().exec_calls;
+        let mut wrong_plan = input.clone();
+        wrong_plan.plan_digest = digest(0x99);
+        assert!(matches!(
+            c.execute_step(&mut sess, &wrong_plan),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        let mut wrong_step = input.clone();
+        wrong_step.step_id = "other-step".to_owned();
+        assert!(matches!(
+            c.verify_postcondition(&mut sess, &wrong_step),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        let mut wrong_target = input.clone();
+        wrong_target.target_id = "other-host".to_owned();
+        assert!(matches!(
+            c.probe_boot_identity(&mut sess, &wrong_target),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert_eq!(c.transport_ref().exec_calls, exec_calls_before_scope);
+        assert!(!sess.is_poisoned());
+
+        // Truncated stdout fails closed even on exit 0, poisons the session with the original
+        // Channel error, and subsequent reuse preserves that Channel error (never collapsing into
+        // ConnectionLost) with zero further transport calls.
         assert!(matches!(
             c.execute_step(&mut sess, &input),
             Err(ExecutionError::Connector(_))
@@ -1345,6 +1470,59 @@ mod tests {
             })
         ));
         assert!(sess.is_poisoned());
+        assert!(matches!(sess.poison_reason(), Some(SshError::Channel(_))));
+        let exec_calls_after_trunc = c.transport_ref().exec_calls;
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert!(matches!(
+            c.verify_postcondition(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert!(matches!(
+            c.probe_boot_identity(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert_eq!(c.transport_ref().exec_calls, exec_calls_after_trunc);
+        c.release(sess);
+
+        // Tampered adapter binary digest poisons the session with `SshError::Integrity` and
+        // preserves `ExecutionError::IntegrityMismatch` on every subsequent reuse attempt with
+        // zero additional transport calls.
+        let mut sess = c.acquire(&appraisal, &cred)?;
+        let tampered_stdout = format!(
+            "{{\"adapter_binary_sha512\":\"{}\",\"operation\":\"invoke-step\",\"plan_digest\":\"{}\",\"status\":\"applied\",\"step_id\":\"action-ssh-unit\",\"target_id\":\"host-linux-01\"}}",
+            digest(0xEE).to_hex(),
+            digest(0x33).to_hex(),
+        );
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: tampered_stdout.into_bytes(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitStatus(0),
+        });
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(sess.is_poisoned());
+        assert!(matches!(sess.poison_reason(), Some(SshError::Integrity(_))));
+        let exec_calls_after_tamper = c.transport_ref().exec_calls;
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(matches!(
+            c.verify_postcondition(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(matches!(
+            c.probe_boot_identity(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert_eq!(c.transport_ref().exec_calls, exec_calls_after_tamper);
         c.release(sess);
 
         // Non-zero exit status fails closed, stays distinct, and poisons the session.
@@ -1462,7 +1640,13 @@ mod tests {
             Ok(ConnectorStepResult::ConnectionLost)
         );
         assert!(sess.is_poisoned());
-        // Even if the transport were to yield Ok afterwards, the poisoned session refuses reuse.
+        assert!(matches!(
+            sess.poison_reason(),
+            Some(SshError::ConnectionLost(_))
+        ));
+        let exec_calls_after_drop = c.transport_ref().exec_calls;
+        // Even if the transport were to yield Ok afterwards, the poisoned session refuses reuse
+        // and preserves the original ConnectionLost outcome with zero transport calls.
         c.transport_mut().next_output = Ok(ChannelOutput {
             stdout: b"{}".to_vec(),
             stderr: Vec::new(),
@@ -1478,9 +1662,10 @@ mod tests {
             c.probe_boot_identity(&mut sess, &input),
             Err(ExecutionError::Connector(_))
         ));
+        assert_eq!(c.transport_ref().exec_calls, exec_calls_after_drop);
 
         c.release(sess);
-        assert_eq!(c.transport_ref().closed, 7);
+        assert_eq!(c.transport_ref().closed, 8);
 
         // 4. Fresh post-connect, pre-auth, and post-auth clock sampling rejects certs/creds that
         // expire during acquire_auth_token or authenticate.
@@ -1756,7 +1941,8 @@ mod tests {
         assert_eq!(uc_cred_expired_during_signing.transport_ref().auth_calls, 0);
         assert_eq!(uc_cred_expired_during_signing.transport_ref().closed, 1);
 
-        // Non-zero clock_uncertainty_secs configuration and floor invariants.
+        // Non-zero clock_uncertainty_secs configuration, ceiling, floor, and user-cert window
+        // invariants.
         assert_eq!(cfg.clock_uncertainty_secs(), 0);
         assert_eq!(host_ca_cfg.clock_uncertainty_secs(), 30);
         assert!(matches!(
@@ -1770,6 +1956,93 @@ mod tests {
                 .clock_uncertainty_secs(),
             30
         );
+        assert_eq!(
+            cfg.clone()
+                .with_clock_uncertainty_secs(MAX_CLOCK_UNCERTAINTY_SECS)?
+                .clock_uncertainty_secs(),
+            MAX_CLOCK_UNCERTAINTY_SECS
+        );
+        assert!(matches!(
+            cfg.clone()
+                .with_clock_uncertainty_secs(MAX_CLOCK_UNCERTAINTY_SECS + 1),
+            Err(SshError::Validation(_))
+        ));
+        let explicit_skew_cfg = SshConnectorConfig::new_with_clock_uncertainty(
+            cfg.endpoint().clone(),
+            cfg.host_identity_policy().clone(),
+            cfg.auth_mechanism().clone(),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+            45,
+        )?;
+        assert_eq!(explicit_skew_cfg.clock_uncertainty_secs(), 45);
+        assert!(matches!(
+            SshConnectorConfig::new_with_clock_uncertainty(
+                cfg.endpoint().clone(),
+                host_ca_cfg.host_identity_policy().clone(),
+                cfg.auth_mechanism().clone(),
+                cfg.adapter().clone(),
+                *cfg.channel_limits(),
+                29,
+            ),
+            Err(SshError::Validation(_))
+        ));
+        // Short 60-second user certificate fails when `2 * clock_uncertainty_secs >= 60`
+        // (`30` fails, `29` succeeds) both at construction and via `with_clock_uncertainty_secs`.
+        let short_cert_nonce = derive_test_nonce(0x5553_4552_5348_5254);
+        let short_user_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
+            &short_cert_nonce,
+            &[0x57; 32],
+            14,
+            OPENSSH_CERT_TYPE_USER,
+            "user-cert-60s",
+            &["munio_svc"],
+            1_700_000_000,
+            1_700_000_060,
+            &[],
+            &[],
+            &user_ca_key,
+            &user_ca_sig,
+        )?;
+        let short_user_auth = SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
+            username: "munio_svc".to_owned(),
+            cert_algorithm: "ssh-ed25519-cert-v01@openssh.com".to_owned(),
+            cert_blob: short_user_cert_blob,
+            ca_public_key_sha512: user_ca_pin,
+        });
+        assert!(matches!(
+            SshConnectorConfig::new(
+                cfg.endpoint().clone(),
+                host_ca_cfg.host_identity_policy().clone(),
+                short_user_auth.clone(),
+                cfg.adapter().clone(),
+                *cfg.channel_limits(),
+            ),
+            Err(SshError::Validation(_))
+        ));
+        let short_user_cfg_ok = SshConnectorConfig::new_with_clock_uncertainty(
+            cfg.endpoint().clone(),
+            cfg.host_identity_policy().clone(),
+            short_user_auth.clone(),
+            cfg.adapter().clone(),
+            *cfg.channel_limits(),
+            29,
+        )?;
+        assert_eq!(short_user_cfg_ok.clock_uncertainty_secs(), 29);
+        assert!(matches!(
+            short_user_cfg_ok.with_clock_uncertainty_secs(30),
+            Err(SshError::Validation(_))
+        ));
+        assert!(matches!(
+            SshConnectorConfig::new_with_legacy_client_auth(
+                cfg.endpoint().clone(),
+                host_ca_cfg.host_identity_policy().clone(),
+                short_user_auth,
+                cfg.adapter().clone(),
+                *cfg.channel_limits(),
+            ),
+            Err(SshError::Validation(_))
+        ));
         let skewed_cfg = cfg.clone().with_clock_uncertainty_secs(30)?;
         assert_eq!(skewed_cfg.clock_uncertainty_secs(), 30);
 
