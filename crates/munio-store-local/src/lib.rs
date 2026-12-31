@@ -3,7 +3,8 @@
 //! Provides three isolated, store-kind-validated persistence engines with zero `unsafe` code and
 //! zero external database dependencies:
 //! - [`floor_store::LocalFloorStore`]: write-ahead-logged, crash-recoverable monotonic trust-floor
-//!   store implementing [`munio_contracts::ports::MonotonicFloorStore`] with strict anchor-first
+//!   store implementing [`munio_contracts::ports::FloorReader`] and
+//!   [`munio_contracts::ports::AnchoredFloorStore`] with strict anchor-first
 //!   two-phase commit enforcement, durable pending-intent tracking, proactive compaction status
 //!   plus automatic compaction fallback when `floors.journal` reaches capacity with reclaimable
 //!   history, configurable generation archive retention with explicit pruning and automatic
@@ -142,11 +143,10 @@ mod windows_probe;
 
 pub use error::LocalStoreError;
 pub use floor_store::{
-    AssertedAnchor, DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT,
-    DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES, DEFAULT_MAX_PENDING_GENERATION_ARCHIVES,
-    DEFAULT_MAX_PENDING_INTENTS_PER_TENANT, FloorDirQuarantine, FloorJournalCompaction,
-    FloorJournalRepair, FloorJournalStatus, LocalFloorStore, MAX_ADMITTED_FLOOR_EPOCH,
-    MAX_ANCHORED_EPOCH_ADVANCE, MAX_COMMIT_WAL_BYTES, MAX_COMMIT_WAL_RECORD_BYTES,
+    DEFAULT_FLOOR_JOURNAL_HIGH_WATER_PERCENT, DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
+    DEFAULT_MAX_PENDING_GENERATION_ARCHIVES, DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+    FloorDirQuarantine, FloorJournalCompaction, FloorJournalRepair, FloorJournalStatus,
+    LocalFloorStore, MAX_ANCHORED_EPOCH_ADVANCE, MAX_COMMIT_WAL_BYTES, MAX_COMMIT_WAL_RECORD_BYTES,
     MAX_FLOOR_RECORD_BYTES, MAX_PENDING_RECORD_BYTES, PendingIntentWithdrawal,
 };
 pub use receipt_journal::{

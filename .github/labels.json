@@ -1,0 +1,230 @@
+[
+  {
+    "name": "kind/bug",
+    "color": "d73a4a",
+    "description": "Defect: behavior deviates from a documented contract or test oracle",
+    "group": "kind"
+  },
+  {
+    "name": "kind/feature",
+    "color": "1d76db",
+    "description": "New capability or user-visible behavior within accepted scope",
+    "group": "kind"
+  },
+  {
+    "name": "kind/rfc",
+    "color": "5319e7",
+    "description": "Needs an RFC or recorded design decision before implementation; use instead of kind/feature",
+    "group": "kind"
+  },
+  {
+    "name": "kind/hardening",
+    "color": "0e8a16",
+    "description": "Defense-in-depth improvement with no known vulnerability",
+    "group": "kind"
+  },
+  {
+    "name": "kind/compliance",
+    "color": "006b75",
+    "description": "Compliance mapping, control evidence or policy-pack content",
+    "group": "kind"
+  },
+  {
+    "name": "kind/docs",
+    "color": "0075ca",
+    "description": "Documentation or public guidance only",
+    "group": "kind"
+  },
+  {
+    "name": "kind/refactor",
+    "color": "c5def5",
+    "description": "Internal restructuring with no intended behavior change",
+    "group": "kind"
+  },
+  {
+    "name": "kind/test",
+    "color": "bfd4f2",
+    "description": "Tests, proofs, mutation or coverage improvements",
+    "group": "kind"
+  },
+  {
+    "name": "kind/dependency",
+    "color": "0366d6",
+    "description": "Dependency update, audit, exemption or supply-chain policy change",
+    "group": "kind"
+  },
+  {
+    "name": "kind/flake",
+    "color": "f9d0c4",
+    "description": "Non-deterministic test or CI failure",
+    "group": "kind"
+  },
+  {
+    "name": "area/kernel",
+    "color": "fbca04",
+    "description": "Kernel and execution orchestration",
+    "group": "area"
+  },
+  {
+    "name": "area/contracts",
+    "color": "fcd34d",
+    "description": "Wire formats, canonical encodings and identifiers",
+    "group": "area"
+  },
+  {
+    "name": "area/crypto",
+    "color": "fde68a",
+    "description": "Cryptography, custody, secrets and trust anchors",
+    "group": "area"
+  },
+  {
+    "name": "area/approver",
+    "color": "fef08a",
+    "description": "Approval application, approver verification and signed formats",
+    "group": "area"
+  },
+  {
+    "name": "area/authz",
+    "color": "facc15",
+    "description": "Authorization and tenancy, including PostgreSQL row-level security",
+    "group": "area"
+  },
+  {
+    "name": "area/policy",
+    "color": "eab308",
+    "description": "Policy engine and support profiles",
+    "group": "area"
+  },
+  {
+    "name": "area/evidence",
+    "color": "ca8a04",
+    "description": "Evidence, bundles and verification",
+    "group": "area"
+  },
+  {
+    "name": "area/host",
+    "color": "f5d90a",
+    "description": "Host adapters, inventory and patching",
+    "group": "area"
+  },
+  {
+    "name": "area/store",
+    "color": "ffe066",
+    "description": "Local storage, persistence and recovery",
+    "group": "area"
+  },
+  {
+    "name": "area/cli",
+    "color": "ffd43b",
+    "description": "Command-line interface, binary facade and self-service",
+    "group": "area"
+  },
+  {
+    "name": "area/governance",
+    "color": "fab005",
+    "description": "xtask policy, hygiene, gates and governance records",
+    "group": "area"
+  },
+  {
+    "name": "area/ci",
+    "color": "f59f00",
+    "description": "Workflows, CI scripts, runners and build tooling",
+    "group": "area"
+  },
+  {
+    "name": "area/supply-chain",
+    "color": "e6b800",
+    "description": "cargo-deny, cargo-vet, legal register and NOTICE",
+    "group": "area"
+  },
+  {
+    "name": "priority/p0",
+    "color": "b60205",
+    "description": "Critical: security or data-integrity impact, or main is broken. Assigned by maintainers/lead only",
+    "group": "priority"
+  },
+  {
+    "name": "priority/p1",
+    "color": "d93f0b",
+    "description": "High: blocks the next patch release",
+    "group": "priority"
+  },
+  {
+    "name": "priority/p2",
+    "color": "ff9f1c",
+    "description": "Normal: planned for an upcoming release",
+    "group": "priority"
+  },
+  {
+    "name": "priority/p3",
+    "color": "c2e0c6",
+    "description": "Low: worthwhile, no committed date",
+    "group": "priority"
+  },
+  {
+    "name": "release/blocker",
+    "color": "0052cc",
+    "description": "Must be resolved before the next tag is cut",
+    "group": "release"
+  },
+  {
+    "name": "release/compat-review",
+    "color": "1f6feb",
+    "description": "Touches a compatibility surface; needs review against the compatibility policy in docs/decisions",
+    "group": "release"
+  },
+  {
+    "name": "release/no-changelog",
+    "color": "388bfd",
+    "description": "Indicates a CI-only, tests-only, or typo-level change not needing a changelog entry",
+    "group": "release"
+  },
+  {
+    "name": "status/triage",
+    "color": "ededed",
+    "description": "Needs triage: kind, area and priority not yet confirmed",
+    "group": "status"
+  },
+  {
+    "name": "status/needs-info",
+    "color": "d4c5f9",
+    "description": "Waiting on the reporter for information",
+    "group": "status"
+  },
+  {
+    "name": "status/accepted",
+    "color": "2ea44f",
+    "description": "Triaged and accepted into the plan",
+    "group": "status"
+  },
+  {
+    "name": "status/blocked",
+    "color": "8b949e",
+    "description": "Blocked by another issue, decision or upstream release",
+    "group": "status"
+  },
+  {
+    "name": "status/declined",
+    "color": "ffffff",
+    "description": "Will not be worked on; reason recorded in a comment",
+    "group": "status"
+  },
+  {
+    "name": "status/manual-triage",
+    "color": "000000",
+    "description": "Exclude from future automated labeling workflows; currently enforced manually by maintainers",
+    "group": "status"
+  },
+  {
+    "name": "good first issue",
+    "color": "7057ff",
+    "description": "Good for newcomers: scoped, documented and mentored",
+    "group": "community"
+  },
+  {
+    "name": "help wanted",
+    "color": "008672",
+    "description": "Maintainers welcome an external contribution",
+    "group": "community"
+  }
+]

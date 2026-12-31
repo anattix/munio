@@ -579,15 +579,15 @@ daemon entry point (not yet shipped in this workspace; currently only the `munio
   non-`Clone` sealed `VerifiedHostStep` capability token required by
   `HostStepBackend::execute_step` (with server-side defense-in-depth re-validation of the tightened
   validity window and step commitment prior to dispatch). Because `munio-kernel` is strictly
-  `#![no_std]`, IO-free, and hash-free, the control-plane plan producer / compiler composition
-  layer outside `munio-kernel` (planned for subsequent `munio-app` / `munio-server` crates, not
-  yet wired in this workspace) owns computing, attaching, and pre-signing-validating
+  `#![no_std]`, IO-free, and hash-free — and `munio-app` intentionally carries no
+  `munio-execution` dependency — computing, attaching, and pre-signing-validating
   `host_step_commitment` inside `PlanAction.extra_fields` (via
   `munio_execution::host_ipc::attach_host_step_commitment_metadata`,
   `require_host_step_commitment_metadata`, `compute_host_step_commitment`,
   `format_host_step_commitment_metadata`, and `munio_execution::work_item::HOST_STEP_COMMITMENT_KEY`)
-  before plan hashing and approver signing; `munio-host` refuses any host action missing a matching
-  signed commitment fail-closed.
+  before plan hashing and approver signing is explicitly deferred to the planned `munio-server`
+  control-plane plan-dispatch composition crate; `munio-host` refuses any host action missing a
+  matching signed commitment fail-closed.
 - **Peer-ACL-First Privileged Local IPC Server (`server`):** `HostAdapterServer` enforces OS
   peer-identity ACL checks strictly before acquiring concurrency permits, reading any bytes, or
   writing any response; holds bounded full-lifecycle concurrency permits (with startup-constructed
@@ -616,3 +616,44 @@ daemon entry point (not yet shipped in this workspace; currently only the `munio
   closed via `HostError::AuditFailure` / `DETAIL_CODE_AUDIT_RECORD_FAILED` when pre-dispatch audit
   persistence fails); and validates backend outcome invariants (forbidding `RebootRequired` on
   read-only actions). Backed by twelve Kani proof harnesses in `ci/gates.toml`.
+
+### Mode-Neutral Application Orchestration (`munio-app`)
+
+`munio-app` enters the workspace as an `L4` mode-neutral application orchestration library crate
+(`std`, `#![forbid(unsafe_code)]`, zero non-dev external third-party dependencies, owned under the
+existing `/crates/` rule in `governance/ownership.toml`):
+
+- **Layer & Permitted Downward Dependencies:** `munio-app` sits at `L4` and depends exclusively
+  downward on workspace crates `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`,
+  `munio-support-profiles`), `L2` (`munio-authz`, `munio-crypto`, `munio-custody`), and sibling
+  `L4` (`munio-bundle`). It deliberately carries zero dependencies on `munio-execution`, management
+  stores (`munio-store-local`, `munio-store-pg`), `munio-trust-anchor`, approver crates
+  (`munio-approver`, `munio-approver-app`), delivery surfaces (`munio`, `munio-cli`, `munio-api`),
+  or non-dev external third-party crates. `xtask/src/policy/dependency_firewalls/mod.rs`
+  mechanically enforces these boundaries across both default and `--all-features` resolved Cargo
+  metadata graphs (`firewall-app-depends-on-store`, `firewall-app-depends-on-trust-anchor`,
+  `firewall-app-depends-on-surface`, `firewall-app-disallowed-external-dep`, plus management-plane
+  approver isolation).
+- **Repository-Policy-Enforced `anchor-witness-gate` Boundary:** `munio-trust-anchor` enables
+  `munio-contracts/anchor-witness-gate` as a normal dependency, and `crates/munio-app/Cargo.toml`
+  enables it solely under `[dev-dependencies]` for test fixtures. Because Cargo feature unification
+  is additive across a unified dependency graph (for example `munio-approver-app`, which links both
+  `munio-contracts` and `munio-trust-anchor`), other crates in that unified graph can see
+  `asserted_verified` at compile time; feature-disabled `compile_fail` doctests do not establish
+  exclusive construction rights once the feature is enabled. Production confinement of
+  `asserted_verified` strictly to `munio-trust-anchor` is therefore enforced as a repository policy
+  boundary by `xtask/src/policy/dependency_firewalls/mod.rs`
+  (`validate_restricted_anchor_features`) and
+  `xtask/src/policy/dependency_firewalls/source_scan.rs`
+  (`validate_anchor_witness_gate_source_usage`), which fail closed if any non-exempt workspace
+  package enables/forwards `anchor-witness-gate` on a non-dev dependency or feature edge or invokes
+  `asserted_verified` outside `#[cfg(test)]`/`#[cfg(kani)]` or Cargo test/bench targets.
+- **Orchestration Scope & Plan-Commitment Ownership:** `munio-app` orchestrates mode-neutral
+  application use cases strictly through `munio-contracts` ports: deterministic plan authorization
+  gating, origin-feature-classified `MNB-1` bundle export/verify/verify-before-commit import and
+  lossless round-trip checks, non-protected `mne2` recipient envelopes, anchor-first two-phase
+  trust-floor advancement with read-back verification, Evidence `0.2` verification and OCSF
+  `1.10.0` projection, support-profile capability inspection, and fail-closed `MNE-3`
+  protected-origin interception. Computing, attaching, and pre-signing-validating
+  `host_step_commitment` for privileged host-adapter execution remains explicitly deferred to the
+  planned `munio-server` composition crate rather than `munio-app`.

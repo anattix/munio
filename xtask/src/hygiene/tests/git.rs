@@ -1379,6 +1379,11 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
         Err("oversized-hygiene-input".to_owned())
     );
 
+    // Redirect LLVM coverage output for abruptly-killed child helpers into a private test temp dir
+    // outside `CARGO_LLVM_COV_TARGET_DIR` so SIGKILL during exit cannot leave a truncated `.profraw`
+    // file in the shared `cargo llvm-cov` artifact directory.
+    let profraw_guard = create_private_temp_dir("munio-hygiene-killed-profraw")?;
+    let profraw_pattern = profraw_guard.0.join("killed-helper-%p.profraw");
     let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let helper_cmd = |mode: &str| {
         let mut cmd = Command::new(&self_exe);
@@ -1391,6 +1396,9 @@ fn bounded_git_subprocess_enforces_output_limits_and_timeouts() -> Result<(), St
             "--test-threads=1",
         ])
         .env("MUNIO_TEST_BOUNDED_SUBPROCESS_MODE", mode);
+        if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            cmd.env("LLVM_PROFILE_FILE", &profraw_pattern);
+        }
         cmd
     };
 

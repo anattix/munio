@@ -1,0 +1,70 @@
+name: Feature or design proposal
+description: "Propose a capability. Larger changes need an RFC or a decision record before implementation."
+labels:
+  - "kind/feature"
+  - "status/triage"
+body:
+  - type: dropdown
+    id: size
+    attributes:
+      label: "Proposal size"
+      options:
+        - "Small: fits in one PR, no compatibility impact"
+        - "Large: needs an RFC (docs/rfcs) or a decision record (docs/decisions)"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Area"
+      options:
+        - "kernel"
+        - "contracts"
+        - "crypto"
+        - "approver"
+        - "authz"
+        - "policy"
+        - "evidence"
+        - "host"
+        - "store"
+        - "cli"
+        - "governance"
+        - "ci"
+        - "supply-chain"
+        - "not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Problem statement"
+      description: "Who is affected and what is missing? No solution yet."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "Proposed behavior and explicit non-goals"
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternatives considered"
+      description: "At least two, including the current behavior, with trade-offs."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "Acceptance criteria"
+      description: "Verifiable tests, invariants, proofs or gates."
+    validations:
+      required: true
+  - type: textarea
+    id: compat
+    attributes:
+      label: "Compatibility, security and licensing impact"
+      description: "Wire or API compatibility, trust boundaries, new dependencies or licenses."
+    validations:
+      required: true

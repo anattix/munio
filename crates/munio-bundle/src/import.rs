@@ -67,7 +67,7 @@ pub struct PinnedTrustRoot {
     pub last_targets_sha512: Option<Sha512Digest>,
     /// Highest previously admitted `manifest.crypto_profile_epoch` (`0` at genesis / none yet).
     ///
-    /// Callers must persist `VerifiedImportPlanInput::manifest.crypto_profile_epoch` into this
+    /// Callers must persist `VerifiedImportPlanInput::manifest().crypto_profile_epoch` into this
     /// field across imports so previously signed lower-epoch (including genesis epoch `0`)
     /// manifests cannot roll back cryptographic profile epochs even when
     /// [`ImportPolicy::expected_crypto_profile`] is `None` or
@@ -187,7 +187,7 @@ pub struct ImportPolicy<'a> {
     /// Minimum permitted `manifest.crypto_profile_epoch` (`0` allows genesis epoch unless
     /// [`PinnedTrustRoot::last_crypto_profile_epoch`] requires a higher persisted epoch).
     ///
-    /// Callers should persist `VerifiedImportPlanInput::manifest.crypto_profile_epoch` into
+    /// Callers should persist `VerifiedImportPlanInput::manifest().crypto_profile_epoch` into
     /// [`PinnedTrustRoot::last_crypto_profile_epoch`] (and may additionally supply a stricter
     /// policy floor here) to prevent cross-epoch rollback between epochs of the same profile.
     pub min_crypto_profile_epoch: u64,
@@ -327,47 +327,143 @@ pub trait BundleImportSink {
 
 /// Verified, non-executing plan input returned by [`verify_and_import_bundle`].
 ///
-/// Import strictly verifies and stages immutable bundle inputs; it never auto-applies desired
-/// state and never imports approvals.
+/// Import strictly verifies and stages immutable bundle inputs; by construction it never
+/// auto-applies desired state ([`Self::AUTO_APPLY_PERMITTED`] is always `false`) and never imports
+/// approvals ([`Self::IMPORTED_APPROVALS_COUNT`] is always `0`). All fields are private and exposed
+/// solely via read-only getters so downstream callers can neither forge nor mutate verified
+/// provenance, digests, roots, or checkpoints after [`verify_and_import_bundle`] succeeds:
+///
+/// ```compile_fail
+/// use munio_bundle::VerifiedImportPlanInput;
+///
+/// fn mutate(mut verified: VerifiedImportPlanInput) {
+///     verified.verified_evidence_count = 99;
+/// }
+/// ```
+///
+/// Verified import inputs expose neither execution nor approval-import APIs:
+///
+/// ```compile_fail
+/// use munio_bundle::VerifiedImportPlanInput;
+///
+/// fn execute(verified: VerifiedImportPlanInput) {
+///     verified.execute();
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedImportPlanInput {
-    /// Verified manifest.
+    manifest: BundleManifest,
+    manifest_sha512: Sha512Digest,
+    active_root: TufRootMetadata,
+    active_root_sha512: Sha512Digest,
+    final_floor_checkpoint: FloorCheckpoint,
+    timestamp_version: u64,
+    timestamp_sha512: Sha512Digest,
+    snapshot_version: u64,
+    snapshot_sha512: Sha512Digest,
+    targets_version: u64,
+    targets_sha512: Sha512Digest,
+    provenance: TenantProvenance,
+    verified_object_digests: BTreeMap<String, Sha512Digest>,
+    verified_evidence_count: usize,
+}
+
+impl VerifiedImportPlanInput {
+    /// Structural invariant enforced by construction: bundle import never auto-applies plans.
+    pub const AUTO_APPLY_PERMITTED: bool = false;
+
+    /// Structural invariant enforced by construction: bundle import never imports approvals.
+    pub const IMPORTED_APPROVALS_COUNT: usize = 0;
+
+    /// Returns the verified bundle manifest.
     ///
-    /// Callers must persist `manifest.crypto_profile_epoch` into
+    /// Callers must persist `manifest().crypto_profile_epoch` into
     /// [`PinnedTrustRoot::last_crypto_profile_epoch`] (and/or
     /// [`ImportPolicy::min_crypto_profile_epoch`]) so subsequent imports reject lower-epoch
     /// cryptographic profile replays.
-    pub manifest: BundleManifest,
-    /// SHA-512 digest of `manifest.json`.
-    pub manifest_sha512: Sha512Digest,
-    /// Active TUF root after any verified `N -> N+1` rotations.
-    pub active_root: TufRootMetadata,
-    /// SHA-512 digest of canonical verified active root bytes for caller persistence.
-    pub active_root_sha512: Sha512Digest,
-    /// Final verified local trust-floor checkpoint bound to `active_root` for caller persistence.
-    pub final_floor_checkpoint: FloorCheckpoint,
-    /// Verified timestamp metadata version.
-    pub timestamp_version: u64,
-    /// SHA-512 digest of canonical verified `trust/timestamp.json` bytes for caller persistence.
-    pub timestamp_sha512: Sha512Digest,
-    /// Verified snapshot metadata version.
-    pub snapshot_version: u64,
-    /// SHA-512 digest of canonical verified `trust/snapshot.json` bytes for caller persistence.
-    pub snapshot_sha512: Sha512Digest,
-    /// Verified targets metadata version.
-    pub targets_version: u64,
-    /// SHA-512 digest of canonical verified `trust/targets.json` bytes for caller persistence.
-    pub targets_sha512: Sha512Digest,
-    /// Verified tenant provenance.
-    pub provenance: TenantProvenance,
-    /// Verified content-addressed object SHA-512 digests keyed by canonical archive path.
-    pub verified_object_digests: BTreeMap<String, Sha512Digest>,
-    /// Number of embedded evidence records validated via `munio-evidence`.
-    pub verified_evidence_count: usize,
-    /// Structural invariant: bundle import never auto-applies plans (`false`).
-    pub auto_apply_permitted: bool,
-    /// Structural invariant: bundle import never imports approvals (`0`).
-    pub imported_approvals_count: usize,
+    #[must_use]
+    pub const fn manifest(&self) -> &BundleManifest {
+        &self.manifest
+    }
+
+    /// Returns the SHA-512 digest of `manifest.json`.
+    #[must_use]
+    pub const fn manifest_sha512(&self) -> &Sha512Digest {
+        &self.manifest_sha512
+    }
+
+    /// Returns the active TUF root after any verified `N -> N+1` rotations.
+    #[must_use]
+    pub const fn active_root(&self) -> &TufRootMetadata {
+        &self.active_root
+    }
+
+    /// Returns the SHA-512 digest of canonical verified active root bytes for caller persistence.
+    #[must_use]
+    pub const fn active_root_sha512(&self) -> &Sha512Digest {
+        &self.active_root_sha512
+    }
+
+    /// Returns the final verified local trust-floor checkpoint bound to `active_root`.
+    #[must_use]
+    pub const fn final_floor_checkpoint(&self) -> &FloorCheckpoint {
+        &self.final_floor_checkpoint
+    }
+
+    /// Returns the verified timestamp metadata version.
+    #[must_use]
+    pub const fn timestamp_version(&self) -> u64 {
+        self.timestamp_version
+    }
+
+    /// Returns the SHA-512 digest of canonical verified `trust/timestamp.json` bytes.
+    #[must_use]
+    pub const fn timestamp_sha512(&self) -> &Sha512Digest {
+        &self.timestamp_sha512
+    }
+
+    /// Returns the verified snapshot metadata version.
+    #[must_use]
+    pub const fn snapshot_version(&self) -> u64 {
+        self.snapshot_version
+    }
+
+    /// Returns the SHA-512 digest of canonical verified `trust/snapshot.json` bytes.
+    #[must_use]
+    pub const fn snapshot_sha512(&self) -> &Sha512Digest {
+        &self.snapshot_sha512
+    }
+
+    /// Returns the verified targets metadata version.
+    #[must_use]
+    pub const fn targets_version(&self) -> u64 {
+        self.targets_version
+    }
+
+    /// Returns the SHA-512 digest of canonical verified `trust/targets.json` bytes.
+    #[must_use]
+    pub const fn targets_sha512(&self) -> &Sha512Digest {
+        &self.targets_sha512
+    }
+
+    /// Returns the verified tenant provenance.
+    #[must_use]
+    pub const fn provenance(&self) -> &TenantProvenance {
+        &self.provenance
+    }
+
+    /// Returns the verified content-addressed object SHA-512 digests keyed by canonical archive
+    /// path.
+    #[must_use]
+    pub const fn verified_object_digests(&self) -> &BTreeMap<String, Sha512Digest> {
+        &self.verified_object_digests
+    }
+
+    /// Returns the number of embedded evidence records validated via `munio-evidence`.
+    #[must_use]
+    pub const fn verified_evidence_count(&self) -> usize {
+        self.verified_evidence_count
+    }
 }
 
 fn check_expiry(
@@ -1631,8 +1727,6 @@ pub fn verify_and_import_bundle<S: BundleImportSink>(
         provenance,
         verified_object_digests,
         verified_evidence_count,
-        auto_apply_permitted: false,
-        imported_approvals_count: 0,
     })
 }
 
