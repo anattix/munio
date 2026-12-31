@@ -462,47 +462,41 @@ fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
         }
         if let Some(mut after) = rest.strip_prefix('"') {
             let mut ident = String::new();
-            let mut closed = false;
-            while !after.is_empty() {
-                if let Some((chunk, tail)) = after.split_once('"') {
-                    ident.push_str(chunk);
-                    if let Some(escaped_tail) = tail.strip_prefix('"') {
-                        ident.push('"');
-                        after = escaped_tail;
-                    } else {
-                        rest = tail;
-                        closed = true;
-                        break;
-                    }
+            loop {
+                let Some((chunk, tail)) = after.split_once('"') else {
+                    return Err("unterminated quoted identifier".to_owned());
+                };
+                ident.push_str(chunk);
+                if let Some(escaped_tail) = tail.strip_prefix('"') {
+                    ident.push('"');
+                    after = escaped_tail;
                 } else {
+                    rest = tail;
                     break;
                 }
-            }
-            if !closed {
-                return Err("unterminated quoted identifier".to_owned());
             }
             current.push(SqlToken::QuotedIdent(ident));
             continue;
         }
         if let Some(mut after) = rest.strip_prefix("E'").or_else(|| rest.strip_prefix("e'")) {
             let mut body = String::new();
-            let mut closed = false;
-            while let Some(ch) = after.chars().next() {
+            loop {
+                let Some(ch) = after.chars().next() else {
+                    return Err("unterminated escape string literal".to_owned());
+                };
                 let tail = &after[ch.len_utf8()..];
                 if ch == '\\' {
-                    if let Some(escaped) = tail.chars().next() {
-                        body.push(escaped);
-                        after = &tail[escaped.len_utf8()..];
-                    } else {
+                    let Some(escaped) = tail.chars().next() else {
                         return Err("unterminated escape string literal".to_owned());
-                    }
+                    };
+                    body.push(escaped);
+                    after = &tail[escaped.len_utf8()..];
                 } else if ch == '\'' {
                     if let Some(doubled_tail) = tail.strip_prefix('\'') {
                         body.push('\'');
                         after = doubled_tail;
                     } else {
                         rest = tail;
-                        closed = true;
                         break;
                     }
                 } else {
@@ -510,32 +504,23 @@ fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
                     after = tail;
                 }
             }
-            if !closed {
-                return Err("unterminated escape string literal".to_owned());
-            }
             current.push(SqlToken::StringLit(body));
             continue;
         }
         if let Some(mut after) = rest.strip_prefix('\'') {
             let mut body = String::new();
-            let mut closed = false;
-            while !after.is_empty() {
-                if let Some((chunk, tail)) = after.split_once('\'') {
-                    body.push_str(chunk);
-                    if let Some(escaped_tail) = tail.strip_prefix('\'') {
-                        body.push('\'');
-                        after = escaped_tail;
-                    } else {
-                        rest = tail;
-                        closed = true;
-                        break;
-                    }
+            loop {
+                let Some((chunk, tail)) = after.split_once('\'') else {
+                    return Err("unterminated string literal".to_owned());
+                };
+                body.push_str(chunk);
+                if let Some(escaped_tail) = tail.strip_prefix('\'') {
+                    body.push('\'');
+                    after = escaped_tail;
                 } else {
+                    rest = tail;
                     break;
                 }
-            }
-            if !closed {
-                return Err("unterminated string literal".to_owned());
             }
             current.push(SqlToken::StringLit(body));
             continue;
