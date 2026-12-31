@@ -19,8 +19,8 @@ use crate::evidence::{
     parse_coverage_rules, parse_kani_gate_config, plan_confined_traversal,
     select_confined_final_inode, select_kani_shard_harnesses, validate_bootstrap_tree_digest,
     validate_confined_open_target, validate_confined_opened_file, validate_confined_path_entry,
-    validate_confined_read_bytes, validate_supported_llvm_version, verify_kani_log_output,
-    verify_llvm_cov_json,
+    validate_confined_read_bytes, validate_supported_llvm_version,
+    verify_contracts_isolated_doctest_output, verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -1155,6 +1155,50 @@ pub(crate) fn run_verify_kani(repo_root: &Path, shard: Option<(u32, u32)>) -> Re
     verify_result
 }
 
+/// Run isolated `munio-contracts` doctests without workspace feature unification and verify
+/// that all feature-gated `compile_fail` boundary doctests executed and passed.
+pub(crate) fn run_verify_contracts_doctests(repo_root: &Path) -> Result<(), String> {
+    let parent_cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    let abs_root = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        parent_cwd.join(repo_root)
+    };
+    let manifest_path = abs_root.join("Cargo.toml");
+    let manifest_str = manifest_path
+        .to_str()
+        .ok_or_else(|| "non-utf8 workspace manifest path".to_owned())?;
+    let cargo = cargo_bin();
+    let output = Command::new(&cargo)
+        .current_dir(&abs_root)
+        .args([
+            "test",
+            "--manifest-path",
+            manifest_str,
+            "--package",
+            "munio-contracts",
+            "--doc",
+            "--locked",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            format!("failed to run `{cargo} test --package munio-contracts --doc --locked`: {e}")
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "isolated munio-contracts doctests failed ({}):\n{stdout}\n{stderr}",
+            output.status
+        ));
+    }
+    verify_contracts_isolated_doctest_output(&stdout)
+}
+
 /// Execute the requested CI tier (`fast`, `full`, or `release`) against `repo_root`.
 pub(crate) fn run_ci(
     repo_root: &Path,
@@ -1232,6 +1276,7 @@ pub(crate) fn run_ci(
                 &cargo,
                 &["test", "--workspace", "--doc", "--locked"],
             )?;
+            run_verify_contracts_doctests(repo_root)?;
             run_step(
                 repo_root,
                 &cargo,

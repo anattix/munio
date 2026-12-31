@@ -922,6 +922,7 @@ fn step_runs_native_doctests(step: &WorkflowStep) -> bool {
             "set -euo pipefail",
             "cargo test --workspace --doc --locked",
             "cargo test --workspace --doc --locked --all-features",
+            "cargo xtask verify-contracts-doctests",
         ]
 }
 
@@ -950,6 +951,7 @@ fn step_runs_primary_doctests(step: &WorkflowStep) -> bool {
         == [
             "cargo test --workspace --doc --locked",
             "cargo test --workspace --doc --locked --all-features",
+            "cargo xtask verify-contracts-doctests",
         ]
 }
 
@@ -2441,6 +2443,7 @@ jobs:
         run: |
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+          cargo xtask verify-contracts-doctests
       - name: Rustdoc warnings check
         env:
           RUSTDOCFLAGS: \"-D warnings\"
@@ -2815,6 +2818,7 @@ jobs:
           set -euo pipefail
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+          cargo xtask verify-contracts-doctests
   rust-governance:
     name: Governance & Rust Checks
     if: always()
@@ -3887,6 +3891,11 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
+                "          cargo xtask verify-contracts-doctests\n",
+                "",
+                1,
+            ),
+            SAMPLE_CI.replacen(
                 "      - name: Doc tests\n        run: |\n",
                 "      - name: Doc tests\n        env:\n          EXTRA: \"1\"\n        run: |\n",
                 1,
@@ -3898,13 +3907,13 @@ jobs:
             ),
             SAMPLE_CI
                 .replacen(
-                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
                     "",
                     1,
                 )
                 .replacen(
                     "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
-                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
                     1,
                 ),
             SAMPLE_CI.replacen(
@@ -3913,7 +3922,7 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
                 "",
                 1,
             ),
@@ -4494,8 +4503,12 @@ jobs:
                 "      - name: Nextest suite (CI profile)\n        shell: sh\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
                 "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
             ),
             SAMPLE_CI.replace(
                 "      - name: Doc tests\n        shell: bash\n",
@@ -4506,7 +4519,7 @@ jobs:
                 "      - name: Doc tests\n        shell: bash\n        env:\n          EXTRA: \"1\"\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
                 "",
             ),
         ] {
@@ -5391,7 +5404,8 @@ jobs:
             run: Some(
                 "set -euo pipefail\n\
                  cargo test --workspace --doc --locked\n\
-                 cargo test --workspace --doc --locked --all-features\n"
+                 cargo test --workspace --doc --locked --all-features\n\
+                 cargo xtask verify-contracts-doctests\n"
                     .to_owned(),
             ),
         };
@@ -5843,7 +5857,7 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
                 "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
                 "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
-                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
                 "      - name: Rustdoc warnings check\n        env:\n          RUSTDOCFLAGS: \"-D warnings\"\n        run: |\n          cargo doc --workspace --no-deps --locked\n          cargo doc --workspace --no-deps --all-features --locked\n",
                 "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
                 "      - name: Policy and hygiene gates\n        run: |\n          set -euo pipefail\n          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n          trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",

@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 getrandom = { version = "0.4.4", default-features = false }
-munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-contracts = { version = "0.1.0", path = "../munio-contracts", features = ["anchor-witness-gate"] }
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
 munio-custody = { version = "0.1.0", path = "../munio-custody" }
 munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
@@ -25,6 +25,7 @@ bootstrap-first-use-discovery = []
 test-support = []
 
 [dev-dependencies]
+munio-app = { version = "0.1.0", path = "../munio-app" }
 munio-test-support = { version = "0.1.0", path = "../munio-test-support" }
 munio-trust-anchor = { path = ".", features = ["test-support"] }
 

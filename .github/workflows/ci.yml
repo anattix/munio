@@ -99,6 +99,7 @@ jobs:
         run: |
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+          cargo xtask verify-contracts-doctests
       - name: Rustdoc warnings check
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -215,6 +216,7 @@ jobs:
           set -euo pipefail
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+          cargo xtask verify-contracts-doctests
 
   rust-governance:
     name: Governance & Rust Checks

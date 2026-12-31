@@ -5293,6 +5293,139 @@ pub(crate) fn verify_authenticated_evidence(
     Err("blocked: cryptographic-signature-verifier-unprovisioned".to_owned())
 }
 
+const REQUIRED_ISOLATED_CONTRACTS_COMPILE_FAIL_DOCTESTS: &[(&str, &str, usize)] = &[
+    (
+        "crates/munio-contracts/src/ports.rs",
+        "ports::AssertedAnchorCheckpoint",
+        1,
+    ),
+    (
+        "crates/munio-contracts/src/ports.rs",
+        "ports::AnchorAckRecord",
+        2,
+    ),
+    (
+        "crates/munio-contracts/src/ports.rs",
+        "ports::AnchorAckState",
+        1,
+    ),
+    (
+        "crates/munio-contracts/src/protection.rs",
+        "protection::AssertedCustodySeal",
+        4,
+    ),
+];
+
+fn parse_doctest_summary_count(field: &str, label: &str) -> Option<usize> {
+    field
+        .trim()
+        .strip_suffix(label)?
+        .trim()
+        .parse::<usize>()
+        .ok()
+}
+
+/// Verify `cargo test -p munio-contracts --doc --locked` stdout, ensuring isolated feature-gated
+/// `compile_fail` doctests (which workspace feature unification disables) actually executed and
+/// passed with zero failures, zero ignored tests, and zero filtered-out tests.
+pub(crate) fn verify_contracts_isolated_doctest_output(stdout: &str) -> Result<(), String> {
+    let mut compile_fail_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut total_passed: usize = 0;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("test result: ") {
+            let Some(stats) = rest.strip_prefix("ok. ") else {
+                return Err(format!(
+                    "isolated munio-contracts doctest summary did not succeed: `{line}`"
+                ));
+            };
+            let parts: Vec<&str> = stats.split(';').collect();
+            let (Some(passed), Some(failed), Some(ignored), Some(filtered)) = (
+                parts
+                    .first()
+                    .and_then(|s| parse_doctest_summary_count(s, " passed")),
+                parts
+                    .get(1)
+                    .and_then(|s| parse_doctest_summary_count(s, " failed")),
+                parts
+                    .get(2)
+                    .and_then(|s| parse_doctest_summary_count(s, " ignored")),
+                parts
+                    .get(4)
+                    .and_then(|s| parse_doctest_summary_count(s, " filtered out")),
+            ) else {
+                return Err(format!(
+                    "malformed isolated munio-contracts doctest summary: `{line}`"
+                ));
+            };
+            if failed != 0 || ignored != 0 || filtered != 0 {
+                return Err(format!(
+                    "isolated munio-contracts doctests reported non-zero failed/ignored/filtered counts: `{line}`"
+                ));
+            }
+            total_passed = total_passed.saturating_add(passed);
+            continue;
+        }
+
+        if let Some(body) = line.strip_prefix("test ") {
+            let Some(test_name) = body.strip_suffix(" ... ok") else {
+                return Err(format!(
+                    "isolated munio-contracts doctest did not pass: `{line}`"
+                ));
+            };
+            let Some(compile_fail_name) = test_name.strip_suffix(" - compile fail") else {
+                continue;
+            };
+            let Some((raw_path, item_and_line)) = compile_fail_name.split_once(" - ") else {
+                return Err(format!(
+                    "malformed isolated munio-contracts compile_fail doctest line: `{line}`"
+                ));
+            };
+            let Some((item, line_part)) = item_and_line.rsplit_once(" (line ") else {
+                return Err(format!(
+                    "malformed isolated munio-contracts compile_fail doctest line: `{line}`"
+                ));
+            };
+            let Some(digits) = line_part.strip_suffix(')') else {
+                return Err(format!(
+                    "malformed isolated munio-contracts compile_fail doctest line: `{line}`"
+                ));
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "malformed isolated munio-contracts compile_fail doctest line: `{line}`"
+                ));
+            }
+            let normalized_path = raw_path.replace('\\', "/");
+            let entry = compile_fail_counts
+                .entry((normalized_path, item.to_owned()))
+                .or_insert(0);
+            *entry += 1;
+        }
+    }
+
+    if total_passed == 0 {
+        return Err(
+            "isolated munio-contracts doctest output contained no passing test summary".to_owned(),
+        );
+    }
+
+    for &(req_path, req_item, min_count) in REQUIRED_ISOLATED_CONTRACTS_COMPILE_FAIL_DOCTESTS {
+        let observed = compile_fail_counts
+            .get(&(req_path.to_owned(), req_item.to_owned()))
+            .copied()
+            .unwrap_or(0);
+        if observed < min_count {
+            return Err(format!(
+                "isolated munio-contracts doctests ran only {observed} compile_fail test(s) for `{req_path}` `{req_item}` (expected at least {min_count}; verify feature gates were not unified on)"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10272,5 +10405,79 @@ fn f() {\n\
             "minimum_line_percent_per_file = 95\n",
         );
         assert!(parse_coverage_rules(bad_os_toml).is_err());
+    }
+
+    #[test]
+    fn verify_contracts_isolated_doctest_output_enforces_compile_fail_gates() {
+        let valid_unix = concat!(
+            "running 9 tests\n",
+            "test crates/munio-contracts/src/lib.rs - example (line 10) ... ok\n",
+            "test crates/munio-contracts/src/ports.rs - ports::AnchorAckRecord (line 459) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/ports.rs - ports::AnchorAckRecord (line 483) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/ports.rs - ports::AnchorAckState (line 532) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/ports.rs - ports::AssertedAnchorCheckpoint (line 289) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 395) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 403) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 413) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 425) - compile fail ... ok\n",
+            "\n",
+            "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s\n",
+        );
+        assert_eq!(verify_contracts_isolated_doctest_output(valid_unix), Ok(()));
+
+        // Windows backslash path normalization and multi-summary accumulation (with trailing 0-passed
+        // summary) both succeed.
+        let valid_windows = format!(
+            "{}test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            valid_unix.replace('/', "\\").replace('\n', "\r\n"),
+        );
+        assert_eq!(
+            verify_contracts_isolated_doctest_output(&valid_windows),
+            Ok(())
+        );
+
+        // Dropping any single required compile_fail doctest (simulating feature unification) fails.
+        for drop_line in [
+            "test crates/munio-contracts/src/ports.rs - ports::AssertedAnchorCheckpoint (line 289) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/ports.rs - ports::AnchorAckRecord (line 483) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/ports.rs - ports::AnchorAckState (line 532) - compile fail ... ok\n",
+            "test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 425) - compile fail ... ok\n",
+        ] {
+            let dropped = valid_unix.replacen(drop_line, "", 1);
+            assert_ne!(dropped, valid_unix);
+            assert!(
+                verify_contracts_isolated_doctest_output(&dropped).is_err(),
+                "expected error when dropping `{drop_line}`"
+            );
+        }
+
+        // Summary failures, non-zero failed/ignored/filtered counts, zero passed, missing summary,
+        // non-passing test lines, and malformed compile_fail lines all fail closed.
+        for bad_output in [
+            "",
+            &valid_unix.replace("9 passed", "0 passed"),
+            &valid_unix.replace("test result: ok.", "test result: FAILED."),
+            &valid_unix.replace("0 failed", "1 failed"),
+            &valid_unix.replace("0 ignored", "1 ignored"),
+            &valid_unix.replace("0 filtered out", "1 filtered out"),
+            &valid_unix.replace(
+                "0 measured; 0 filtered out; finished in 0.62s",
+                "0 measured",
+            ),
+            &valid_unix.replace(" ... ok\n", " ... FAILED\n"),
+            &valid_unix.replace(
+                "ports.rs - ports::AnchorAckState",
+                "ports.rs ports::AnchorAckState",
+            ),
+            &valid_unix.replace("(line 532)", "line 532"),
+            &valid_unix.replace("(line 532)", "(line 532"),
+            &valid_unix.replace("(line 532)", "(line )"),
+            &valid_unix.replace("(line 532)", "(line 53a)"),
+        ] {
+            assert!(
+                verify_contracts_isolated_doctest_output(bad_output).is_err(),
+                "expected failure for malformed doctest output:\n{bad_output}"
+            );
+        }
     }
 }
