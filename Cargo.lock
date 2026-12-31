@@ -55,6 +55,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-app"
+version = "0.1.0"
+dependencies = [
+ "munio-authz",
+ "munio-bundle",
+ "munio-contracts",
+ "munio-crypto",
+ "munio-custody",
+ "munio-evidence",
+ "munio-kernel",
+ "munio-support-profiles",
+]
+
+[[package]]
 name = "munio-approver"
 version = "0.1.0"
 dependencies = [
@@ -111,11 +125,11 @@ dependencies = [
 name = "munio-cli"
 version = "0.1.0"
 dependencies = [
+ "munio-app",
  "munio-authz",
  "munio-contracts",
  "munio-crypto",
  "munio-evidence",
- "munio-kernel",
  "munio-support-profiles",
 ]
 
@@ -251,6 +265,7 @@ name = "munio-store-local"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "munio-app",
  "munio-contracts",
  "munio-crypto",
  "munio-kernel",
@@ -294,6 +309,7 @@ name = "munio-trust-anchor"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "munio-app",
  "munio-contracts",
  "munio-crypto",
  "munio-custody",

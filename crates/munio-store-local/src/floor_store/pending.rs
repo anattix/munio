@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::ids::TenantId;
+use munio_contracts::ports::PendingAdvance;
 use munio_kernel::KernelError;
-use munio_kernel::trust::PendingAdvance;
 
 use crate::LocalStoreError;
 use crate::staging::{
@@ -164,7 +164,7 @@ impl LocalFloorStore {
     /// Durably record an unacknowledged pending advance intent without modifying the active floor.
     ///
     /// Replays any in-flight WAL first, rejects uncommittable `0` and out-of-range sequences above
-    /// [`super::MAX_ADMITTED_FLOOR_EPOCH`] at intake, enforces tenant-wide monotonic sequence numbering
+    /// [`munio_contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`] at intake, enforces tenant-wide monotonic sequence numbering
     /// (rejecting `pending.sequence <= current_floor.epoch` with
     /// [`KernelError::TrustFloorDowngrade`]) and bounded single-step advances
     /// (`<= current_floor.epoch + MAX_ANCHORED_EPOCH_ADVANCE`), deduplicates identical pending
@@ -299,6 +299,56 @@ impl LocalFloorStore {
         Ok(())
     }
 
+    fn archive_and_replace_pending_locked(
+        &self,
+        existing_raw: &str,
+        remaining: &[PendingAdvance],
+        removed_entries: usize,
+    ) -> Result<PendingIntentWithdrawal, LocalStoreError> {
+        if removed_entries == 0 {
+            return Ok(PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: remaining.len(),
+            });
+        }
+        let existing_archives =
+            list_generation_files_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?;
+        let pending_gen =
+            max_generation_number_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?.max(
+                read_floor_generations_meta(
+                    &self.root,
+                    &self.root_id,
+                    PENDING_GENERATIONS_META_FILE,
+                )?,
+            );
+        if existing_archives.len() >= self.max_pending_generation_archives {
+            let _ = self.prune_generation_archives_locked(
+                PENDING_JOURNAL_FILE,
+                PENDING_GENERATIONS_META_FILE,
+                self.max_pending_generation_archives.saturating_sub(1),
+            )?;
+        }
+        let (gen_name, next_gen) = write_next_generation_file_with_floor_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+            pending_gen,
+            existing_raw.as_bytes(),
+            self.max_bytes,
+        )?;
+        self.write_floor_generations_meta_locked(PENDING_GENERATIONS_META_FILE, next_gen)?;
+        let archived_generation = Some(gen_name);
+        self.invalidate_pending_durability()?;
+        self.write_pending_compacted_locked(remaining)?;
+        self.mark_pending_durable()?;
+        Ok(PendingIntentWithdrawal {
+            archived_generation,
+            removed_entries,
+            remaining_entries: remaining.len(),
+        })
+    }
+
     /// Explicitly withdraw an abandoned unacknowledged pending advance intent for
     /// `(tenant_id, sequence)` while archiving the pre-withdrawal `pending.journal` verbatim into
     /// an immutable sibling generation file (`pending.journal.gen.<08u>`).
@@ -344,48 +394,58 @@ impl LocalFloorStore {
                 remaining.push(item);
             }
         }
-        if removed_entries == 0 {
-            return Ok(PendingIntentWithdrawal {
-                archived_generation: None,
-                removed_entries: 0,
-                remaining_entries: remaining.len(),
-            });
-        }
-        let existing_archives =
-            list_generation_files_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?;
-        let pending_gen =
-            max_generation_number_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?.max(
-                read_floor_generations_meta(
-                    &self.root,
-                    &self.root_id,
-                    PENDING_GENERATIONS_META_FILE,
-                )?,
-            );
-        if existing_archives.len() >= self.max_pending_generation_archives {
-            let _ = self.prune_generation_archives_locked(
-                PENDING_JOURNAL_FILE,
-                PENDING_GENERATIONS_META_FILE,
-                self.max_pending_generation_archives.saturating_sub(1),
-            )?;
-        }
-        let (gen_name, next_gen) = write_next_generation_file_with_floor_in_verified_dir(
+        self.archive_and_replace_pending_locked(&existing_raw, &remaining, removed_entries)
+    }
+
+    /// Explicitly withdraw an exact unacknowledged [`PendingAdvance`] intent (matching all five
+    /// fields: `tenant_id`, `trust_root_id`, `role_id`, `sequence`, and `checkpoint_digest`)
+    /// while archiving the pre-withdrawal `pending.journal` verbatim into an immutable sibling
+    /// generation file (`pending.journal.gen.<08u>`).
+    ///
+    /// Fails closed with [`LocalStoreError::InvalidInput`] if a different pending intent occupies
+    /// `(pending.tenant_id, pending.sequence)`, ensuring a refused or conflicting caller can never
+    /// accidentally remove another pending advance sharing the same sequence slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::InvalidInput`] if a non-identical pending intent occupies
+    /// `(pending.tenant_id, pending.sequence)`, or [`LocalStoreError::TornJournalTail`],
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::Kernel`],
+    /// [`LocalStoreError::LockContended`], or [`LocalStoreError::Io`].
+    pub fn withdraw_exact_pending_intent(
+        &mut self,
+        pending: &PendingAdvance,
+    ) -> Result<PendingIntentWithdrawal, LocalStoreError> {
+        let _lock = self.lock_exclusive_verified()?;
+        self.recover_wal_locked()?;
+        let Some(existing_raw) = read_regular_utf8_in_verified_dir(
             &self.root,
             &self.root_id,
             PENDING_JOURNAL_FILE,
-            pending_gen,
-            existing_raw.as_bytes(),
             self.max_bytes,
-        )?;
-        self.write_floor_generations_meta_locked(PENDING_GENERATIONS_META_FILE, next_gen)?;
-        let archived_generation = Some(gen_name);
-        self.invalidate_pending_durability()?;
-        self.write_pending_compacted_locked(&remaining)?;
-        self.mark_pending_durable()?;
-        Ok(PendingIntentWithdrawal {
-            archived_generation,
-            removed_entries,
-            remaining_entries: remaining.len(),
-        })
+        )?
+        else {
+            return Ok(PendingIntentWithdrawal {
+                archived_generation: None,
+                removed_entries: 0,
+                remaining_entries: 0,
+            });
+        };
+        let existing = parse_pending_journal_lines(&existing_raw)?;
+        let mut remaining = Vec::with_capacity(existing.len());
+        let mut removed_entries = 0usize;
+        for item in existing {
+            if item == *pending {
+                removed_entries += 1;
+            } else if item.tenant_id == pending.tenant_id && item.sequence == pending.sequence {
+                return Err(LocalStoreError::InvalidInput(
+                    "conflicting pending advance intent occupies tenant sequence",
+                ));
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.archive_and_replace_pending_locked(&existing_raw, &remaining, removed_entries)
     }
 
     /// Reconcile any interrupted `commit.wal` transition, verify durability of any non-empty

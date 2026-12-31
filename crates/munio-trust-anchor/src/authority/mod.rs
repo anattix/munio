@@ -3317,6 +3317,26 @@ impl<S: SignatureSigner> FileAnchorAuthority<S> {
         &mut self,
         record: AnchoredFloorRecord,
     ) -> Result<SignedAnchorAck, TrustAnchorError> {
+        self.append_checkpoint_classified(record)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Execute [`Self::append_checkpoint`] while tracking whether any returned error is positively
+    /// confirmed to have occurred before any durable append or duplicate-commit acknowledgement.
+    pub(crate) fn append_checkpoint_classified(
+        &mut self,
+        record: AnchoredFloorRecord,
+    ) -> Result<SignedAnchorAck, (TrustAnchorError, bool)> {
+        let mut commit_possible = false;
+        self.append_checkpoint_inner(record, &mut commit_possible)
+            .map_err(|err| (err, !commit_possible))
+    }
+
+    fn append_checkpoint_inner(
+        &mut self,
+        record: AnchoredFloorRecord,
+        commit_possible: &mut bool,
+    ) -> Result<SignedAnchorAck, TrustAnchorError> {
         ensure_non_nil_tenant(&record.tenant_id)?;
         if record.sequence == 0 {
             return Err(TrustAnchorError::InvalidInput(
@@ -3374,6 +3394,7 @@ impl<S: SignatureSigner> FileAnchorAuthority<S> {
                 )? && let Some(existing) = entries.pop()
                 {
                     if existing.record == record {
+                        *commit_possible = true;
                         return self.sign_ack(&record, checkpoint_digest);
                     }
                     return Err(TrustAnchorError::Conflict {
@@ -3406,6 +3427,7 @@ impl<S: SignatureSigner> FileAnchorAuthority<S> {
                         .map_err(|_| TrustAnchorError::InvalidInput("sequence index overflow"))?;
                     if let Some(existing) = parsed.entries.get(idx) {
                         if existing.record == record {
+                            *commit_possible = true;
                             return self.sign_ack(&record, checkpoint_digest);
                         }
                         return Err(TrustAnchorError::Conflict {
@@ -3531,6 +3553,7 @@ impl<S: SignatureSigner> FileAnchorAuthority<S> {
             }
             Err(err) => return Err(err),
         }
+        *commit_possible = true;
         let new_stamp =
             match append_line_durable(&self.tenants_dir, &log_name, prior_stamp, line.as_bytes()) {
                 Ok(stamp) => stamp,

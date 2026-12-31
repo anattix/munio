@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use munio_contracts::ports::{ReceiptStoreError, ReceiptStoreErrorKind};
 use munio_crypto::digest::DigestError;
 use munio_kernel::KernelError;
 use munio_kernel::trust::AdvanceOutcome;
@@ -14,8 +15,6 @@ pub enum LocalStoreError {
     Kernel(KernelError),
     /// Anchor-first two-phase commit could not proceed because acknowledgement is not verified.
     AnchorNotCommitted(AdvanceOutcome),
-    /// Operation is intentionally unsupported by this store adapter.
-    UnsupportedOperation(&'static str),
     /// An anchored floor commit was attempted without a matching durably recorded pending intent.
     PendingIntentRequired,
     /// Target store directory or `.munio-store-kind` marker does not exist (for example, when an
@@ -87,9 +86,6 @@ impl fmt::Display for LocalStoreError {
             Self::AnchorNotCommitted(outcome) => {
                 write!(f, "anchor-first commit not verified: {outcome:?}")
             }
-            Self::UnsupportedOperation(msg) => {
-                write!(f, "unsupported local store operation: {msg}")
-            }
             Self::PendingIntentRequired => f.write_str(
                 "anchor-first floor commit requires a matching durably recorded pending intent",
             ),
@@ -144,7 +140,6 @@ impl std::error::Error for LocalStoreError {
                 Some(source)
             }
             Self::AnchorNotCommitted(_)
-            | Self::UnsupportedOperation(_)
             | Self::PendingIntentRequired
             | Self::StoreNotFound
             | Self::StoreKindMismatch { .. }
@@ -176,5 +171,30 @@ impl From<DigestError> for LocalStoreError {
 impl From<std::io::Error> for LocalStoreError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl ReceiptStoreError for LocalStoreError {
+    fn kind(&self) -> ReceiptStoreErrorKind {
+        match self {
+            Self::ConflictingReceipt => ReceiptStoreErrorKind::Conflict,
+            Self::Kernel(_)
+            | Self::AnchorNotCommitted(_)
+            | Self::PendingIntentRequired
+            | Self::StoreNotFound
+            | Self::StoreKindMismatch { .. }
+            | Self::InvalidInput(_)
+            | Self::CapacityExceeded(_)
+            | Self::TornJournalTail(_)
+            | Self::CorruptedRecord(_)
+            | Self::LockContended
+            | Self::PoisonedState(_)
+            | Self::Digest(_)
+            | Self::Io(_)
+            | Self::AppendSyncUncertain { .. }
+            | Self::PostRenameSyncUncertain { .. }
+            | Self::RollbackFailed { .. }
+            | Self::PermissionDenied(_) => ReceiptStoreErrorKind::Storage,
+        }
     }
 }

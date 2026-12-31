@@ -4,8 +4,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use munio_contracts::digest::Sha512Digest;
+use munio_contracts::ports::{AnchorAckRecord, AnchorCheckpointError, MAX_ADMITTED_FLOOR_EPOCH};
 use munio_kernel::KernelError;
-use munio_kernel::trust::AnchorAckRecord;
 
 use super::wal::checkpoint_from_pending;
 use super::*;
@@ -35,8 +35,12 @@ fn digest(byte: u8) -> Sha512Digest {
     Sha512Digest::from_bytes([byte; 64])
 }
 
-fn asserted_anchor(cp: &FloorCheckpoint) -> Result<AssertedAnchor, LocalStoreError> {
-    AssertedAnchor::asserted_verified(cp.clone())
+fn asserted_anchor(cp: &FloorCheckpoint) -> Result<AssertedAnchorCheckpoint, LocalStoreError> {
+    AssertedAnchorCheckpoint::asserted_verified(cp.clone()).map_err(|_| {
+        LocalStoreError::InvalidInput(
+            "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
+        )
+    })
 }
 
 fn make_pending_and_ack(
@@ -52,13 +56,13 @@ fn make_pending_and_ack(
         sequence: seq,
         checkpoint_digest: d,
     };
-    let ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: tenant.clone(),
-        trust_root_id: 1,
-        role_id: 1,
-        sequence: seq,
-        checkpoint_digest: d,
-    });
+    let ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        tenant.clone(),
+        1,
+        1,
+        seq,
+        d,
+    ));
     let cp = FloorCheckpoint {
         tenant_id: tenant.clone(),
         epoch: seq,
@@ -80,11 +84,6 @@ fn anchored_commits_enforce_monotonicity_pending_intent_and_fail_closed_unanchor
 
     let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x11);
 
-    // Unanchored MonotonicFloorStore::compare_and_advance fails closed with UnsupportedOperation.
-    assert!(matches!(
-        store.compare_and_advance(cp1.clone()),
-        Err(LocalStoreError::UnsupportedOperation(_))
-    ));
     // Commit without durable pending intent fails closed with PendingIntentRequired.
     assert!(matches!(
         store.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?)),
@@ -175,33 +174,33 @@ fn anchored_two_phase_commit_validates_ack_and_pending_coordinates() -> Result<(
     assert_eq!(store.current_floor(&tenant)?, None);
 
     assert!(matches!(
-        store.commit_anchored_advance(&pending, &AnchorAckState::Absent, cp1.clone(), None),
+        store.commit_anchored_advance(&pending, &AnchorAckState::absent(), cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending))
     ));
     assert!(matches!(
-        store.commit_anchored_advance(&pending, &AnchorAckState::Uncertain, cp1.clone(), None),
+        store.commit_anchored_advance(&pending, &AnchorAckState::uncertain(), cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Unknown))
     ));
-    let conflict_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: tenant.clone(),
-        trust_root_id: 1,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: digest(0xBB),
-    });
+    let conflict_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        tenant.clone(),
+        1,
+        1,
+        1,
+        digest(0xBB),
+    ));
     assert!(matches!(
         store.commit_anchored_advance(&pending, &conflict_ack, cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(
             AdvanceOutcome::Conflict
         ))
     ));
-    let mismatch_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: tenant.clone(),
-        trust_root_id: 1,
-        role_id: 2,
-        sequence: 1,
-        checkpoint_digest: digest(0xAA),
-    });
+    let mismatch_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        tenant.clone(),
+        1,
+        2,
+        1,
+        digest(0xAA),
+    ));
     assert!(matches!(
         store.commit_anchored_advance(&pending, &mismatch_ack, cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(
@@ -1203,13 +1202,13 @@ fn tenant_wide_sequences_interleave_across_roles_and_reject_stale_or_conflicting
             sequence: seq,
             checkpoint_digest: d,
         };
-        let ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-            tenant_id: tenant.clone(),
+        let ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+            tenant.clone(),
             trust_root_id,
             role_id,
-            sequence: seq,
-            checkpoint_digest: d,
-        });
+            seq,
+            d,
+        ));
         let cp = FloorCheckpoint {
             tenant_id: tenant.clone(),
             epoch: seq,
@@ -1377,7 +1376,7 @@ fn commit_anchored_advance_freshness_policy_for_some_and_none_anchor() -> Result
     // With `anchor: None`, external latest-checkpoint comparison is omitted, while verified
     // `ack` validation and local monotonic succession remain strictly enforced.
     assert!(matches!(
-        store.commit_anchored_advance(&p1, &AnchorAckState::Absent, cp1.clone(), None),
+        store.commit_anchored_advance(&p1, &AnchorAckState::absent(), cp1.clone(), None),
         Err(LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending))
     ));
     store.commit_anchored_advance(&p1, &ack1, cp1.clone(), None)?;
@@ -3892,13 +3891,13 @@ fn floor_store_commits_recovers_and_repairs_wal_at_minimum_max_bytes_bound()
         epoch: max_epoch,
         state_digest: digest(0xA1),
     };
-    let max_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: t.clone(),
-        trust_root_id: u64::MAX,
-        role_id: u64::MAX,
-        sequence: max_epoch,
-        checkpoint_digest: digest(0xA1),
-    });
+    let max_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        t.clone(),
+        u64::MAX,
+        u64::MAX,
+        max_epoch,
+        digest(0xA1),
+    ));
     let encoded_max_wal = encode_wal(&CommitWalEntry {
         pending: max_pending.clone(),
         anchor: Some(max_cp.clone()),
@@ -4411,17 +4410,17 @@ fn asserted_anchor_and_epoch_step_bounds_fail_closed_across_intake_commit_and_wa
 -> Result<(), LocalStoreError> {
     let tenant = sample_tenant("f4")?;
 
-    // 1. `AssertedAnchor::asserted_verified` enforces `1..=MAX_ADMITTED_FLOOR_EPOCH`.
+    // 1. `AssertedAnchorCheckpoint::asserted_verified` enforces `1..=MAX_ADMITTED_FLOOR_EPOCH`.
     for bad_epoch in [0u64, MAX_ADMITTED_FLOOR_EPOCH + 1, u64::MAX] {
         let bad_cp = FloorCheckpoint {
             tenant_id: tenant.clone(),
             epoch: bad_epoch,
             state_digest: digest(0x01),
         };
-        assert!(matches!(
-            AssertedAnchor::asserted_verified(bad_cp),
-            Err(LocalStoreError::InvalidInput(_))
-        ));
+        assert_eq!(
+            AssertedAnchorCheckpoint::asserted_verified(bad_cp),
+            Err(AnchorCheckpointError::InvalidEpoch)
+        );
     }
     for ok_epoch in [1u64, MAX_ADMITTED_FLOOR_EPOCH] {
         let ok_cp = FloorCheckpoint {
@@ -4429,7 +4428,7 @@ fn asserted_anchor_and_epoch_step_bounds_fail_closed_across_intake_commit_and_wa
             epoch: ok_epoch,
             state_digest: digest(0x02),
         };
-        let asserted = AssertedAnchor::asserted_verified(ok_cp.clone())?;
+        let asserted = asserted_anchor(&ok_cp)?;
         assert_eq!(asserted.checkpoint(), &ok_cp);
     }
 
@@ -5173,6 +5172,85 @@ fn floor_store_supports_configured_max_tenants_past_directory_entry_cap()
         MAX_TENANTS,
     )?;
     assert_eq!(quarantined.quarantined_names, vec![".ds-noise".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn withdraw_exact_pending_intent_enforces_exact_match_and_archives_prior_journal()
+-> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-withdraw-exact-pending");
+    let mut store = LocalFloorStore::open(&dir)?;
+    let t = sample_tenant("01")?;
+    let (p1, ack1, cp1) = make_pending_and_ack(&t, 1, 0x41);
+
+    // Absent pending journal -> no removal and no archived generation.
+    assert_eq!(
+        store.withdraw_exact_pending_intent(&p1)?,
+        PendingIntentWithdrawal {
+            archived_generation: None,
+            removed_entries: 0,
+            remaining_entries: 0,
+        }
+    );
+
+    store.record_pending_intent(&p1)?;
+
+    // Different sequence -> no removal and original intent remains untouched.
+    let (p_other_seq, _, _) = make_pending_and_ack(&t, 2, 0x41);
+    assert_eq!(
+        store.withdraw_exact_pending_intent(&p_other_seq)?,
+        PendingIntentWithdrawal {
+            archived_generation: None,
+            removed_entries: 0,
+            remaining_entries: 1,
+        }
+    );
+    assert_eq!(store.recover_pending()?.len(), 1);
+
+    // Same (tenant_id, sequence) with different digest -> fails closed with InvalidInput
+    // and preserves the existing pending intent intact.
+    let (p_conflict_digest, _, _) = make_pending_and_ack(&t, 1, 0x99);
+    assert!(matches!(
+        store.withdraw_exact_pending_intent(&p_conflict_digest),
+        Err(LocalStoreError::InvalidInput(
+            "conflicting pending advance intent occupies tenant sequence"
+        ))
+    ));
+    assert_eq!(store.recover_pending()?, vec![p1.clone()]);
+
+    // Exact match removes the intent, archives the prior pending journal, and allows
+    // recording and committing a corrected intent at the same sequence directly via
+    // `AssertedAnchorCheckpoint`.
+    let withdrawal = store.withdraw_exact_pending_intent(&p1)?;
+    assert_eq!(
+        withdrawal.archived_generation.as_deref(),
+        Some("pending.journal.gen.00000001")
+    );
+    assert_eq!(withdrawal.removed_entries, 1);
+    assert_eq!(withdrawal.remaining_entries, 0);
+    assert!(store.recover_pending()?.is_empty());
+
+    store.record_pending_intent(&p1)?;
+    let asserted = AssertedAnchorCheckpoint::asserted_verified(cp1.clone())
+        .map_err(|_| LocalStoreError::InvalidInput("valid checkpoint"))?;
+    assert_eq!(asserted.checkpoint(), &cp1);
+    assert!(AnchoredFloorStore::withdraw_pending_intent(
+        &mut store, &p1
+    )?);
+    assert!(!AnchoredFloorStore::withdraw_pending_intent(
+        &mut store, &p1
+    )?);
+    AnchoredFloorStore::record_pending_intent(&mut store, &p1)?;
+    AnchoredFloorStore::commit_anchored_advance(
+        &mut store,
+        &p1,
+        &ack1,
+        cp1.clone(),
+        Some(&asserted),
+    )?;
+    assert_eq!(store.current_floor(&t)?, Some(cp1));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

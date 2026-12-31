@@ -622,7 +622,6 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
 
     for err in [
         LocalStoreError::AnchorNotCommitted(AdvanceOutcome::Pending),
-        LocalStoreError::UnsupportedOperation("unanchored"),
         LocalStoreError::PendingIntentRequired,
         LocalStoreError::StoreNotFound,
         LocalStoreError::StoreKindMismatch {
