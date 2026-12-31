@@ -34,7 +34,9 @@ use crate::transport::{
     SshOperationTimeouts, SshTransport, SshTransportPolicy, VerifiedSshHandshake,
 };
 
-const _: () = assert!(MAX_CLOCK_UNCERTAINTY_SECS * 2 < MAX_BOUND_CREDENTIAL_LIFETIME_SECS);
+const _: () = {
+    assert!(MAX_CLOCK_UNCERTAINTY_SECS * 2 < MAX_BOUND_CREDENTIAL_LIFETIME_SECS);
+};
 
 /// Trusted Unix time source queried freshly on every [`SshConnector::acquire`] call.
 ///

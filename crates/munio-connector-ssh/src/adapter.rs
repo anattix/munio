@@ -165,18 +165,28 @@ fn validate_windows_adapter_path_bytes(bytes: &[u8]) -> Result<(), SshError> {
 }
 
 fn is_windows_reserved_device_stem(stem: &[u8]) -> bool {
-    if stem.eq_ignore_ascii_case(b"CON")
-        || stem.eq_ignore_ascii_case(b"PRN")
-        || stem.eq_ignore_ascii_case(b"AUX")
-        || stem.eq_ignore_ascii_case(b"NUL")
-    {
-        return true;
+    match stem {
+        [a, b, c] => matches!(
+            &[
+                a.to_ascii_uppercase(),
+                b.to_ascii_uppercase(),
+                c.to_ascii_uppercase(),
+            ],
+            b"CON" | b"PRN" | b"AUX" | b"NUL"
+        ),
+        [a, b, c, d] => {
+            matches!(d, b'1'..=b'9')
+                && matches!(
+                    &[
+                        a.to_ascii_uppercase(),
+                        b.to_ascii_uppercase(),
+                        c.to_ascii_uppercase(),
+                    ],
+                    b"COM" | b"LPT"
+                )
+        }
+        _ => false,
     }
-    if stem.len() == 4 && matches!(stem[3], b'1'..=b'9') {
-        let prefix = &stem[..3];
-        return prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT");
-    }
-    false
 }
 
 const fn is_safe_windows_path_byte(b: u8) -> bool {
