@@ -869,13 +869,14 @@ impl DestinationConfig {
         self.max_batch_size
     }
 
-    /// Maximum retry attempts per item on indexed partial rejections (all classes) and per
-    /// operational item on whole-batch transient transport failures.
+    /// Maximum retry attempts per item across all record classes on whole-batch transient
+    /// transport outages, invalid acknowledgements, and indexed partial rejections.
     ///
-    /// Protected record classes (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`)
-    /// remain queued under exponential backoff across whole-batch transient collector outages,
-    /// bounded by queue count/byte capacity, permanent transport rejections, and bounded
-    /// per-item `PartialReject` retry exhaustion.
+    /// Retry exhaustion is bounded uniformly by `max_retries` so dead or misbehaving destinations
+    /// cannot stall exporter queues indefinitely; protected record classes (`Audit`,
+    /// `Authorization`, `ClinicalSafety`, `SignedEvidence`) remain distinct through mandatory
+    /// sampling bypass (`sample_permille` never drops them) and queue-eviction protection
+    /// (operational records are shed before protected records).
     #[must_use]
     pub const fn max_retries(&self) -> u8 {
         self.max_retries

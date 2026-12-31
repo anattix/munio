@@ -957,10 +957,16 @@ pub struct ProcessActor {
 impl ProcessActor {
     /// Construct and validate an initiating actor for a [`ProcessObservationRecord`].
     ///
+    /// User-only actors (`user_name`/`user_uid` without process fields) and process-only actors
+    /// with a non-zero `process_pid` are both admitted. Supplying `process_name` without
+    /// `process_pid` is rejected so projected OCSF `1.10.0` `actor.process` objects always satisfy
+    /// the upstream `Process` constraint (`at_least_one: ["pid", "uid", "cpid"]`).
+    ///
     /// # Errors
     ///
     /// Returns [`TelemetryError::InvalidField`] if all fields are `None`, if `process_pid` is
-    /// `Some(0)`, or if any string field fails printable/length validation.
+    /// `Some(0)`, if `process_name` is `Some(_)` while `process_pid` is `None`, or if any string
+    /// field fails printable/length validation.
     pub fn new(
         user_name: Option<String>,
         user_uid: Option<String>,
@@ -990,6 +996,12 @@ impl ProcessActor {
             });
         }
         if let Some(ref pname) = process_name {
+            if process_pid.is_none() {
+                return Err(TelemetryError::InvalidField {
+                    field: "actor.process_pid",
+                    reason: "initiating process name requires a non-zero process identifier",
+                });
+            }
             validate_printable_field(pname, "actor.process_name", MAX_OBSERVATION_FIELD_BYTES)?;
         }
         Ok(Self {
@@ -1049,7 +1061,8 @@ impl ProcessObservationRecord {
     /// # Errors
     ///
     /// Returns [`TelemetryError::InvalidField`] if required identifiers, process names, paths,
-    /// or non-negative timestamps fail validation.
+    /// or bounded non-negative MCJ-1 safe Unix millisecond timestamps (`0..=MCJ1_MAX_SAFE_INT`)
+    /// fail validation.
     #[expect(
         clippy::too_many_arguments,
         reason = "validated constructor enforces all process observation bounds atomically"
@@ -1068,10 +1081,10 @@ impl ProcessObservationRecord {
     ) -> Result<Self, TelemetryError> {
         let event_id = event_id.into();
         validate_identifier_token(&event_id, "event_id", MAX_EVENT_ID_BYTES)?;
-        if observed_at_unix_millis < 0 {
+        if !(0..=MCJ1_MAX_SAFE_INT).contains(&observed_at_unix_millis) {
             return Err(TelemetryError::InvalidField {
                 field: "observed_at_unix_millis",
-                reason: "timestamp must be non-negative Unix milliseconds",
+                reason: "timestamp must be within non-negative MCJ-1 safe Unix milliseconds",
             });
         }
         if pid == 0 {
@@ -2056,7 +2069,7 @@ mod tests {
                 })
             ));
             assert!(matches!(
-                super::ProcessActor::new(None, None, None, Some(poisoned.clone())),
+                super::ProcessActor::new(None, None, Some(42), Some(poisoned.clone())),
                 Err(TelemetryError::InvalidField {
                     field: "actor.process_name",
                     ..
