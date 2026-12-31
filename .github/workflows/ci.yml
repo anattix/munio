@@ -99,6 +99,7 @@ jobs:
         run: |
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+          cargo xtask verify-contracts-doctests
       - name: Rustdoc warnings check
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -210,6 +211,7 @@ jobs:
           set -euo pipefail
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+          cargo xtask verify-contracts-doctests
 
   rust-governance:
     name: Governance & Rust Checks
@@ -446,10 +448,11 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          diag_file="${RUNNER_TEMP}/mutation-plan-diagnostics.json"
           if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
-            plan_raw="$(cargo xtask verify-mutants --plan --diff-base "${PR_BASE_SHA}")"
+            plan_raw="$(cargo xtask verify-mutants --plan --diff-base "${PR_BASE_SHA}" --diagnostics-file "${diag_file}")"
           else
-            plan_raw="$(cargo xtask verify-mutants --plan)"
+            plan_raw="$(cargo xtask verify-mutants --plan --diagnostics-file "${diag_file}")"
           fi
           plan_compact="$(printf '%s' "${plan_raw}" | jq -ec '.')"
           mode="$(printf '%s' "${plan_compact}" | jq -er '.mode')"
@@ -481,6 +484,13 @@ jobs:
           echo "plan_digest=${plan_digest}" >> "${GITHUB_OUTPUT}"
           echo "plan_json=${plan_compact}" >> "${GITHUB_OUTPUT}"
           echo "Mutation plan: mode=${mode} reason=${reason} targets=${target_count} shards=${shards} digest=${plan_digest}"
+          if [ ! -f "${diag_file}" ]; then
+            echo "missing mutation plan diagnostics file: ${diag_file}" >&2
+            exit 1
+          fi
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            jq -r '"### Mutation Plan\n\n- Mode: `\(.mode)`\n- Reason: `\(.reason)`\n- Plan digest: `\(.plan_digest)`\n- Changed paths: \(.changed_paths_total) (inert: \(.inert_paths | length), scoped Rust: \(.scoped_rust_paths | length), other: \(.non_inert_non_scoped_paths | length))\n- Affected packages: \(.affected_packages | length) (closure: \(.reverse_dependency_closure | length))\n- Targets: \(.selected_target_count)/\(.declared_target_count) (closure targets: \(.closure_target_count), shards: \(.shard_count))\n- Preparation failure class: `\(.preparation_failure_class // "none")`"' "${diag_file}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
 
   mutation-shards:
     needs: [mutation-plan]

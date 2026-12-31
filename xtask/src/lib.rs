@@ -279,6 +279,10 @@ where
             let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
             quality::run_verify_coverage(&root).map_err(XtaskError::new)
         }
+        "verify-contracts-doctests" => {
+            let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
+            quality::run_verify_contracts_doctests(&root).map_err(XtaskError::new)
+        }
         "verify-mutants" => {
             let parsed =
                 cli::parse_verify_mutants_args(rest, &default_root).map_err(XtaskError::new)?;
@@ -288,6 +292,7 @@ where
                     parsed.diff_base,
                     parsed.pr_shards,
                     parsed.full_shards,
+                    parsed.diagnostics_file,
                 )
                 .map_err(XtaskError::new)
             } else if let (Some(plan_file), Some(expected_digest), Some(shard)) =

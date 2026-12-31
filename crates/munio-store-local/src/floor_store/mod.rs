@@ -3,7 +3,7 @@
 //! Enforces `munio_kernel::trust::evaluate_trust_floor` and
 //! `munio_kernel::trust::commit_advance` before persisting any checkpoint. Every floor advance
 //! requires a durably recorded pending intent (`pending.journal`) and verified anchor
-//! acknowledgement (`AnchorAckState::AssertedVerified`), and commits through a durable
+//! acknowledgement ([`AnchorAckState`]), and commits through a durable
 //! write-ahead log (`commit.wal`) under an OS-backed exclusive directory lock so crashes between
 //! active-floor publication and `floors.journal` append recover idempotently on reopen.
 //!
@@ -28,10 +28,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::{FloorCheckpoint, MonotonicFloorStore};
+use munio_contracts::ports::{
+    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, FloorCheckpoint, FloorReader,
+    MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance,
+};
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckState, MAX_RECONCILABLE_FLOOR, MAX_RECONCILE_ADVANCE, PendingAdvance,
-    commit_advance, evaluate_trust_floor,
+    AdvanceOutcome, MAX_RECONCILE_ADVANCE, commit_advance, evaluate_trust_floor,
 };
 
 use crate::LocalStoreError;
@@ -119,83 +121,11 @@ pub const DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES: usize = 64;
 /// without stalling. Override per handle via [`LocalFloorStore::with_archive_limits`].
 pub const DEFAULT_MAX_PENDING_GENERATION_ARCHIVES: usize = 64;
 
-/// Maximum admitted trust-floor epoch (`u64::MAX - 2`, matching
-/// [`munio_kernel::trust::MAX_RECONCILABLE_FLOOR`]) so local anchored advances can never pin a
-/// tenant at an un-reconcilable terminal ceiling.
-pub const MAX_ADMITTED_FLOOR_EPOCH: u64 = MAX_RECONCILABLE_FLOOR;
-
 /// Maximum single-step epoch jump (`1_000_000`, matching
 /// [`munio_kernel::trust::MAX_RECONCILE_ADVANCE`]) permitted by [`LocalFloorStore::record_pending_intent`]
 /// and [`LocalFloorStore::commit_anchored_advance`] above the tenant's current active floor
 /// (`0` when no active floor exists yet).
 pub const MAX_ANCHORED_EPOCH_ADVANCE: u64 = MAX_RECONCILE_ADVANCE;
-
-/// Caller-asserted external trust-anchor checkpoint passed to
-/// [`LocalFloorStore::commit_anchored_advance`].
-///
-/// # Validation Boundary
-///
-/// `AssertedAnchor` is a type-level boundary that distinguishes an externally verified
-/// trust-anchor checkpoint from a raw [`FloorCheckpoint`]. Constructing an `AssertedAnchor`
-/// validates **only** that `checkpoint.epoch` lies within `1..=MAX_ADMITTED_FLOOR_EPOCH`.
-///
-/// Cryptographic authenticity (signature and trust-root verification, quorum/threshold checks)
-/// and freshness (fetching the current external anchor head rather than replaying a stale
-/// acknowledgement) remain strictly the caller's responsibility before calling
-/// [`Self::asserted_verified`].
-///
-/// # Examples
-///
-/// ```
-/// use munio_contracts::digest::Sha512Digest;
-/// use munio_contracts::ids::TenantId;
-/// use munio_contracts::ports::FloorCheckpoint;
-/// use munio_store_local::AssertedAnchor;
-///
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// // Obtain and cryptographically verify the checkpoint against the tenant's trusted anchor
-/// // root before wrapping it; `AssertedAnchor::asserted_verified` checks only epoch bounds.
-/// let externally_verified = FloorCheckpoint {
-///     tenant_id: TenantId::parse("11111111-2222-3333-4444-555555555501")?,
-///     epoch: 42,
-///     state_digest: Sha512Digest::from_bytes([0x42; 64]),
-/// };
-/// let anchor = AssertedAnchor::asserted_verified(externally_verified)?;
-/// assert_eq!(anchor.checkpoint().epoch, 42);
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssertedAnchor(FloorCheckpoint);
-
-impl AssertedAnchor {
-    /// Wrap a caller-verified external trust-anchor checkpoint after validating its epoch bounds
-    /// (`1..=MAX_ADMITTED_FLOOR_EPOCH`).
-    ///
-    /// This constructor performs **only** epoch-range validation; it does **not** perform
-    /// cryptographic signature or freshness verification. Callers MUST invoke this constructor
-    /// only after verifying the checkpoint's cryptographic authenticity and freshness against the
-    /// tenant's trusted anchor root.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LocalStoreError::InvalidInput`] if `checkpoint.epoch == 0` or
-    /// `checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH`.
-    pub fn asserted_verified(checkpoint: FloorCheckpoint) -> Result<Self, LocalStoreError> {
-        if checkpoint.epoch == 0 || checkpoint.epoch > MAX_ADMITTED_FLOOR_EPOCH {
-            return Err(LocalStoreError::InvalidInput(
-                "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
-            ));
-        }
-        Ok(Self(checkpoint))
-    }
-
-    /// Borrow the underlying caller-asserted [`FloorCheckpoint`].
-    #[must_use]
-    pub fn checkpoint(&self) -> &FloorCheckpoint {
-        &self.0
-    }
-}
 
 const FLOOR_RECORD_VERSION: &str = "v1";
 const PENDING_RECORD_VERSION: &str = "pending-v1";
@@ -403,17 +333,16 @@ fn derive_max_floor_tenants(
     Ok(usize::try_from(count.min(1_024)).unwrap_or(1_024))
 }
 
-/// Local filesystem implementation of [`MonotonicFloorStore`] with strict anchor-first two-phase
-/// commits and crash-safe write-ahead recovery.
+/// Local filesystem implementation of [`FloorReader`] and [`AnchoredFloorStore`] with strict
+/// anchor-first two-phase commits and crash-safe write-ahead recovery.
 ///
-/// Unanchored direct calls to [`MonotonicFloorStore::compare_and_advance`] fail closed with
-/// [`LocalStoreError::UnsupportedOperation`]; callers must persist an intent with
-/// [`Self::record_pending_intent`] and commit with [`Self::commit_anchored_advance`].
+/// Callers must persist an intent with [`Self::record_pending_intent`] and commit with
+/// [`Self::commit_anchored_advance`].
 ///
 /// # Tenant-Wide Epoch Sequencing and Capacity Maintenance
 ///
 /// Active floors are stored per tenant (`floors/<tenant_id>.floor`) in accordance with
-/// [`MonotonicFloorStore`]. Sequence numbers (`PendingAdvance::sequence`) therefore share a
+/// [`FloorReader`]. Sequence numbers (`PendingAdvance::sequence`) therefore share a
 /// single strictly monotonic tenant-wide epoch space across all `(trust_root_id, role_id)` pairs
 /// for that tenant:
 /// - [`Self::record_pending_intent`] rejects any sequence `<= current_floor.epoch` with
@@ -1101,11 +1030,11 @@ impl LocalFloorStore {
     ///
     /// # Anchor Freshness Policy
     ///
-    /// - `ack` MUST always be [`AnchorAckState::AssertedVerified`] matching every coordinate and
-    ///   digest of `pending`; passing `anchor: None` never bypasses acknowledgement validation or
-    ///   local monotonic successor admission.
-    /// - Passing `anchor: Some(latest)` (wrapped as an [`AssertedAnchor`]) additionally enforces
-    ///   freshness against an independently obtained latest external anchor checkpoint
+    /// - `ack` MUST always be a verified [`AnchorAckState`] carrying an [`AnchorAckRecord`](munio_contracts::ports::AnchorAckRecord)
+    ///   matching every coordinate and digest of `pending`; passing `anchor: None` never bypasses
+    ///   acknowledgement validation or local monotonic successor admission.
+    /// - Passing `anchor: Some(latest)` (wrapped as an [`AssertedAnchorCheckpoint`]) additionally
+    ///   enforces freshness against an independently obtained latest external anchor checkpoint
     ///   (`AnchorEpochAhead` and `AnchorDigestMismatch` checks in [`evaluate_trust_floor`]).
     /// - Passing `anchor: None` omits that external latest-checkpoint comparison and is valid only
     ///   when no external latest checkpoint is consulted (for example, offline local succession
@@ -1126,7 +1055,7 @@ impl LocalFloorStore {
         pending: &PendingAdvance,
         ack: &AnchorAckState,
         next: FloorCheckpoint,
-        anchor: Option<&AssertedAnchor>,
+        anchor: Option<&AssertedAnchorCheckpoint>,
     ) -> Result<(), LocalStoreError> {
         if next.tenant_id != pending.tenant_id
             || next.epoch != pending.sequence
@@ -1149,7 +1078,7 @@ impl LocalFloorStore {
         if !pending_entries.iter().any(|item| item == pending) {
             return Err(LocalStoreError::PendingIntentRequired);
         }
-        let anchor_cp = anchor.map(AssertedAnchor::checkpoint);
+        let anchor_cp = anchor.map(AssertedAnchorCheckpoint::checkpoint);
         let _ = evaluate_trust_floor(current.as_ref(), anchor_cp, &next)?;
         validate_anchored_epoch_ceiling_and_step(
             current.as_ref().map_or(0, |cp| cp.epoch),
@@ -1230,7 +1159,7 @@ impl LocalFloorStore {
     }
 }
 
-impl MonotonicFloorStore for LocalFloorStore {
+impl FloorReader for LocalFloorStore {
     type Error = LocalStoreError;
 
     fn current_floor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
@@ -1244,11 +1173,26 @@ impl MonotonicFloorStore for LocalFloorStore {
         self.recover_wal_locked()?;
         self.read_verified_floor_cached_locked(tenant_id)
     }
+}
 
-    fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
-        Err(LocalStoreError::UnsupportedOperation(
-            "unanchored compare_and_advance is disabled; use record_pending_intent and commit_anchored_advance",
-        ))
+impl AnchoredFloorStore for LocalFloorStore {
+    fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error> {
+        Self::record_pending_intent(self, pending)
+    }
+
+    fn withdraw_pending_intent(&mut self, pending: &PendingAdvance) -> Result<bool, Self::Error> {
+        let withdrawal = Self::withdraw_exact_pending_intent(self, pending)?;
+        Ok(withdrawal.removed_entries > 0)
+    }
+
+    fn commit_anchored_advance(
+        &mut self,
+        pending: &PendingAdvance,
+        ack: &AnchorAckState,
+        next: FloorCheckpoint,
+        latest_anchor: Option<&AssertedAnchorCheckpoint>,
+    ) -> Result<(), Self::Error> {
+        Self::commit_anchored_advance(self, pending, ack, next, latest_anchor)
     }
 }
 

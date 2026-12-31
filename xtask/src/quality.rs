@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{ErrorKind, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(unix)]
@@ -19,15 +19,19 @@ use crate::evidence::{
     parse_coverage_rules, parse_kani_gate_config, plan_confined_traversal,
     select_confined_final_inode, select_kani_shard_harnesses, validate_bootstrap_tree_digest,
     validate_confined_open_target, validate_confined_opened_file, validate_confined_path_entry,
-    validate_confined_read_bytes, validate_supported_llvm_version, verify_kani_log_output,
-    verify_llvm_cov_json,
+    validate_confined_read_bytes, validate_supported_llvm_version,
+    verify_contracts_isolated_doctest_output, verify_kani_log_output, verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
-    GitRunner, MutantOutcomeSummary, build_cargo_mutants_args,
+    GitRunner, MutantOutcomeSummary, MutationPlanDiagnostics, build_cargo_mutants_args,
     build_feature_gated_cargo_mutants_args, count_nonempty_outcome_lines,
-    feature_gated_mutation_runs, parse_and_verify_worker_plan, parse_workspace_package_roots,
-    plan_mutations, render_mutation_plan_json, verify_feature_gated_mutant_summary,
+    feature_gated_mutation_runs, format_mutation_shard_timings_line, parse_and_verify_worker_plan,
+    parse_cargo_mutants_outcomes_timings, parse_workspace_package_roots,
+    plan_mutations_with_diagnostics, render_mutation_plan_diagnostics_json,
+    render_mutation_plan_json, validate_diagnostics_output_path,
+    validate_diagnostics_parent_identity, validate_diagnostics_target_metadata,
+    verify_feature_gated_mutant_summary,
 };
 use crate::policy::{
     resolve_ambient_cargo_home_abs, resolve_cargo_executable, run_policy_check,
@@ -686,7 +690,7 @@ fn create_exclusive_temp_dir_with_override(
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = resolve_temp_base_dir(override_dir)?;
+    let base = resolve_temp_base_dir(override_dir, std::env::var_os("RUNNER_TEMP"))?;
 
     for attempt in 0u32..64 {
         let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
@@ -732,6 +736,17 @@ fn inode_pair(meta: &fs::Metadata) -> Option<(u64, u64)> {
 
 #[cfg(not(unix))]
 fn inode_pair(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(unix)]
+fn file_nlink(meta: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.nlink())
+}
+
+#[cfg(not(unix))]
+fn file_nlink(_meta: &fs::Metadata) -> Option<u64> {
     None
 }
 
@@ -903,6 +918,69 @@ fn load_workspace_package_roots(repo_root: &Path) -> Result<Vec<String>, String>
     Ok(package_roots)
 }
 
+/// Maximum bounded size for reading `cargo-mutants` `outcomes.json` (64 MiB covers full-workspace
+/// shard outcome manifests without permitting unbounded heap growth on malformed runner files).
+const MAX_MUTANTS_OUTCOMES_BYTES: u64 = 67_108_864;
+
+fn format_unavailable_timings_line(pass_label: &str, shard: Option<&str>, reason: &str) -> String {
+    let shard_label = shard.unwrap_or("all");
+    format!(
+        "mutation-shard-timings: pass={pass_label} shard={shard_label} status=unavailable reason={reason}"
+    )
+}
+
+fn render_mutation_shard_timings_output(
+    out_root: &Path,
+    pass_label: &str,
+    shard: Option<&str>,
+) -> String {
+    let Ok(dir) = resolve_mutants_out_dir(out_root) else {
+        return format_unavailable_timings_line(pass_label, shard, "output-dir-unresolved");
+    };
+    let outcomes_path = dir.join("outcomes.json");
+    let text = match read_bounded_utf8_file(&outcomes_path, MAX_MUTANTS_OUTCOMES_BYTES) {
+        Ok(text) => text,
+        Err(_) => {
+            let reason = if outcomes_path.exists() {
+                "outcomes-read-failed"
+            } else {
+                "outcomes-missing"
+            };
+            return format_unavailable_timings_line(pass_label, shard, reason);
+        }
+    };
+    match parse_cargo_mutants_outcomes_timings(&text) {
+        Ok(timings) => format_mutation_shard_timings_line(pass_label, shard, &timings),
+        Err(err) => {
+            let shard_label = shard.unwrap_or("all");
+            format!(
+                "mutation-shard-timings: pass={pass_label} shard={shard_label} status=unavailable reason=parse-error detail={err}"
+            )
+        }
+    }
+}
+
+fn emit_mutation_shard_timings_to(
+    writer: &mut impl Write,
+    out_root: &Path,
+    pass_label: &str,
+    shard: Option<&str>,
+) -> std::io::Result<()> {
+    let line = render_mutation_shard_timings_output(out_root, pass_label, shard);
+    writeln!(writer, "{line}")
+}
+
+fn emit_mutation_shard_timings(out_root: &Path, pass_label: &str, shard: Option<&str>) {
+    let mut stderr = std::io::stderr();
+    // Best-effort diagnostic logging: stderr write errors must never alter the mutation gate outcome.
+    drop(emit_mutation_shard_timings_to(
+        &mut stderr,
+        out_root,
+        pass_label,
+        shard,
+    ));
+}
+
 fn execute_cargo_mutants(
     repo_root: &Path,
     shard: Option<&str>,
@@ -916,6 +994,7 @@ fn execute_cargo_mutants(
     let owned_args = build_cargo_mutants_args(mutants_out_str, shard, mutation_targets);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let mutants_res = run_step(repo_root, &cargo, &arg_refs);
+    emit_mutation_shard_timings(&mutants_out, "default", shard);
     let _ = fs::remove_dir_all(&mutants_out);
     mutants_res?;
 
@@ -927,11 +1006,12 @@ fn execute_cargo_mutants(
         let fg_args = build_feature_gated_cargo_mutants_args(fg_out_str, group, &matched_targets);
         let fg_refs: Vec<&str> = fg_args.iter().map(String::as_str).collect();
         let fg_res = run_step(repo_root, &cargo, &fg_refs);
+        let group_label = format!(
+            "{} --features {} (re={})",
+            group.package, group.features, group.include_re
+        );
+        emit_mutation_shard_timings(&fg_out, &group_label, shard);
         let verify_res = fg_res.and_then(|()| {
-            let group_label = format!(
-                "{} --features {} (re={})",
-                group.package, group.features, group.include_re
-            );
             let summary = read_feature_gated_mutant_summary(&fg_out)?;
             verify_feature_gated_mutant_summary(&group_label, summary)
         });
@@ -990,18 +1070,237 @@ fn load_workspace_metadata_no_deps(repo_root: &Path) -> Result<String, String> {
     read_workspace_cargo_metadata_no_deps(repo_root, &toolchain_channel)
 }
 
-/// Compute and print the deterministic digest-bound mutation execution plan JSON to stdout.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn inspect_existing_diagnostics_destination(target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => validate_diagnostics_target_metadata(
+            meta.file_type().is_symlink(),
+            meta.file_type().is_file(),
+            file_nlink(&meta),
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect diagnostics destination `{}`: {err}",
+            target.display()
+        )),
+    }
+}
+
+type RetainedParentDir = (Option<fs::File>, Option<(u64, u64)>);
+
+#[cfg(unix)]
+fn retain_validated_parent_dir(canonical_parent: &Path) -> Result<RetainedParentDir, String> {
+    let handle = fs::File::open(canonical_parent).map_err(|e| {
+        format!(
+            "failed to open diagnostics parent `{}`: {e}",
+            canonical_parent.display()
+        )
+    })?;
+    let meta = handle.metadata().map_err(|e| {
+        format!(
+            "failed to stat diagnostics parent `{}`: {e}",
+            canonical_parent.display()
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err("invalid-diagnostics-file-path".to_owned());
+    }
+    let expected = inode_pair(&meta);
+    let path_meta = fs::symlink_metadata(canonical_parent).map_err(|e| {
+        format!(
+            "failed to inspect diagnostics parent `{}`: {e}",
+            canonical_parent.display()
+        )
+    })?;
+    validate_diagnostics_parent_identity(expected, inode_pair(&path_meta))?;
+    Ok((Some(handle), expected))
+}
+
+#[cfg(not(unix))]
+fn retain_validated_parent_dir(_canonical_parent: &Path) -> Result<RetainedParentDir, String> {
+    Ok((None, None))
+}
+
+fn reverify_diagnostics_parent(
+    canonical_root: &Path,
+    canonical_parent: &Path,
+    file_name: &str,
+    expected_parent_id: Option<(u64, u64)>,
+) -> Result<(), String> {
+    let current_canonical = fs::canonicalize(canonical_parent).map_err(|e| {
+        format!(
+            "failed to canonicalize diagnostics parent `{}`: {e}",
+            canonical_parent.display()
+        )
+    })?;
+    validate_diagnostics_output_path(canonical_root, &current_canonical, file_name)?;
+    if current_canonical != canonical_parent {
+        return Err("diagnostics-parent-dir-changed".to_owned());
+    }
+    let path_meta = fs::symlink_metadata(canonical_parent).map_err(|e| {
+        format!(
+            "failed to inspect diagnostics parent `{}`: {e}",
+            canonical_parent.display()
+        )
+    })?;
+    validate_diagnostics_parent_identity(expected_parent_id, inode_pair(&path_meta))
+}
+
+fn create_exclusive_diagnostics_temp_file(
+    canonical_parent: &Path,
+    file_name: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u32..64 {
+        let tmp_name = format!(".{file_name}.munio-diag-tmp-{pid}-{nanos}-{attempt}");
+        let tmp_path = canonical_parent.join(tmp_name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(crate::supervisor::UNIX_SAFE_OPEN_FLAGS);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary diagnostics file `{}`: {err}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temporary diagnostics file in `{}`",
+        canonical_parent.display()
+    ))
+}
+
+/// Write auxiliary mutation-plan diagnostics JSON strictly outside the repository checkout.
+///
+/// Trust assumption: `raw_path` targets a caller-controlled local scratch directory (such as
+/// `RUNNER_TEMP`). Retaining the parent directory handle and re-verifying `(dev, ino)` before
+/// `fs::rename` detects parent replacement between staging and rename on Unix, but path-based
+/// temporary-file creation and `fs::rename` are not atomic against a concurrent local writer
+/// with permission to alter the parent directory ancestry (descriptor-relative `openat`/`renameat`
+/// is intentionally omitted so `xtask` avoids adding OS-FFI crate dependencies).
+fn write_mutation_plan_diagnostics(
+    repo_root: &Path,
+    raw_path: &str,
+    diagnostics: &MutationPlanDiagnostics,
+) -> Result<(), String> {
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    let requested = resolve_input_path(&cwd, raw_path);
+    let file_name = requested
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| "invalid-diagnostics-file-path".to_owned())?;
+    let parent = requested
+        .parent()
+        .ok_or_else(|| "invalid-diagnostics-file-path".to_owned())?;
+    let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
+        format!(
+            "failed to canonicalize repository root `{}`: {e}",
+            repo_root.display()
+        )
+    })?;
+    let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "failed to canonicalize diagnostics parent `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    validate_diagnostics_output_path(&canonical_root, &canonical_parent, file_name)?;
+    let (_parent_handle, expected_parent_id) = retain_validated_parent_dir(&canonical_parent)?;
+    let target = canonical_parent.join(file_name);
+    inspect_existing_diagnostics_destination(&target)?;
+
+    let (tmp_path, mut tmp_file) =
+        create_exclusive_diagnostics_temp_file(&canonical_parent, file_name)?;
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let opened_meta = tmp_file.metadata().map_err(|e| {
+        format!(
+            "failed to stat temporary diagnostics file `{}`: {e}",
+            tmp_path.display()
+        )
+    })?;
+    validate_diagnostics_target_metadata(false, opened_meta.is_file(), file_nlink(&opened_meta))?;
+
+    let body = format!("{}\n", render_mutation_plan_diagnostics_json(diagnostics));
+    tmp_file.write_all(body.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write temporary diagnostics file `{}`: {e}",
+            tmp_path.display()
+        )
+    })?;
+    tmp_file.sync_all().map_err(|e| {
+        format!(
+            "failed to sync temporary diagnostics file `{}`: {e}",
+            tmp_path.display()
+        )
+    })?;
+    drop(tmp_file);
+
+    reverify_diagnostics_parent(
+        &canonical_root,
+        &canonical_parent,
+        file_name,
+        expected_parent_id,
+    )?;
+    inspect_existing_diagnostics_destination(&target)?;
+    fs::rename(&tmp_path, &target).map_err(|e| {
+        format!(
+            "failed to replace diagnostics file `{}`: {e}",
+            target.display()
+        )
+    })?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// Compute and print the deterministic digest-bound mutation execution plan JSON to stdout,
+/// optionally writing out-of-checkout diagnostics JSON to `diagnostics_file`.
 pub(crate) fn run_plan_mutants(
     repo_root: &Path,
     diff_base: Option<&str>,
     pr_shards: u32,
     full_shards: u32,
+    diagnostics_file: Option<&str>,
 ) -> Result<(), String> {
     let mutation_paths = load_declared_mutation_targets(repo_root)?;
     let package_roots = load_workspace_package_roots(repo_root)?;
     let metadata_json = load_workspace_metadata_no_deps(repo_root);
     let git = SystemGitRunner { repo_root };
-    let plan = plan_mutations(
+    let (plan, diagnostics) = plan_mutations_with_diagnostics(
         &git,
         diff_base,
         &mutation_paths,
@@ -1010,6 +1309,9 @@ pub(crate) fn run_plan_mutants(
         pr_shards,
         full_shards,
     )?;
+    if let Some(diag_path) = diagnostics_file {
+        write_mutation_plan_diagnostics(repo_root, diag_path, &diagnostics)?;
+    }
     println!("{}", render_mutation_plan_json(&plan));
     Ok(())
 }
@@ -1155,6 +1457,50 @@ pub(crate) fn run_verify_kani(repo_root: &Path, shard: Option<(u32, u32)>) -> Re
     verify_result
 }
 
+/// Run isolated `munio-contracts` doctests without workspace feature unification and verify
+/// that all feature-gated `compile_fail` boundary doctests executed and passed.
+pub(crate) fn run_verify_contracts_doctests(repo_root: &Path) -> Result<(), String> {
+    let parent_cwd =
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
+    let abs_root = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        parent_cwd.join(repo_root)
+    };
+    let manifest_path = abs_root.join("Cargo.toml");
+    let manifest_str = manifest_path
+        .to_str()
+        .ok_or_else(|| "non-utf8 workspace manifest path".to_owned())?;
+    let cargo = cargo_bin();
+    let output = Command::new(&cargo)
+        .current_dir(&abs_root)
+        .args([
+            "test",
+            "--manifest-path",
+            manifest_str,
+            "--package",
+            "munio-contracts",
+            "--doc",
+            "--locked",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            format!("failed to run `{cargo} test --package munio-contracts --doc --locked`: {e}")
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "isolated munio-contracts doctests failed ({}):\n{stdout}\n{stderr}",
+            output.status
+        ));
+    }
+    verify_contracts_isolated_doctest_output(&stdout)
+}
+
 /// Execute the requested CI tier (`fast`, `full`, or `release`) against `repo_root`.
 pub(crate) fn run_ci(
     repo_root: &Path,
@@ -1232,6 +1578,7 @@ pub(crate) fn run_ci(
                 &cargo,
                 &["test", "--workspace", "--doc", "--locked"],
             )?;
+            run_verify_contracts_doctests(repo_root)?;
             run_step(
                 repo_root,
                 &cargo,
@@ -1267,7 +1614,8 @@ mod tests {
             "relative status_file must fail closed, got {rel_err:?}"
         );
 
-        let status_file = resolve_temp_base_dir(test_temp_dir_override())?.join("exit-status");
+        let status_file =
+            resolve_temp_base_dir(test_temp_dir_override(), None)?.join("exit-status");
         let res = build_bounded_command(root, "true", &[], Some(1024 * 1024), &status_file);
         let zero_res = build_bounded_command(root, "true", &[], Some(0), &status_file);
         #[cfg(target_os = "linux")]
@@ -2118,6 +2466,270 @@ mod tests {
             collect_coverage_sources_for_os(&dir, &rules, "linux").is_err(),
             "linux host must fail closed when linux-only coverage source is missing"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn write_mutation_plan_diagnostics_enforces_out_of_checkout_and_rejects_symlinks()
+    -> Result<(), String> {
+        let workspace = create_exclusive_temp_dir_with_override(
+            "munio-xtask-plan-diag-test",
+            test_temp_dir_override(),
+        )?;
+        let _guard = TempDirGuard(workspace.clone());
+        let repo_root = workspace.join("repo");
+        let outside = workspace.join("outside");
+        fs::create_dir_all(&repo_root).map_err(|e| format!("mkdir repo: {e}"))?;
+        fs::create_dir_all(&outside).map_err(|e| format!("mkdir outside: {e}"))?;
+
+        let diag = MutationPlanDiagnostics {
+            schema_version: crate::mutants::MUTATION_PLAN_DIAGNOSTICS_SCHEMA_VERSION,
+            mode: crate::mutants::MutationMode::Skip,
+            reason: "inert-files-only".to_owned(),
+            head_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            base_oid: Some("1111111111111111111111111111111111111111".to_owned()),
+            plan_digest: "b".repeat(64),
+            changed_paths_total: 1,
+            inert_paths: vec!["README.md".to_owned()],
+            scoped_rust_paths: Vec::new(),
+            non_inert_non_scoped_paths: Vec::new(),
+            affected_packages: Vec::new(),
+            reverse_dependency_closure: Vec::new(),
+            closure_target_count: 0,
+            selected_target_count: 0,
+            declared_target_count: 10,
+            shard_count: 0,
+            preparation_failure_class: None,
+        };
+
+        let out_file = outside.join("mutation-plan-diagnostics.json");
+        let out_str = out_file
+            .to_str()
+            .ok_or_else(|| "non-utf8 test path".to_owned())?;
+        write_mutation_plan_diagnostics(&repo_root, out_str, &diag)?;
+        let written = fs::read_to_string(&out_file).map_err(|e| format!("read diag: {e}"))?;
+        assert!(written.contains("\"reason\":\"inert-files-only\""));
+        assert!(written.ends_with('\n'));
+        // Overwriting an existing single-linked regular file replaces atomically.
+        write_mutation_plan_diagnostics(&repo_root, out_str, &diag)?;
+        let overwritten = fs::read_to_string(&out_file).map_err(|e| format!("read diag: {e}"))?;
+        assert_eq!(overwritten, written);
+
+        let inside_file = repo_root.join("diag.json");
+        let inside_str = inside_file
+            .to_str()
+            .ok_or_else(|| "non-utf8 inside path".to_owned())?;
+        let inside_err = write_mutation_plan_diagnostics(&repo_root, inside_str, &diag)
+            .err()
+            .ok_or_else(|| "in-checkout diagnostics file must fail closed".to_owned())?;
+        assert_eq!(inside_err, "diagnostics-file-inside-checkout");
+
+        // Directory destination must fail closed with diagnostics-file-not-regular.
+        let dir_dest = outside.join("existing-dir");
+        fs::create_dir_all(&dir_dest).map_err(|e| format!("mkdir dir_dest: {e}"))?;
+        let dir_str = dir_dest
+            .to_str()
+            .ok_or_else(|| "non-utf8 dir path".to_owned())?;
+        let dir_err = write_mutation_plan_diagnostics(&repo_root, dir_str, &diag)
+            .err()
+            .ok_or_else(|| "directory diagnostics target must fail closed".to_owned())?;
+        assert_eq!(dir_err, "diagnostics-file-not-regular");
+        assert!(dir_dest.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_target = outside.join("real.json");
+            fs::write(&real_target, "sentinel-symlink\n")
+                .map_err(|e| format!("write real: {e}"))?;
+            let link_path = outside.join("link.json");
+            symlink(&real_target, &link_path).map_err(|e| format!("symlink: {e}"))?;
+            let link_str = link_path
+                .to_str()
+                .ok_or_else(|| "non-utf8 link path".to_owned())?;
+            let link_err = write_mutation_plan_diagnostics(&repo_root, link_str, &diag)
+                .err()
+                .ok_or_else(|| "symlink diagnostics target must fail closed".to_owned())?;
+            assert_eq!(link_err, "diagnostics-file-symlink-forbidden");
+            assert_eq!(
+                fs::read_to_string(&real_target).map_err(|e| format!("read real: {e}"))?,
+                "sentinel-symlink\n"
+            );
+
+            // Hard-linked destination pointing into checkout must fail closed and preserve data.
+            let checkout_file = repo_root.join("checkout-sentinel.txt");
+            fs::write(&checkout_file, "checkout-intact\n")
+                .map_err(|e| format!("write checkout sentinel: {e}"))?;
+            let hardlink_dest = outside.join("hardlink.json");
+            fs::hard_link(&checkout_file, &hardlink_dest).map_err(|e| format!("hard_link: {e}"))?;
+            let hardlink_str = hardlink_dest
+                .to_str()
+                .ok_or_else(|| "non-utf8 hardlink path".to_owned())?;
+            let hardlink_err = write_mutation_plan_diagnostics(&repo_root, hardlink_str, &diag)
+                .err()
+                .ok_or_else(|| "hard-linked diagnostics target must fail closed".to_owned())?;
+            assert_eq!(hardlink_err, "diagnostics-file-hardlink-forbidden");
+            assert_eq!(
+                fs::read_to_string(&checkout_file)
+                    .map_err(|e| format!("read checkout sentinel: {e}"))?,
+                "checkout-intact\n"
+            );
+
+            // Character device (/dev/null) must fail closed with diagnostics-file-not-regular.
+            let dev_null_err = write_mutation_plan_diagnostics(&repo_root, "/dev/null", &diag)
+                .err()
+                .ok_or_else(|| "character device diagnostics target must fail closed".to_owned())?;
+            assert_eq!(dev_null_err, "diagnostics-file-not-regular");
+
+            // FIFO destination must fail closed with diagnostics-file-not-regular without blocking.
+            let fifo_path = outside.join("diag.fifo");
+            let mkfifo_status = Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .map_err(|e| format!("spawn mkfifo: {e}"))?;
+            assert!(mkfifo_status.success(), "mkfifo failed");
+            let fifo_str = fifo_path
+                .to_str()
+                .ok_or_else(|| "non-utf8 fifo path".to_owned())?;
+            let fifo_err = write_mutation_plan_diagnostics(&repo_root, fifo_str, &diag)
+                .err()
+                .ok_or_else(|| "fifo diagnostics target must fail closed".to_owned())?;
+            assert_eq!(fifo_err, "diagnostics-file-not-regular");
+
+            // Direct unit checks for parent directory custody and re-verification.
+            let canon_root =
+                fs::canonicalize(&repo_root).map_err(|e| format!("canon root: {e}"))?;
+            let canon_outside =
+                fs::canonicalize(&outside).map_err(|e| format!("canon outside: {e}"))?;
+            let (parent_handle, parent_id) = retain_validated_parent_dir(&canon_outside)?;
+            assert!(parent_handle.is_some());
+            assert!(parent_id.is_some());
+            let file_parent_err = retain_validated_parent_dir(&real_target)
+                .err()
+                .ok_or_else(|| "file as parent dir must fail closed".to_owned())?;
+            assert_eq!(file_parent_err, "invalid-diagnostics-file-path");
+
+            reverify_diagnostics_parent(&canon_root, &canon_outside, "diag.json", parent_id)?;
+            let wrong_id = parent_id.map(|(dev, ino)| (dev, ino.wrapping_add(1)));
+            assert_eq!(
+                reverify_diagnostics_parent(&canon_root, &canon_outside, "diag.json", wrong_id),
+                Err("diagnostics-parent-dir-changed".to_owned())
+            );
+            let parent_link = workspace.join("outside-link");
+            symlink(&canon_outside, &parent_link).map_err(|e| format!("symlink parent: {e}"))?;
+            assert_eq!(
+                reverify_diagnostics_parent(&canon_root, &parent_link, "diag.json", parent_id),
+                Err("diagnostics-parent-dir-changed".to_owned())
+            );
+            assert_eq!(
+                reverify_diagnostics_parent(&canon_root, &canon_root, "diag.json", None),
+                Err("diagnostics-file-inside-checkout".to_owned())
+            );
+        }
+
+        // Direct unit check for TempFileGuard RAII cleanup (armed vs disarmed).
+        let armed_path = outside.join("armed-tmp.json");
+        fs::write(&armed_path, "tmp").map_err(|e| format!("write armed: {e}"))?;
+        {
+            let _armed = TempFileGuard::new(armed_path.clone());
+        }
+        assert!(!armed_path.exists());
+        let disarmed_path = outside.join("disarmed-tmp.json");
+        fs::write(&disarmed_path, "keep").map_err(|e| format!("write disarmed: {e}"))?;
+        {
+            let mut disarmed = TempFileGuard::new(disarmed_path.clone());
+            disarmed.disarm();
+        }
+        assert!(disarmed_path.exists());
+
+        let timings_dir = workspace.join("timings-out");
+        fs::create_dir_all(&timings_dir).map_err(|e| format!("mkdir timings: {e}"))?;
+        let unresolved_out =
+            render_mutation_shard_timings_output(&timings_dir, "default", Some("1/4"));
+        assert_eq!(
+            unresolved_out,
+            "mutation-shard-timings: pass=default shard=1/4 status=unavailable reason=output-dir-unresolved"
+        );
+        let mut unresolved_buf = Vec::new();
+        emit_mutation_shard_timings_to(&mut unresolved_buf, &timings_dir, "default", Some("1/4"))
+            .map_err(|e| format!("emit unresolved: {e}"))?;
+        assert_eq!(
+            String::from_utf8(unresolved_buf).map_err(|e| format!("utf8: {e}"))?,
+            "mutation-shard-timings: pass=default shard=1/4 status=unavailable reason=output-dir-unresolved\n"
+        );
+
+        let unreadable_dir = workspace.join("timings-unreadable");
+        fs::create_dir_all(unreadable_dir.join("mutants.out/outcomes.json"))
+            .map_err(|e| format!("mkdir unreadable outcomes dir: {e}"))?;
+        let unreadable_out = render_mutation_shard_timings_output(&unreadable_dir, "default", None);
+        assert_eq!(
+            unreadable_out,
+            "mutation-shard-timings: pass=default shard=all status=unavailable reason=outcomes-read-failed"
+        );
+
+        let missing_outcomes_dir = workspace.join("timings-missing-outcomes");
+        fs::create_dir_all(missing_outcomes_dir.join("mutants.out"))
+            .map_err(|e| format!("mkdir missing outcomes dir: {e}"))?;
+        fs::write(missing_outcomes_dir.join("mutants.out/caught.txt"), "")
+            .map_err(|e| format!("write marker: {e}"))?;
+        let missing_outcomes_out =
+            render_mutation_shard_timings_output(&missing_outcomes_dir, "default", Some("3/4"));
+        assert_eq!(
+            missing_outcomes_out,
+            "mutation-shard-timings: pass=default shard=3/4 status=unavailable reason=outcomes-missing"
+        );
+
+        fs::write(
+            timings_dir.join("outcomes.json"),
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":1.2},{"phase":"Test","duration":0.3}]}]}"#,
+        )
+        .map_err(|e| format!("write outcomes: {e}"))?;
+        assert_eq!(resolve_mutants_out_dir(&timings_dir)?, timings_dir);
+        let mut ok_buf = Vec::new();
+        emit_mutation_shard_timings_to(&mut ok_buf, &timings_dir, "default", Some("1/4"))
+            .map_err(|e| format!("emit ok: {e}"))?;
+        let ok_line = String::from_utf8(ok_buf).map_err(|e| format!("utf8: {e}"))?;
+        assert_eq!(
+            ok_line,
+            "mutation-shard-timings: pass=default shard=1/4 outcomes=1 caught=0 missed=0 timeout=0 unviable=0 baseline_build_ms=1200 baseline_test_ms=300 first_mutant_build_ms=none first_mutant_test_ms=none total_build_ms=1200 total_test_ms=300\n"
+        );
+        emit_mutation_shard_timings(&timings_dir, "default", Some("1/4"));
+
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "simulated stderr failure",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            emit_mutation_shard_timings_to(
+                &mut FailingWriter,
+                &timings_dir,
+                "default",
+                Some("1/4")
+            )
+            .is_err()
+        );
+
+        let bad_timings_dir = workspace.join("timings-bad");
+        fs::create_dir_all(&bad_timings_dir).map_err(|e| format!("mkdir bad timings: {e}"))?;
+        fs::write(bad_timings_dir.join("outcomes.json"), "{not-json")
+            .map_err(|e| format!("write bad outcomes: {e}"))?;
+        let mut bad_buf = Vec::new();
+        emit_mutation_shard_timings_to(&mut bad_buf, &bad_timings_dir, "default", Some("2/4"))
+            .map_err(|e| format!("emit bad: {e}"))?;
+        let bad_line = String::from_utf8(bad_buf).map_err(|e| format!("utf8: {e}"))?;
+        assert_eq!(
+            bad_line,
+            "mutation-shard-timings: pass=default shard=2/4 status=unavailable reason=parse-error detail=invalid-outcomes-json\n"
+        );
+
         Ok(())
     }
 }

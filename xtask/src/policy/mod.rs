@@ -29,6 +29,7 @@ pub(crate) use custody_seal::{
     validate_custody_seal_source_usage,
 };
 pub(crate) use dependency_firewalls::{
+    validate_anchor_witness_gate_source_usage, validate_contracts_anchor_type_ownership,
     validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
 };
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
@@ -3640,6 +3641,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &gates_toml,
         &cargo_metadata_all_features_json,
     )?;
+    validate_anchor_witness_gate_source_usage(&cargo_metadata_json)?;
     validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
     validate_custody_seal_external_macro_providers(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_json)?;
@@ -3650,6 +3652,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_approver_boundary(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_custody_protected_backend_seal(&cargo_metadata_json)?;
     validate_workspace_dependency_firewalls(&cargo_metadata_json)?;
+    validate_contracts_anchor_type_ownership(&cargo_metadata_json)?;
     validate_production_feature_firewalls(&cargo_metadata_json)?;
     validate_workspace_dependency_firewalls(&cargo_metadata_all_features_json)?;
     validate_workspace_unsafe_boundary(

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/munio",
+    "crates/munio-app",
     "crates/munio-approver",
     "crates/munio-approver-app",
     "crates/munio-approver-verify",
@@ -23,6 +24,7 @@ members = [
     "crates/munio-selfservice",
     "crates/munio-store-local",
     "crates/munio-support-profiles",
+    "crates/munio-telemetry",
     "crates/munio-tenancy",
     "crates/munio-test-support",
     "crates/munio-trust-anchor",
