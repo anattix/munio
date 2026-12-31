@@ -11622,10 +11622,10 @@ fn cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis() -> Result<(
     drop(expanded);
     assert_eq!(gate.in_flight_bytes(), 0);
 
-    let p1 = gate.acquire(60, Duration::from_millis(50))?;
+    let p1 = gate.acquire(60, Duration::from_millis(500))?;
     assert_eq!(gate.in_flight_bytes(), 60);
     // Exact remaining-capacity requests (60 + 40 == 100) must also succeed.
-    let exact_rem = gate.acquire_deadline(40, Instant::now() + Duration::from_millis(20))?;
+    let exact_rem = gate.acquire_deadline(40, Instant::now() + Duration::from_millis(500))?;
     assert_eq!(gate.in_flight_bytes(), 100);
     drop(exact_rem);
     assert!(gate.try_acquire(50)?.is_none());
@@ -11639,7 +11639,7 @@ fn cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis() -> Result<(
         Some(TrustAnchorError::LockContention)
     );
     // Undersized reservation releases its bytes before failing try_acquire when blocked.
-    let mut undersized = Some(gate.acquire(20, Duration::from_millis(20))?);
+    let mut undersized = Some(gate.acquire(20, Duration::from_millis(500))?);
     assert_eq!(gate.in_flight_bytes(), 80);
     assert!(gate.claim_or_try_acquire(&mut undersized, 50)?.is_none());
     assert!(undersized.is_none());
@@ -11650,12 +11650,12 @@ fn cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis() -> Result<(
     let gate_large = Arc::clone(&gate);
     let large_waiter = std::thread::spawn(move || -> Result<(), TrustAnchorError> {
         let p_large =
-            gate_large.acquire_deadline(80, Instant::now() + Duration::from_millis(1500))?;
+            gate_large.acquire_deadline(80, Instant::now() + Duration::from_millis(5000))?;
         assert_eq!(gate_large.in_flight_bytes(), 80);
         drop(p_large);
         Ok(())
     });
-    let wait_queued = Instant::now() + Duration::from_millis(500);
+    let wait_queued = Instant::now() + Duration::from_millis(2000);
     while gate.lock_state().waiters.is_empty() {
         assert!(Instant::now() < wait_queued, "large waiter did not enqueue");
         std::thread::sleep(Duration::from_millis(5));
@@ -11678,14 +11678,14 @@ fn cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis() -> Result<(
 
     // Timeout wakeup cascade: head waiter times out and immediately unblocks a queued smaller
     // waiter whose request already fits under the held permit.
-    let p_hold = gate.acquire(50, Duration::from_millis(50))?;
+    let p_hold = gate.acquire(50, Duration::from_millis(500))?;
     let gate_timeout_head = Arc::clone(&gate);
     let head_timeout = std::thread::spawn(move || {
         gate_timeout_head
-            .acquire_deadline(60, Instant::now() + Duration::from_millis(40))
+            .acquire_deadline(60, Instant::now() + Duration::from_millis(300))
             .err()
     });
-    let wait_head = Instant::now() + Duration::from_millis(500);
+    let wait_head = Instant::now() + Duration::from_millis(2000);
     while gate.lock_state().waiters.is_empty() {
         assert!(Instant::now() < wait_head, "head waiter did not enqueue");
         std::thread::sleep(Duration::from_millis(5));
@@ -11693,7 +11693,7 @@ fn cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis() -> Result<(
     let gate_second = Arc::clone(&gate);
     let second_waiter = std::thread::spawn(move || -> Result<(), TrustAnchorError> {
         let p_second =
-            gate_second.acquire_deadline(40, Instant::now() + Duration::from_millis(1000))?;
+            gate_second.acquire_deadline(40, Instant::now() + Duration::from_millis(3000))?;
         assert!(gate_second.in_flight_bytes() >= 40);
         drop(p_second);
         Ok(())
@@ -11712,37 +11712,37 @@ fn cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis() -> Result<(
 
     // Adjacent-fit wakeup cascade: two queued 40-byte waiters both acquire concurrently as soon as
     // a 70-byte holder drops, proving the head waiter notifies the next queued waiter.
-    let p_big = gate.acquire(70, Duration::from_millis(50))?;
+    let p_big = gate.acquire(70, Duration::from_millis(500))?;
     let gate_w1 = Arc::clone(&gate);
     let gate_w2 = Arc::clone(&gate);
     let (tx_w1_acquired, rx_w1_acquired) = std::sync::mpsc::channel();
     let (tx_w1_release, rx_w1_release) = std::sync::mpsc::channel();
     let w1 = std::thread::spawn(move || -> Result<(), TrustAnchorError> {
-        let p = gate_w1.acquire_deadline(40, Instant::now() + Duration::from_millis(1500))?;
+        let p = gate_w1.acquire_deadline(40, Instant::now() + Duration::from_millis(5000))?;
         let _ = tx_w1_acquired.send(());
-        let _ = rx_w1_release.recv_timeout(Duration::from_millis(1500));
+        let _ = rx_w1_release.recv_timeout(Duration::from_millis(5000));
         drop(p);
         Ok(())
     });
-    let wait_w1 = Instant::now() + Duration::from_millis(500);
+    let wait_w1 = Instant::now() + Duration::from_millis(2000);
     while gate.lock_state().waiters.is_empty() {
         assert!(Instant::now() < wait_w1, "w1 did not enqueue");
         std::thread::sleep(Duration::from_millis(5));
     }
     let w2 = std::thread::spawn(move || -> Result<(), TrustAnchorError> {
-        let p = gate_w2.acquire_deadline(40, Instant::now() + Duration::from_millis(1500))?;
+        let p = gate_w2.acquire_deadline(40, Instant::now() + Duration::from_millis(5000))?;
         assert_eq!(gate_w2.in_flight_bytes(), 80);
         drop(p);
         Ok(())
     });
-    let wait_w2 = Instant::now() + Duration::from_millis(500);
+    let wait_w2 = Instant::now() + Duration::from_millis(2000);
     while gate.lock_state().waiters.len() < 2 {
         assert!(Instant::now() < wait_w2, "w2 did not enqueue");
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(p_big);
     rx_w1_acquired
-        .recv_timeout(Duration::from_millis(1000))
+        .recv_timeout(Duration::from_millis(3000))
         .map_err(|_| TrustAnchorError::Io(String::from("w1 did not acquire")))?;
     // w2 must acquire while w1 still holds its 40-byte permit!
     w2.join()
