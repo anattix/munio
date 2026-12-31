@@ -6,8 +6,9 @@ use super::extract_toml_string;
 use super::workflow::{
     CustodySealGateContract, JobParseMode, LOCAL_TREE_HYGIENE_CMD, WorkflowJob, WorkflowStep,
     find_env_var_for_expr, is_failure_suppressed_flag, is_valid_shell_ident,
-    job_has_read_only_permissions, parse_custody_seal_gate_contract,
-    parse_exact_logical_shell_lines, parse_workflow_jobs_raw, step_enforces_custody_seal_gate,
+    job_has_read_only_permissions, parse_canonical_mutation_max_parallel,
+    parse_custody_seal_gate_contract, parse_exact_logical_shell_lines, parse_workflow_jobs_raw,
+    render_pinned_mutation_shards_max_parallel_expr, step_enforces_custody_seal_gate,
     step_is_exact_pre_cargo_action, step_is_pinned_cache_restore, step_is_pinned_cache_save,
     step_is_pinned_checkout, strip_comment_outside_quotes,
 };
@@ -206,6 +207,59 @@ fn collect_governed_packages(gates_toml: &str) -> Result<BTreeSet<String>, Strin
         return Err("invalid-coverage-paths: invalid-toml-array".to_owned());
     }
     Ok(packages)
+}
+
+fn toml_first_segment_is_ci_capacity(raw: &str) -> bool {
+    let head = raw.trim().split('.').next().unwrap_or("").trim();
+    matches!(head, "ci_capacity" | "\"ci_capacity\"" | "'ci_capacity'")
+}
+
+fn parse_ci_capacity_pr_mutation_max_parallel(gates_toml: &str) -> Result<u32, String> {
+    let mut in_any_table = false;
+    let mut in_ci_capacity = false;
+    let mut seen_ci_capacity = false;
+    let mut pr_mutation_max_parallel: Option<u32> = None;
+
+    for raw_line in gates_toml.lines() {
+        let line = crate::evidence::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_any_table = true;
+            let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
+            if line == "[ci_capacity]" {
+                if seen_ci_capacity {
+                    return Err("invalid-ci-capacity".to_owned());
+                }
+                seen_ci_capacity = true;
+                in_ci_capacity = true;
+            } else if toml_first_segment_is_ci_capacity(inner) {
+                return Err("invalid-ci-capacity".to_owned());
+            } else {
+                in_ci_capacity = false;
+            }
+            continue;
+        }
+        if in_ci_capacity {
+            let Some((lhs, rhs)) = line.split_once('=') else {
+                return Err("invalid-ci-capacity".to_owned());
+            };
+            if lhs.trim() != "pr_mutation_max_parallel" || pr_mutation_max_parallel.is_some() {
+                return Err("invalid-ci-capacity".to_owned());
+            }
+            let cap = parse_canonical_mutation_max_parallel(rhs.trim())
+                .ok_or_else(|| "invalid-ci-capacity".to_owned())?;
+            pr_mutation_max_parallel = Some(cap);
+        } else if !in_any_table
+            && let Some((lhs, _)) = line.split_once('=')
+            && toml_first_segment_is_ci_capacity(lhs)
+        {
+            return Err("invalid-ci-capacity".to_owned());
+        }
+    }
+
+    pr_mutation_max_parallel.ok_or_else(|| "missing-ci-capacity".to_owned())
 }
 
 fn finalize_ci_matrix_target(
@@ -1466,6 +1520,7 @@ fn validate_primary_mutation_shards_job(
     primary_runner: &str,
     pre_cargo_action: &str,
     mutants_spec: &ToolCacheSpec<'_>,
+    expected_max_parallel: &str,
 ) -> bool {
     if job.if_expr.as_deref() != Some(MUTATION_SHARDS_IF_EXPR)
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
@@ -1477,6 +1532,7 @@ fn validate_primary_mutation_shards_job(
         || job.needs != [MUTATION_PLAN_JOB]
         || job.runs_on.as_deref() != Some(primary_runner)
         || job.strategy_fail_fast.as_deref() != Some("false")
+        || job.strategy_max_parallel.as_deref() != Some(expected_max_parallel)
         || job.has_matrix_include
         || job.matrix_axes.len() != 1
         || job.matrix_axes.get("shard").map(String::as_str) != Some(MUTATION_SHARDS_MATRIX_EXPR)
@@ -1780,6 +1836,9 @@ pub(crate) fn validate_ci_matrix_bindings(
 ) -> Result<(), String> {
     let contract = parse_custody_seal_gate_contract(gates_toml)?;
     let kani_cfg = crate::evidence::parse_kani_gate_config(gates_toml)?;
+    let pr_mutation_max_parallel = parse_ci_capacity_pr_mutation_max_parallel(gates_toml)?;
+    let expected_mutation_max_parallel =
+        render_pinned_mutation_shards_max_parallel_expr(pr_mutation_max_parallel);
     let locked_toolchain_channel = extract_pinned_toolchain_channel(tools_lock_toml)?;
     if locked_toolchain_channel != toolchain_channel {
         return Err("ci-matrix-toolchain-drift".to_owned());
@@ -2013,6 +2072,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         &primary.host_runner,
         &contract.pre_cargo_action,
         &primary_mutants_spec,
+        &expected_mutation_max_parallel,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
@@ -2120,6 +2180,9 @@ harnesses = [
   \"munio_contracts::digest::kani_proofs::h7\",
   \"munio_contracts::digest::kani_proofs::h8\",
 ]
+
+[ci_capacity]
+pr_mutation_max_parallel = 36
 ";
 
     const SAMPLE_TOOLS_LOCK: &str = "\
@@ -2508,6 +2571,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}
       matrix:
         shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}
     steps:
@@ -6357,6 +6421,143 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 "1.100.1",
             ),
             Err("empty-kani-shard".to_owned())
+        );
+    }
+
+    #[test]
+    fn ci_capacity_binds_mutation_shards_pr_max_parallel_fail_closed() {
+        // Direct parser boundary checks: valid caps, trailing section isolation, and rejections.
+        assert_eq!(
+            parse_ci_capacity_pr_mutation_max_parallel(
+                "schema_version = 1\n[other]\nci_capacity = 99\n[ci_capacity]\npr_mutation_max_parallel = 12 # comment\n[trailing]\nkey = 999\n"
+            ),
+            Ok(12)
+        );
+        assert_eq!(
+            parse_ci_capacity_pr_mutation_max_parallel(
+                "[ci_capacity]\npr_mutation_max_parallel = 1\n"
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            parse_ci_capacity_pr_mutation_max_parallel(
+                "[ci_capacity]\npr_mutation_max_parallel = 64\n"
+            ),
+            Ok(64)
+        );
+        assert_eq!(
+            parse_ci_capacity_pr_mutation_max_parallel("[other]\npr_mutation_max_parallel = 36\n"),
+            Err("missing-ci-capacity".to_owned())
+        );
+        assert_eq!(
+            parse_ci_capacity_pr_mutation_max_parallel("[ci_capacity]\n[other]\n"),
+            Err("missing-ci-capacity".to_owned())
+        );
+        for bad_toml in [
+            "[[ci_capacity]]\npr_mutation_max_parallel = 36\n",
+            "[ ci_capacity ]\npr_mutation_max_parallel = 36\n",
+            "[\"ci_capacity\"]\npr_mutation_max_parallel = 36\n",
+            "['ci_capacity']\npr_mutation_max_parallel = 36\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[\"ci_capacity\"]\npr_mutation_max_parallel = 12\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n['ci_capacity']\npr_mutation_max_parallel = 12\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[ci_capacity.nested]\nfoo = 1\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[\"ci_capacity\".nested]\nfoo = 1\n",
+            "ci_capacity.pr_mutation_max_parallel = 36\n",
+            "ci_capacity.pr_mutation_max_parallel = 12\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "\"ci_capacity\".pr_mutation_max_parallel = 12\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "'ci_capacity'.pr_mutation_max_parallel = 12\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "ci_capacity = { pr_mutation_max_parallel = 12 }\n[ci_capacity]\npr_mutation_max_parallel = 36\n",
+            "[ci_capacity]\nnot_a_kv_line\n",
+            "[ci_capacity]\nunknown_key = 36\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\npr_mutation_max_parallel = 36\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 0\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 65\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 036\n",
+            "[ci_capacity]\npr_mutation_max_parallel = \"36\"\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\nextra = [1]\n",
+            "[ci_capacity]\npr_mutation_max_parallel = 36\n[unterminated\n",
+        ] {
+            assert_eq!(
+                parse_ci_capacity_pr_mutation_max_parallel(bad_toml),
+                Err("invalid-ci-capacity".to_owned()),
+                "expected invalid-ci-capacity for:\n{bad_toml}"
+            );
+        }
+
+        // End-to-end binding rejects missing/invalid `[ci_capacity]`, missing `max-parallel`,
+        // or mismatched cap between `ci/gates.toml` and `.github/workflows/ci.yml`.
+        let missing_capacity =
+            SAMPLE_GATES.replace("[ci_capacity]\npr_mutation_max_parallel = 36\n", "");
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                &missing_capacity,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                SAMPLE_CI,
+                "1.100.1",
+            ),
+            Err("missing-ci-capacity".to_owned())
+        );
+
+        let mismatched_cap = SAMPLE_GATES.replace(
+            "pr_mutation_max_parallel = 36",
+            "pr_mutation_max_parallel = 12",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                &mismatched_cap,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                SAMPLE_CI,
+                "1.100.1",
+            ),
+            Err("ci-matrix-job-drift".to_owned())
+        );
+
+        let matching_12_ci = SAMPLE_CI.replace(
+            "max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}",
+            "max-parallel: ${{ github.event_name == 'pull_request' && 12 || 64 }}",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                &mismatched_cap,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &matching_12_ci,
+                "1.100.1",
+            ),
+            Ok(())
+        );
+
+        let missing_max_parallel_ci = SAMPLE_CI.replace(
+            "      max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}\n",
+            "",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &missing_max_parallel_ci,
+                "1.100.1",
+            ),
+            Err("ci-matrix-job-drift".to_owned())
+        );
+
+        let bare_literal_ci = SAMPLE_CI.replace(
+            "max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}",
+            "max-parallel: 36",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &bare_literal_ci,
+                "1.100.1",
+            ),
+            Err("unsupported-workflow-yaml".to_owned())
         );
     }
 }
