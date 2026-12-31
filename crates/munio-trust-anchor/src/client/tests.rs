@@ -20169,3 +20169,325 @@ fn post_append_ack_verification_live_transport_maps_oversized_and_malformed_subj
 
     Ok(())
 }
+
+#[test]
+fn asserted_anchor_read_lifts_cover_all_variants_and_fail_closed_epochs()
+-> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{
+        AnchoredFloorSnapshot, AnchoredReplayOrigin, AssertedReconcileAnchorRead,
+        AssertedRestoreAnchorRead, MAX_ADMITTED_FLOOR_EPOCH,
+    };
+    use munio_kernel::trust::{AnchoredCheckpoint, AssertedReplayChain};
+
+    use super::verify::{lift_anchor_read_to_asserted, lift_restore_anchor_read_to_asserted};
+
+    let tenant = sample_tenant()?;
+    let d1 = Sha512Digest::from_bytes([0x71; 64]);
+    let d2 = Sha512Digest::from_bytes([0x72; 64]);
+    let sample_floors = FloorVector {
+        trust_floor: 3,
+        revocation_epoch: 4,
+        profile_epoch: 2,
+        recovery_generation: 1,
+    };
+
+    // Exhaustive pure lift coverage (including out-of-range epoch fail-closed).
+    assert_eq!(
+        lift_anchor_read_to_asserted(AnchorRead::Stale),
+        AssertedReconcileAnchorRead::stale()
+    );
+    assert_eq!(
+        lift_anchor_read_to_asserted(AnchorRead::Missing),
+        AssertedReconcileAnchorRead::missing()
+    );
+    assert_eq!(
+        lift_anchor_read_to_asserted(AnchorRead::Unverifiable),
+        AssertedReconcileAnchorRead::unverifiable()
+    );
+    let lifted_reconcile = lift_anchor_read_to_asserted(AnchorRead::AssertedFreshVerified {
+        tenant_id: tenant.clone(),
+        floors: sample_floors,
+    });
+    let Some(reconcile_obs) = lifted_reconcile.asserted_observation() else {
+        return Err(TrustAnchorError::InvalidInput(
+            "expected verified reconcile observation",
+        ));
+    };
+    assert_eq!(reconcile_obs.tenant_id(), &tenant);
+    assert_eq!(
+        reconcile_obs.floors(),
+        AnchoredFloorSnapshot {
+            trust_floor: 3,
+            revocation_epoch: 4,
+            profile_epoch: 2,
+            recovery_generation: 1,
+        }
+    );
+
+    assert_eq!(
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::Stale),
+        AssertedRestoreAnchorRead::stale()
+    );
+    assert_eq!(
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::Missing),
+        AssertedRestoreAnchorRead::missing()
+    );
+    assert_eq!(
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::Unverifiable),
+        AssertedRestoreAnchorRead::unverifiable()
+    );
+    for invalid_epoch in [0u64, MAX_ADMITTED_FLOOR_EPOCH + 1] {
+        assert_eq!(
+            lift_restore_anchor_read_to_asserted(RestoreAnchorRead::AssertedFreshVerified {
+                tenant_id: tenant.clone(),
+                anchor_epoch: invalid_epoch,
+                anchor_digest: d1,
+                replay_chain: AssertedReplayChain::Incomplete,
+            }),
+            AssertedRestoreAnchorRead::unverifiable()
+        );
+    }
+    let lifted_restore_with_replay =
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::AssertedFreshVerified {
+            tenant_id: tenant.clone(),
+            anchor_epoch: 5,
+            anchor_digest: d2,
+            replay_chain: AssertedReplayChain::AssertedComplete {
+                origin: AnchoredCheckpoint {
+                    epoch: 3,
+                    digest: d1,
+                },
+            },
+        });
+    let Some(restore_obs) = lifted_restore_with_replay.asserted_observation() else {
+        return Err(TrustAnchorError::InvalidInput(
+            "expected verified restore observation",
+        ));
+    };
+    assert_eq!(restore_obs.tenant_id(), &tenant);
+    assert_eq!(restore_obs.anchor_epoch(), 5);
+    assert_eq!(restore_obs.anchor_digest(), d2);
+    assert_eq!(
+        restore_obs.replay_origin(),
+        Some(AnchoredReplayOrigin {
+            epoch: 3,
+            digest: d1,
+        })
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn asserted_anchor_read_verifier_methods_wire_into_munio_app() -> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{FloorCheckpoint, FloorReader};
+    use munio_kernel::trust::RestoredFloorObservation;
+
+    let tenant = sample_tenant()?;
+    let d1 = Sha512Digest::from_bytes([0x71; 64]);
+    let d2 = Sha512Digest::from_bytes([0x72; 64]);
+    let sample_floors = FloorVector {
+        trust_floor: 3,
+        revocation_epoch: 4,
+        profile_epoch: 2,
+        recovery_generation: 1,
+    };
+
+    // End-to-end AnchorVerifier -> munio_app::trust wiring for both restore admission and
+    // floor reconciliation across verified, stale, missing, and unverifiable paths.
+    let dir = TempDir::new("munio-asserted-anchor-reads")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "asserted-read-key");
+    let (_, gov) = DeterministicAnchorCrypto::keypair_for_suite(suite, "asserted-read-gov");
+    let keys = [EpochTrustedKeys::new(1, pk.clone())];
+    let mut auth = FileAnchorAuthority::open(
+        dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk)],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+
+    let rec1 = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: d1,
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let ack1 = auth.append_checkpoint(rec1)?;
+    let rec2 = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 2,
+        floors: sample_floors,
+        key_set_epoch: 1,
+        state_digest: d2,
+        prev_checkpoint_digest: ack1.checkpoint_digest,
+    };
+    let ack2 = auth.append_checkpoint(rec2)?;
+    let replay_entries = auth.replay_from(&tenant, 1)?;
+
+    let policy = test_hybrid_policy(&gov)
+        .with_expected_anchor_id(auth.anchor_id())
+        .with_checkpoint_trust_binding(1, 1);
+    let verifier = AnchorVerifier::new_pinned(policy, &keys, &DeterministicAnchorCrypto)?;
+    let pin_scope = AnchorPinScope {
+        trust_root_id: 1,
+        role_id: 1,
+    };
+    let floor_store = InMemorySigningEpochFloorStore::new();
+    let mut issuer =
+        AnchorChallengeIssuer::new_with_test_nonce_provider(SeqNonce(AtomicU64::new(400)));
+
+    // Verified reconcile anchor read -> munio_app::trust::reconcile_restored_floors succeeds.
+    let c_rec = issuer.issue(tenant.clone())?;
+    let head_rec = auth.read_fresh_head(&tenant, c_rec.nonce())?;
+    let asserted_reconcile =
+        verifier.to_asserted_anchor_read(Ok(head_rec), c_rec, &pin_scope, &floor_store);
+    let reconciled = munio_app::trust::reconcile_restored_floors(
+        &tenant,
+        &RestoredFloorObservation::AssertedVerified {
+            tenant_id: tenant.clone(),
+            floors: sample_floors,
+        },
+        &asserted_reconcile,
+        &[],
+        4,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected reconcile success"))?;
+    assert_eq!(reconciled.trust_floor, sample_floors.trust_floor);
+    assert_eq!(
+        reconciled.recovery_generation,
+        sample_floors.recovery_generation + 1
+    );
+
+    // Unavailable transport -> missing asserted reconcile anchor read -> fails closed.
+    let c_miss = issuer.issue(tenant.clone())?;
+    let missing_reconcile = verifier.to_asserted_anchor_read(
+        Err(AnchorTransportError::Unavailable(String::from("offline"))),
+        c_miss,
+        &pin_scope,
+        &floor_store,
+    );
+    assert!(missing_reconcile.is_missing());
+    assert!(
+        munio_app::trust::reconcile_restored_floors(
+            &tenant,
+            &RestoredFloorObservation::AssertedVerified {
+                tenant_id: tenant.clone(),
+                floors: sample_floors,
+            },
+            &missing_reconcile,
+            &[],
+            4,
+        )
+        .is_err()
+    );
+
+    // Verified restore anchor reads (exact admit + trailing replay) -> munio_app::trust::check_restore_admission.
+    struct FixedFloorReader(FloorCheckpoint);
+    impl FloorReader for FixedFloorReader {
+        type Error = &'static str;
+        fn current_floor(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            Ok((&self.0.tenant_id == tenant_id).then(|| self.0.clone()))
+        }
+    }
+    let local_store = FixedFloorReader(FloorCheckpoint {
+        tenant_id: tenant.clone(),
+        epoch: 1,
+        state_digest: ack1.checkpoint_digest,
+    });
+
+    let c_admit = issuer.issue(tenant.clone())?;
+    let head_admit = auth.read_fresh_head(&tenant, c_admit.nonce())?;
+    let asserted_admit = verifier.to_asserted_restore_anchor_read(RestoreAdmissionInput {
+        challenge: c_admit,
+        anchor_pin_scope: pin_scope,
+        signing_epoch_floor_store: &floor_store,
+        backup_tenant: &tenant,
+        backup_epoch: 2,
+        backup_digest: &ack2.checkpoint_digest,
+        local_epoch: 1,
+        head_result: Ok(head_admit),
+        replay_evidence: RestoreReplayEvidence::NotProvided,
+    });
+    let admit_report = munio_app::trust::check_restore_admission(
+        &local_store,
+        &tenant,
+        &tenant,
+        2,
+        &ack2.checkpoint_digest,
+        &asserted_admit,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected restore check report"))?;
+    assert_eq!(admit_report.decision, RestoreDecision::Admit);
+
+    let c_replay = issuer.issue(tenant.clone())?;
+    let head_replay = auth.read_fresh_head(&tenant, c_replay.nonce())?;
+    let asserted_replay = verifier.to_asserted_restore_anchor_read(RestoreAdmissionInput {
+        challenge: c_replay,
+        anchor_pin_scope: pin_scope,
+        signing_epoch_floor_store: &floor_store,
+        backup_tenant: &tenant,
+        backup_epoch: 1,
+        backup_digest: &ack1.checkpoint_digest,
+        local_epoch: 1,
+        head_result: Ok(head_replay),
+        replay_evidence: RestoreReplayEvidence::Entries(&replay_entries),
+    });
+    let replay_report = munio_app::trust::check_restore_admission(
+        &local_store,
+        &tenant,
+        &tenant,
+        1,
+        &ack1.checkpoint_digest,
+        &asserted_replay,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected replay restore report"))?;
+    assert_eq!(replay_report.decision, RestoreDecision::ReplayRequired);
+
+    // Stale nonce -> AssertedRestoreAnchorRead::stale() -> Refused.
+    let c_stale = issuer.issue(tenant.clone())?;
+    let stale_head = auth.read_fresh_head(&tenant, AnchorNonce::from_bytes([0xee; 32])?)?;
+    let asserted_stale = verifier.to_asserted_restore_anchor_read(RestoreAdmissionInput {
+        challenge: c_stale,
+        anchor_pin_scope: pin_scope,
+        signing_epoch_floor_store: &floor_store,
+        backup_tenant: &tenant,
+        backup_epoch: 2,
+        backup_digest: &ack2.checkpoint_digest,
+        local_epoch: 1,
+        head_result: Ok(stale_head),
+        replay_evidence: RestoreReplayEvidence::NotProvided,
+    });
+    assert!(asserted_stale.is_stale());
+    let stale_report = munio_app::trust::check_restore_admission(
+        &local_store,
+        &tenant,
+        &tenant,
+        2,
+        &ack2.checkpoint_digest,
+        &asserted_stale,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected stale restore report"))?;
+    assert_eq!(stale_report.decision, RestoreDecision::Refused);
+
+    Ok(())
+}

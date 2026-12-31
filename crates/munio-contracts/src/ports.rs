@@ -470,6 +470,306 @@ impl AnchorAckState {
     }
 }
 
+/// Anchored historical checkpoint origin connecting a cryptographically verified replay chain to a
+/// fresh anchor checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchoredReplayOrigin {
+    /// Epoch of the anchored historical checkpoint.
+    pub epoch: u64,
+    /// Canonical SHA-512 checkpoint digest committed by the anchor at `epoch`.
+    pub digest: Sha512Digest,
+}
+
+/// Verified fresh restore-anchor observation carried inside [`AssertedRestoreAnchorRead`].
+///
+/// All fields are private and exposed via read-only getters so downstream callers cannot forge or
+/// mutate verified observations outside the authenticated anchor boundary:
+///
+/// ```compile_fail
+/// use munio_contracts::digest::Sha512Digest;
+/// use munio_contracts::ids::TenantId;
+/// use munio_contracts::ports::VerifiedRestoreAnchorObservation;
+///
+/// let tid = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab").unwrap();
+/// let _forged = VerifiedRestoreAnchorObservation {
+///     tenant_id: tid,
+///     anchor_epoch: 1,
+///     anchor_digest: Sha512Digest::from_bytes([0x11; 64]),
+///     replay_origin: None,
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRestoreAnchorObservation {
+    tenant_id: TenantId,
+    anchor_epoch: u64,
+    anchor_digest: Sha512Digest,
+    replay_origin: Option<AnchoredReplayOrigin>,
+}
+
+impl VerifiedRestoreAnchorObservation {
+    /// Borrow the tenant identifier authenticated on this restore-anchor observation.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the latest epoch acknowledged by the independent anchor.
+    #[must_use]
+    pub const fn anchor_epoch(&self) -> u64 {
+        self.anchor_epoch
+    }
+
+    /// Return the canonical SHA-512 checkpoint digest committed by the anchor at
+    /// [`Self::anchor_epoch`].
+    #[must_use]
+    pub const fn anchor_digest(&self) -> Sha512Digest {
+        self.anchor_digest
+    }
+
+    /// Return the verified historical replay origin, if a complete verified replay chain connects
+    /// a trailing backup origin to `(anchor_epoch, anchor_digest)`.
+    #[must_use]
+    pub const fn replay_origin(&self) -> Option<AnchoredReplayOrigin> {
+        self.replay_origin
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestoreAnchorReadInner {
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    AssertedFreshVerified(VerifiedRestoreAnchorObservation),
+    Stale,
+    Missing,
+    Unverifiable,
+}
+
+/// Explicitly typed external freshness-anchor observation for restore admission.
+///
+/// Non-admitting states ([`Self::stale`], [`Self::missing`], [`Self::unverifiable`]) may be
+/// constructed by any caller. Constructing an asserted-verified observation
+/// (`AssertedRestoreAnchorRead::asserted_verified`) is gated behind the `anchor-witness-gate`
+/// Cargo feature; because Cargo feature unification exposes the constructor across unified build
+/// graphs that include `munio-trust-anchor`, production confinement to `munio-trust-anchor` is
+/// enforced by repository policy scanning (`cargo xtask policy-check`), not by Cargo feature
+/// isolation alone.
+#[cfg_attr(
+    not(feature = "anchor-witness-gate"),
+    doc = "\n```compile_fail\nuse munio_contracts::ports::{AssertedAnchorCheckpoint, AssertedRestoreAnchorRead};\n\nfn forge(cp: AssertedAnchorCheckpoint) -> AssertedRestoreAnchorRead {\n    AssertedRestoreAnchorRead::asserted_verified(cp, None)\n}\n```"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertedRestoreAnchorRead(RestoreAnchorReadInner);
+
+impl AssertedRestoreAnchorRead {
+    /// Construct an asserted-verified restore-anchor observation at the authenticated anchor
+    /// verification boundary from a verified [`AssertedAnchorCheckpoint`] and optional verified
+    /// replay-chain origin.
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    #[must_use]
+    pub fn asserted_verified(
+        checkpoint: AssertedAnchorCheckpoint,
+        replay_origin: Option<AnchoredReplayOrigin>,
+    ) -> Self {
+        let cp = checkpoint.into_checkpoint();
+        Self(RestoreAnchorReadInner::AssertedFreshVerified(
+            VerifiedRestoreAnchorObservation {
+                tenant_id: cp.tenant_id,
+                anchor_epoch: cp.epoch,
+                anchor_digest: cp.state_digest,
+                replay_origin,
+            },
+        ))
+    }
+
+    /// Construct a stale restore-anchor observation (challenge nonce mismatch).
+    #[must_use]
+    pub const fn stale() -> Self {
+        Self(RestoreAnchorReadInner::Stale)
+    }
+
+    /// Construct a missing restore-anchor observation (anchor unreachable or empty).
+    #[must_use]
+    pub const fn missing() -> Self {
+        Self(RestoreAnchorReadInner::Missing)
+    }
+
+    /// Construct an unverifiable restore-anchor observation (signature, pin, or chain check
+    /// failed).
+    #[must_use]
+    pub const fn unverifiable() -> Self {
+        Self(RestoreAnchorReadInner::Unverifiable)
+    }
+
+    /// Borrow the asserted-verified restore-anchor observation, if present.
+    #[must_use]
+    pub const fn asserted_observation(&self) -> Option<&VerifiedRestoreAnchorObservation> {
+        match &self.0 {
+            #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+            RestoreAnchorReadInner::AssertedFreshVerified(obs) => Some(obs),
+            RestoreAnchorReadInner::Stale
+            | RestoreAnchorReadInner::Missing
+            | RestoreAnchorReadInner::Unverifiable => None,
+        }
+    }
+
+    /// Return `true` when the anchor response was stale.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        matches!(self.0, RestoreAnchorReadInner::Stale)
+    }
+
+    /// Return `true` when the anchor was missing or unreachable.
+    #[must_use]
+    pub const fn is_missing(&self) -> bool {
+        matches!(self.0, RestoreAnchorReadInner::Missing)
+    }
+
+    /// Return `true` when anchor verification failed.
+    #[must_use]
+    pub const fn is_unverifiable(&self) -> bool {
+        matches!(self.0, RestoreAnchorReadInner::Unverifiable)
+    }
+}
+
+/// Monotonic floor vector snapshot carried inside [`VerifiedReconcileAnchorObservation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchoredFloorSnapshot {
+    /// Monotonic trust-floor epoch.
+    pub trust_floor: u64,
+    /// Monotonic revocation epoch.
+    pub revocation_epoch: u64,
+    /// Monotonic cryptographic profile epoch.
+    pub profile_epoch: u64,
+    /// Monotonic recovery generation counter.
+    pub recovery_generation: u64,
+}
+
+/// Verified fresh reconciliation anchor observation carried inside
+/// [`AssertedReconcileAnchorRead`].
+///
+/// All fields are private and exposed via read-only getters so downstream callers cannot forge or
+/// mutate verified observations outside the authenticated anchor boundary:
+///
+/// ```compile_fail
+/// use munio_contracts::ids::TenantId;
+/// use munio_contracts::ports::{AnchoredFloorSnapshot, VerifiedReconcileAnchorObservation};
+///
+/// let tid = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab").unwrap();
+/// let _forged = VerifiedReconcileAnchorObservation {
+///     tenant_id: tid,
+///     floors: AnchoredFloorSnapshot {
+///         trust_floor: 1,
+///         revocation_epoch: 1,
+///         profile_epoch: 1,
+///         recovery_generation: 1,
+///     },
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReconcileAnchorObservation {
+    tenant_id: TenantId,
+    floors: AnchoredFloorSnapshot,
+}
+
+impl VerifiedReconcileAnchorObservation {
+    /// Borrow the tenant identifier authenticated on this reconciliation anchor observation.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the anchored monotonic floor vector snapshot.
+    #[must_use]
+    pub const fn floors(&self) -> AnchoredFloorSnapshot {
+        self.floors
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReconcileAnchorReadInner {
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    AssertedFreshVerified(VerifiedReconcileAnchorObservation),
+    Stale,
+    Missing,
+    Unverifiable,
+}
+
+/// Explicitly typed external freshness-anchor observation for floor reconciliation.
+///
+/// Non-admitting states ([`Self::stale`], [`Self::missing`], [`Self::unverifiable`]) may be
+/// constructed by any caller. Constructing an asserted-verified observation
+/// (`AssertedReconcileAnchorRead::asserted_verified`) is gated behind the `anchor-witness-gate`
+/// Cargo feature; because Cargo feature unification exposes the constructor across unified build
+/// graphs that include `munio-trust-anchor`, production confinement to `munio-trust-anchor` is
+/// enforced by repository policy scanning (`cargo xtask policy-check`), not by Cargo feature
+/// isolation alone.
+#[cfg_attr(
+    not(feature = "anchor-witness-gate"),
+    doc = "\n```compile_fail\nuse munio_contracts::ids::TenantId;\nuse munio_contracts::ports::{AnchoredFloorSnapshot, AssertedReconcileAnchorRead};\n\nlet tid = TenantId::parse(\"0193a8b2-7c4d-7e01-8a9b-0123456789ab\").unwrap();\nlet _forged = AssertedReconcileAnchorRead::asserted_verified(\n    tid,\n    AnchoredFloorSnapshot {\n        trust_floor: 1,\n        revocation_epoch: 1,\n        profile_epoch: 1,\n        recovery_generation: 1,\n    },\n);\n```"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertedReconcileAnchorRead(ReconcileAnchorReadInner);
+
+impl AssertedReconcileAnchorRead {
+    /// Construct an asserted-verified reconciliation anchor observation at the authenticated
+    /// anchor verification boundary.
+    #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+    #[must_use]
+    pub const fn asserted_verified(tenant_id: TenantId, floors: AnchoredFloorSnapshot) -> Self {
+        Self(ReconcileAnchorReadInner::AssertedFreshVerified(
+            VerifiedReconcileAnchorObservation { tenant_id, floors },
+        ))
+    }
+
+    /// Construct a stale reconciliation anchor observation (challenge nonce mismatch).
+    #[must_use]
+    pub const fn stale() -> Self {
+        Self(ReconcileAnchorReadInner::Stale)
+    }
+
+    /// Construct a missing reconciliation anchor observation (anchor unreachable or empty).
+    #[must_use]
+    pub const fn missing() -> Self {
+        Self(ReconcileAnchorReadInner::Missing)
+    }
+
+    /// Construct an unverifiable reconciliation anchor observation (signature or integrity check
+    /// failed).
+    #[must_use]
+    pub const fn unverifiable() -> Self {
+        Self(ReconcileAnchorReadInner::Unverifiable)
+    }
+
+    /// Borrow the asserted-verified reconciliation anchor observation, if present.
+    #[must_use]
+    pub const fn asserted_observation(&self) -> Option<&VerifiedReconcileAnchorObservation> {
+        match &self.0 {
+            #[cfg(any(feature = "anchor-witness-gate", test, kani))]
+            ReconcileAnchorReadInner::AssertedFreshVerified(obs) => Some(obs),
+            ReconcileAnchorReadInner::Stale
+            | ReconcileAnchorReadInner::Missing
+            | ReconcileAnchorReadInner::Unverifiable => None,
+        }
+    }
+
+    /// Return `true` when the anchor response was stale.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        matches!(self.0, ReconcileAnchorReadInner::Stale)
+    }
+
+    /// Return `true` when the anchor was missing or unreachable.
+    #[must_use]
+    pub const fn is_missing(&self) -> bool {
+        matches!(self.0, ReconcileAnchorReadInner::Missing)
+    }
+
+    /// Return `true` when anchor verification failed.
+    #[must_use]
+    pub const fn is_unverifiable(&self) -> bool {
+        matches!(self.0, ReconcileAnchorReadInner::Unverifiable)
+    }
+}
+
 /// Storage-neutral port for anchor-first two-phase monotonic trust-floor persistence.
 ///
 /// Extends [`FloorReader`] with durable pending-intent recording prior to anchor submission,
@@ -753,6 +1053,83 @@ mod tests {
         assert_eq!(absent_state.asserted_record(), None);
         assert!(!absent_state.is_uncertain());
         assert!(absent_state.is_absent());
+
+        let Ok(restore_cp) = AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+            tenant_id: tenant_id.clone(),
+            epoch: 5,
+            state_digest: digest,
+        }) else {
+            return Err(ReceiptIdError::InvalidFormat);
+        };
+        let origin = AnchoredReplayOrigin {
+            epoch: 3,
+            digest: Sha512Digest::from_bytes([0x24; 64]),
+        };
+        let verified_restore =
+            AssertedRestoreAnchorRead::asserted_verified(restore_cp, Some(origin));
+        let Some(restore_obs) = verified_restore.asserted_observation() else {
+            return Err(ReceiptIdError::InvalidFormat);
+        };
+        assert_eq!(restore_obs.tenant_id(), &tenant_id);
+        assert_eq!(restore_obs.anchor_epoch(), 5);
+        assert_eq!(restore_obs.anchor_digest(), digest);
+        assert_eq!(restore_obs.replay_origin(), Some(origin));
+        assert!(!verified_restore.is_stale());
+        assert!(!verified_restore.is_missing());
+        assert!(!verified_restore.is_unverifiable());
+
+        let stale_restore = AssertedRestoreAnchorRead::stale();
+        assert_eq!(stale_restore.asserted_observation(), None);
+        assert!(stale_restore.is_stale());
+        assert!(!stale_restore.is_missing());
+        assert!(!stale_restore.is_unverifiable());
+
+        let missing_restore = AssertedRestoreAnchorRead::missing();
+        assert_eq!(missing_restore.asserted_observation(), None);
+        assert!(!missing_restore.is_stale());
+        assert!(missing_restore.is_missing());
+        assert!(!missing_restore.is_unverifiable());
+
+        let unverifiable_restore = AssertedRestoreAnchorRead::unverifiable();
+        assert_eq!(unverifiable_restore.asserted_observation(), None);
+        assert!(!unverifiable_restore.is_stale());
+        assert!(!unverifiable_restore.is_missing());
+        assert!(unverifiable_restore.is_unverifiable());
+
+        let snap = AnchoredFloorSnapshot {
+            trust_floor: 4,
+            revocation_epoch: 3,
+            profile_epoch: 2,
+            recovery_generation: 1,
+        };
+        let verified_reconcile =
+            AssertedReconcileAnchorRead::asserted_verified(tenant_id.clone(), snap);
+        let Some(reconcile_obs) = verified_reconcile.asserted_observation() else {
+            return Err(ReceiptIdError::InvalidFormat);
+        };
+        assert_eq!(reconcile_obs.tenant_id(), &tenant_id);
+        assert_eq!(reconcile_obs.floors(), snap);
+        assert!(!verified_reconcile.is_stale());
+        assert!(!verified_reconcile.is_missing());
+        assert!(!verified_reconcile.is_unverifiable());
+
+        let stale_reconcile = AssertedReconcileAnchorRead::stale();
+        assert_eq!(stale_reconcile.asserted_observation(), None);
+        assert!(stale_reconcile.is_stale());
+        assert!(!stale_reconcile.is_missing());
+        assert!(!stale_reconcile.is_unverifiable());
+
+        let missing_reconcile = AssertedReconcileAnchorRead::missing();
+        assert_eq!(missing_reconcile.asserted_observation(), None);
+        assert!(!missing_reconcile.is_stale());
+        assert!(missing_reconcile.is_missing());
+        assert!(!missing_reconcile.is_unverifiable());
+
+        let unverifiable_reconcile = AssertedReconcileAnchorRead::unverifiable();
+        assert_eq!(unverifiable_reconcile.asserted_observation(), None);
+        assert!(!unverifiable_reconcile.is_stale());
+        assert!(!unverifiable_reconcile.is_missing());
+        assert!(unverifiable_reconcile.is_unverifiable());
         Ok(())
     }
 }

@@ -340,6 +340,16 @@ pub trait BundleImportSink {
 ///     verified.verified_evidence_count = 99;
 /// }
 /// ```
+///
+/// Verified import inputs expose neither execution nor approval-import APIs:
+///
+/// ```compile_fail
+/// use munio_bundle::VerifiedImportPlanInput;
+///
+/// fn execute(verified: VerifiedImportPlanInput) {
+///     verified.execute();
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedImportPlanInput {
     manifest: BundleManifest,
@@ -356,7 +366,6 @@ pub struct VerifiedImportPlanInput {
     provenance: TenantProvenance,
     verified_object_digests: BTreeMap<String, Sha512Digest>,
     verified_evidence_count: usize,
-    non_executing: core::marker::PhantomData<()>,
 }
 
 impl VerifiedImportPlanInput {
@@ -1718,7 +1727,6 @@ pub fn verify_and_import_bundle<S: BundleImportSink>(
         provenance,
         verified_object_digests,
         verified_evidence_count,
-        non_executing: core::marker::PhantomData,
     })
 }
 

@@ -252,10 +252,7 @@ impl AppError {
                 code: "bundle_validation_failed",
                 detail,
             },
-            _ => Self::PolicyRefused {
-                code: "bundle_error",
-                detail,
-            },
+            _ => Self::policy_refused("bundle_error", detail),
         }
     }
 
@@ -287,10 +284,15 @@ impl AppError {
                 code: "quorum_not_met",
                 detail: err.to_string(),
             },
-            _ => Self::PolicyRefused {
+            KernelError::TrustFloorDowngrade { .. }
+            | KernelError::AnchorEpochAhead { .. }
+            | KernelError::TenantMismatch
+            | KernelError::EpochExhausted
+            | KernelError::EpochJumpNotPermitted { .. } => Self::PolicyRefused {
                 code: "trust_floor_refused",
                 detail: err.to_string(),
             },
+            _ => Self::unclassified("kernel_error_unclassified", err.to_string()),
         }
     }
 
@@ -335,10 +337,7 @@ impl AppError {
                 code: err.code(),
                 detail: err.to_string(),
             },
-            _ => Self::Unclassified {
-                code: err.code(),
-                detail: err.to_string(),
-            },
+            _ => Self::unclassified(err.code(), err.to_string()),
         }
     }
 
@@ -591,13 +590,28 @@ mod tests {
         assert_eq!(bundle_sink.exit_code(), MunioExitCode::GeneralError);
         assert_eq!(bundle_sink.code(), "bundle_staging_failed");
 
-        let k_invalid = AppError::from_kernel_error(&KernelError::EmptyActionList);
-        assert_eq!(k_invalid.exit_code(), MunioExitCode::ValidationError);
-        assert_eq!(k_invalid.code(), "invalid_plan");
+        for plan_validation_err in [
+            KernelError::InvalidUtf8,
+            KernelError::PlanCodec(munio_contracts::plan::PlanCodecError::ExpectedObject),
+            KernelError::Mcj1(munio_contracts::mcj1::Mcj1Error::UnexpectedEof),
+            KernelError::UnsupportedSchemaVersion { found: 99 },
+            KernelError::EmptyActionList,
+            KernelError::DuplicateActionId("a1".to_owned()),
+            KernelError::ConflictingConvergeTarget("svc:nginx".to_owned()),
+        ] {
+            let mapped = AppError::from_kernel_error(&plan_validation_err);
+            assert_eq!(mapped.exit_code(), MunioExitCode::ValidationError);
+            assert_eq!(mapped.code(), "invalid_plan");
+        }
 
-        let k_quorum_input = AppError::from_kernel_error(&KernelError::InvalidQuorumThreshold);
-        assert_eq!(k_quorum_input.exit_code(), MunioExitCode::ValidationError);
-        assert_eq!(k_quorum_input.code(), "invalid_quorum_input");
+        for quorum_validation_err in [
+            KernelError::InvalidQuorumThreshold,
+            KernelError::TooManyQuorumApprovers { max: 8, found: 9 },
+        ] {
+            let mapped = AppError::from_kernel_error(&quorum_validation_err);
+            assert_eq!(mapped.exit_code(), MunioExitCode::ValidationError);
+            assert_eq!(mapped.code(), "invalid_quorum_input");
+        }
 
         let k_quorum_not_met = AppError::from_kernel_error(&KernelError::QuorumNotMet {
             required: 2,
@@ -610,9 +624,26 @@ mod tests {
         assert_eq!(k_conflict.exit_code(), MunioExitCode::Conflict);
         assert_eq!(k_conflict.code(), "anchor_digest_mismatch");
 
-        let k_refused = AppError::from_kernel_error(&KernelError::TenantMismatch);
-        assert_eq!(k_refused.exit_code(), MunioExitCode::PolicyRefused);
-        assert_eq!(k_refused.code(), "trust_floor_refused");
+        for trust_floor_refusal in [
+            KernelError::TrustFloorDowngrade {
+                current: 5,
+                candidate: 4,
+            },
+            KernelError::AnchorEpochAhead {
+                anchor: 6,
+                candidate: 5,
+            },
+            KernelError::TenantMismatch,
+            KernelError::EpochExhausted,
+            KernelError::EpochJumpNotPermitted {
+                expected: 6,
+                candidate: 8,
+            },
+        ] {
+            let mapped = AppError::from_kernel_error(&trust_floor_refusal);
+            assert_eq!(mapped.exit_code(), MunioExitCode::PolicyRefused);
+            assert_eq!(mapped.code(), "trust_floor_refused");
+        }
 
         let Err(ev_err) = validate_evidence_schema_bytes(b"not json") else {
             return Err("expected invalid evidence error");

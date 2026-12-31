@@ -6,15 +6,15 @@ use std::fmt::Display;
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::ports::{
-    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, DurableReceiptStore,
-    FloorCheckpoint, FloorReader, FreshnessAnchor, FreshnessAnchorError, FreshnessAnchorErrorKind,
-    MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance, ReceiptRecord, ReceiptStoreError,
-    ReceiptStoreErrorKind,
+    AnchorAckState, AnchoredFloorStore, AssertedAnchorCheckpoint, AssertedReconcileAnchorRead,
+    AssertedRestoreAnchorRead, DurableReceiptStore, FloorCheckpoint, FloorReader, FreshnessAnchor,
+    FreshnessAnchorError, FreshnessAnchorErrorKind, MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance,
+    ReceiptRecord, ReceiptStoreError, ReceiptStoreErrorKind,
 };
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorRead, FloorAdmission, FloorReceiptObservation, FloorVector,
-    ReconcileOutcome, RestoreAnchorRead, RestoreDecision, RestoredFloorObservation, commit_advance,
-    evaluate_trust_floor, reconcile, restore_admission,
+    AdvanceOutcome, AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorAdmission,
+    FloorReceiptObservation, FloorVector, ReconcileOutcome, RestoreAnchorRead, RestoreDecision,
+    RestoredFloorObservation, commit_advance, evaluate_trust_floor, reconcile, restore_admission,
 };
 
 use crate::error::AppError;
@@ -417,8 +417,83 @@ where
     })
 }
 
+fn to_kernel_restore_anchor_read(anchor_read: &AssertedRestoreAnchorRead) -> RestoreAnchorRead {
+    if let Some(obs) = anchor_read.asserted_observation() {
+        let replay_chain = obs
+            .replay_origin()
+            .map_or(AssertedReplayChain::Incomplete, |origin| {
+                AssertedReplayChain::AssertedComplete {
+                    origin: AnchoredCheckpoint {
+                        epoch: origin.epoch,
+                        digest: origin.digest,
+                    },
+                }
+            });
+        RestoreAnchorRead::AssertedFreshVerified {
+            tenant_id: obs.tenant_id().clone(),
+            anchor_epoch: obs.anchor_epoch(),
+            anchor_digest: obs.anchor_digest(),
+            replay_chain,
+        }
+    } else if anchor_read.is_stale() {
+        RestoreAnchorRead::Stale
+    } else if anchor_read.is_missing() {
+        RestoreAnchorRead::Missing
+    } else {
+        RestoreAnchorRead::Unverifiable
+    }
+}
+
+fn to_kernel_anchor_read(anchor: &AssertedReconcileAnchorRead) -> AnchorRead {
+    if let Some(obs) = anchor.asserted_observation() {
+        let floors = obs.floors();
+        AnchorRead::AssertedFreshVerified {
+            tenant_id: obs.tenant_id().clone(),
+            floors: FloorVector {
+                trust_floor: floors.trust_floor,
+                revocation_epoch: floors.revocation_epoch,
+                profile_epoch: floors.profile_epoch,
+                recovery_generation: floors.recovery_generation,
+            },
+        }
+    } else if anchor.is_stale() {
+        AnchorRead::Stale
+    } else if anchor.is_missing() {
+        AnchorRead::Missing
+    } else {
+        AnchorRead::Unverifiable
+    }
+}
+
 /// Evaluate restore admission for `(backup_tenant, backup_epoch, backup_digest)` against the
-/// locally persisted trust floor in `store` and an independent `anchor_read`.
+/// locally persisted trust floor in `store` and an authenticated [`AssertedRestoreAnchorRead`].
+///
+/// Raw kernel [`RestoreAnchorRead`] values are rejected at compile time so callers outside the
+/// authenticated freshness-anchor boundary cannot supply forged verified anchor observations:
+///
+/// ```compile_fail
+/// use munio_app::trust::check_restore_admission;
+/// use munio_contracts::digest::Sha512Digest;
+/// use munio_contracts::ids::TenantId;
+/// use munio_contracts::ports::FloorReader;
+/// use munio_kernel::trust::{AssertedReplayChain, RestoreAnchorRead};
+///
+/// fn raw_anchor_rejected<S: FloorReader>(
+///     store: &S,
+///     tid: &TenantId,
+///     digest: &Sha512Digest,
+/// ) where
+///     S::Error: std::fmt::Display,
+/// {
+///     let raw = RestoreAnchorRead::AssertedFreshVerified {
+///         tenant_id: tid.clone(),
+///         anchor_epoch: 1,
+///         anchor_digest: *digest,
+///         replay_chain: AssertedReplayChain::Incomplete,
+///     };
+///     let _ = check_restore_admission(store, tid, tid, 1, digest, &raw);
+/// }
+/// ```
 ///
 /// # Errors
 ///
@@ -431,7 +506,7 @@ pub fn check_restore_admission<S>(
     backup_tenant: &TenantId,
     backup_epoch: u64,
     backup_digest: &Sha512Digest,
-    anchor_read: &RestoreAnchorRead,
+    anchor_read: &AssertedRestoreAnchorRead,
 ) -> Result<RestoreCheckReport, AppError>
 where
     S: FloorReader,
@@ -442,13 +517,14 @@ where
         .map_err(|err| AppError::storage("floor_store_read_failed", err.to_string()))?
         .map_or(0, |cp| cp.epoch);
 
+    let kernel_anchor_read = to_kernel_restore_anchor_read(anchor_read);
     let decision = restore_admission(
         expected_tenant,
         backup_tenant,
         backup_epoch,
         backup_digest,
         local_epoch,
-        anchor_read,
+        &kernel_anchor_read,
     );
     let recovery_required = decision != RestoreDecision::Admit;
     let exit_code = if recovery_required {
@@ -468,8 +544,25 @@ where
     })
 }
 
-/// Reconcile restored monotonic floor vectors against a fresh anchor read and verified endpoint
-/// receipts.
+/// Reconcile restored monotonic floor vectors against an authenticated
+/// [`AssertedReconcileAnchorRead`] and verified endpoint receipts.
+///
+/// Raw kernel [`AnchorRead`] values are rejected at compile time so callers outside the
+/// authenticated freshness-anchor boundary cannot supply forged verified anchor observations:
+///
+/// ```compile_fail
+/// use munio_app::trust::reconcile_restored_floors;
+/// use munio_contracts::ids::TenantId;
+/// use munio_kernel::trust::{AnchorRead, FloorVector, RestoredFloorObservation};
+///
+/// fn raw_anchor_rejected(tid: &TenantId, restored: &RestoredFloorObservation, floors: FloorVector) {
+///     let raw = AnchorRead::AssertedFreshVerified {
+///         tenant_id: tid.clone(),
+///         floors,
+///     };
+///     let _ = reconcile_restored_floors(tid, restored, &raw, &[], 10);
+/// }
+/// ```
 ///
 /// # Errors
 ///
@@ -477,14 +570,15 @@ where
 pub fn reconcile_restored_floors(
     expected_tenant: &TenantId,
     restored: &RestoredFloorObservation,
-    anchor: &AnchorRead,
+    anchor: &AssertedReconcileAnchorRead,
     receipts: &[FloorReceiptObservation],
     max_receipt_advance: u64,
 ) -> Result<FloorVector, AppError> {
+    let kernel_anchor = to_kernel_anchor_read(anchor);
     match reconcile(
         expected_tenant,
         restored,
-        anchor,
+        &kernel_anchor,
         receipts,
         max_receipt_advance,
     ) {
@@ -529,8 +623,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fmt;
 
-    use munio_contracts::ports::{AnchorAckRecord, ReceiptId};
-    use munio_kernel::trust::{AnchoredCheckpoint, AssertedReplayChain};
+    use munio_contracts::ports::{
+        AnchorAckRecord, AnchoredFloorSnapshot, AnchoredReplayOrigin, ReceiptId,
+    };
 
     use super::*;
 
@@ -1473,9 +1568,103 @@ mod tests {
     }
 
     #[test]
+    fn asserted_anchor_read_conversions_preserve_all_variants_and_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant("0123456789ab")?;
+        let digest = Sha512Digest::from_bytes([0x44; 64]);
+        let origin_digest = Sha512Digest::from_bytes([0x55; 64]);
+
+        let cp = AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 5,
+            state_digest: digest,
+        })?;
+        assert_eq!(
+            to_kernel_restore_anchor_read(&AssertedRestoreAnchorRead::asserted_verified(
+                cp.clone(),
+                None,
+            )),
+            RestoreAnchorRead::AssertedFreshVerified {
+                tenant_id: tid.clone(),
+                anchor_epoch: 5,
+                anchor_digest: digest,
+                replay_chain: AssertedReplayChain::Incomplete,
+            }
+        );
+        assert_eq!(
+            to_kernel_restore_anchor_read(&AssertedRestoreAnchorRead::asserted_verified(
+                cp,
+                Some(AnchoredReplayOrigin {
+                    epoch: 3,
+                    digest: origin_digest,
+                }),
+            )),
+            RestoreAnchorRead::AssertedFreshVerified {
+                tenant_id: tid.clone(),
+                anchor_epoch: 5,
+                anchor_digest: digest,
+                replay_chain: AssertedReplayChain::AssertedComplete {
+                    origin: AnchoredCheckpoint {
+                        epoch: 3,
+                        digest: origin_digest,
+                    },
+                },
+            }
+        );
+        assert_eq!(
+            to_kernel_restore_anchor_read(&AssertedRestoreAnchorRead::stale()),
+            RestoreAnchorRead::Stale
+        );
+        assert_eq!(
+            to_kernel_restore_anchor_read(&AssertedRestoreAnchorRead::missing()),
+            RestoreAnchorRead::Missing
+        );
+        assert_eq!(
+            to_kernel_restore_anchor_read(&AssertedRestoreAnchorRead::unverifiable()),
+            RestoreAnchorRead::Unverifiable
+        );
+
+        let snap = AnchoredFloorSnapshot {
+            trust_floor: 7,
+            revocation_epoch: 8,
+            profile_epoch: 9,
+            recovery_generation: 10,
+        };
+        assert_eq!(
+            to_kernel_anchor_read(&AssertedReconcileAnchorRead::asserted_verified(
+                tid.clone(),
+                snap,
+            )),
+            AnchorRead::AssertedFreshVerified {
+                tenant_id: tid,
+                floors: FloorVector {
+                    trust_floor: 7,
+                    revocation_epoch: 8,
+                    profile_epoch: 9,
+                    recovery_generation: 10,
+                },
+            }
+        );
+        assert_eq!(
+            to_kernel_anchor_read(&AssertedReconcileAnchorRead::stale()),
+            AnchorRead::Stale
+        );
+        assert_eq!(
+            to_kernel_anchor_read(&AssertedReconcileAnchorRead::missing()),
+            AnchorRead::Missing
+        );
+        assert_eq!(
+            to_kernel_anchor_read(&AssertedReconcileAnchorRead::unverifiable()),
+            AnchorRead::Unverifiable
+        );
+        Ok(())
+    }
+
+    #[test]
     fn restore_check_reconcile_and_idempotent_receipts_enforce_fail_closed_semantics()
     -> Result<(), Box<dyn std::error::Error>> {
         let tid = tenant("0123456789ab")?;
+        let other_tid = tenant("fedcba987654")?;
         let digest = Sha512Digest::from_bytes([0x44; 64]);
         let other_digest = Sha512Digest::from_bytes([0x55; 64]);
         let mut store = MemFloorStore::default();
@@ -1488,88 +1677,128 @@ mod tests {
             },
         );
 
-        let admit = check_restore_admission(
-            &store,
-            &tid,
-            &tid,
-            2,
-            &digest,
-            &RestoreAnchorRead::AssertedFreshVerified {
-                tenant_id: tid.clone(),
-                anchor_epoch: 2,
-                anchor_digest: digest,
-                replay_chain: AssertedReplayChain::Incomplete,
-            },
-        )?;
+        let anchor_cp2 = AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 2,
+            state_digest: digest,
+        })?;
+        let verified_no_replay =
+            AssertedRestoreAnchorRead::asserted_verified(anchor_cp2.clone(), None);
+
+        let admit = check_restore_admission(&store, &tid, &tid, 2, &digest, &verified_no_replay)?;
         assert_eq!(admit.decision, RestoreDecision::Admit);
         assert_eq!(admit.decision_str(), "admit");
         assert!(!admit.recovery_required);
         assert_eq!(admit.exit_code, MunioExitCode::Ok);
 
-        let missing =
-            check_restore_admission(&store, &tid, &tid, 2, &digest, &RestoreAnchorRead::Missing)?;
-        assert_eq!(missing.decision, RestoreDecision::Refused);
-        assert_eq!(missing.decision_str(), "refused");
-        assert!(missing.recovery_required);
-        assert_eq!(missing.exit_code, MunioExitCode::PolicyRefused);
+        for non_admitting in [
+            AssertedRestoreAnchorRead::missing(),
+            AssertedRestoreAnchorRead::stale(),
+            AssertedRestoreAnchorRead::unverifiable(),
+        ] {
+            let refused = check_restore_admission(&store, &tid, &tid, 2, &digest, &non_admitting)?;
+            assert_eq!(refused.decision, RestoreDecision::Refused);
+            assert_eq!(refused.decision_str(), "refused");
+            assert!(refused.recovery_required);
+            assert_eq!(refused.exit_code, MunioExitCode::PolicyRefused);
+        }
 
-        let mismatch = check_restore_admission(
-            &store,
+        // Cross-tenant backup or foreign-tenant anchor observation fails closed.
+        let wrong_backup_tenant =
+            check_restore_admission(&store, &tid, &other_tid, 2, &digest, &verified_no_replay)?;
+        assert_eq!(wrong_backup_tenant.decision, RestoreDecision::Refused);
+        assert!(wrong_backup_tenant.recovery_required);
+
+        let foreign_anchor = AssertedRestoreAnchorRead::asserted_verified(
+            AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+                tenant_id: other_tid.clone(),
+                epoch: 2,
+                state_digest: digest,
+            })?,
+            None,
+        );
+        let wrong_anchor_tenant =
+            check_restore_admission(&store, &tid, &tid, 2, &digest, &foreign_anchor)?;
+        assert_eq!(wrong_anchor_tenant.decision, RestoreDecision::Refused);
+        assert!(wrong_anchor_tenant.recovery_required);
+
+        // Local durable floor strictly above anchor epoch fails closed as AheadOfAnchor
+        // (refusing silent rollback even when backup matches the stale anchor).
+        let mut higher_local_store = MemFloorStore::default();
+        higher_local_store.floors.insert(
+            tid.clone(),
+            FloorCheckpoint {
+                tenant_id: tid.clone(),
+                epoch: 4,
+                state_digest: other_digest,
+            },
+        );
+        let local_higher = check_restore_admission(
+            &higher_local_store,
             &tid,
             &tid,
             2,
-            &other_digest,
-            &RestoreAnchorRead::AssertedFreshVerified {
-                tenant_id: tid.clone(),
-                anchor_epoch: 2,
-                anchor_digest: digest,
-                replay_chain: AssertedReplayChain::Incomplete,
-            },
+            &digest,
+            &verified_no_replay,
         )?;
+        assert_eq!(local_higher.local_epoch, 4);
+        assert_eq!(local_higher.decision, RestoreDecision::AheadOfAnchor);
+        assert!(local_higher.recovery_required);
+        assert_eq!(local_higher.exit_code, MunioExitCode::PolicyRefused);
+
+        // Backup behind anchor without complete replay evidence fails closed as Refused.
+        let anchor_cp4 = AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+            tenant_id: tid.clone(),
+            epoch: 4,
+            state_digest: other_digest,
+        })?;
+        let verified_anchor4_no_replay =
+            AssertedRestoreAnchorRead::asserted_verified(anchor_cp4, None);
+        let behind_without_replay = check_restore_admission(
+            &higher_local_store,
+            &tid,
+            &tid,
+            2,
+            &digest,
+            &verified_anchor4_no_replay,
+        )?;
+        assert_eq!(behind_without_replay.decision, RestoreDecision::Refused);
+        assert!(behind_without_replay.recovery_required);
+        assert_eq!(
+            behind_without_replay.exit_code,
+            MunioExitCode::PolicyRefused
+        );
+
+        let mismatch =
+            check_restore_admission(&store, &tid, &tid, 2, &other_digest, &verified_no_replay)?;
         assert_eq!(mismatch.decision, RestoreDecision::DigestMismatch);
         assert_eq!(mismatch.decision_str(), "digest_mismatch");
 
-        let replay = check_restore_admission(
-            &store,
-            &tid,
-            &tid,
-            1,
-            &other_digest,
-            &RestoreAnchorRead::AssertedFreshVerified {
-                tenant_id: tid.clone(),
-                anchor_epoch: 2,
-                anchor_digest: digest,
-                replay_chain: AssertedReplayChain::AssertedComplete {
-                    origin: AnchoredCheckpoint {
-                        epoch: 1,
-                        digest: other_digest,
-                    },
-                },
-            },
-        )?;
+        let verified_with_replay = AssertedRestoreAnchorRead::asserted_verified(
+            anchor_cp2,
+            Some(AnchoredReplayOrigin {
+                epoch: 1,
+                digest: other_digest,
+            }),
+        );
+        let replay =
+            check_restore_admission(&store, &tid, &tid, 1, &other_digest, &verified_with_replay)?;
         assert_eq!(replay.decision, RestoreDecision::ReplayRequired);
         assert_eq!(replay.decision_str(), "replay_required");
 
-        let ahead = check_restore_admission(
-            &store,
-            &tid,
-            &tid,
-            5,
-            &digest,
-            &RestoreAnchorRead::AssertedFreshVerified {
-                tenant_id: tid.clone(),
-                anchor_epoch: 2,
-                anchor_digest: digest,
-                replay_chain: AssertedReplayChain::Incomplete,
-            },
-        )?;
+        let ahead = check_restore_admission(&store, &tid, &tid, 5, &digest, &verified_no_replay)?;
         assert_eq!(ahead.decision, RestoreDecision::AheadOfAnchor);
         assert_eq!(ahead.decision_str(), "ahead_of_anchor");
 
         store.fail_read = true;
-        let Err(read_err) =
-            check_restore_admission(&store, &tid, &tid, 2, &digest, &RestoreAnchorRead::Missing)
-        else {
+        let Err(read_err) = check_restore_admission(
+            &store,
+            &tid,
+            &tid,
+            2,
+            &digest,
+            &AssertedRestoreAnchorRead::missing(),
+        ) else {
             return Err("expected floor store read error during restore check".into());
         };
         assert_eq!(read_err.code(), "floor_store_read_failed");
@@ -1581,25 +1810,103 @@ mod tests {
             profile_epoch: 1,
             recovery_generation: 1,
         };
+        let base_snap = AnchoredFloorSnapshot {
+            trust_floor: base.trust_floor,
+            revocation_epoch: base.revocation_epoch,
+            profile_epoch: base.profile_epoch,
+            recovery_generation: base.recovery_generation,
+        };
+        let verified_reconcile_anchor =
+            AssertedReconcileAnchorRead::asserted_verified(tid.clone(), base_snap);
         let reconciled = reconcile_restored_floors(
             &tid,
             &RestoredFloorObservation::AssertedVerified {
                 tenant_id: tid.clone(),
                 floors: base,
             },
-            &AnchorRead::AssertedFreshVerified {
-                tenant_id: tid.clone(),
-                floors: base,
-            },
+            &verified_reconcile_anchor,
             &[],
             10,
         )?;
         assert_eq!(reconciled.recovery_generation, 2);
 
+        // Verified receipts advance monotonic floors within `max_receipt_advance`, and receipts
+        // exceeding `max_receipt_advance` fail closed with `recovery_required`.
+        let receipt_within = FloorReceiptObservation::AssertedVerified {
+            tenant_id: tid.clone(),
+            floors: FloorVector {
+                trust_floor: 5,
+                revocation_epoch: 4,
+                profile_epoch: 2,
+                recovery_generation: 1,
+            },
+        };
+        let reconciled_with_receipt = reconcile_restored_floors(
+            &tid,
+            &RestoredFloorObservation::AssertedVerified {
+                tenant_id: tid.clone(),
+                floors: base,
+            },
+            &verified_reconcile_anchor,
+            &[receipt_within],
+            10,
+        )?;
+        assert_eq!(reconciled_with_receipt.trust_floor, 5);
+        assert_eq!(reconciled_with_receipt.revocation_epoch, 4);
+        assert_eq!(reconciled_with_receipt.profile_epoch, 2);
+        assert_eq!(reconciled_with_receipt.recovery_generation, 2);
+
+        let receipt_excess = FloorReceiptObservation::AssertedVerified {
+            tenant_id: tid.clone(),
+            floors: FloorVector {
+                trust_floor: 20,
+                revocation_epoch: 2,
+                profile_epoch: 1,
+                recovery_generation: 1,
+            },
+        };
+        let Err(excess_err) = reconcile_restored_floors(
+            &tid,
+            &RestoredFloorObservation::AssertedVerified {
+                tenant_id: tid.clone(),
+                floors: base,
+            },
+            &verified_reconcile_anchor,
+            &[receipt_excess],
+            10,
+        ) else {
+            return Err("expected recovery required error for excessive receipt advance".into());
+        };
+        assert_eq!(excess_err.code(), "recovery_required");
+        assert_eq!(excess_err.exit_code(), MunioExitCode::PolicyRefused);
+
+        // Missing, stale, unverifiable, and foreign-tenant anchor observations all fail closed.
+        for bad_anchor in [
+            AssertedReconcileAnchorRead::missing(),
+            AssertedReconcileAnchorRead::stale(),
+            AssertedReconcileAnchorRead::unverifiable(),
+            AssertedReconcileAnchorRead::asserted_verified(other_tid, base_snap),
+        ] {
+            let Err(rec_err) = reconcile_restored_floors(
+                &tid,
+                &RestoredFloorObservation::AssertedVerified {
+                    tenant_id: tid.clone(),
+                    floors: base,
+                },
+                &bad_anchor,
+                &[],
+                10,
+            ) else {
+                return Err("expected recovery required error for bad reconcile anchor".into());
+            };
+            assert_eq!(rec_err.code(), "recovery_required");
+            assert_eq!(rec_err.exit_code(), MunioExitCode::PolicyRefused);
+        }
+
         let Err(rec_err) = reconcile_restored_floors(
             &tid,
             &RestoredFloorObservation::Unverified,
-            &AnchorRead::Missing,
+            &AssertedReconcileAnchorRead::missing(),
             &[],
             10,
         ) else {

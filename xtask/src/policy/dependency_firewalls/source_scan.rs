@@ -1245,11 +1245,14 @@ mod tests {
 
         validate_anchor_witness_gate_source_usage(&metadata)?;
 
-        // Production call in `munio-app` (`src/lib.rs` control) fails closed.
+        // Production call in `munio-app` (`src/lib.rs` control) fails closed across all
+        // witness-gated constructors (ack, restore-anchor, and reconcile-anchor reads).
         let clean_app_lib =
             fs::read_to_string(app_dir.join("src/lib.rs")).map_err(|e| e.to_string())?;
         for bad_snippet in [
             "pub fn forge() { AnchorAckRecord::asserted_verified(); }\n",
+            "pub fn forge_restore() { AssertedRestoreAnchorRead::asserted_verified(); }\n",
+            "pub fn forge_reconcile() { AssertedReconcileAnchorRead::asserted_verified(); }\n",
             "pub fn forge_raw() { AnchorAckRecord::r#asserted_verified(); }\n",
             "#[cfg(any(test, unix))]\nfn sneaky() { AnchorAckRecord::asserted_verified(); }\n",
         ] {

@@ -75,17 +75,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     into `munio-contracts::ports` (preserving public fields on `PendingAdvance`, encapsulating
     `AnchorAckRecord` fields, and making `AnchorAckState` opaque), replaced
     `munio-kernel::trust::MAX_RECONCILABLE_FLOOR` with
-    `munio-contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`, and gated asserted-verified witness
-    constructors (`AssertedAnchorCheckpoint::asserted_verified`,
-    `AnchorAckRecord::asserted_verified`, `AnchorAckState::asserted_verified`) behind the
+    `munio-contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`, added opaque witness-gated restore and
+    reconciliation anchor observations (`AssertedRestoreAnchorRead`,
+    `AssertedReconcileAnchorRead`), and gated asserted-verified witness constructors
+    (`AssertedAnchorCheckpoint::asserted_verified`, `AnchorAckRecord::asserted_verified`,
+    `AnchorAckState::asserted_verified`, `AssertedRestoreAnchorRead::asserted_verified`,
+    `AssertedReconcileAnchorRead::asserted_verified`) behind the
     `munio-contracts/anchor-witness-gate` feature.
   - Updated `munio-contracts::ports` and adapters: `FreshnessAnchor::latest_anchor` now returns
     `Result<Option<AssertedAnchorCheckpoint>, Self::Error>`, `FreshnessAnchor::acknowledge` is
     replaced by `FreshnessAnchor::acknowledge_pending` returning `AnchorAckState` with
     `FreshnessAnchor::Error: FreshnessAnchorError`, `DurableReceiptStore::Error` now requires
     `ReceiptStoreError`, `AnchoredFloorStore` adds the anchor-first persistence port implemented by
-    `munio-store-local`, and `munio-trust-anchor` adapters now emit asserted-verified checkpoints
-    and acknowledgements through `anchor-witness-gate`.
+    `munio-store-local`, `munio-app::trust::{check_restore_admission, reconcile_restored_floors}`
+    now require witness-gated `AssertedRestoreAnchorRead` / `AssertedReconcileAnchorRead` inputs,
+    and `munio-trust-anchor` adapters now emit asserted-verified checkpoints, acknowledgements,
+    restore anchor reads, and reconciliation anchor reads through `anchor-witness-gate`.
   - Registered all seven `munio-app` decision modules in `ci/gates.toml` (`>= 95%` per-file line
     coverage and `0` surviving mutants) and enforced workspace dependency and Cargo-target-derived
     source firewalls in `xtask` isolating `munio-app` from management stores (`munio-store-*`),

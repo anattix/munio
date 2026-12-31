@@ -14,7 +14,9 @@ default = []
 custody-seal-gate = []
 # Opt-in API-surface feature gate exposing anchor-verification witness constructors
 # (`AssertedAnchorCheckpoint::asserted_verified`, `AnchorAckRecord::asserted_verified`,
-# `AnchorAckState::asserted_verified`) strictly for authenticated anchor verification boundaries.
+# `AnchorAckState::asserted_verified`, `AssertedRestoreAnchorRead::asserted_verified`,
+# `AssertedReconcileAnchorRead::asserted_verified`) strictly for authenticated anchor verification
+# boundaries.
 anchor-witness-gate = []
 
 [dev-dependencies]
