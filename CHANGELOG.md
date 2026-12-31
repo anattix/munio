@@ -355,6 +355,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Deterministic UTC date conversion mutation coverage (`xtask`):**
+  Extracted `utc_date_from_unix_secs` from `current_utc_date` in `xtask/src/policy/mod.rs` and
+  added fixed-timestamp boundary and intraday offset tests so mutating `/` to `%` is caught
+  deterministically at every hour of the day instead of depending on runner wall-clock time.
 - **Subprocess LLVM coverage isolation and byte-gate test determinism (`xtask`, `munio-store-local`, `munio-trust-anchor`):**
   Redirected `LLVM_PROFILE_FILE` into a test-scoped temporary directory for abruptly-killed
   self-re-exec test helpers in `xtask/src/hygiene/tests/git.rs` and
