@@ -444,26 +444,28 @@ pub fn encode_sasl_response(client_final: &[u8]) -> Result<Vec<u8>, PgStoreError
 /// missing its trailing empty terminator.
 pub fn parse_sasl_mechanisms(payload: &[u8]) -> Result<Vec<String>, PgStoreError> {
     let mut mechanisms = Vec::new();
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        let Some(rel_nul) = payload[pos..].iter().position(|&b| b == 0) else {
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let Some(rel_nul) = rest.iter().position(|&b| b == 0) else {
             return Err(PgStoreError::WireProtocol(
                 "unterminated mechanism name in AuthenticationSASL".to_owned(),
             ));
         };
-        if rel_nul == 0 {
-            if pos + 1 != payload.len() {
+        let (raw_name, tail) = rest.split_at(rel_nul);
+        let next_rest = tail.get(1..).unwrap_or_default();
+        if raw_name.is_empty() {
+            if !next_rest.is_empty() {
                 return Err(PgStoreError::WireProtocol(
                     "trailing bytes after AuthenticationSASL mechanism list terminator".to_owned(),
                 ));
             }
             return Ok(mechanisms);
         }
-        let name = core::str::from_utf8(&payload[pos..pos + rel_nul]).map_err(|err| {
+        let name = core::str::from_utf8(raw_name).map_err(|err| {
             PgStoreError::WireProtocol(format!("invalid UTF-8 in SASL mechanism list: {err}"))
         })?;
         mechanisms.push(name.to_owned());
-        pos += rel_nul + 1;
+        rest = next_rest;
     }
     Err(PgStoreError::WireProtocol(
         "missing empty terminator in AuthenticationSASL mechanism list".to_owned(),
