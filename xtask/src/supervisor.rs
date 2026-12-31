@@ -5,7 +5,6 @@
 //! evaluation live here under `[coverage.xtask_decisions]`.
 
 use std::ffi::OsString;
-#[cfg(any(unix, test))]
 use std::fs;
 #[cfg(any(unix, test))]
 use std::io::ErrorKind;
@@ -385,17 +384,34 @@ fn format_path_io_error(action: &str, path: &Path, err: &std::io::Error) -> Stri
     format!("{action} `{}`: {err}", path.display())
 }
 
-/// Resolve the base directory used for bounded-step supervisor status directories.
+/// Resolve the base directory used for bounded-step supervisor status and xtask scratch
+/// directories.
 ///
-/// Defaults in production to [`std::env::temp_dir`] (accepting an explicit test-only
-/// `override_dir` when non-empty) and normalizes the result to an absolute path via
-/// [`std::path::absolute`] so parent and child processes with distinct working directories
-/// always agree on the status-file location.
-pub(crate) fn resolve_temp_base_dir(override_dir: Option<OsString>) -> Result<PathBuf, String> {
-    let raw = override_dir
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+/// Resolution priority:
+/// 1. Explicit non-empty `override_dir` (normalized via [`std::path::absolute`]).
+/// 2. Explicit non-empty `runner_temp` (e.g., `RUNNER_TEMP` in CI), which MUST be an absolute path
+///    pointing to an existing directory (otherwise fails closed with `invalid-runner-temp-dir`).
+/// 3. OS fallback [`std::env::temp_dir`] normalized via [`std::path::absolute`].
+pub(crate) fn resolve_temp_base_dir(
+    override_dir: Option<OsString>,
+    runner_temp: Option<OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(value) = override_dir.filter(|value| !value.is_empty()) {
+        let raw = PathBuf::from(value);
+        return std::path::absolute(&raw).map_err(|err| {
+            format_path_io_error("failed to resolve absolute temp base dir", &raw, &err)
+        });
+    }
+    if let Some(value) = runner_temp.filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(value);
+        if !candidate.is_absolute() || !fs::metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+            return Err("invalid-runner-temp-dir".to_owned());
+        }
+        return std::path::absolute(&candidate).map_err(|err| {
+            format_path_io_error("failed to resolve absolute temp base dir", &candidate, &err)
+        });
+    }
+    let raw = std::env::temp_dir();
     std::path::absolute(&raw)
         .map_err(|err| format_path_io_error("failed to resolve absolute temp base dir", &raw, &err))
 }
@@ -632,7 +648,7 @@ mod tests {
     }
 
     fn create_test_temp_dir(prefix: &str) -> Result<PathBuf, String> {
-        let base = resolve_temp_base_dir(test_temp_dir_override())?;
+        let base = resolve_temp_base_dir(test_temp_dir_override(), None)?;
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -857,7 +873,8 @@ mod tests {
             matches!(rel_err, Err(ref msg) if msg.starts_with("blocked:") && msg.contains("must be absolute"))
         );
 
-        let status_file = resolve_temp_base_dir(test_temp_dir_override())?.join("exit-status");
+        let status_file =
+            resolve_temp_base_dir(test_temp_dir_override(), None)?.join("exit-status");
         let status_str = status_file.to_string_lossy().into_owned();
 
         // Non-Linux rejects positive memory ceilings and accepts None / Some(0).
@@ -918,16 +935,47 @@ mod tests {
     #[test]
     fn resolve_temp_base_dir_and_completed_exit_code_handle_edge_cases() -> Result<(), String> {
         let default_dir = std::path::absolute(std::env::temp_dir()).map_err(|e| e.to_string())?;
-        assert_eq!(resolve_temp_base_dir(None)?, default_dir);
-        assert_eq!(resolve_temp_base_dir(Some(OsString::new()))?, default_dir);
+        assert_eq!(resolve_temp_base_dir(None, None)?, default_dir);
+        assert_eq!(
+            resolve_temp_base_dir(Some(OsString::new()), Some(OsString::new()))?,
+            default_dir
+        );
         let expected_custom =
             std::path::absolute(Path::new("munio-custom-tmp")).map_err(|e| e.to_string())?;
-        let resolved_custom = resolve_temp_base_dir(Some(OsString::from("munio-custom-tmp")))?;
+        let resolved_custom =
+            resolve_temp_base_dir(Some(OsString::from("munio-custom-tmp")), None)?;
         assert!(resolved_custom.is_absolute());
         assert_eq!(resolved_custom, expected_custom);
 
         let dir = create_test_temp_dir("munio-xtask-supervisor-status")?;
         let _guard = TestDirCleanup(dir.clone());
+        let expected_runner = std::path::absolute(&dir).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_temp_base_dir(None, Some(dir.as_os_str().to_os_string()))?,
+            expected_runner
+        );
+        assert_eq!(
+            resolve_temp_base_dir(
+                Some(OsString::from("munio-custom-tmp")),
+                Some(dir.as_os_str().to_os_string()),
+            )?,
+            expected_custom
+        );
+        assert_eq!(
+            resolve_temp_base_dir(None, Some(OsString::from("relative-runner-temp"))),
+            Err("invalid-runner-temp-dir".to_owned())
+        );
+        let missing_runner = dir.join("does-not-exist");
+        assert_eq!(
+            resolve_temp_base_dir(None, Some(missing_runner.as_os_str().to_os_string())),
+            Err("invalid-runner-temp-dir".to_owned())
+        );
+        let file_runner = dir.join("runner-is-file");
+        fs::write(&file_runner, "not a dir").map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_temp_base_dir(None, Some(file_runner.as_os_str().to_os_string())),
+            Err("invalid-runner-temp-dir".to_owned())
+        );
         let missing = dir.join("missing");
         assert_eq!(read_completed_exit_code(&missing), Ok(None));
 

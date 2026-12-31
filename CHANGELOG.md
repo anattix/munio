@@ -15,6 +15,19 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
+  confinement (`xtask`, `.github/workflows/ci.yml`):**
+  - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured
+    diagnostics (mode, reason, changed-path classification, affected packages, reverse-dependency
+    closure, closure/selected/declared target counts, shard count, and preparation failure class)
+    strictly outside the repository
+    checkout and outside canonical plan stdout while keeping the canonical plan schema, digest,
+    modes, and reasons byte-identical.
+  - Wired the CI `mutation-plan` job to write diagnostics under `${RUNNER_TEMP}` and append a
+    summary to `${GITHUB_STEP_SUMMARY}`, bound the `mutation-plan` job contract in `xtask` matrix
+    policy validation, routed `xtask` temporary scratch directories under `RUNNER_TEMP` when set,
+    and logged per-shard `cargo-mutants` baseline and build/test phase timings from `outcomes.json`
+    before scratch cleanup.
 - **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
   `.github/PULL_REQUEST_TEMPLATE.md`):**
   - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,
@@ -70,6 +83,37 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Linux privileged host adapter backend and local IPC transport (`munio-host-linux`, `xtask`, `ci/gates.toml`, `governance/exceptions.toml`, `supply-chain/config.toml`):**
   - Added the `#![forbid(unsafe_code)]` `munio-host-linux` crate implementing `munio_host::HostStepBackend` for all seven typed host actions (`InspectFacts`, `ManageFile`, `ApplyPolicySetting`, `ManageService`, `ManagePackage`, `ScheduleReboot`, and `VerifyPostcondition`), fail-closed Linux path/mode/identifier/sysctl confinement (supporting dot- and slash-separated `sysctl(8)` encodings), deterministic Linux `os-release` (`/etc/os-release` with `/usr/lib/os-release` fallback), `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/sys/kernel/random/boot_id`, `/sys/class/net`, and security-posture evidence parsers, monotonic deadline-bounded Unix domain socket IPC and `SO_PEERCRED` peer-identity validation, and target-gated Linux OS adapters using safe `rustix` (`O_PATH | O_NOFOLLOW` leaf verification, `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` and `ENOSYS`/`EPERM` fallback to dirfd-anchored `O_NOFOLLOW` `openat`, trusted ancestor-walk directory authority checks, sysroot-confined fact and sysfs symlink traversal, owner-only `0600` staged creation with POSIX access ACL clearing and `fchown`-before-`fchmod` ordering, live atomic `EnsurePresent` via a `LinuxContentSource` seam with `linux-managed-file-too-large` bounded replacement, confined `EnsureAbsent` removal with post-mutation durability failure evidence preservation, live `InspectFacts` / `FileDigest` / `BootGeneration`, and explicit fail-closed errors for unattached service, package, policy, and reboot runners).
   - Added four bounded Kani proofs covering Linux managed-root confinement, `/proc/sys` sysctl path mapping, file mode bit restrictions, and IPC timeout/`SO_PEERCRED` bounds, and extended `xtask` dependency firewalls to isolate `munio-host-linux` from management-plane surfaces, trust-anchor, and management stores while enforcing per-crate `rustix` feature ceilings.
+- **Telemetry export pipeline, cardinality-guarded metrics, and OCSF bridges (`munio-telemetry`):**
+  - Added `crates/munio-telemetry` providing pinned OTLP `1.12.0` (`OtlpGrpc` binary Protobuf
+    with gRPC framing, `OtlpHttp`, `GrafanaLokiOtlp` relying on native OTLP log attributes for
+    structured metadata, `GrafanaMimirOtlp`, `GrafanaTempoOtlp` accepting both `/v1/traces` and
+    `/otlp/v1/traces`) and strictly separated Splunk HEC (`/services/collector/event`,
+    `application/json`, fractional epoch seconds, configurable request byte ceiling) encoders
+    with opaque `TokenSecretRef` handles outside plans, configuration-bound tenant routing
+    (`munio.tenant_id` / Grafana `X-Scope-OrgID`, requiring caller-authenticated `TenantId`
+    inputs and binding authenticated evidence records to their verified tenant), Unicode
+    control/bidi/invisible-format input validation, rejection of normalized tenant-alias and
+    reserved system attributes, and explicit non-retention markers
+    (`munio.retention_proof = "not_durable_compliance_retention"`).
+  - Enforced zero sampling, fail-closed unroutable rejection (`NoRoutableDestination`), and typed
+    total-admission-failure reporting (`ProtectedRecordNotAdmitted`) for protected classes
+    (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`), unbiased 64-bit deterministic
+    permille sampling for `OperationalTrace`, post-OTLP-wrapping record body budgets, bounded
+    per-destination item-count and full inline+heap+`VecDeque`-spare byte queues with atomic
+    in-flight capacity reservations across timeout/refill/late-recovery transitions and
+    queue-order operational eviction (preserving order within each returned ready batch when
+    backoff-delayed items are skipped), non-blocking borrowed-slice batch
+    packing with MCJ-1, protobuf, and Splunk HEC byte ceilings plus per-item encoding isolation,
+    isolated concurrent per-destination transport dispatch with bounded send timeouts and
+    cooperative cancellation, spec-conformant OTLP `1.12.0` empty, non-ASCII/unprintable
+    warning-preserving, and count-only partial-success handling distinct from bounded indexed
+    partial rejections, a fail-closed `LocalEvidenceStorageQuota` work gate, a closed 19-metric
+    low-cardinality dashboard catalog (including `munio.telemetry.export_protected_drops_total`)
+    with aligned 64-byte destination IDs, label allowlist/denylist, and rollback-safe exclusive
+    per-metric series admission, OCSF `1.10.0` bridges for `AuthenticatedEvidence`
+    (`munio-evidence`) and host process observations (`1007` with required initiating `actor`),
+    and native-only public API activity audit (`class_uid = None`, proposed `6003` pending
+    ratification), backed by eight bounded Kani proof harnesses.
 - **Mode-neutral application orchestration crate and canonical anchor/store port contracts
   (`munio-app`, `munio-contracts`, `munio-kernel`, `munio-trust-anchor`, `munio-store-local`,
   `xtask`, `ci/gates.toml`):**
