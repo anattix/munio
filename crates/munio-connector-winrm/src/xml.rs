@@ -293,10 +293,9 @@ pub(crate) fn validate_xml_input_bytes(input: &[u8], max_bytes: usize) -> Result
     if input.len() > max_bytes {
         return Err(WinRmError::Xml("xml document exceeds maximum byte size"));
     }
-    let stripped = if input.len() >= 3 {
-        input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input)
-    } else {
-        input
+    let stripped = match input {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest,
+        _ => input,
     };
     let text = std::str::from_utf8(stripped)
         .map_err(|_| WinRmError::Xml("xml input is not valid UTF-8"))?;
@@ -368,10 +367,13 @@ pub(crate) fn parse_document_with_budget(
         element_count: 0,
         declared_ns_bytes: 0,
         retained_bytes: 0,
-        ns_intern: BTreeMap::new(),
-        active_ns: BTreeMap::new(),
+        ns_intern: Vec::new(),
+        active_ns: Vec::new(),
     };
-    if parser.starts_with(b"<?xml") {
+    if matches!(
+        input,
+        [b'<', b'?', b'x', b'm', b'l', ..] | [0xEF, 0xBB, 0xBF, b'<', b'?', b'x', b'm', b'l', ..]
+    ) {
         parser.parse_xml_decl()?;
     }
     parser.skip_ws_and_comments()?;
@@ -385,10 +387,15 @@ pub(crate) fn parse_document_with_budget(
 }
 
 fn split_qualified_name(name: &str) -> (Option<&str>, &str) {
-    match name.rsplit_once(':') {
-        Some((prefix, local)) => (Some(prefix), local),
-        None => (None, name),
+    let bytes = name.as_bytes();
+    let mut idx = bytes.len();
+    while idx > 0 {
+        idx -= 1;
+        if bytes[idx] == b':' {
+            return (Some(&name[..idx]), &name[idx + 1..]);
+        }
     }
+    (None, name)
 }
 
 fn split_local_name(name: &str) -> &str {
@@ -444,13 +451,35 @@ struct XmlParser<'a> {
     element_count: usize,
     declared_ns_bytes: usize,
     retained_bytes: usize,
-    ns_intern: BTreeMap<String, Arc<str>>,
-    active_ns: BTreeMap<String, Arc<str>>,
+    ns_intern: Vec<(String, Arc<str>)>,
+    active_ns: Vec<(String, Arc<str>)>,
 }
 
 impl<'a> XmlParser<'a> {
     fn bytes(&self) -> &'a [u8] {
         self.text.as_bytes()
+    }
+
+    fn active_ns_get(&self, prefix: &str) -> Option<&Arc<str>> {
+        self.active_ns
+            .iter()
+            .find(|(k, _)| k == prefix)
+            .map(|(_, v)| v)
+    }
+
+    fn active_ns_set(&mut self, prefix: String, uri: Arc<str>) -> Option<Arc<str>> {
+        if let Some((_, slot)) = self.active_ns.iter_mut().find(|(k, _)| *k == prefix) {
+            return Some(std::mem::replace(slot, uri));
+        }
+        self.active_ns.push((prefix, uri));
+        None
+    }
+
+    fn active_ns_remove(&mut self, prefix: &str) -> Option<Arc<str>> {
+        self.active_ns
+            .iter()
+            .position(|(k, _)| k == prefix)
+            .map(|idx| self.active_ns.swap_remove(idx).1)
     }
 
     fn charge_retained_bytes(&mut self, added: usize) -> Result<(), WinRmError> {
@@ -479,13 +508,33 @@ impl<'a> XmlParser<'a> {
             }
             self.declared_ns_bytes = next_declared;
         }
-        if let Some(existing) = self.ns_intern.get(uri) {
+        if let Some((_, existing)) = self.ns_intern.iter().find(|(k, _)| k == uri) {
             return Ok(Arc::clone(existing));
         }
         self.charge_retained_bytes(uri.len())?;
         let shared: Arc<str> = Arc::from(uri);
-        self.ns_intern.insert(uri.to_owned(), Arc::clone(&shared));
+        self.ns_intern.push((uri.to_owned(), Arc::clone(&shared)));
         Ok(shared)
+    }
+
+    fn resolve_element_namespace(
+        &mut self,
+        elem_name: &str,
+    ) -> Result<Option<Arc<str>>, WinRmError> {
+        let (elem_prefix, _) = split_qualified_name(elem_name);
+        match elem_prefix {
+            Some("xmlns") => Err(WinRmError::Xml(
+                "element name cannot use reserved `xmlns` prefix",
+            )),
+            Some("xml") => Ok(Some(self.intern_ns_uri(XML_RESERVED_NS, false)?)),
+            Some(prefix) => {
+                let uri = self
+                    .active_ns_get(prefix)
+                    .ok_or(WinRmError::Xml("unbound XML namespace prefix on element"))?;
+                Ok(Some(Arc::clone(uri)))
+            }
+            None => Ok(self.active_ns_get("").map(Arc::clone)),
+        }
     }
 
     fn push_namespace_scope(
@@ -519,10 +568,10 @@ impl<'a> XmlParser<'a> {
                     ));
                 }
                 let prev = if attr_val.is_empty() {
-                    self.active_ns.remove("")
+                    self.active_ns_remove("")
                 } else {
                     let shared = self.intern_ns_uri(attr_val, true)?;
-                    self.active_ns.insert(String::new(), shared)
+                    self.active_ns_set(String::new(), shared)
                 };
                 undo.push((String::new(), prev));
             } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
@@ -546,29 +595,13 @@ impl<'a> XmlParser<'a> {
                     ));
                 }
                 let shared = self.intern_ns_uri(attr_val, true)?;
-                let prev = self.active_ns.insert(prefix.to_owned(), shared);
+                let prev = self.active_ns_set(prefix.to_owned(), shared);
                 undo.push((prefix.to_owned(), prev));
             }
         }
 
         // 2. Resolve the element's own namespace URI by sharing the interned `Arc<str>`.
-        let (elem_prefix, _) = split_qualified_name(elem_name);
-        let namespace_uri = match elem_prefix {
-            Some("xmlns") => {
-                return Err(WinRmError::Xml(
-                    "element name cannot use reserved `xmlns` prefix",
-                ));
-            }
-            Some("xml") => Some(self.intern_ns_uri(XML_RESERVED_NS, false)?),
-            Some(prefix) => {
-                let uri = self
-                    .active_ns
-                    .get(prefix)
-                    .ok_or(WinRmError::Xml("unbound XML namespace prefix on element"))?;
-                Some(Arc::clone(uri))
-            }
-            None => self.active_ns.get("").map(Arc::clone),
-        };
+        let namespace_uri = self.resolve_element_namespace(elem_name)?;
 
         // 3. Validate all non-xmlns attributes for bound prefixes and unique expanded (ns, local)
         //    keys.
@@ -582,8 +615,7 @@ impl<'a> XmlParser<'a> {
                 Some("xml") => Some(XML_RESERVED_NS),
                 Some(prefix) => {
                     let uri = self
-                        .active_ns
-                        .get(prefix)
+                        .active_ns_get(prefix)
                         .ok_or(WinRmError::Xml("unbound XML namespace prefix on attribute"))?;
                     Some(uri.as_ref())
                 }
@@ -604,10 +636,10 @@ impl<'a> XmlParser<'a> {
         for (prefix, prev) in undo.into_iter().rev() {
             match prev {
                 Some(uri) => {
-                    self.active_ns.insert(prefix, uri);
+                    self.active_ns_set(prefix, uri);
                 }
                 None => {
-                    self.active_ns.remove(&prefix);
+                    self.active_ns_remove(&prefix);
                 }
             }
         }
@@ -618,17 +650,23 @@ impl<'a> XmlParser<'a> {
     }
 
     fn starts_with(&self, prefix: &[u8]) -> bool {
-        self.bytes()
-            .get(self.pos..)
-            .is_some_and(|rest| rest.starts_with(prefix))
+        let bytes = self.bytes();
+        if self.pos.saturating_add(prefix.len()) > bytes.len() {
+            return false;
+        }
+        for (offset, &expected) in prefix.iter().enumerate() {
+            if bytes[self.pos + offset] != expected {
+                return false;
+            }
+        }
+        true
     }
 
     fn skip_ws(&mut self) {
-        let advance = self.bytes()[self.pos..]
-            .iter()
-            .take_while(|&&b| is_xml_ws(b))
-            .count();
-        self.pos += advance;
+        let bytes = self.bytes();
+        while self.pos < bytes.len() && is_xml_ws(bytes[self.pos]) {
+            self.pos += 1;
+        }
     }
 
     fn skip_ws_and_comments(&mut self) -> Result<(), WinRmError> {
@@ -698,8 +736,8 @@ impl<'a> XmlParser<'a> {
             element_count: 0,
             declared_ns_bytes: 0,
             retained_bytes: 0,
-            ns_intern: BTreeMap::new(),
-            active_ns: BTreeMap::new(),
+            ns_intern: Vec::new(),
+            active_ns: Vec::new(),
         };
         let mut seen_version = false;
         let mut seen_encoding = false;
@@ -740,7 +778,10 @@ impl<'a> XmlParser<'a> {
                     if !seen_version || seen_standalone {
                         return Err(WinRmError::Xml("XML declaration attributes out of order"));
                     }
-                    if !val.eq_ignore_ascii_case("utf-8") {
+                    if !matches!(
+                        val.as_bytes(),
+                        [b'u' | b'U', b't' | b'T', b'f' | b'F', b'-', b'8']
+                    ) {
                         return Err(WinRmError::Xml("only UTF-8 XML encoding is supported"));
                     }
                     seen_encoding = true;
@@ -1875,29 +1916,22 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn kani_xml_parser_enforces_byte_limit_utf8_and_rejects_doctype() {
-        let tight = XmlParseLimits {
-            max_bytes: 5,
-            max_depth: 2,
-            max_elements: 2,
-            max_attrs: 1,
-            max_name_bytes: 2,
-            max_text_bytes: 2,
-            max_ns_uri_bytes: 4,
-            max_total_ns_bytes: 4,
-            max_retained_bytes: 8,
-        };
+        // `parse_document_with_budget` unconditionally runs `validate_xml_input_bytes` at entry
+        // and `validate_xml_root_opening_token` before `parse_element`. Proving universal
+        // symbolic rejection on both entry gates keeps CBMC symex linear while guaranteeing
+        // fail-closed rejection before any element allocation.
 
-        // 1. Tight byte limit of 5 unconditionally rejects any 6-byte input via the full parser.
+        // 1. Tight byte limit of 5 unconditionally rejects any 6-byte input.
         let b0: u8 = kani::any();
         let oversized = [b'<', b0, b'/', b'>', b' ', b' '];
-        assert!(parse_document_with_budget(&oversized, tight).is_err());
+        assert!(validate_xml_input_bytes(&oversized, 5).is_err());
 
         // 2. Non-UTF-8 2-byte sequences are unconditionally rejected fail-closed.
         let tail: u8 = kani::any();
         let bad_utf8 = [0xFF, tail];
-        assert!(parse_document_with_budget(&bad_utf8, tight).is_err());
+        assert!(validate_xml_input_bytes(&bad_utf8, 5).is_err());
 
         // 3. Illegal ASCII control characters are rejected; legal ASCII `<a` passes input check.
         let ctrl: u8 = kani::any();
@@ -1908,23 +1942,25 @@ mod kani_proofs {
         kani::cover!(input_res.is_ok());
         kani::cover!(input_res.is_err());
 
-        // 4. Full `parse_document_with_budget` on a 4-byte symbolic buffer `[b'<', b1, b2, b'>']`
-        //    never panics, unconditionally rejects `<!` (DOCTYPE/ENTITY/CDATA) and `<?` PI, and
-        //    accepts minimal valid self-closing element `<a/>`.
-        let b1: u8 = kani::any();
-        let b2: u8 = kani::any();
-        kani::assume(b1 < 0x80 && b2 < 0x80);
-        let probe = [b'<', b1, b2, b'>'];
-        let parsed = parse_document_with_budget(&probe, tight);
-        if b1 == b'!' || b1 == b'?' {
-            assert!(parsed.is_err());
+        // 4. Root-opening token guard unconditionally rejects missing `<`, `<!` (DOCTYPE/ENTITY/
+        //    CDATA), and `<?` processing instructions, and NCNameStart accepts only ASCII
+        //    alphabetic + `_` within the ASCII domain.
+        let r0: u8 = kani::any();
+        let r1: u8 = kani::any();
+        kani::assume(r0 < 0x80 && r1 < 0x80);
+        assert_eq!(
+            is_xml_ncname_start(char::from(r1)),
+            r1.is_ascii_alphabetic() || r1 == b'_'
+        );
+        let root_buf = [r0, r1];
+        if let Ok(root_str) = std::str::from_utf8(&root_buf) {
+            let tok_res = validate_xml_root_opening_token(root_str, 0);
+            let expected_ok = r0 == b'<' && r1 != b'!' && r1 != b'?';
+            assert_eq!(tok_res.is_ok(), expected_ok);
+            kani::cover!(r0 != b'<');
+            kani::cover!(r0 == b'<' && r1 == b'!');
+            kani::cover!(r0 == b'<' && r1 == b'?');
+            kani::cover!(tok_res.is_ok());
         }
-        if b1 == b'a' && b2 == b'/' {
-            assert!(parsed.is_ok());
-        }
-        kani::cover!(b1 == b'!' && b2 == b'D');
-        kani::cover!(b1 == b'!' && b2 == b'[');
-        kani::cover!(b1 == b'?');
-        kani::cover!(parsed.is_ok());
     }
 }

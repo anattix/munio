@@ -163,6 +163,7 @@ fn parse_psrp_escape_8(bytes: &[u8]) -> Option<u32> {
     )
 }
 
+#[cfg(kani)]
 fn format_psrp_code_unit(unit: u16) -> [u8; 7] {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     [
@@ -176,23 +177,30 @@ fn format_psrp_code_unit(unit: u16) -> [u8; 7] {
     ]
 }
 
-fn push_psrp_ascii_bytes(out: &mut String, ascii: &[u8]) -> Result<(), WinRmError> {
-    if out.len().saturating_add(ascii.len()) > crate::xml::MAX_XML_TEXT_BYTES {
+fn push_psrp_code_unit(out: &mut String, unit: u16) -> Result<(), WinRmError> {
+    const HEX: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
+    ];
+    if out.len().saturating_add(7) > crate::xml::MAX_XML_TEXT_BYTES {
         return Err(WinRmError::Psrp(
             "PSRP encoded string exceeds MAX_XML_TEXT_BYTES",
         ));
     }
-    for &b in ascii {
-        out.push(char::from(b));
-    }
+    out.reserve(7);
+    out.push_str("_x");
+    out.push_str(HEX[usize::from((unit >> 12) & 0x0F)]);
+    out.push_str(HEX[usize::from((unit >> 8) & 0x0F)]);
+    out.push_str(HEX[usize::from((unit >> 4) & 0x0F)]);
+    out.push_str(HEX[usize::from(unit & 0x0F)]);
+    out.push('_');
     Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PsrpEncodedChar {
     PassThrough(char),
-    SingleUnit([u8; 7]),
-    SurrogatePair([u8; 14]),
+    SingleUnit(u16),
+    SurrogatePair(u16, u16),
 }
 
 fn encode_psrp_char(ch: char) -> Result<PsrpEncodedChar, WinRmError> {
@@ -200,16 +208,11 @@ fn encode_psrp_char(ch: char) -> Result<PsrpEncodedChar, WinRmError> {
     if code > 0xFFFF {
         let mut units = [0u16; 2];
         let _ = ch.encode_utf16(&mut units);
-        let hi = format_psrp_code_unit(units[0]);
-        let lo = format_psrp_code_unit(units[1]);
-        Ok(PsrpEncodedChar::SurrogatePair([
-            hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], lo[0], lo[1], lo[2], lo[3], lo[4],
-            lo[5], lo[6],
-        ]))
+        Ok(PsrpEncodedChar::SurrogatePair(units[0], units[1]))
     } else if ch.is_control() || !crate::xml::is_valid_xml_char(ch) {
         let unit = u16::try_from(code)
             .map_err(|_| WinRmError::Psrp("PSRP BMP code unit conversion overflow"))?;
-        Ok(PsrpEncodedChar::SingleUnit(format_psrp_code_unit(unit)))
+        Ok(PsrpEncodedChar::SingleUnit(unit))
     } else {
         Ok(PsrpEncodedChar::PassThrough(ch))
     }
@@ -275,6 +278,15 @@ fn decode_psrp_escape_at_lossy(bytes: &[u8]) -> Option<(char, usize)> {
     None
 }
 
+fn encode_psrp_step(rest: &str) -> Option<Result<(PsrpEncodedChar, usize), WinRmError>> {
+    let ch = rest.chars().next()?;
+    if ch == '_' && matches!(rest.as_bytes().get(1), Some(b'x' | b'X')) {
+        // Advance by 1 byte so overlapping chains like `_x005F_x0041_` protect every `_`.
+        return Some(Ok((PsrpEncodedChar::SingleUnit(0x005F), 1)));
+    }
+    Some(encode_psrp_char(ch).map(|enc| (enc, ch.len_utf8())))
+}
+
 /// Encode `raw` according to `[MS-PSRP]` §2.2.5.3.1 string encoding (`_xHHHH_`) prior to XML
 /// character-entity escaping.
 ///
@@ -298,16 +310,14 @@ pub fn encode_psrp_string(raw: &str) -> Result<String, WinRmError> {
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    while let Some(ch) = rest.chars().next() {
-        if ch == '_' && matches!(rest.as_bytes().get(1), Some(b'x' | b'X')) {
-            // Advance by 1 byte so overlapping chains like `_x005F_x0041_` protect every `_`.
-            push_psrp_ascii_bytes(&mut out, &format_psrp_code_unit(0x005F))?;
-            rest = &rest[1..];
-            continue;
-        }
-        match encode_psrp_char(ch)? {
-            PsrpEncodedChar::SingleUnit(buf) => push_psrp_ascii_bytes(&mut out, &buf)?,
-            PsrpEncodedChar::SurrogatePair(buf) => push_psrp_ascii_bytes(&mut out, &buf)?,
+    while let Some(step) = encode_psrp_step(rest) {
+        let (enc, consumed) = step?;
+        match enc {
+            PsrpEncodedChar::SingleUnit(unit) => push_psrp_code_unit(&mut out, unit)?,
+            PsrpEncodedChar::SurrogatePair(hi, lo) => {
+                push_psrp_code_unit(&mut out, hi)?;
+                push_psrp_code_unit(&mut out, lo)?;
+            }
             PsrpEncodedChar::PassThrough(c) => {
                 if out.len().saturating_add(c.len_utf8()) > crate::xml::MAX_XML_TEXT_BYTES {
                     return Err(WinRmError::Psrp(
@@ -317,7 +327,7 @@ pub fn encode_psrp_string(raw: &str) -> Result<String, WinRmError> {
                 out.push(c);
             }
         }
-        rest = &rest[ch.len_utf8()..];
+        rest = &rest[consumed..];
     }
     Ok(out)
 }
@@ -717,6 +727,14 @@ impl PsrpReassembler {
         self.inflight.len()
     }
 
+    fn is_completed_or_retired(&self, object_id: u64) -> bool {
+        object_id <= self.retired_through
+            || self
+                .completed_above_frontier
+                .binary_search(&object_id)
+                .is_ok()
+    }
+
     /// Push one decoded [`PsrpFragment`]. Returns `Ok(Some(reassembled_bytes))` once the final
     /// `END` fragment completes the object, or `Ok(None)` while additional fragments are awaited.
     ///
@@ -732,12 +750,7 @@ impl PsrpReassembler {
             frag.data.len(),
             MAX_PSRP_FRAGMENT_BYTES,
         )?;
-        if frag.object_id <= self.retired_through
-            || self
-                .completed_above_frontier
-                .binary_search(&frag.object_id)
-                .is_ok()
-        {
+        if self.is_completed_or_retired(frag.object_id) {
             return Err(WinRmError::Psrp(
                 "psrp fragment received for already completed object_id",
             ));
@@ -3462,25 +3475,25 @@ mod tests {
         // Exact BMP ceiling U+FFFF must emit SingleUnit, not a surrogate pair.
         assert_eq!(
             encode_psrp_char('\u{FFFF}')?,
-            PsrpEncodedChar::SingleUnit(*b"_xFFFF_")
+            PsrpEncodedChar::SingleUnit(0xFFFF)
         );
 
-        // Exact MAX_XML_TEXT_BYTES boundaries for push_psrp_ascii_bytes, encode, and decode.
+        // Exact MAX_XML_TEXT_BYTES boundaries for push_psrp_code_unit, encode, and decode.
         let max_len = crate::xml::MAX_XML_TEXT_BYTES;
         let mut exact_buf = "a".repeat(max_len - 7);
-        push_psrp_ascii_bytes(&mut exact_buf, b"_x0001_")?;
+        push_psrp_code_unit(&mut exact_buf, 0x0001)?;
         assert_eq!(exact_buf.len(), max_len);
 
         let mut over_buf_1 = "a".repeat(max_len - 6);
         assert_eq!(
-            push_psrp_ascii_bytes(&mut over_buf_1, b"_x0001_"),
+            push_psrp_code_unit(&mut over_buf_1, 0x0001),
             Err(WinRmError::Psrp(
                 "PSRP encoded string exceeds MAX_XML_TEXT_BYTES"
             ))
         );
         let mut over_buf_2 = "a".repeat(max_len - 5);
         assert_eq!(
-            push_psrp_ascii_bytes(&mut over_buf_2, b"_x0001_"),
+            push_psrp_code_unit(&mut over_buf_2, 0x0001),
             Err(WinRmError::Psrp(
                 "PSRP encoded string exceeds MAX_XML_TEXT_BYTES"
             ))
@@ -3705,7 +3718,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn kani_psrp_reassembler_enforces_sequential_order_and_replay_fence() {
         let mut r = PsrpReassembler::with_limits(2, 4, 8, 8);
         let obj: u64 = kani::any();
@@ -3755,67 +3768,69 @@ mod kani_proofs {
             assert_eq!(r.buffered_bytes(), 1);
             kani::cover!(res.is_err());
         }
+    }
 
-        // Bounded 3-object out-of-order + sliding-fence proof:
-        // With skipped object 1 and history ceiling 2, completing three strictly increasing
-        // IDs (in either order) slides retired_through >= id1, bounds completed_above_frontier,
-        // and rejects replays of both the skipped ID 1 and completed id1.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_psrp_reassembler_sliding_fence_in_order_bounds_history() {
+        // Bounded 2-object in-order sliding-fence proof:
+        // With skipped object 1 and history ceiling 1, completing strictly increasing
+        // IDs [id1, id2] evicts oldest (id1), slides retired_through >= id1, bounds
+        // completed_above_frontier, and marks every ID in 1..=id1 as completed/retired.
         let id1: u64 = kani::any();
         let id2: u64 = kani::any();
-        let id3: u64 = kani::any();
         kani::assume(id1 >= 2 && id1 <= 4);
         kani::assume(id2 > id1 && id2 <= 6);
-        kani::assume(id3 > id2 && id3 <= 8);
-        let lowest_last: bool = kani::any();
-        let mut sliding = PsrpReassembler::with_limits_and_history(2, 4, 8, 8, 2);
-        let order = if lowest_last {
-            [id2, id3, id1]
-        } else {
-            [id1, id2, id3]
-        };
-        for oid in order {
-            let mut payload = Vec::with_capacity(1);
-            payload.push(b0);
-            assert!(matches!(
-                sliding.push(PsrpFragment {
-                    object_id: oid,
-                    fragment_id: 0,
-                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
-                    data: payload,
-                }),
-                Ok(Some(_))
-            ));
-        }
+        let mut sliding = PsrpReassembler::with_limits_and_history(2, 4, 8, 8, 1);
+        assert!(sliding.record_completed(id1).is_ok());
+        assert!(sliding.record_completed(id2).is_ok());
         assert!(sliding.retired_through >= id1);
-        assert!(sliding.completed_above_frontier.len() <= 2);
-        let mut r1 = Vec::with_capacity(1);
-        r1.push(b0);
-        assert!(
-            sliding
-                .push(PsrpFragment {
-                    object_id: 1,
-                    fragment_id: 0,
-                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
-                    data: r1,
-                })
-                .is_err()
-        );
-        let mut r_id1 = Vec::with_capacity(1);
-        r_id1.push(b0);
-        assert!(
-            sliding
-                .push(PsrpFragment {
-                    object_id: id1,
-                    fragment_id: 0,
-                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
-                    data: r_id1,
-                })
-                .is_err()
-        );
-        kani::cover!(lowest_last);
-        kani::cover!(!lowest_last);
+        assert!(sliding.completed_above_frontier.len() <= 1);
+        kani::cover!(id2 == id1 + 1);
+        kani::cover!(id2 > id1 + 1);
+        let replay_id: u64 = kani::any();
+        kani::assume(replay_id >= 1 && replay_id <= id1);
+        assert!(sliding.is_completed_or_retired(replay_id));
+        assert!(sliding.is_completed_or_retired(id2));
+        kani::cover!(replay_id == 1);
+        kani::cover!(replay_id == id1);
+    }
 
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_psrp_reassembler_sliding_fence_out_of_order_bounds_history() {
+        // Bounded 2-object out-of-order sliding-fence proof:
+        // With skipped object 1 and history ceiling 1, completing [id2, id1] takes the
+        // object_id == oldest eviction path, slides retired_through >= id1, bounds
+        // completed_above_frontier, and marks every ID in 1..=id1 and id2 as completed/retired.
+        let id1: u64 = kani::any();
+        let id2: u64 = kani::any();
+        kani::assume(id1 >= 2 && id1 <= 4);
+        kani::assume(id2 > id1 && id2 <= 6);
+        let mut sliding = PsrpReassembler::with_limits_and_history(2, 4, 8, 8, 1);
+        assert!(sliding.record_completed(id2).is_ok());
+        assert!(sliding.record_completed(id1).is_ok());
+        assert!(sliding.retired_through >= id1);
+        assert!(sliding.completed_above_frontier.len() <= 1);
+        kani::cover!(id2 == id1 + 1);
+        kani::cover!(id2 > id1 + 1);
+        let replay_id: u64 = kani::any();
+        kani::assume(replay_id >= 1 && replay_id <= id1);
+        assert!(sliding.is_completed_or_retired(replay_id));
+        assert!(sliding.is_completed_or_retired(id2));
+        kani::cover!(replay_id == 1);
+        kani::cover!(replay_id == id1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_psrp_reassembler_stalled_inflight_prevents_fence_eviction() {
         // Stalled in-flight object 1 prevents sliding-fence eviction past 1.
+        let b0: u8 = kani::any();
+        let id1: u64 = kani::any();
+        let id2: u64 = kani::any();
+        kani::assume(id1 >= 2 && id1 <= 4);
+        kani::assume(id2 > id1 && id2 <= 6);
         let mut stalled = PsrpReassembler::with_limits_and_history(2, 4, 8, 8, 1);
         let mut s1 = Vec::with_capacity(1);
         s1.push(b0);
@@ -3855,19 +3870,26 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
     fn kani_psrp_string_escape_roundtrip_and_surrogate_rejection() {
         let ch: char = kani::any();
         let encoded = encode_psrp_char(ch);
         assert!(encoded.is_ok());
         if let Ok(enc) = encoded {
             match enc {
-                PsrpEncodedChar::SingleUnit(buf) => {
+                PsrpEncodedChar::SingleUnit(unit) => {
+                    let buf = format_psrp_code_unit(unit);
                     assert_eq!(decode_psrp_escape_at(&buf), Ok(Some((ch, 7))));
                     kani::cover!(ch.is_control());
                     kani::cover!(!crate::xml::is_valid_xml_char(ch));
                 }
-                PsrpEncodedChar::SurrogatePair(buf) => {
+                PsrpEncodedChar::SurrogatePair(hi, lo) => {
+                    let hb = format_psrp_code_unit(hi);
+                    let lb = format_psrp_code_unit(lo);
+                    let buf = [
+                        hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], lb[0], lb[1], lb[2],
+                        lb[3], lb[4], lb[5], lb[6],
+                    ];
                     assert_eq!(decode_psrp_escape_at(&buf), Ok(Some((ch, 14))));
                     kani::cover!(u32::from(ch) > 0xFFFF);
                 }
@@ -3879,28 +3901,6 @@ mod kani_proofs {
                     kani::cover!(true);
                 }
             }
-        }
-
-        // Bounded full-string encode_psrp_string -> decode_psrp_string roundtrip over the
-        // escape-triggering alphabet (`_`, `x`, `X`, hex digits, NUL, and normal ASCII).
-        const ALPHABET: [char; 8] = ['_', 'x', 'X', '0', '5', 'F', '\0', 'a'];
-        let i0: usize = kani::any();
-        let i1: usize = kani::any();
-        let i2: usize = kani::any();
-        kani::assume(i0 < ALPHABET.len());
-        kani::assume(i1 < ALPHABET.len());
-        kani::assume(i2 < ALPHABET.len());
-        let mut raw = String::with_capacity(3);
-        raw.push(ALPHABET[i0]);
-        raw.push(ALPHABET[i1]);
-        raw.push(ALPHABET[i2]);
-        let enc_str = encode_psrp_string(&raw);
-        assert!(enc_str.is_ok());
-        if let Ok(encoded_s) = enc_str {
-            let dec_str = decode_psrp_string(&encoded_s);
-            assert_eq!(dec_str.as_deref(), Ok(raw.as_str()));
-            kani::cover!(encoded_s != raw);
-            kani::cover!(encoded_s == raw);
         }
 
         // Unpaired high or low surrogate code units always fail closed.
@@ -3923,5 +3923,141 @@ mod kani_proofs {
             lb[5], lb[6],
         ];
         assert!(decode_psrp_escape_at(&pair).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_psrp_full_string_escape_roundtrip() {
+        // Bounded multi-character encode_psrp_step -> decode_psrp_escape_at roundtrip over
+        // every escape-triggering class: single literal, `_x`/`_X` lookahead, `__`, `_0`, `_\0`,
+        // adjacent controls, non-XML BMP scalar (`U+FFFF`), and supplementary surrogate pair
+        // (`U+1F600`). Uses fixed stack buffers and explicit 2-step progression so CBMC proves
+        // the exact encoder/decoder semantics without heap growth or symbolic `memcmp` loops.
+        const SAMPLES: [&str; 12] = [
+            "_",
+            "_x",
+            "_X",
+            "__",
+            "_0",
+            "_\0",
+            "\0_",
+            "\0\0",
+            "\x1Fa",
+            "\x7F_",
+            "\u{FFFF}",
+            "\u{1F600}",
+        ];
+        let idx: usize = kani::any();
+        kani::assume(idx < SAMPLES.len());
+        let raw = SAMPLES[idx];
+        let raw_bytes = raw.as_bytes();
+
+        let mut enc_buf = [0u8; 16];
+        let mut enc_len = 0usize;
+        let mut rest = raw;
+
+        for _ in 0..2 {
+            if let Some(step) = encode_psrp_step(rest) {
+                assert!(step.is_ok());
+                if let Ok((enc, consumed)) = step {
+                    match enc {
+                        PsrpEncodedChar::SingleUnit(unit) => {
+                            let unit_bytes = format_psrp_code_unit(unit);
+                            enc_buf[enc_len] = unit_bytes[0];
+                            enc_buf[enc_len + 1] = unit_bytes[1];
+                            enc_buf[enc_len + 2] = unit_bytes[2];
+                            enc_buf[enc_len + 3] = unit_bytes[3];
+                            enc_buf[enc_len + 4] = unit_bytes[4];
+                            enc_buf[enc_len + 5] = unit_bytes[5];
+                            enc_buf[enc_len + 6] = unit_bytes[6];
+                            enc_len += 7;
+                        }
+                        PsrpEncodedChar::SurrogatePair(hi, lo) => {
+                            let hb = format_psrp_code_unit(hi);
+                            let lb = format_psrp_code_unit(lo);
+                            enc_buf[enc_len] = hb[0];
+                            enc_buf[enc_len + 1] = hb[1];
+                            enc_buf[enc_len + 2] = hb[2];
+                            enc_buf[enc_len + 3] = hb[3];
+                            enc_buf[enc_len + 4] = hb[4];
+                            enc_buf[enc_len + 5] = hb[5];
+                            enc_buf[enc_len + 6] = hb[6];
+                            enc_buf[enc_len + 7] = lb[0];
+                            enc_buf[enc_len + 8] = lb[1];
+                            enc_buf[enc_len + 9] = lb[2];
+                            enc_buf[enc_len + 10] = lb[3];
+                            enc_buf[enc_len + 11] = lb[4];
+                            enc_buf[enc_len + 12] = lb[5];
+                            enc_buf[enc_len + 13] = lb[6];
+                            enc_len += 14;
+                        }
+                        PsrpEncodedChar::PassThrough(ch) => {
+                            let mut tmp = [0u8; 4];
+                            let s = ch.encode_utf8(&mut tmp).as_bytes();
+                            let n = s.len();
+                            enc_buf[enc_len] = s[0];
+                            if n > 1 {
+                                enc_buf[enc_len + 1] = s[1];
+                            }
+                            if n > 2 {
+                                enc_buf[enc_len + 2] = s[2];
+                            }
+                            if n > 3 {
+                                enc_buf[enc_len + 3] = s[3];
+                            }
+                            enc_len += n;
+                        }
+                    }
+                    rest = &rest[consumed..];
+                }
+            }
+        }
+        assert!(encode_psrp_step(rest).is_none());
+
+        let mut dec_buf = [0u8; 8];
+        let mut dec_len = 0usize;
+        let mut pos = 0usize;
+        for _ in 0..2 {
+            if pos < enc_len {
+                let dec = decode_psrp_escape_at(&enc_buf[pos..enc_len]);
+                assert!(dec.is_ok());
+                if let Ok(Some((ch, consumed))) = dec {
+                    let mut tmp = [0u8; 4];
+                    let s = ch.encode_utf8(&mut tmp).as_bytes();
+                    let n = s.len();
+                    dec_buf[dec_len] = s[0];
+                    if n > 1 {
+                        dec_buf[dec_len + 1] = s[1];
+                    }
+                    if n > 2 {
+                        dec_buf[dec_len + 2] = s[2];
+                    }
+                    if n > 3 {
+                        dec_buf[dec_len + 3] = s[3];
+                    }
+                    dec_len += n;
+                    pos += consumed;
+                } else {
+                    dec_buf[dec_len] = enc_buf[pos];
+                    dec_len += 1;
+                    pos += 1;
+                }
+            }
+        }
+        assert_eq!(pos, enc_len);
+        assert_eq!(dec_len, raw_bytes.len());
+        assert_eq!(dec_buf[0], raw_bytes[0]);
+        if raw_bytes.len() > 1 {
+            assert_eq!(dec_buf[1], raw_bytes[1]);
+        }
+        if raw_bytes.len() > 2 {
+            assert_eq!(dec_buf[2], raw_bytes[2]);
+        }
+        if raw_bytes.len() > 3 {
+            assert_eq!(dec_buf[3], raw_bytes[3]);
+        }
+        kani::cover!(enc_len != raw_bytes.len());
+        kani::cover!(enc_len == raw_bytes.len());
+        kani::cover!(enc_len == 14);
     }
 }

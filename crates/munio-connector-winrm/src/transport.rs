@@ -872,8 +872,7 @@ impl WinRmTlsPolicy {
         match obs.tls_version {
             TlsVersion::Tls13 => {}
             TlsVersion::Tls12 if self.allow_tls12_exception => {
-                if !ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS
-                    .contains(&obs.tls_named_group.as_str())
+                if !ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS.contains(&obs.tls_named_group.as_str())
                 {
                     return Err(WinRmError::TransportFloorRefused(
                         "TLS 1.2 observation reported an incompatible non-classical named group",
