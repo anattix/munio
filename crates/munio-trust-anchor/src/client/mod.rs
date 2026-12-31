@@ -5,6 +5,7 @@ use core::fmt;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
+use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
 use munio_custody::sign::SignatureSigner;
 
 use crate::authority::FileAnchorAuthority;
@@ -70,7 +71,11 @@ pub enum AnchorTransportError {
     TimeoutUncertain(String),
     /// Anchor lock was contended past the bounded wait deadline; caller may safely retry.
     LockContention(String),
-    /// Anchor responded with a typed protocol error.
+    /// Anchor positively confirmed that a mutation was rejected **before** any durable commit
+    /// occurred (for example sequence regression/jump, chain break, invalid input, or conflict
+    /// with an already-committed different digest).
+    PreCommitRejected(TrustAnchorError),
+    /// Anchor responded with a typed protocol error without an explicit pre-commit guarantee.
     Protocol(TrustAnchorError),
 }
 
@@ -95,6 +100,9 @@ impl fmt::Display for AnchorTransportError {
             }
             Self::LockContention(msg) => {
                 write!(f, "freshness anchor lock contended (retryable): {msg}")
+            }
+            Self::PreCommitRejected(err) => {
+                write!(f, "freshness anchor pre-commit rejection: {err}")
             }
             Self::Protocol(err) => write!(f, "freshness anchor protocol error: {err}"),
         }
@@ -194,7 +202,23 @@ impl<S: SignatureSigner> AnchorTransport for FileAnchorAuthority<S> {
         &mut self,
         record: AnchoredFloorRecord,
     ) -> Result<SignedAnchorAck, AnchorTransportError> {
-        self.append_checkpoint(record).map_err(map_authority_error)
+        self.append_checkpoint_classified(record)
+            .map_err(|(err, confirmed_pre_commit)| match err {
+                TrustAnchorError::LockContention => AnchorTransportError::LockContention(
+                    String::from("anchor directory lock contended"),
+                ),
+                other
+                    if confirmed_pre_commit
+                        && matches!(
+                            other.kind(),
+                            FreshnessAnchorErrorKind::ConfirmedRefusal
+                                | FreshnessAnchorErrorKind::Conflict
+                        ) =>
+                {
+                    AnchorTransportError::PreCommitRejected(other)
+                }
+                other => AnchorTransportError::Protocol(other),
+            })
     }
 
     fn read_fresh_head(

@@ -2,6 +2,10 @@
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
+use munio_contracts::ports::{
+    AnchorAckRecord, AnchoredFloorSnapshot, AnchoredReplayOrigin, AssertedAnchorCheckpoint,
+    AssertedReconcileAnchorRead, AssertedRestoreAnchorRead, FloorCheckpoint,
+};
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, GovernanceTrustRootBinding, SignatureDomain, SignatureSuite,
     VerifiedProfileException, VerifiedProfileSelection,
@@ -11,9 +15,9 @@ use munio_crypto::verify::{
     CoSignatureEnvelope, TrustedComponentKey, verify_cosignature_envelope_with_policy,
 };
 use munio_kernel::trust::{
-    AnchorAckRecord, AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorReceiptObservation,
-    FloorVector, ReconcileOutcome, RestoreAnchorRead, RestoreDecision, RestoredFloorObservation,
-    reconcile, restore_admission,
+    AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorReceiptObservation, FloorVector,
+    ReconcileOutcome, RestoreAnchorRead, RestoreDecision, RestoredFloorObservation, reconcile,
+    restore_admission,
 };
 
 #[cfg(doc)]
@@ -548,9 +552,10 @@ impl EpochTrustedKeys {
 /// fresh-signature retirement floor ([`AnchorCryptoPolicy::min_signing_key_set_epoch`]).
 ///
 /// Live verification methods (`verify_ack`, `verify_fresh_head`, `to_anchor_read`,
-/// `evaluate_reconcile`, `to_restore_anchor_read`, `evaluate_restore_admission`, and
-/// `verify_rollover_marker`) are intentionally absent so retired epochs admitted for historical
-/// replay cannot be accepted for fresh responses:
+/// `to_asserted_anchor_read`, `evaluate_reconcile`, `to_restore_anchor_read`,
+/// `to_asserted_restore_anchor_read`, `evaluate_restore_admission`, and `verify_rollover_marker`)
+/// are intentionally absent so retired epochs admitted for historical replay cannot be accepted
+/// for fresh responses:
 ///
 /// ```compile_fail
 /// use munio_trust_anchor::{
@@ -733,8 +738,9 @@ impl<'a> AnchorVerifier<'a> {
     /// [`AnchorCryptoPolicy::min_signing_key_set_epoch`].
     ///
     /// The returned [`HistoricalReplayVerifier`] intentionally omits fresh-response verification
-    /// methods (`verify_ack`, `verify_fresh_head`, `to_anchor_read`, `evaluate_reconcile`,
-    /// `to_restore_anchor_read`, `evaluate_restore_admission`, and `verify_rollover_marker`).
+    /// methods (`verify_ack`, `verify_fresh_head`, `to_anchor_read`, `to_asserted_anchor_read`,
+    /// `evaluate_reconcile`, `to_restore_anchor_read`, `to_asserted_restore_anchor_read`,
+    /// `evaluate_restore_admission`, and `verify_rollover_marker`).
     /// Callers verifying fresh signed heads, acknowledgements, or rollover markers in production
     /// MUST use [`Self::new_pinned`].
     ///
@@ -1045,13 +1051,13 @@ impl<'a> AnchorVerifier<'a> {
 
         Ok((
             decoded.anchor_id,
-            AnchorAckRecord {
-                tenant_id: decoded.coordinate.tenant_id,
-                trust_root_id: decoded.coordinate.trust_root_id,
-                role_id: decoded.coordinate.role_id,
-                sequence: decoded.coordinate.sequence,
-                checkpoint_digest: decoded.checkpoint_digest,
-            },
+            AnchorAckRecord::asserted_verified(
+                decoded.coordinate.tenant_id,
+                decoded.coordinate.trust_root_id,
+                decoded.coordinate.role_id,
+                decoded.coordinate.sequence,
+                decoded.checkpoint_digest,
+            ),
         ))
     }
 
@@ -1078,14 +1084,14 @@ impl<'a> AnchorVerifier<'a> {
     ) -> Result<(AnchorId, AnchorAckRecord), TrustAnchorError> {
         let (anchor_id, record) = self.verify_ack_with_anchor_id_signature_only(ack)?;
         let pin_scope = AnchorPinScope {
-            trust_root_id: record.trust_root_id,
-            role_id: record.role_id,
+            trust_root_id: record.trust_root_id(),
+            role_id: record.role_id(),
         };
         self.enforce_and_ratchet_signing_epoch_store(
             signing_epoch_floor_store,
             &pin_scope,
             anchor_id,
-            &record.tenant_id,
+            record.tenant_id(),
             ack.signing_key_set_epoch,
             false,
         )?;
@@ -1576,7 +1582,9 @@ impl<'a> AnchorVerifier<'a> {
                 | AnchorTransportError::TimeoutUncertain(_)
                 | AnchorTransportError::LockContention(_),
             ) => AnchorRead::Missing,
-            Err(AnchorTransportError::Protocol(_)) => AnchorRead::Unverifiable,
+            Err(AnchorTransportError::PreCommitRejected(_) | AnchorTransportError::Protocol(_)) => {
+                AnchorRead::Unverifiable
+            }
             Ok(head) => {
                 match self.verify_fresh_head(&head, challenge, pin_scope, signing_epoch_floor_store)
                 {
@@ -1594,6 +1602,26 @@ impl<'a> AnchorVerifier<'a> {
                 }
             }
         }
+    }
+
+    /// Convert a transport fresh-head result into a witness-gated [`AssertedReconcileAnchorRead`]
+    /// for storage-neutral reconciliation orchestration, consuming a single-use
+    /// [`IssuedAnchorChallenge`] and enforcing durable per-tenant `signing_key_set_epoch` floor
+    /// ratcheting and anchor-pin continuity via `signing_epoch_floor_store`.
+    #[must_use]
+    pub fn to_asserted_anchor_read(
+        &self,
+        head_result: Result<SignedFreshHead, AnchorTransportError>,
+        challenge: IssuedAnchorChallenge,
+        pin_scope: &AnchorPinScope,
+        signing_epoch_floor_store: &dyn SigningEpochFloorStore,
+    ) -> AssertedReconcileAnchorRead {
+        lift_anchor_read_to_asserted(self.to_anchor_read(
+            head_result,
+            challenge,
+            pin_scope,
+            signing_epoch_floor_store,
+        ))
     }
 
     /// Verify `head_result` against a single-use [`IssuedAnchorChallenge`] and durable
@@ -1699,7 +1727,9 @@ impl<'a> AnchorVerifier<'a> {
                 | AnchorTransportError::TimeoutUncertain(_)
                 | AnchorTransportError::LockContention(_),
             ) => RestoreAnchorRead::Missing,
-            Err(AnchorTransportError::Protocol(_)) => RestoreAnchorRead::Unverifiable,
+            Err(AnchorTransportError::PreCommitRejected(_) | AnchorTransportError::Protocol(_)) => {
+                RestoreAnchorRead::Unverifiable
+            }
             Ok(head) => {
                 let expected_tenant = challenge.tenant_id().clone();
                 match self.verify_fresh_head(
@@ -1744,6 +1774,21 @@ impl<'a> AnchorVerifier<'a> {
         }
     }
 
+    /// Verify `input.head_result` and `input.replay_evidence` into a witness-gated
+    /// [`AssertedRestoreAnchorRead`] for storage-neutral restore admission orchestration,
+    /// consuming `input.challenge` and enforcing durable `signing_key_set_epoch` floor ratcheting
+    /// and anchor-pin continuity via `input.signing_epoch_floor_store`.
+    ///
+    /// Fails closed to [`AssertedRestoreAnchorRead::unverifiable`] if verification fails or if
+    /// the observed anchor epoch falls outside `1..=MAX_ADMITTED_FLOOR_EPOCH`.
+    #[must_use]
+    pub fn to_asserted_restore_anchor_read(
+        &self,
+        input: RestoreAdmissionInput<'_>,
+    ) -> AssertedRestoreAnchorRead {
+        lift_restore_anchor_read_to_asserted(self.to_restore_anchor_read(input))
+    }
+
     /// Verify `input.head_result` and `input.replay_evidence` (enforcing durable
     /// `signing_key_set_epoch` floor ratcheting via `input.signing_epoch_floor_store`), then
     /// evaluate epoch-fenced restore admission via [`munio_kernel::trust::restore_admission`],
@@ -1782,7 +1827,9 @@ impl<'a> AnchorVerifier<'a> {
                 | AnchorTransportError::TimeoutUncertain(_)
                 | AnchorTransportError::LockContention(_),
             ) => RestoreAnchorRead::Missing,
-            Err(AnchorTransportError::Protocol(_)) => RestoreAnchorRead::Unverifiable,
+            Err(AnchorTransportError::PreCommitRejected(_) | AnchorTransportError::Protocol(_)) => {
+                RestoreAnchorRead::Unverifiable
+            }
             Ok(head) => match self.verify_fresh_head_signature_only(
                 head,
                 challenge.tenant_id(),
@@ -1845,7 +1892,10 @@ impl<'a> AnchorVerifier<'a> {
                                         | AnchorTransportError::TimeoutUncertain(_)
                                         | AnchorTransportError::LockContention(_),
                                     ) => RestoreReplayEvidence::NotProvided,
-                                    Err(AnchorTransportError::Protocol(_)) => {
+                                    Err(
+                                        AnchorTransportError::PreCommitRejected(_)
+                                        | AnchorTransportError::Protocol(_),
+                                    ) => {
                                         return RestoreAnchorRead::Unverifiable;
                                     }
                                 }
@@ -1900,5 +1950,56 @@ impl<'a> AnchorVerifier<'a> {
             query.local_epoch,
             &restore_anchor_read,
         )
+    }
+}
+
+pub(super) fn lift_anchor_read_to_asserted(read: AnchorRead) -> AssertedReconcileAnchorRead {
+    match read {
+        AnchorRead::AssertedFreshVerified { tenant_id, floors } => {
+            AssertedReconcileAnchorRead::asserted_verified(
+                tenant_id,
+                AnchoredFloorSnapshot {
+                    trust_floor: floors.trust_floor,
+                    revocation_epoch: floors.revocation_epoch,
+                    profile_epoch: floors.profile_epoch,
+                    recovery_generation: floors.recovery_generation,
+                },
+            )
+        }
+        AnchorRead::Stale => AssertedReconcileAnchorRead::stale(),
+        AnchorRead::Missing => AssertedReconcileAnchorRead::missing(),
+        AnchorRead::Unverifiable => AssertedReconcileAnchorRead::unverifiable(),
+    }
+}
+
+pub(super) fn lift_restore_anchor_read_to_asserted(
+    read: RestoreAnchorRead,
+) -> AssertedRestoreAnchorRead {
+    match read {
+        RestoreAnchorRead::AssertedFreshVerified {
+            tenant_id,
+            anchor_epoch,
+            anchor_digest,
+            replay_chain,
+        } => {
+            let Ok(checkpoint) = AssertedAnchorCheckpoint::asserted_verified(FloorCheckpoint {
+                tenant_id,
+                epoch: anchor_epoch,
+                state_digest: anchor_digest,
+            }) else {
+                return AssertedRestoreAnchorRead::unverifiable();
+            };
+            let replay_origin = match replay_chain {
+                AssertedReplayChain::AssertedComplete { origin } => Some(AnchoredReplayOrigin {
+                    epoch: origin.epoch,
+                    digest: origin.digest,
+                }),
+                AssertedReplayChain::Incomplete => None,
+            };
+            AssertedRestoreAnchorRead::asserted_verified(checkpoint, replay_origin)
+        }
+        RestoreAnchorRead::Stale => AssertedRestoreAnchorRead::stale(),
+        RestoreAnchorRead::Missing => AssertedRestoreAnchorRead::missing(),
+        RestoreAnchorRead::Unverifiable => AssertedRestoreAnchorRead::unverifiable(),
     }
 }
