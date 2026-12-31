@@ -1,0 +1,45 @@
+name: Compliance or policy pack
+description: "Request or improve a compliance mapping, control evidence or policy pack."
+labels:
+  - "kind/compliance"
+  - "status/triage"
+body:
+  - type: input
+    id: framework
+    attributes:
+      label: "Framework, edition and official URL"
+    validations:
+      required: true
+  - type: dropdown
+    id: request
+    attributes:
+      label: "Request type"
+      options:
+        - "new policy pack"
+        - "control mapping update"
+        - "evidence or export format"
+        - "assessment content"
+        - "documentation only"
+    validations:
+      required: true
+  - type: textarea
+    id: controls
+    attributes:
+      label: "Controls in scope"
+      description: "Control identifiers, jurisdiction and applicability."
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: "Expected evidence and synthetic passing and failing fixtures"
+      description: "What a system using the platform must be able to prove, and how it is verified."
+    validations:
+      required: true
+  - type: textarea
+    id: licensing
+    attributes:
+      label: "Content licensing"
+      description: "License of any framework text or catalog to be included. Only redistributable content can be bundled."
+    validations:
+      required: true

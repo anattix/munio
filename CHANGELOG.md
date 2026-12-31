@@ -15,6 +15,38 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
+  `.github/PULL_REQUEST_TEMPLATE.md`):**
+  - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,
+    `feature-rfc.yml`, `security-hardening.yml`, `compliance-policy-pack.yml`, `question.yml`)
+    aligned with the declared `.github/labels.json` catalog, removed legacy `feature.yml`, and
+    kept `config.yml` scoped strictly to private vulnerability reporting with blank issues
+    disabled.
+  - Updated `.github/PULL_REQUEST_TEMPLATE.md` with structured classification, scope and risk,
+    CI-aligned verification evidence, and provenance/compliance checklists.
+- **Repository label catalog, contract validation, and idempotent sync tooling
+  (`.github/labels.json`, `ci/scripts/sync-labels.py`, `CONTRIBUTING.md`, `xtask`):**
+  - Added the canonical repository label catalog in `.github/labels.json` covering `kind/*`,
+    `area/*`, `priority/*`, `release/*`, `status/*`, and community labels with unique colors
+    disjoint from surviving default labels, and documented the label taxonomy and triage flow in
+    `CONTRIBUTING.md`.
+  - Added `labels-contract` validation in `xtask/src/policy/labels.rs` (wired into
+    `cargo xtask policy-check`) verifying strict JSON structure, ASCII case-folded name
+    uniqueness, taxonomy grammar, prefix-group consistency, color uniqueness and surviving
+    default-color exclusion, description length and neutrality hygiene, a pinned LF-normalized
+    SHA-256 digest for `ci/scripts/sync-labels.py`, and fail-closed cross-file label declarations
+    across `.github/ISSUE_TEMPLATE/*.{yml,yaml,md}` (including Markdown YAML front-matter
+    validation with unterminated-fence rejection and rejection of standalone CR and Unicode line
+    separators across YAML and Markdown templates), optional `.github/dependabot.{yml,yaml}`, and
+    optional `.github/release.{yml,yaml}` (admitting GitHub's `"*"` catch-all release-notes
+    wildcard), rejecting symlinks and non-regular config paths with file-scoped diagnostics.
+  - Added `ci/scripts/sync-labels.py`, an idempotent dry-run-by-default label synchronization
+    script using the `gh` CLI that validates strict GitHub `owner/repo` syntax, rejects symlinks
+    and non-regular catalog paths before opening, matches live labels case-insensitively, refuses
+    ambiguous rename conflicts before applying mutations, renames standard default labels in
+    place, upserts catalog colors and descriptions, re-fetches live labels after apply to report
+    undeclared labels with all-state usage counts (even after partial apply failure), and never
+    deletes labels.
 - **Pull-request mutation shard parallelism cap (`ci/gates.toml`, `.github/workflows/ci.yml`,
   `xtask`):**
   - Added `[ci_capacity].pr_mutation_max_parallel` (`36`) in `ci/gates.toml` and pinned
@@ -344,6 +376,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Deterministic UTC date conversion mutation coverage (`xtask`):**
+  Extracted `utc_date_from_unix_secs` from `current_utc_date` in `xtask/src/policy/mod.rs` and
+  added fixed-timestamp boundary and intraday offset tests so mutating `/` to `%` is caught
+  deterministically at every hour of the day instead of depending on runner wall-clock time.
+- **Subprocess LLVM coverage isolation and byte-gate test determinism (`xtask`, `munio-store-local`, `munio-trust-anchor`):**
+  Redirected `LLVM_PROFILE_FILE` into a test-scoped temporary directory for abruptly-killed
+  self-re-exec test helpers in `xtask/src/hygiene/tests/git.rs` and
+  `crates/munio-store-local/src/floor_store/tests.rs` so `SIGKILL` cannot leave truncated
+  `.profraw` files inside `CARGO_LLVM_COV_TARGET_DIR`, and widened scheduling margins in
+  `crates/munio-trust-anchor/src/authority/tests.rs`
+  (`cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis`) to eliminate spurious
+  queue-enqueue timeout flakes on loaded macOS runners.
 - **Primary Linux governance job step enforcement & custody precondition contract (`xtask`):**
   Hardened `validate_primary_linux_executor_job` in `xtask/src/policy/matrix.rs` to require every
   declared primary Linux governance step (pinned toolchain verification, cached `cargo-nextest`

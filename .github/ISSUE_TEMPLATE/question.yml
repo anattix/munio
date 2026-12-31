@@ -1,0 +1,53 @@
+name: Question or documentation gap
+description: "Ask how something works or report missing or unclear documentation. Do not include secrets or personal data."
+labels:
+  - "kind/docs"
+  - "status/triage"
+body:
+  - type: markdown
+    attributes:
+      value: "Security vulnerabilities must be reported privately (see SECURITY.md), not here. If something behaves differently from its documentation, use the bug report form instead."
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Area"
+      options:
+        - "kernel"
+        - "contracts"
+        - "crypto"
+        - "approver"
+        - "authz"
+        - "policy"
+        - "evidence"
+        - "host"
+        - "store"
+        - "cli"
+        - "governance"
+        - "ci"
+        - "supply-chain"
+        - "not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: "Question"
+      description: "What are you trying to do, and what did you expect?"
+    validations:
+      required: true
+  - type: textarea
+    id: docs
+    attributes:
+      label: "Documentation consulted"
+      description: "Files or pages you read, and what was missing or unclear."
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "Checks"
+      options:
+        - label: "I searched existing issues."
+          required: true
+        - label: "This question contains no credentials, private keys or personal data."
+          required: true
