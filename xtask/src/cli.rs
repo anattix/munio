@@ -73,8 +73,6 @@ pub(crate) struct DepsUpdateArgs<'a> {
 pub(crate) struct DepsAgeArgs<'a> {
     pub(crate) root: PathBuf,
     pub(crate) diff_base: &'a str,
-    pub(crate) as_of: Option<&'a str>,
-    pub(crate) pubtime_fixture: Option<&'a str>,
     pub(crate) offline: bool,
 }
 
@@ -640,7 +638,7 @@ pub(crate) fn parse_deps_update_args<'a>(args: &'a [String]) -> Result<DepsUpdat
 }
 
 /// Parse arguments for `xtask deps-age` (`--check`, `--diff-base <rev>`, `--root <dir>`,
-/// `--as-of <RFC3339>`, `--pubtime-fixture <file>`, `--offline`).
+/// `--offline`).
 pub(crate) fn parse_deps_age_args<'a>(
     args: &'a [String],
     default_root: &Path,
@@ -648,8 +646,6 @@ pub(crate) fn parse_deps_age_args<'a>(
     let mut check = false;
     let mut root: Option<PathBuf> = None;
     let mut diff_base: Option<&'a str> = None;
-    let mut as_of: Option<&'a str> = None;
-    let mut pubtime_fixture: Option<&'a str> = None;
     let mut offline = false;
     let mut iter = args.iter();
 
@@ -678,21 +674,6 @@ pub(crate) fn parse_deps_age_args<'a>(
                 validate_git_rev_arg(val)?;
                 diff_base = Some(val);
             }
-            "--as-of" => {
-                if as_of.is_some() {
-                    return Err("duplicate-deps-age-flag".to_owned());
-                }
-                as_of = Some(next_non_flag(&mut iter, "missing-as-of-argument")?);
-            }
-            "--pubtime-fixture" => {
-                if pubtime_fixture.is_some() {
-                    return Err("duplicate-deps-age-flag".to_owned());
-                }
-                pubtime_fixture = Some(next_non_flag(
-                    &mut iter,
-                    "missing-pubtime-fixture-argument",
-                )?);
-            }
             "--offline" => {
                 if offline {
                     return Err("duplicate-deps-age-flag".to_owned());
@@ -710,8 +691,6 @@ pub(crate) fn parse_deps_age_args<'a>(
     Ok(DepsAgeArgs {
         root: root.unwrap_or_else(|| default_root.to_path_buf()),
         diff_base,
-        as_of,
-        pubtime_fixture,
         offline,
     })
 }
@@ -1977,8 +1956,6 @@ mod tests {
             Ok(DepsAgeArgs {
                 root: PathBuf::from("/default"),
                 diff_base: "origin/main",
-                as_of: None,
-                pubtime_fixture: None,
                 offline: false,
             })
         );
@@ -1990,10 +1967,6 @@ mod tests {
                     "/repo",
                     "--diff-base",
                     "0123456789abcdef0123456789abcdef01234567",
-                    "--as-of",
-                    "2026-12-27T00:00:00Z",
-                    "--pubtime-fixture",
-                    "fixtures/pubtime.json",
                     "--offline",
                 ]),
                 def,
@@ -2001,8 +1974,6 @@ mod tests {
             Ok(DepsAgeArgs {
                 root: PathBuf::from("/repo"),
                 diff_base: "0123456789abcdef0123456789abcdef01234567",
-                as_of: Some("2026-12-27T00:00:00Z"),
-                pubtime_fixture: Some("fixtures/pubtime.json"),
                 offline: true,
             })
         );
@@ -2049,24 +2020,14 @@ mod tests {
                 "duplicate-deps-age-flag",
             ),
             (
-                vec_s(&["--check", "--diff-base", "main", "--as-of"]),
-                "missing-as-of-argument",
-            ),
-            (
                 vec_s(&[
                     "--check",
                     "--diff-base",
                     "main",
                     "--as-of",
                     "2026-12-27T00:00:00Z",
-                    "--as-of",
-                    "2026-12-28T00:00:00Z",
                 ]),
-                "duplicate-deps-age-flag",
-            ),
-            (
-                vec_s(&["--check", "--diff-base", "main", "--pubtime-fixture"]),
-                "missing-pubtime-fixture-argument",
+                "unknown-deps-age-flag",
             ),
             (
                 vec_s(&[
@@ -2075,10 +2036,8 @@ mod tests {
                     "main",
                     "--pubtime-fixture",
                     "a.json",
-                    "--pubtime-fixture",
-                    "b.json",
                 ]),
-                "duplicate-deps-age-flag",
+                "unknown-deps-age-flag",
             ),
             (
                 vec_s(&["--check", "--diff-base", "main", "--offline", "--offline"]),

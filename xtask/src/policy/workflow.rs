@@ -4372,6 +4372,427 @@ pub(crate) fn validate_scheduled_workflow_bindings(
     Ok(())
 }
 
+fn parse_pinned_github_action(
+    tools_lock_toml: &str,
+    key: &str,
+    expected_repo: &str,
+) -> Result<String, String> {
+    let section = format!("github_actions.{key}");
+    let err = || format!("invalid-github-action-pin: {key}");
+    let repo = extract_toml_string(tools_lock_toml, &section, "repository")
+        .map_err(|_| err())?
+        .ok_or_else(err)?;
+    let version = extract_toml_string(tools_lock_toml, &section, "version")
+        .map_err(|_| err())?
+        .ok_or_else(err)?;
+    let commit = extract_toml_string(tools_lock_toml, &section, "commit")
+        .map_err(|_| err())?
+        .ok_or_else(err)?;
+    let valid_version = version.starts_with('v')
+        && version.len() >= 2
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    let valid_commit = commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if repo != expected_repo || !valid_version || !valid_commit {
+        return Err(err());
+    }
+    Ok(format!("{repo}@{commit}"))
+}
+
+fn step_is_active_plain_uses(step: &WorkflowStep, expected_uses: &str) -> bool {
+    step.id.is_none()
+        && step.uses.as_deref() == Some(expected_uses)
+        && step.if_expr.is_none()
+        && step.shell.is_none()
+        && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.run.is_none()
+        && step.env.is_empty()
+}
+
+fn step_is_active_run(step: &WorkflowStep, expected_id: Option<&str>) -> bool {
+    step.id.as_deref() == expected_id
+        && step.uses.is_none()
+        && step.if_expr.is_none()
+        && step.shell.is_none()
+        && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.run.is_some()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validates security-scan workflow against pinned action refs, toolchain, and runner contracts."
+)]
+fn validate_security_scan_workflow(
+    security_scan_yml: &str,
+    primary_linux_runner: &str,
+    pre_cargo_action: &str,
+    cargo_deny_version: &str,
+    toolchain_channel: &str,
+    install_format: &str,
+    checkout_ref: &str,
+    upload_sarif_ref: &str,
+) -> Result<(), String> {
+    let top = parse_workflow_top_level(security_scan_yml)?;
+    validate_trigger_allowlist(&top.events, SECURITY_SCAN_ALLOWED_TRIGGERS, false)?;
+    for required_event in ["push", "pull_request", "schedule", "workflow_dispatch"] {
+        if !top.events.contains(required_event) {
+            return Err("security-scan-workflow-drift".to_owned());
+        }
+    }
+    if top.triggers.push_branches.as_deref() != Some(&["main".to_owned()][..])
+        || top.triggers.pr_branches.as_deref() != Some(&["main".to_owned()][..])
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    validate_top_level_readonly_permissions(&top)?;
+    validate_workflow_cache_contract("security-scan.yml", &top, security_scan_yml)?;
+    validate_workflow_job_permissions_for_file("security-scan.yml", security_scan_yml)?;
+
+    let jobs = parse_workflow_jobs_raw(security_scan_yml, JobParseMode::ScheduledStrict)?;
+    let [(job_id, job, job_err)] = jobs.as_slice() else {
+        return Err("security-scan-workflow-drift".to_owned());
+    };
+    if let Some(err) = job_err {
+        return Err(err.clone());
+    }
+    if job_id != "cargo-deny-sarif"
+        || job.name.as_deref() != Some("Cargo Deny SARIF")
+        || job.runs_on.as_deref() != Some(primary_linux_runner)
+        || !job.timeout_minutes.is_some_and(|m| m <= 20)
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job.env.is_empty()
+        || job.permissions.len() != 2
+        || job.permissions.get("contents").map(String::as_str) != Some("read")
+        || job.permissions.get("security-events").map(String::as_str) != Some("write")
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    let [checkout, pre_cargo, provision, run_deny, upload, enforce] = job.steps.as_slice() else {
+        return Err("security-scan-workflow-drift".to_owned());
+    };
+    if !step_is_active_plain_uses(checkout, checkout_ref)
+        || checkout.with.len() != 2
+        || checkout.with.get("persist-credentials").map(String::as_str) != Some("false")
+        || checkout.with.get("fetch-depth").map(String::as_str) != Some("0")
+        || !step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    let expected_provision = [
+        "set -euo pipefail".to_owned(),
+        "python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'"
+            .to_owned(),
+        format!(
+            "python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version {cargo_deny_version} --toolchain {toolchain_channel} --runner {primary_linux_runner} --target x86_64-unknown-linux-gnu --install-format {install_format}"
+        ),
+    ];
+    let provision_lines: Vec<String> = provision
+        .run
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !step_is_active_run(provision, None)
+        || !provision.env.is_empty()
+        || provision_lines != expected_provision
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    let run_deny_lines: Vec<&str> = run_deny
+        .run
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let required_deny_lines = [
+        "set -euo pipefail",
+        "cargo fetch --locked",
+        "cargo deny --locked --all-features fetch db",
+        "sarif_file=\"${RUNNER_TEMP}/cargo-deny.sarif\"",
+        "deny_rc=0",
+        "cargo deny --locked --offline --all-features --format sarif check > \"${sarif_file}\" || deny_rc=$?",
+        "if not isinstance(doc, dict) or doc.get(\"version\") != \"2.1.0\":",
+        "printf 'deny_rc=%s\\n' \"${deny_rc}\" >> \"${GITHUB_OUTPUT}\"",
+    ];
+    if !step_is_active_run(run_deny, Some("cargo-deny-sarif"))
+        || !run_deny.env.is_empty()
+        || !required_deny_lines
+            .iter()
+            .all(|line| run_deny_lines.contains(line))
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    if !step_is_active_plain_uses(upload, upload_sarif_ref)
+        || upload.with.len() != 2
+        || upload.with.get("sarif_file").map(String::as_str)
+            != Some("${{ runner.temp }}/cargo-deny.sarif")
+        || upload.with.get("category").map(String::as_str) != Some("cargo-deny")
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    let enforce_lines: Vec<&str> = enforce
+        .run
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let expected_enforce = [
+        "set -euo pipefail",
+        "if [ \"${DENY_RC}\" != \"0\" ]; then",
+        "exit \"${DENY_RC}\"",
+        "fi",
+    ];
+    if !step_is_active_run(enforce, None)
+        || enforce.env.len() != 1
+        || enforce.env.get("DENY_RC").map(String::as_str)
+            != Some("${{ steps.cargo-deny-sarif.outputs.deny_rc }}")
+        || enforce_lines != expected_enforce
+    {
+        return Err("security-scan-workflow-drift".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_dependency_review_workflow(
+    dependency_review_yml: &str,
+    primary_linux_runner: &str,
+    checkout_ref: &str,
+    dep_review_ref: &str,
+) -> Result<(), String> {
+    let top = parse_workflow_top_level(dependency_review_yml)?;
+    validate_trigger_allowlist(&top.events, DEPENDENCY_REVIEW_ALLOWED_TRIGGERS, false)?;
+    if !top.events.contains("pull_request")
+        || top.triggers.pr_branches.as_deref() != Some(&["main".to_owned()][..])
+    {
+        return Err("dependency-review-workflow-drift".to_owned());
+    }
+    validate_top_level_readonly_permissions(&top)?;
+    validate_workflow_cache_contract("dependency-review.yml", &top, dependency_review_yml)?;
+    validate_workflow_job_permissions_for_file("dependency-review.yml", dependency_review_yml)?;
+
+    let jobs = parse_workflow_jobs_raw(dependency_review_yml, JobParseMode::ScheduledStrict)?;
+    let [(job_id, job, job_err)] = jobs.as_slice() else {
+        return Err("dependency-review-workflow-drift".to_owned());
+    };
+    if let Some(err) = job_err {
+        return Err(err.clone());
+    }
+    if job_id != "dependency-review"
+        || job.name.as_deref() != Some("Dependency Review")
+        || job.runs_on.as_deref() != Some(primary_linux_runner)
+        || !job.timeout_minutes.is_some_and(|m| m <= 10)
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job.env.is_empty()
+    {
+        return Err("dependency-review-workflow-drift".to_owned());
+    }
+    let [checkout, review] = job.steps.as_slice() else {
+        return Err("dependency-review-workflow-drift".to_owned());
+    };
+    if !step_is_active_plain_uses(checkout, checkout_ref)
+        || checkout.with.len() != 1
+        || checkout.with.get("persist-credentials").map(String::as_str) != Some("false")
+        || !step_is_active_plain_uses(review, dep_review_ref)
+        || review.with.len() != 2
+        || review.with.get("fail-on-severity").map(String::as_str) != Some("high")
+        || review.with.get("comment-summary-in-pr").map(String::as_str) != Some("never")
+    {
+        return Err("dependency-review-workflow-drift".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_scorecard_workflow(
+    scorecard_yml: &str,
+    primary_linux_runner: &str,
+    checkout_ref: &str,
+    scorecard_ref: &str,
+    upload_sarif_ref: &str,
+) -> Result<(), String> {
+    let top = parse_workflow_top_level(scorecard_yml)?;
+    validate_trigger_allowlist(&top.events, SCORECARD_ALLOWED_TRIGGERS, false)?;
+    if !top.events.contains("push")
+        || !top.events.contains("schedule")
+        || top.triggers.push_branches.as_deref() != Some(&["main".to_owned()][..])
+    {
+        return Err("scorecard-workflow-drift".to_owned());
+    }
+    validate_top_level_readonly_permissions(&top)?;
+    validate_workflow_cache_contract("scorecard.yml", &top, scorecard_yml)?;
+    validate_workflow_job_permissions_for_file("scorecard.yml", scorecard_yml)?;
+
+    let jobs = parse_workflow_jobs_raw(scorecard_yml, JobParseMode::ScheduledStrict)?;
+    let [(job_id, job, job_err)] = jobs.as_slice() else {
+        return Err("scorecard-workflow-drift".to_owned());
+    };
+    if let Some(err) = job_err {
+        return Err(err.clone());
+    }
+    if job_id != "analysis"
+        || job.name.as_deref() != Some("Scorecard analysis")
+        || job.runs_on.as_deref() != Some(primary_linux_runner)
+        || !job.timeout_minutes.is_some_and(|m| m <= 15)
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job.env.is_empty()
+        || job.permissions.len() != 3
+        || job.permissions.get("contents").map(String::as_str) != Some("read")
+        || job.permissions.get("security-events").map(String::as_str) != Some("write")
+        || job.permissions.get("id-token").map(String::as_str) != Some("write")
+    {
+        return Err("scorecard-workflow-drift".to_owned());
+    }
+    let [checkout, scorecard, upload] = job.steps.as_slice() else {
+        return Err("scorecard-workflow-drift".to_owned());
+    };
+    if !step_is_active_plain_uses(checkout, checkout_ref)
+        || checkout.with.len() != 1
+        || checkout.with.get("persist-credentials").map(String::as_str) != Some("false")
+        || !step_is_active_plain_uses(scorecard, scorecard_ref)
+        || scorecard.with.len() != 3
+        || scorecard.with.get("results_file").map(String::as_str) != Some("results.sarif")
+        || scorecard.with.get("results_format").map(String::as_str) != Some("sarif")
+        || scorecard.with.get("publish_results").map(String::as_str) != Some("true")
+        || !step_is_active_plain_uses(upload, upload_sarif_ref)
+        || upload.with.len() != 2
+        || upload.with.get("sarif_file").map(String::as_str) != Some("results.sarif")
+        || upload.with.get("category").map(String::as_str) != Some("scorecard")
+    {
+        return Err("scorecard-workflow-drift".to_owned());
+    }
+    Ok(())
+}
+
+/// Bind `.github/workflows/security-scan.yml`, `.github/workflows/dependency-review.yml`, and
+/// `.github/workflows/scorecard.yml` to `ci/tools.lock.toml`, `ci/matrix.toml`, `ci/gates.toml`,
+/// and `.github/rulesets/branches.json` so action SHAs, runner labels, least-privilege scopes,
+/// SARIF validation, and required `Supply-Chain Gates` enforcement cannot drift silently.
+pub(crate) fn validate_security_workflow_bindings(
+    gates_toml: &str,
+    matrix_toml: &str,
+    tools_lock_toml: &str,
+    security_scan_yml: &str,
+    dependency_review_yml: &str,
+    scorecard_yml: &str,
+    ruleset_json: &str,
+) -> Result<(), String> {
+    const GITHUB_ACTIONS_INTEGRATION_ID: u64 = 15_368;
+
+    let contract = parse_custody_seal_gate_contract(gates_toml)?;
+    let matrix_targets = super::matrix::parse_ci_matrix(matrix_toml)?;
+    let primary_linux_runner = matrix_targets
+        .iter()
+        .find(|t| t.target == "x86_64-unknown-linux-gnu" && t.active)
+        .map(|t| t.host_runner.as_str())
+        .ok_or_else(|| "missing-primary-linux-runner".to_owned())?;
+
+    let toolchain_channel = extract_toml_string(tools_lock_toml, "toolchain", "channel")
+        .map_err(|_| "invalid-tools-lock-toolchain".to_owned())?
+        .ok_or_else(|| "invalid-tools-lock-toolchain".to_owned())?;
+    let install_format = extract_toml_string(tools_lock_toml, "tool_cache", "install_format")
+        .map_err(|_| "invalid-tools-lock-install-format".to_owned())?
+        .ok_or_else(|| "invalid-tools-lock-install-format".to_owned())?;
+    let cargo_deny_version = extract_toml_string(tools_lock_toml, "tools.cargo-deny", "version")
+        .map_err(|_| "invalid-tools-lock-cargo-deny".to_owned())?
+        .ok_or_else(|| "invalid-tools-lock-cargo-deny".to_owned())?;
+
+    let checkout_ref = parse_pinned_github_action(tools_lock_toml, "checkout", "actions/checkout")?;
+    if checkout_ref != PINNED_CHECKOUT_ACTION {
+        return Err("invalid-github-action-pin: checkout".to_owned());
+    }
+    let dep_review_ref = parse_pinned_github_action(
+        tools_lock_toml,
+        "dependency-review-action",
+        "actions/dependency-review-action",
+    )?;
+    let upload_sarif_ref = parse_pinned_github_action(
+        tools_lock_toml,
+        "codeql-upload-sarif",
+        "github/codeql-action/upload-sarif",
+    )?;
+    let scorecard_ref =
+        parse_pinned_github_action(tools_lock_toml, "scorecard-action", "ossf/scorecard-action")?;
+
+    let parsed_ruleset = crate::evidence::parse_json_strict(ruleset_json)
+        .map_err(|_| "invalid-ruleset-json".to_owned())?;
+    let required_checks = match &parsed_ruleset {
+        crate::evidence::JsonValue::Object(root) => match root.get("rules") {
+            Some(crate::evidence::JsonValue::Array(rules)) => rules
+                .iter()
+                .find_map(|rule| match rule {
+                    crate::evidence::JsonValue::Object(map)
+                        if matches!(
+                            map.get("type"),
+                            Some(crate::evidence::JsonValue::String(t))
+                                if t == "required_status_checks"
+                        ) =>
+                    {
+                        match map.get("parameters") {
+                            Some(crate::evidence::JsonValue::Object(params)) => {
+                                match params.get("required_status_checks") {
+                                    Some(crate::evidence::JsonValue::Array(checks)) => {
+                                        Some(checks.as_slice())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| "missing-supply-chain-status-check".to_owned())?,
+            _ => return Err("invalid-ruleset-json".to_owned()),
+        },
+        _ => return Err("invalid-ruleset-json".to_owned()),
+    };
+    require_ruleset_status_check(
+        required_checks,
+        "Supply-Chain Gates",
+        GITHUB_ACTIONS_INTEGRATION_ID,
+        "missing-supply-chain-status-check",
+        "invalid-supply-chain-status-check-integration-id",
+    )?;
+
+    validate_security_scan_workflow(
+        security_scan_yml,
+        primary_linux_runner,
+        &contract.pre_cargo_action,
+        &cargo_deny_version,
+        &toolchain_channel,
+        &install_format,
+        &checkout_ref,
+        &upload_sarif_ref,
+    )?;
+    validate_dependency_review_workflow(
+        dependency_review_yml,
+        primary_linux_runner,
+        &checkout_ref,
+        &dep_review_ref,
+    )?;
+    validate_scorecard_workflow(
+        scorecard_yml,
+        primary_linux_runner,
+        &checkout_ref,
+        &scorecard_ref,
+        &upload_sarif_ref,
+    )?;
+    Ok(())
+}
+
 /// Validate that `governance/gatekeeper.toml`'s `[ci_admission].required_contexts` matches the
 /// exact set of GitHub Actions job contexts declared across `ci.yml` and `pr-metadata.yml`
 /// and that every context is enforced in `.github/rulesets/branches.json` with integration ID
@@ -11794,5 +12215,574 @@ jobs:
             "rust-governance-linux",
             "native-platform-tests"
         ));
+    }
+
+    #[test]
+    fn security_workflow_bindings_enforce_pins_runners_inputs_and_ruleset() {
+        let matrix_toml = "\
+schema_version = 1
+
+[[targets]]
+target = \"x86_64-unknown-linux-gnu\"
+rust_tier = \"tier-1-host\"
+host_runner = \"ubuntu-24.04\"
+execution_mode = \"native\"
+tools = [\"nextest\"]
+feature_profile = \"default\"
+activation_consumer = \"xtask\"
+active = true
+coverage_scope = \"xtask_decisions\"
+";
+        let tools_lock = "\
+schema_version = 1
+
+[toolchain]
+channel = \"1.100.1\"
+
+[tool_cache]
+install_format = \"pinned-release-archive-v1\"
+
+[tools.cargo-deny]
+version = \"0.22.2\"
+active = true
+
+[github_actions.checkout]
+repository = \"actions/checkout\"
+version = \"v4.2.2\"
+commit = \"11bd71901bbe5b1630ceea73d27597364c9af683\"
+
+[github_actions.dependency-review-action]
+repository = \"actions/dependency-review-action\"
+version = \"v5.0.1\"
+commit = \"bbc44d14a204704ccc493733616cd1e93a0321ec\"
+
+[github_actions.codeql-upload-sarif]
+repository = \"github/codeql-action/upload-sarif\"
+version = \"v4.39.7\"
+commit = \"536ab0cf61cdc964bbc218ac93b5274e7c297b2c\"
+
+[github_actions.scorecard-action]
+repository = \"ossf/scorecard-action\"
+version = \"v2.6.0\"
+commit = \"23f22cd43608bae7a1f1fa2603d7314dee9538a5\"
+";
+        let ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Supply-Chain Gates","integration_id":15368}]}}]}"#;
+        let sec_scan = "\
+name: Security Scan
+on:
+  push:
+    branches: [\"main\"]
+  pull_request:
+    branches: [\"main\"]
+  schedule:
+    - cron: \"41 5 * * *\"
+  workflow_dispatch:
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  cargo-deny-sarif:
+    name: Cargo Deny SARIF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/verify-cargo-config
+      - run: |
+          set -euo pipefail
+          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
+          python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.22.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
+      - id: cargo-deny-sarif
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo deny --locked --all-features fetch db
+          sarif_file=\"${RUNNER_TEMP}/cargo-deny.sarif\"
+          deny_rc=0
+          cargo deny --locked --offline --all-features --format sarif check > \"${sarif_file}\" || deny_rc=$?
+          if not isinstance(doc, dict) or doc.get(\"version\") != \"2.1.0\":
+          printf 'deny_rc=%s\\n' \"${deny_rc}\" >> \"${GITHUB_OUTPUT}\"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          sarif_file: ${{ runner.temp }}/cargo-deny.sarif
+          category: cargo-deny
+      - env:
+          DENY_RC: ${{ steps.cargo-deny-sarif.outputs.deny_rc }}
+        run: |
+          set -euo pipefail
+          if [ \"${DENY_RC}\" != \"0\" ]; then
+            exit \"${DENY_RC}\"
+          fi
+";
+        let dep_review = "\
+name: Dependency Review
+on:
+  pull_request:
+    branches: [\"main\"]
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never
+";
+        let scorecard = "\
+name: OpenSSF Scorecard
+on:
+  push:
+    branches: [\"main\"]
+  schedule:
+    - cron: \"23 4 * * 2\"
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          sarif_file: results.sarif
+          category: scorecard
+";
+
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                tools_lock,
+                sec_scan,
+                dep_review,
+                scorecard,
+                ruleset,
+            ),
+            Ok(())
+        );
+
+        // Pin validation rejects malformed version, non-40-hex commit, wrong repo, or checkout mismatch.
+        assert_eq!(
+            parse_pinned_github_action(
+                &tools_lock.replace("version = \"v4.2.2\"", "version = \"4.2.2\""),
+                "checkout",
+                "actions/checkout"
+            ),
+            Err("invalid-github-action-pin: checkout".to_owned())
+        );
+        assert_eq!(
+            parse_pinned_github_action(
+                &tools_lock.replace(
+                    "11bd71901bbe5b1630ceea73d27597364c9af683",
+                    "11bd71901bbe5b1630ceea73d27597364c9af68Z"
+                ),
+                "checkout",
+                "actions/checkout"
+            ),
+            Err("invalid-github-action-pin: checkout".to_owned())
+        );
+        assert_eq!(
+            parse_pinned_github_action(
+                &tools_lock.replace(
+                    "repository = \"actions/checkout\"",
+                    "repository = \"evil/checkout\""
+                ),
+                "checkout",
+                "actions/checkout"
+            ),
+            Err("invalid-github-action-pin: checkout".to_owned())
+        );
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                &tools_lock.replace(
+                    "11bd71901bbe5b1630ceea73d27597364c9af683",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
+                sec_scan,
+                dep_review,
+                scorecard,
+                ruleset,
+            ),
+            Err("invalid-github-action-pin: checkout".to_owned())
+        );
+
+        // Missing active primary Linux runner or tools.lock fields fail closed.
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                &matrix_toml.replace("active = true", "active = false"),
+                tools_lock,
+                sec_scan,
+                dep_review,
+                scorecard,
+                ruleset,
+            ),
+            Err("missing-primary-linux-runner".to_owned())
+        );
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                &tools_lock.replace("channel = \"1.100.1\"", ""),
+                sec_scan,
+                dep_review,
+                scorecard,
+                ruleset,
+            ),
+            Err("invalid-tools-lock-toolchain".to_owned())
+        );
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                &tools_lock.replace("install_format = \"pinned-release-archive-v1\"", ""),
+                sec_scan,
+                dep_review,
+                scorecard,
+                ruleset,
+            ),
+            Err("invalid-tools-lock-install-format".to_owned())
+        );
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                &tools_lock.replace("version = \"0.22.2\"", ""),
+                sec_scan,
+                dep_review,
+                scorecard,
+                ruleset,
+            ),
+            Err("invalid-tools-lock-cargo-deny".to_owned())
+        );
+
+        // Ruleset must enforce `Supply-Chain Gates` with GitHub Actions integration ID 15368.
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                tools_lock,
+                sec_scan,
+                dep_review,
+                scorecard,
+                r#"{"rules":[]}"#,
+            ),
+            Err("missing-supply-chain-status-check".to_owned())
+        );
+        // Non-`required_status_checks` rules carrying a nested `required_status_checks` array must be ignored.
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                tools_lock,
+                sec_scan,
+                dep_review,
+                scorecard,
+                r#"{"rules":[{"type":"pull_request","parameters":{"required_status_checks":[{"context":"Supply-Chain Gates","integration_id":15368}]}}]}"#,
+            ),
+            Err("missing-supply-chain-status-check".to_owned())
+        );
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                tools_lock,
+                sec_scan,
+                dep_review,
+                scorecard,
+                &ruleset.replace("15368", "99999"),
+            ),
+            Err("invalid-supply-chain-status-check-integration-id".to_owned())
+        );
+        assert_eq!(
+            validate_security_workflow_bindings(
+                SAMPLE_VALID_GATES,
+                matrix_toml,
+                tools_lock,
+                sec_scan,
+                dep_review,
+                scorecard,
+                "not-json",
+            ),
+            Err("invalid-ruleset-json".to_owned())
+        );
+
+        // Security-scan drift mutations fail closed.
+        for bad_sec in [
+            sec_scan.replace("  workflow_dispatch:\n", ""),
+            sec_scan.replacen("branches: [\"main\"]", "branches: [\"dev\"]", 1),
+            sec_scan.replace(
+                "pull_request:\n    branches: [\"main\"]",
+                "pull_request:\n    branches: [\"dev\"]",
+            ),
+            sec_scan.replace("cargo-deny-sarif:", "other-job:"),
+            sec_scan.replace("Cargo Deny SARIF", "Other Name"),
+            sec_scan.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"),
+            sec_scan.replace("timeout-minutes: 20", "timeout-minutes: 21"),
+            sec_scan.replace(
+                "timeout-minutes: 20\n",
+                "timeout-minutes: 20\n    continue-on-error: true\n",
+            ),
+            sec_scan.replace(
+                "timeout-minutes: 20\n",
+                "timeout-minutes: 20\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            sec_scan.replace(
+                "      security-events: write\n",
+                "      security-events: write\n      actions: read\n",
+            ),
+            sec_scan.replace(
+                "      contents: read\n      security-events: write\n",
+                "      actions: read\n      security-events: write\n",
+            ),
+            sec_scan.replace(
+                "      security-events: write\n",
+                "      security-events: read\n",
+            ),
+            sec_scan.replace("fetch-depth: 0", "fetch-depth: 1"),
+            sec_scan.replace(
+                "          fetch-depth: 0\n",
+                "          fetch-depth: 0\n          submodules: false\n",
+            ),
+            sec_scan.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: true\n",
+            ),
+            sec_scan.replace("--version 0.22.2", "--version 0.22.1"),
+            sec_scan.replace(
+                "      - run: |\n          set -euo pipefail\n          python3 -c",
+                "      - env:\n          EXTRA: \"1\"\n        run: |\n          set -euo pipefail\n          python3 -c",
+            ),
+            sec_scan.replace(
+                "      - id: cargo-deny-sarif\n        run: |",
+                "      - id: cargo-deny-sarif\n        env:\n          EXTRA: \"1\"\n        run: |",
+            ),
+            sec_scan.replace("cargo fetch --locked", "echo skip"),
+            sec_scan.replace("doc.get(\"version\") != \"2.1.0\"", "False"),
+            sec_scan.replace("category: cargo-deny", "category: other"),
+            sec_scan.replace(
+                "          category: cargo-deny\n",
+                "          category: cargo-deny\n          wait-for-processing: false\n",
+            ),
+            sec_scan.replace(
+                "          sarif_file: ${{ runner.temp }}/cargo-deny.sarif\n",
+                "          sarif_file: other.sarif\n",
+            ),
+            sec_scan.replace("exit \"${DENY_RC}\"", "echo ignored"),
+            sec_scan.replace(
+                "DENY_RC: ${{ steps.cargo-deny-sarif.outputs.deny_rc }}",
+                "DENY_RC: 0",
+            ),
+            sec_scan.replace(
+                "          DENY_RC: ${{ steps.cargo-deny-sarif.outputs.deny_rc }}\n",
+                "          DENY_RC: ${{ steps.cargo-deny-sarif.outputs.deny_rc }}\n          EXTRA: \"1\"\n",
+            ),
+            sec_scan.replace("      - uses: ./.github/actions/verify-cargo-config\n", ""),
+        ] {
+            assert_eq!(
+                validate_security_workflow_bindings(
+                    SAMPLE_VALID_GATES,
+                    matrix_toml,
+                    tools_lock,
+                    &bad_sec,
+                    dep_review,
+                    scorecard,
+                    ruleset,
+                ),
+                Err("security-scan-workflow-drift".to_owned()),
+                "expected security-scan-workflow-drift for:\n{bad_sec}"
+            );
+        }
+
+        // Dependency-review drift mutations fail closed.
+        for bad_dep in [
+            dep_review.replace("branches: [\"main\"]", "branches: [\"dev\"]"),
+            dep_review.replace("dependency-review:", "other-job:"),
+            dep_review.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"),
+            dep_review.replace("timeout-minutes: 10", "timeout-minutes: 11"),
+            dep_review.replace(
+                "timeout-minutes: 10\n",
+                "timeout-minutes: 10\n    continue-on-error: true\n",
+            ),
+            dep_review.replace(
+                "timeout-minutes: 10\n",
+                "timeout-minutes: 10\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            dep_review.replace("persist-credentials: false", "persist-credentials: true"),
+            dep_review.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          fetch-depth: 0\n",
+            ),
+            dep_review.replace("fail-on-severity: high", "fail-on-severity: critical"),
+            dep_review.replace(
+                "comment-summary-in-pr: never",
+                "comment-summary-in-pr: always",
+            ),
+            dep_review.replace(
+                "bbc44d14a204704ccc493733616cd1e93a0321ec",
+                "0000000000000000000000000000000000000000",
+            ),
+        ] {
+            assert_eq!(
+                validate_security_workflow_bindings(
+                    SAMPLE_VALID_GATES,
+                    matrix_toml,
+                    tools_lock,
+                    sec_scan,
+                    &bad_dep,
+                    scorecard,
+                    ruleset,
+                ),
+                Err("dependency-review-workflow-drift".to_owned()),
+                "expected dependency-review-workflow-drift for:\n{bad_dep}"
+            );
+        }
+
+        // Scorecard drift mutations fail closed.
+        for bad_sc in [
+            scorecard.replace("  schedule:\n    - cron: \"23 4 * * 2\"\n", ""),
+            scorecard.replace("branches: [\"main\"]", "branches: [\"dev\"]"),
+            scorecard.replace("analysis:", "other:"),
+            scorecard.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"),
+            scorecard.replace("timeout-minutes: 15", "timeout-minutes: 16"),
+            scorecard.replace(
+                "timeout-minutes: 15\n",
+                "timeout-minutes: 15\n    continue-on-error: true\n",
+            ),
+            scorecard.replace(
+                "timeout-minutes: 15\n",
+                "timeout-minutes: 15\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            scorecard.replace("      id-token: write\n", ""),
+            scorecard.replace(
+                "      id-token: write\n",
+                "      id-token: write\n      actions: read\n",
+            ),
+            scorecard.replace(
+                "      contents: read\n      security-events: write\n",
+                "      actions: read\n      security-events: write\n",
+            ),
+            scorecard.replace(
+                "      security-events: write\n",
+                "      security-events: read\n",
+            ),
+            scorecard.replace("      id-token: write\n", "      id-token: read\n"),
+            scorecard.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          fetch-depth: 0\n",
+            ),
+            scorecard.replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: true\n",
+            ),
+            scorecard.replace(
+                "          results_file: results.sarif\n",
+                "          results_file: other.sarif\n",
+            ),
+            scorecard.replace("publish_results: true", "publish_results: false"),
+            scorecard.replace("results_format: sarif", "results_format: json"),
+            scorecard.replace("category: scorecard", "category: other"),
+            scorecard.replace(
+                "          category: scorecard\n",
+                "          category: scorecard\n          wait-for-processing: false\n",
+            ),
+            scorecard.replace(
+                "          sarif_file: results.sarif\n",
+                "          sarif_file: other.sarif\n",
+            ),
+            scorecard.replace(
+                "23f22cd43608bae7a1f1fa2603d7314dee9538a5",
+                "0000000000000000000000000000000000000000",
+            ),
+        ] {
+            assert_eq!(
+                validate_security_workflow_bindings(
+                    SAMPLE_VALID_GATES,
+                    matrix_toml,
+                    tools_lock,
+                    sec_scan,
+                    dep_review,
+                    &bad_sc,
+                    ruleset,
+                ),
+                Err("scorecard-workflow-drift".to_owned()),
+                "expected scorecard-workflow-drift for:\n{bad_sc}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_is_active_run_enforces_every_guard_independently() {
+        let base = WorkflowStep {
+            id: Some("run-step".to_owned()),
+            if_expr: None,
+            continue_on_error: None,
+            shell: None,
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::new(),
+            run: Some("echo ok".to_owned()),
+        };
+        assert!(step_is_active_run(&base, Some("run-step")));
+        assert!(!step_is_active_run(&base, Some("other-step")));
+        assert!(!step_is_active_run(&base, None));
+
+        let with_uses = WorkflowStep {
+            uses: Some("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683".to_owned()),
+            ..base.clone()
+        };
+        assert!(!step_is_active_run(&with_uses, Some("run-step")));
+
+        let with_if = WorkflowStep {
+            if_expr: Some("always()".to_owned()),
+            ..base.clone()
+        };
+        assert!(!step_is_active_run(&with_if, Some("run-step")));
+
+        let with_shell = WorkflowStep {
+            shell: Some("bash".to_owned()),
+            ..base.clone()
+        };
+        assert!(!step_is_active_run(&with_shell, Some("run-step")));
+
+        let with_continue = WorkflowStep {
+            continue_on_error: Some("true".to_owned()),
+            ..base.clone()
+        };
+        assert!(!step_is_active_run(&with_continue, Some("run-step")));
+
+        let without_run = WorkflowStep { run: None, ..base };
+        assert!(!step_is_active_run(&without_run, Some("run-step")));
     }
 }

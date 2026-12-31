@@ -1,3 +1,6 @@
+# Advisory security automation: publishes cargo-deny SARIF alerts to GitHub code scanning.
+# Merge-blocking supply-chain enforcement is provided by `Supply-Chain Gates` in `.github/workflows/ci.yml`
+# as required by `.github/rulesets/branches.json`.
 name: Security Scan
 
 on:

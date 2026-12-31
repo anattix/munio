@@ -187,17 +187,8 @@ fn run_deps_update(args: &[String]) -> Result<(), XtaskError> {
 fn run_deps_age(args: &[String]) -> Result<(), XtaskError> {
     let default_root = default_repo_root();
     let parsed = cli::parse_deps_age_args(args, &default_root).map_err(XtaskError::new)?;
-    let resolved_fixture = parsed
-        .pubtime_fixture
-        .map(|path| cli::resolve_input_path(&parsed.root, path));
-    deps_age::run_deps_age_check(
-        &parsed.root,
-        parsed.diff_base,
-        parsed.as_of,
-        resolved_fixture.as_deref(),
-        parsed.offline,
-    )
-    .map_err(XtaskError::new)
+    deps_age::run_deps_age_check(&parsed.root, parsed.diff_base, parsed.offline)
+        .map_err(XtaskError::new)
 }
 
 fn run_hygiene_cmd(args: &[String]) -> Result<(), XtaskError> {
