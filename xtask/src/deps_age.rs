@@ -1003,69 +1003,64 @@ source = "git+https://example.com/repo.git"
     }
 
     #[cfg(unix)]
-    #[test]
-    fn curl_and_git_subprocess_helpers_fail_closed_and_parse_valid_output() -> Result<(), String> {
+    fn write_executable_script(path: &Path, body: &[u8]) -> Result<(), String> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
-        let dir = TempDir::new("munio-deps-age-subproc")?;
-        let ok_curl = dir.path().join("fake-curl-ok.sh");
         let mut f = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o755)
-            .open(&ok_curl)
+            .open(path)
             .map_err(|e| e.to_string())?;
-        f.write_all(
-            b"#!/bin/sh\nprintf '%s' '{\"version\":{\"created_at\":\"2026-09-10T01:11:38Z\"}}'\n",
-        )
-        .map_err(|e| e.to_string())?;
+        f.write_all(body).map_err(|e| e.to_string())?;
         drop(f);
+
+        // On Linux, a sibling test thread calling `fork()` while `f` was open for write
+        // can momentarily hold a duplicate write descriptor until that child completes
+        // `execve()`, causing `execve(path)` to return `ETXTBSY`. Once one probe avoids
+        // `ExecutableFileBusy`, `i_writecount` is guaranteed zero for the inode's lifetime.
+        for _ in 0..100 {
+            match Command::new(path).output() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(_) | Err(_) => return Ok(()),
+            }
+        }
+        Err(format!("executable-file-busy-timeout: {}", path.display()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_and_git_subprocess_helpers_fail_closed_and_parse_valid_output() -> Result<(), String> {
+        let dir = TempDir::new("munio-deps-age-subproc")?;
+        let ok_curl = dir.path().join("fake-curl-ok.sh");
+        write_executable_script(
+            &ok_curl,
+            b"#!/bin/sh\nprintf '%s' '{\"version\":{\"created_at\":\"2026-09-10T01:11:38Z\"}}'\n",
+        )?;
         assert_eq!(
             fetch_crates_io_pubtime_with_bin(&ok_curl, "bitflags", "2.13.2"),
             Ok(1_789_002_698)
         );
 
         let fail_curl = dir.path().join("fake-curl-fail.sh");
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o755)
-            .open(&fail_curl)
-            .map_err(|e| e.to_string())?;
-        f.write_all(b"#!/bin/sh\nexit 22\n")
-            .map_err(|e| e.to_string())?;
-        drop(f);
+        write_executable_script(&fail_curl, b"#!/bin/sh\nexit 22\n")?;
         assert_eq!(
             fetch_crates_io_pubtime_with_bin(&fail_curl, "bitflags", "2.13.2"),
             Err("dependency-publish-age-unknown".to_owned())
         );
 
         let ok_git = dir.path().join("fake-git-ok.sh");
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o755)
-            .open(&ok_git)
-            .map_err(|e| e.to_string())?;
-        f.write_all(b"#!/bin/sh\nprintf 'version = 4\\n'\n")
-            .map_err(|e| e.to_string())?;
-        drop(f);
+        write_executable_script(&ok_git, b"#!/bin/sh\nprintf 'version = 4\\n'\n")?;
         assert_eq!(
             read_cargo_lock_at_rev_with_bin(&ok_git, dir.path(), "HEAD"),
             Ok("version = 4\n".to_owned())
         );
 
         let fail_git = dir.path().join("fake-git-fail.sh");
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o755)
-            .open(&fail_git)
-            .map_err(|e| e.to_string())?;
-        f.write_all(b"#!/bin/sh\nexit 128\n")
-            .map_err(|e| e.to_string())?;
-        drop(f);
+        write_executable_script(&fail_git, b"#!/bin/sh\nexit 128\n")?;
         assert_eq!(
             read_cargo_lock_at_rev_with_bin(&fail_git, dir.path(), "HEAD"),
             Err("git-diff-base-cargo-lock-unavailable".to_owned())
@@ -1141,9 +1136,6 @@ ignored = \"value\"
     #[test]
     fn run_deps_age_check_with_bins_enforces_fixture_cache_offline_exception_and_curl_paths()
     -> Result<(), String> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-
         let dir = TempDir::new("munio-deps-age-e2e")?;
         let repo = dir.path().join("repo");
         fs::create_dir_all(repo.join("ci")).map_err(|e| e.to_string())?;
@@ -1173,28 +1165,14 @@ ignored = \"value\"
         fs::write(&base_lock_file, base_lock).map_err(|e| e.to_string())?;
 
         let fake_git = dir.path().join("fake-git.sh");
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o755)
-            .open(&fake_git)
-            .map_err(|e| e.to_string())?;
-        writeln!(f, "#!/bin/sh\ncat \"{}\"", base_lock_file.display())
-            .map_err(|e| e.to_string())?;
-        drop(f);
+        let fake_git_body = format!("#!/bin/sh\ncat \"{}\"\n", base_lock_file.display());
+        write_executable_script(&fake_git, fake_git_body.as_bytes())?;
 
         let fake_curl = dir.path().join("fake-curl.sh");
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o755)
-            .open(&fake_curl)
-            .map_err(|e| e.to_string())?;
-        f.write_all(
+        write_executable_script(
+            &fake_curl,
             b"#!/bin/sh\nprintf '%s' '{\"version\":{\"created_at\":\"2026-09-01T00:00:00Z\"}}'\n",
-        )
-        .map_err(|e| e.to_string())?;
-        drop(f);
+        )?;
 
         // 1. Fixture path: mature crate passes; fresh crate fails; missing crate fails unknown.
         let fixture_path = dir.path().join("pubtime.json");
