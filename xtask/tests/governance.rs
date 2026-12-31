@@ -809,8 +809,16 @@ const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/hygiene/git.rs",
     "xtask/src/evidence.rs",
     "xtask/src/mutants.rs",
-    "xtask/src/policy/dependency_firewalls.rs",
+    "xtask/src/policy/dependency_firewalls/mod.rs",
+    "xtask/src/policy/dependency_firewalls/source_scan.rs",
     "xtask/src/supervisor.rs",
+    "crates/munio-app/src/bundle.rs",
+    "crates/munio-app/src/capability.rs",
+    "crates/munio-app/src/error.rs",
+    "crates/munio-app/src/evidence.rs",
+    "crates/munio-app/src/plan.rs",
+    "crates/munio-app/src/protection.rs",
+    "crates/munio-app/src/trust.rs",
     "crates/munio-approver-app/src/args.rs",
     "crates/munio-approver-app/src/commands.rs",
     "crates/munio-approver-app/src/lib.rs",
@@ -1050,7 +1058,7 @@ impl CiFullFixture {
 
         let fixture_manifest_path = fixture_root.join("Cargo.toml");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  case \" $* \" in\n    *\" {} \"*) cat '{}' ;;\n    *\" --all-features \"*) cat '{}' ;;\n    *) cat '{}' ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  case \" $* \" in\n    *\" {} \"*) cat '{}' ;;\n    *\" --all-features \"*) cat '{}' ;;\n    *) cat '{}' ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"test\" ]; then\n  case \" $* \" in\n    *\" --package munio-contracts --doc \"*)\n      printf 'test crates/munio-contracts/src/ports.rs - ports::AssertedAnchorCheckpoint (line 1) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/ports.rs - ports::AnchorAckRecord (line 2) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/ports.rs - ports::AnchorAckRecord (line 3) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/ports.rs - ports::AnchorAckState (line 4) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 5) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 6) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 7) - compile fail ... ok\\n'\n      printf 'test crates/munio-contracts/src/protection.rs - protection::AssertedCustodySeal (line 8) - compile fail ... ok\\n'\n      printf 'test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n'\n      ;;\n  esac\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
             log_path.display(),
             descendant_pid_path.display(),
             descendant_pid_path.display(),
@@ -1389,6 +1397,10 @@ fn ci_full_tier_invokes_all_gates_on_repo_root() -> Result<(), String> {
             fixture.root.join("Cargo.toml").display(),
             fixture.root.join(".cargo").join("config.toml").display()
         );
+        let expected_contracts_doctests = format!(
+            "test --manifest-path {} --package munio-contracts --doc --locked",
+            fixture.root.join("Cargo.toml").display()
+        );
         for expected in [
             expected_meta_default.as_str(),
             expected_meta_all.as_str(),
@@ -1396,6 +1408,7 @@ fn ci_full_tier_invokes_all_gates_on_repo_root() -> Result<(), String> {
             "clippy --workspace --all-targets --locked -- -D warnings",
             "nextest run --workspace --locked --profile ci",
             "test --workspace --doc --locked",
+            expected_contracts_doctests.as_str(),
             "deny --locked --offline --all-features check",
             "vet --locked",
             "llvm-cov --workspace --locked --json",
@@ -9055,7 +9068,7 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
         "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
         "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
         "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
-        "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+        "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n          cargo xtask verify-contracts-doctests\n",
         "      - name: Rustdoc warnings check\n        env:\n          RUSTDOCFLAGS: \"-D warnings\"\n        run: |\n          cargo doc --workspace --no-deps --locked\n          cargo doc --workspace --no-deps --all-features --locked\n",
         "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
         "      - name: Policy and hygiene gates\n        run: |\n          set -euo pipefail\n          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n          trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
@@ -12554,6 +12567,114 @@ id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
         .map_err(|e| format!("sibling marker must remain intact after cache rejection: {e}"))?;
     assert_eq!(preserved, "preserve-me\n");
 
+    Ok(())
+}
+
+#[test]
+fn policy_check_enforces_anchor_witness_gate_across_custom_cargo_target_roots() -> Result<(), String>
+{
+    let seed = make_temp_seed("anchor-witness-custom-targets")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Baseline seed passes `policy-check`.
+    run_policy_check_clean_env(seed_str)?;
+
+    let pkg_dir = seed.join("crates/munio-execution");
+    let manifest_path = pkg_dir.join("Cargo.toml");
+    let lib_path = pkg_dir.join("src/lib.rs");
+    let orig_manifest = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let orig_lib = fs::read_to_string(&lib_path).map_err(|e| e.to_string())?;
+
+    // 1. Control: unauthorized `asserted_verified` inside `src/lib.rs` fails closed.
+    fs::write(
+        &lib_path,
+        format!("{orig_lib}\nfn forged_in_src() {{ let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&lib_path, &orig_lib).map_err(|e| e.to_string())?;
+
+    // 2. Out-of-`src/` `[lib] path = "alt/lib.rs"` containing `asserted_verified` fails closed.
+    let alt_dir = pkg_dir.join("alt");
+    fs::create_dir_all(&alt_dir).map_err(|e| e.to_string())?;
+    let alt_lib = alt_dir.join("lib.rs");
+    fs::write(
+        &alt_lib,
+        "pub fn forged_alt_lib() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        &manifest_path,
+        format!("{orig_manifest}\n[lib]\npath = \"alt/lib.rs\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&manifest_path, &orig_manifest).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&alt_dir).map_err(|e| e.to_string())?;
+
+    // 3. Custom `package.build = "scripts/custom_build.rs"` containing `asserted_verified` fails closed.
+    let scripts_dir = pkg_dir.join("scripts");
+    fs::create_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
+    let custom_build = scripts_dir.join("custom_build.rs");
+    fs::write(
+        &custom_build,
+        "fn main() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let with_custom_build = orig_manifest.replacen(
+        "[package]\n",
+        "[package]\nbuild = \"scripts/custom_build.rs\"\n",
+        1,
+    );
+    assert_ne!(with_custom_build, orig_manifest);
+    fs::write(&manifest_path, &with_custom_build).map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&manifest_path, &orig_manifest).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
+
+    // 4. Pure Cargo `tests/` integration test target using `asserted_verified` is allowed, while a
+    //    production `[[example]]` target placed inside `tests/` fails closed.
+    let tests_dir = pkg_dir.join("tests");
+    fs::create_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+    let integ_test = tests_dir.join("integration_ok.rs");
+    fs::write(
+        &integ_test,
+        "fn test_helper() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let prod_example = tests_dir.join("prod_example.rs");
+    fs::write(
+        &prod_example,
+        "fn main() { let _ = munio_contracts::TrustAnchorWitness::asserted_verified; }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        &manifest_path,
+        format!("{orig_manifest}\n[[example]]\nname = \"prod-example\"\npath = \"tests/prod_example.rs\"\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("firewall-unauthorized-anchor-witness-construction".to_owned())
+    );
+    fs::write(&manifest_path, &orig_manifest).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+
+    run_policy_check_clean_env(seed_str)?;
     Ok(())
 }
 
