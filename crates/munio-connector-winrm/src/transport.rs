@@ -1746,6 +1746,14 @@ pub(crate) mod tests {
             TlsChannelBinding::from_server_cert_der(&exact_cert)?.signature_hash(),
             ServerCertSignatureHash::Sha256
         );
+        let over_cap_cert = build_test_x509_der(&sha256_alg, &vec![0x00u8; pad_len + 1]);
+        assert!(over_cap_cert.len() > MAX_SERVER_CERT_DER_BYTES);
+        assert!(matches!(
+            TlsChannelBinding::from_server_cert_der(&over_cap_cert),
+            Err(WinRmError::Validation(
+                "live server certificate DER must be within 1..=MAX_SERVER_CERT_DER_BYTES"
+            ))
+        ));
         Ok(())
     }
 
