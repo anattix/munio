@@ -1256,8 +1256,108 @@ pub(crate) fn compare_ruleset_snapshot(
     )
 }
 
+/// Resolve a relative path strictly inside `root`, rejecting `..`, absolute prefixes,
+/// and symlinks at every path component.
+pub(crate) fn resolve_confined_existing_path(
+    root: &Path,
+    rel: &Path,
+    require_file: bool,
+    require_dir: bool,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let canon_root = fs::canonicalize(root).map_err(|e| format!("io-error: {e}"))?;
+    let mut cur = canon_root.clone();
+    let mut saw_normal = false;
+    let mut last_meta: Option<fs::Metadata> = None;
+
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                saw_normal = true;
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).map_err(|e| format!("io-error: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("io-error: symlink-disallowed: {}", rel.display()));
+                }
+                last_meta = Some(meta);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+            }
+        }
+    }
+
+    let Some(meta) = last_meta.filter(|_| saw_normal) else {
+        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+    };
+    if require_file && !meta.is_file() {
+        return Err(format!("io-error: not-a-regular-file: {}", rel.display()));
+    }
+    if require_dir && !meta.is_dir() {
+        return Err(format!("io-error: not-a-directory: {}", rel.display()));
+    }
+
+    let canon_target = fs::canonicalize(&cur).map_err(|e| format!("io-error: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+    }
+    Ok(canon_target)
+}
+
+/// Read an optional regular file strictly inside `root`, returning `Ok(None)` strictly when the
+/// path does not exist, and failing closed on symlinks, directory/special files, or escapes.
+pub(crate) fn read_confined_optional_bytes(
+    root: &Path,
+    rel: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::path::Component;
+
+    let canon_root = fs::canonicalize(root).map_err(|e| format!("io-error: {e}"))?;
+    let mut cur = canon_root.clone();
+    let mut saw_normal = false;
+    let mut last_meta: Option<fs::Metadata> = None;
+
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                saw_normal = true;
+                cur.push(seg);
+                let meta = match fs::symlink_metadata(&cur) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(format!("io-error: {e}")),
+                };
+                if meta.file_type().is_symlink() {
+                    return Err(format!("io-error: symlink-disallowed: {}", rel.display()));
+                }
+                last_meta = Some(meta);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+            }
+        }
+    }
+
+    let Some(meta) = last_meta.filter(|_| saw_normal) else {
+        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+    };
+    if !meta.is_file() {
+        return Err(format!("io-error: not-a-regular-file: {}", rel.display()));
+    }
+    let canon_target = fs::canonicalize(&cur).map_err(|e| format!("io-error: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+    }
+    let bytes = fs::read(&canon_target).map_err(|e| format!("io-error: {e}"))?;
+    Ok(Some(bytes))
+}
+
 pub(crate) fn read_text(root: &Path, rel: &str) -> Result<String, String> {
-    fs::read_to_string(root.join(rel)).map_err(|e| format!("io-error: {e}"))
+    let target = resolve_confined_existing_path(root, Path::new(rel), true, false)?;
+    fs::read_to_string(&target).map_err(|e| format!("io-error: {e}"))
 }
 
 pub(super) fn require_ruleset_status_check(
@@ -2862,11 +2962,11 @@ fn collect_accepted_governance_vet_exemptions(
 
 /// Verify that every `[[exemptions.<crate>]]` entry in `supply-chain/config.toml` is referenced by
 /// an accepted validated exception (with `supply-chain/config.toml` in its `scope`), and that no
-/// accepted `vet_exemptions` entry is stale.
+/// accepted `vet_exemptions` entry is stale. Returns the authoritative active exemption count.
 pub(crate) fn validate_supply_chain_vet_exemptions(
     vet_config_toml: &str,
     validated_exceptions: &[ValidatedGovernanceException],
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let config_exemptions = parse_supply_chain_vet_exemptions(vet_config_toml)?;
     let governed_exemptions = collect_accepted_governance_vet_exemptions(validated_exceptions);
     for (crate_name, version) in &config_exemptions {
@@ -2883,7 +2983,7 @@ pub(crate) fn validate_supply_chain_vet_exemptions(
             ));
         }
     }
-    Ok(())
+    Ok(config_exemptions.len())
 }
 
 /// Validate `[gates.kani_proofs]` schema and its retired zero cover-witness exemption policy.
@@ -3052,8 +3152,20 @@ fn validate_all_workflow_hygiene(repo_root: &Path, gatekeeper_toml: &str) -> Res
 
 /// Execute all governance policy checks against `repo_root`.
 pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
+    run_policy_check_with_maturity_base(repo_root, None, None)
+}
+
+/// Execute all governance policy checks against `repo_root`, optionally enforcing crate maturity
+/// transitions against `maturity_base` (file path) or `maturity_base_rev` (git revision).
+pub(crate) fn run_policy_check_with_maturity_base(
+    repo_root: &Path,
+    maturity_base: Option<&str>,
+    maturity_base_rev: Option<&str>,
+) -> Result<(), String> {
     let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
     let deny_toml = read_text(repo_root, "deny.toml")?;
+    validate_no_nested_cargo_configs(repo_root)?;
+    let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
     let cargo_config = read_text(repo_root, ".cargo/config.toml")?;
     let rust_toolchain_toml = read_text(repo_root, "rust-toolchain.toml")?;
     let cargo_baseline_toml = read_text(repo_root, "ci/cargo-baseline.toml")?;
@@ -3109,9 +3221,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &gatekeeper_policy,
     )?;
     validate_gate_network_declarations(&gates_toml)?;
-    validate_no_nested_cargo_configs(repo_root)?;
     validate_custody_seal_cargo_config_rustflags(&cargo_config)?;
-    let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
     validate_ci_matrix_bindings(
         &gates_toml,
         &matrix_toml,
@@ -3158,7 +3268,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let validated_exceptions =
         validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
     validate_windows_local_store_exception_scope(repo_root, &validated_exceptions)?;
-    validate_supply_chain_vet_exemptions(&vet_config_toml, &validated_exceptions)?;
+    let vet_exemption_count =
+        validate_supply_chain_vet_exemptions(&vet_config_toml, &validated_exceptions)?;
     validate_supply_chain_vet_audits(&vet_audits_toml)?;
     validate_supply_chain_vet_imports_lock(&vet_imports_lock_toml)?;
     validate_license_text(repo_root, &root_cargo_toml, &cargo_metadata_json)?;
@@ -3171,7 +3282,9 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &cargo_metadata_json,
         &hygiene_policy,
         &toolchain_channel,
-        today_utc,
+        vet_exemption_count,
+        maturity_base,
+        maturity_base_rev,
     )?;
     validate_adr_presence(repo_root)?;
     Ok(())
@@ -4053,7 +4166,7 @@ review_by = \"2027-03-07\"\n";
             validate_governance_exceptions(&root, covered_exc, identities, (2026, 12, 7))?;
         assert_eq!(
             validate_supply_chain_vet_exemptions(vet_cfg, &covered),
-            Ok(())
+            Ok(2)
         );
 
         let missing_one_toml = covered_exc.replace("\"getrandom 0.4.4\",\n", "");
@@ -4125,7 +4238,7 @@ review_by = \"2027-03-07\"\n";
         )?;
         assert_eq!(
             validate_supply_chain_vet_exemptions(hyphen_underscore_vet, &single_line_vet_exc),
-            Ok(())
+            Ok(2)
         );
 
         // Non-array scope line is rejected upstream by `validate_governance_exceptions`.

@@ -124,6 +124,11 @@ jobs:
           xtask_bin="$(realpath "${xtask_target_dir}/debug/xtask")"
           (cd /tmp && "${xtask_bin}" policy-check --root "${GITHUB_WORKSPACE}")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+      - name: Crate maturity transition check
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo xtask docs-status --check --maturity-base-rev "${PR_BASE_SHA}"
 
   native-platform-tests:
     runs-on: ${{ matrix.runner }}

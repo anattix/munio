@@ -1247,6 +1247,38 @@ fn step_runs_primary_custody_seal_gate(
         )
 }
 
+pub(super) fn step_runs_crate_maturity_transition_check(step: &WorkflowStep) -> bool {
+    let shell_ok = step.shell.is_none() || step.shell.as_deref() == Some("bash");
+    if step.id.is_some()
+        || step.uses.is_some()
+        || step.has_with
+        || !step.with.is_empty()
+        || step.if_expr.as_deref() != Some("github.event_name == 'pull_request'")
+        || !shell_ok
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 1
+    {
+        return false;
+    }
+    let Some(base_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.base.sha")
+    else {
+        return false;
+    };
+    if !is_valid_shell_ident(base_var) {
+        return false;
+    }
+    let Some(script) = step.run.as_deref() else {
+        return false;
+    };
+    let Ok(lines) = parse_exact_logical_shell_lines(script) else {
+        return false;
+    };
+    lines
+        == [format!(
+            "cargo xtask docs-status --check --maturity-base-rev \"${{{base_var}}}\""
+        )]
+}
+
 fn validate_primary_linux_executor_job(
     job: &WorkflowJob,
     primary_runner: &str,
@@ -1286,6 +1318,7 @@ fn validate_primary_linux_executor_job(
         rustdoc_check,
         approver_release_provenance,
         custody_seal_gate,
+        crate_maturity_transition_check,
     ] = job.steps.as_slice()
     else {
         return false;
@@ -1309,6 +1342,7 @@ fn validate_primary_linux_executor_job(
         && step_runs_rustdoc_warnings_check(rustdoc_check)
         && step_verifies_approver_release_feature_provenance(approver_release_provenance)
         && step_runs_primary_custody_seal_gate(custody_seal_gate, contract)
+        && step_runs_crate_maturity_transition_check(crate_maturity_transition_check)
 }
 
 fn validate_primary_supply_chain_job(
@@ -2432,6 +2466,11 @@ jobs:
           xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
           (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
           cargo xtask hygiene --rules-file ci/hygiene-rules.toml
+      - name: Crate maturity transition check
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo xtask docs-status --check --maturity-base-rev \"${PR_BASE_SHA}\"
   supply-chain:
     name: Supply-Chain Gates
     runs-on: ubuntu-24.04
@@ -6513,5 +6552,83 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             ),
             Err("unsupported-workflow-yaml".to_owned())
         );
+    }
+
+    #[test]
+    fn crate_maturity_transition_step_validator_rejects_drift_and_bypasses() {
+        let valid_step = WorkflowStep {
+            id: None,
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::from([(
+                "PR_BASE_SHA".to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            )]),
+            run: Some(
+                "cargo xtask docs-status --check --maturity-base-rev \"${PR_BASE_SHA}\"".to_owned(),
+            ),
+            if_expr: Some("github.event_name == 'pull_request'".to_owned()),
+            shell: None,
+            continue_on_error: None,
+        };
+        assert!(step_runs_crate_maturity_transition_check(&valid_step));
+
+        let mut explicit_bash = valid_step.clone();
+        explicit_bash.shell = Some("bash".to_owned());
+        assert!(step_runs_crate_maturity_transition_check(&explicit_bash));
+
+        let mut wrong_shell = valid_step.clone();
+        wrong_shell.shell = Some("sh".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&wrong_shell));
+
+        let mut wrong_if = valid_step.clone();
+        wrong_if.if_expr = Some("github.event_name == 'push'".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&wrong_if));
+
+        let mut missing_if = valid_step.clone();
+        missing_if.if_expr = None;
+        assert!(!step_runs_crate_maturity_transition_check(&missing_if));
+
+        let mut suppressed = valid_step.clone();
+        suppressed.continue_on_error = Some("true".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&suppressed));
+
+        let mut extra_env = valid_step.clone();
+        extra_env.env.insert("EXTRA".to_owned(), "1".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&extra_env));
+
+        let mut wrong_env = valid_step.clone();
+        wrong_env.env =
+            BTreeMap::from([("PR_BASE_SHA".to_owned(), "${{ github.sha }}".to_owned())]);
+        assert!(!step_runs_crate_maturity_transition_check(&wrong_env));
+
+        let mut bad_ident = valid_step.clone();
+        bad_ident.env = BTreeMap::from([(
+            "1BAD".to_owned(),
+            "${{ github.event.pull_request.base.sha }}".to_owned(),
+        )]);
+        assert!(!step_runs_crate_maturity_transition_check(&bad_ident));
+
+        let mut wrong_cmd = valid_step.clone();
+        wrong_cmd.run = Some("cargo xtask docs-status --check".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&wrong_cmd));
+
+        let mut with_id = valid_step.clone();
+        with_id.id = Some("m".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&with_id));
+
+        let mut with_flag = valid_step.clone();
+        with_flag.has_with = true;
+        assert!(!step_runs_crate_maturity_transition_check(&with_flag));
+
+        let mut with_map = valid_step.clone();
+        with_map.with.insert("k".to_owned(), "v".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&with_map));
+
+        let mut with_uses = valid_step;
+        with_uses.uses =
+            Some("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683".to_owned());
+        assert!(!step_runs_crate_maturity_transition_check(&with_uses));
     }
 }

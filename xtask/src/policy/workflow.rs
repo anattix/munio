@@ -4180,7 +4180,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     let all_custody_steps_active = custody_job.steps.iter().all(|step| {
         (step.if_expr.is_none()
             || step_is_allowed_cache_restore_condition(step)
-            || step_is_allowed_cache_miss_save_condition(step))
+            || step_is_allowed_cache_miss_save_condition(step)
+            || super::matrix::step_runs_crate_maturity_transition_check(step))
             && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
     });
     let custody_step_pos = custody_job.steps.iter().position(|step| {
@@ -7425,6 +7426,11 @@ jobs:
                 "      - name: Policy and hygiene gates\n        run: |\n",
                 "      - name: Policy and hygiene gates\n        env:\n          GITHUB_WORKSPACE: /tmp\n        run: |\n",
             ),
+            valid_ci.replacen(
+                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n      - name: Arbitrary conditional step\n        if: github.event_name == 'pull_request'\n        run: echo skip\n",
+                1,
+            ),
         ] {
             assert_eq!(
                 validate_ci_workflow_bindings(valid_gates, &bad_ci, valid_meta),
@@ -7432,6 +7438,17 @@ jobs:
                 "expected custody-seal job drift rejection for:\n{bad_ci}"
             );
         }
+
+        let with_maturity_step = valid_ci.replacen(
+            "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+            "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n      - name: Crate maturity transition check\n        if: github.event_name == 'pull_request'\n        env:\n          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n        run: cargo xtask docs-status --check --maturity-base-rev \"${PR_BASE_SHA}\"\n",
+            1,
+        );
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, &with_maturity_step, valid_meta),
+            Ok(()),
+            "expected exact crate maturity transition step to pass custody-seal job binding"
+        );
 
         // Workflow-level and step-level RUSTFLAGS / RUSTDOCFLAGS / Cargo override env injection
         // across all CI jobs (including non-hygiene jobs and step-level build envs) fails closed.

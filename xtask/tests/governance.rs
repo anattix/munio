@@ -521,13 +521,7 @@ fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(),
 
         let seed = make_temp_seed(&id)?;
         if let Some(deny) = parse_json_string_field(case, "deny_toml") {
-            let final_deny = if deny.contains("[licenses]") {
-                deny
-            } else {
-                format!("{deny}\n[licenses]\nallow = [\"Apache-2.0\"]\n")
-            };
-            fs::write(seed.join("deny.toml"), final_deny)
-                .map_err(|e| format!("write deny: {e}"))?;
+            fs::write(seed.join("deny.toml"), deny).map_err(|e| format!("write deny: {e}"))?;
         }
         if let Some(cfg) = parse_json_string_field(case, "cargo_config_toml") {
             fs::write(seed.join(".cargo/config.toml"), &cfg)

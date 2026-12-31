@@ -17,7 +17,8 @@ isolation and auditable evidence.
 ## What it does
 
 - **Policy and authorization**: policy evaluation with explicit support profiles,
-  authorization and tenancy enforced down to PostgreSQL row-level security.
+  authorization and tenancy models backed by PostgreSQL row-level-security
+  conformance checks.
 - **Controlled execution**: a kernel that orchestrates host adapters for inventory
   and patching, gated by human approval where policy requires it.
 - **Evidence**: every decision and action produces verifiable evidence bundles.
@@ -73,7 +74,7 @@ flowchart LR
   KER --> HOST["Host adapters"]
   HOST --> EP[("Endpoints")]
   KER --> EVI["Evidence and verification"]
-  KER --> STORE[("Local store and PostgreSQL")]
+  KER --> STORE[("Local store")]
   TRUST["Crypto, custody and trust anchors"] -.-> POL
   TRUST -.-> EVI
 ```

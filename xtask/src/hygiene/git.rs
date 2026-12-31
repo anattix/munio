@@ -897,6 +897,94 @@ pub(super) fn verify_git_commit_rev(repo_root: &Path, rev: &str) -> Result<Strin
     }
 }
 
+fn is_safe_git_tree_rel_path(rel_path: &str) -> bool {
+    !rel_path.is_empty()
+        && !rel_path.starts_with('/')
+        && !rel_path.ends_with('/')
+        && !rel_path.contains('\\')
+        && !rel_path.bytes().any(|b| b.is_ascii_control())
+        && rel_path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Read a single UTF-8 file at `<rev>:<rel_path>` from Git history.
+///
+/// Fails closed if `rev` does not resolve to a valid commit, if Git fails, if the path matches
+/// something other than `rel_path`, or if the blob exceeds `max_bytes` or is non-UTF-8. Returns
+/// `Ok(None)` strictly when `rev` is a valid commit that does not contain `rel_path`.
+pub(crate) fn read_git_file_at_rev_optional(
+    repo_root: &Path,
+    rev: &str,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    read_git_file_at_rev_optional_with_runner(rel_path, rev, max_bytes, |args, max_stdout| {
+        let mut cmd = git_command(repo_root)?;
+        cmd.args(args);
+        run_git_command_bounded(&mut cmd, max_stdout, MAX_GIT_STDERR_BYTES)
+    })
+}
+
+fn read_git_file_at_rev_optional_with_runner<F>(
+    rel_path: &str,
+    rev: &str,
+    max_bytes: usize,
+    mut run_git: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(&[&str], usize) -> Result<BoundedCommandOutput, String>,
+{
+    if !is_safe_git_tree_rel_path(rel_path) {
+        return Err("invalid-maturity-base-rev".to_owned());
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let rev_out = run_git(
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+        MAX_GIT_STDERR_BYTES,
+    )?;
+    if !rev_out.success {
+        return Err(classify_git_command_failure(
+            &rev_out.stderr,
+            "invalid-maturity-base-rev",
+        ));
+    }
+    let commit_oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_owned();
+    if commit_oid.is_empty() {
+        return Err("invalid-maturity-base-rev".to_owned());
+    }
+
+    let ls_out = run_git(
+        &["ls-tree", "--name-only", "-z", &commit_oid, "--", rel_path],
+        MAX_GIT_STDERR_BYTES,
+    )?;
+    if !ls_out.success {
+        return Err(classify_git_command_failure(
+            &ls_out.stderr,
+            "invalid-maturity-base-rev",
+        ));
+    }
+    if ls_out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let expected = format!("{rel_path}\0");
+    if ls_out.stdout != expected.as_bytes() {
+        return Err("invalid-maturity-base-rev".to_owned());
+    }
+
+    let blob_spec = format!("{commit_oid}:{rel_path}");
+    let show_out = run_git(&["show", "--end-of-options", &blob_spec], max_bytes)?;
+    if !show_out.success {
+        return Err(classify_git_command_failure(
+            &show_out.stderr,
+            "invalid-maturity-base-rev",
+        ));
+    }
+    let text =
+        String::from_utf8(show_out.stdout).map_err(|_| "crate-registry-invalid".to_owned())?;
+    Ok(Some(text))
+}
+
 /// Build the effective commit range `<merge_base>..<head_oid>` from `git merge-base` output.
 ///
 /// Scoping inspection to the merge-base rather than `base_oid..head_oid` keeps verification
@@ -2057,4 +2145,256 @@ fn scan_dir_no_symlinks_with_budget_cached(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GIT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_non_git_temp_dir(label: &str) -> PathBuf {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let id = GIT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(
+            "munio-xtask-git-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn safe_git_tree_rel_path_rejects_every_malformed_form() {
+        assert!(is_safe_git_tree_rel_path("README.md"));
+        assert!(is_safe_git_tree_rel_path("docs/crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path(""));
+        assert!(!is_safe_git_tree_rel_path("/docs/crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/"));
+        assert!(!is_safe_git_tree_rel_path("docs\\crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/a\nb.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs//crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/./crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/../crate-registry.toml"));
+    }
+
+    #[test]
+    fn read_git_file_at_rev_optional_covers_every_branch_and_fail_closed_path() {
+        let rel = "docs/crate-registry.toml";
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+
+        // 1. Unsafe path fails before invoking runner
+        let mut called = false;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner("../escape.toml", "HEAD", 1024, |_, _| {
+                called = true;
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Err("invalid-maturity-base-rev".to_owned())
+        );
+        assert!(!called);
+
+        // 2. rev-parse failure -> classified error
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"fatal: not a git repository".to_vec(),
+                })
+            }),
+            Err("git-repository-not-found".to_owned())
+        );
+
+        // 3. rev-parse empty stdout -> invalid-maturity-base-rev
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: b"   \n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Err("invalid-maturity-base-rev".to_owned())
+        );
+
+        // 4. ls-tree failure -> invalid-maturity-base-rev
+        let mut call = 0usize;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: bad tree".to_vec(),
+                    })
+                }
+            }),
+            Err("invalid-maturity-base-rev".to_owned())
+        );
+
+        // 5. ls-tree empty stdout -> Ok(None)
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+            }),
+            Ok(None)
+        );
+
+        // 6. ls-tree unexpected entry -> invalid-maturity-base-rev
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: b"docs/other.toml\0".to_vec(),
+                        stderr: Vec::new(),
+                    })
+                }
+            }),
+            Err("invalid-maturity-base-rev".to_owned())
+        );
+
+        // 7. show failure -> classified error ("missing-git-object" for bad object)
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{rel}\0").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: bad object".to_vec(),
+                    }),
+                }
+            }),
+            Err("missing-git-object".to_owned())
+        );
+
+        // 8. show non-UTF-8 blob -> crate-registry-invalid
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{rel}\0").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: vec![0xff, 0xfe],
+                        stderr: Vec::new(),
+                    }),
+                }
+            }),
+            Err("crate-registry-invalid".to_owned())
+        );
+
+        // 9. Happy path -> returns Ok(Some(text)) with verified command arguments
+        call = 0;
+        let mut seen_cmds: Vec<Vec<String>> = Vec::new();
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 4096, |args, max_stdout| {
+                call = call.saturating_add(1);
+                seen_cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{rel}\0").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => {
+                        assert_eq!(max_stdout, 4096);
+                        Ok(BoundedCommandOutput {
+                            success: true,
+                            stdout: b"schema_version = 1\n".to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                }
+            }),
+            Ok(Some("schema_version = 1\n".to_owned()))
+        );
+        assert_eq!(seen_cmds.len(), 3);
+        assert_eq!(
+            seen_cmds[0],
+            vec!["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]
+        );
+        assert_eq!(
+            seen_cmds[1],
+            vec!["ls-tree", "--name-only", "-z", oid, "--", rel]
+        );
+        assert_eq!(
+            seen_cmds[2],
+            vec!["show", "--end-of-options", &format!("{oid}:{rel}")]
+        );
+
+        // 10. Outer subprocess wrapper fails closed outside a Git repository
+        let non_git = unique_non_git_temp_dir("no-repo");
+        assert_eq!(
+            read_git_file_at_rev_optional(&non_git, "HEAD", rel, 1024),
+            Err("git-repository-not-found".to_owned())
+        );
+        let _ = fs::remove_dir_all(&non_git);
+    }
 }

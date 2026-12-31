@@ -1,21 +1,24 @@
 //! Crate registry, evidence-gated `README.md` block rendering, and documentation drift checks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cli::DocsStatusMode;
 use crate::evidence::{
     JsonValue, parse_coverage_rules, parse_json_strict, parse_kani_gate_config, strip_toml_comment,
 };
 use crate::hygiene::{
-    TextHygienePolicy, load_pinned_text_hygiene_rules, try_sha256_hex,
-    validate_text_neutrality_with_policy,
+    MAX_HYGIENE_FILE_BYTES, TextHygienePolicy, load_pinned_text_hygiene_rules,
+    read_git_file_at_rev_optional, try_sha256_hex, validate_text_neutrality_with_policy,
 };
 use crate::policy::{
     CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, current_utc_date,
-    extract_toml_array, extract_toml_string, parse_iso_date_ymd, read_text,
-    validate_labels_catalog, validate_rust_toolchain_configs,
+    extract_toml_array, extract_toml_string, parse_iso_date_ymd, read_confined_optional_bytes,
+    read_text, resolve_confined_existing_path, validate_governance_exceptions,
+    validate_labels_catalog, validate_rust_toolchain_configs, validate_supply_chain_vet_exemptions,
 };
 
 const MAX_SUMMARY_CHARS: usize = 80;
@@ -476,6 +479,9 @@ pub(crate) fn validate_crate_registry_entries(
         if !ALLOWED_MATURITIES.contains(&entry.maturity.as_str()) {
             return Err("crate-registry-invalid".to_owned());
         }
+        if entry.maturity == "stable" && entry.since == "unreleased" {
+            return Err("crate-registry-invalid".to_owned());
+        }
         if entry.since != "unreleased" && !released_versions.contains(&entry.since) {
             return Err("crate-registry-invalid".to_owned());
         }
@@ -661,10 +667,14 @@ pub(crate) fn validate_maturity_transitions(
         .collect();
     let mut transitions = Vec::new();
     for entry in &current_registry.crates {
-        if let Some(prev_maturity) = base_map.get(entry.package.as_str())
-            && *prev_maturity != entry.maturity.as_str()
-        {
-            transitions.push((entry.package.as_str(), entry.maturity.as_str()));
+        match base_map.get(entry.package.as_str()) {
+            Some(prev_maturity) if *prev_maturity != entry.maturity.as_str() => {
+                transitions.push((entry.package.as_str(), entry.maturity.as_str()));
+            }
+            None if matches!(entry.maturity.as_str(), "preview" | "stable") => {
+                transitions.push((entry.package.as_str(), entry.maturity.as_str()));
+            }
+            _ => {}
         }
     }
     if transitions.is_empty() {
@@ -718,7 +728,9 @@ pub(crate) fn parse_inventory_adrs(inventory_toml: &str) -> Result<Vec<String>, 
 pub(crate) fn validate_adr_inventory(repo_root: &Path, inventory_toml: &str) -> Result<(), String> {
     let declared = parse_inventory_adrs(inventory_toml)?;
     let declared_set: BTreeSet<String> = declared.into_iter().collect();
-    let decisions_dir = repo_root.join("docs/decisions");
+    let decisions_dir =
+        resolve_confined_existing_path(repo_root, Path::new("docs/decisions"), false, true)
+            .map_err(|_| "adr-inventory-drift".to_owned())?;
     let entries = fs::read_dir(&decisions_dir).map_err(|_| "adr-inventory-drift".to_owned())?;
     let mut discovered = BTreeSet::new();
     for entry in entries {
@@ -730,15 +742,15 @@ pub(crate) fn validate_adr_inventory(repo_root: &Path, inventory_toml: &str) -> 
         if !is_numbered_adr_filename(name) {
             continue;
         }
-        let path = entry.path();
-        if !path.is_file() {
-            return Err("adr-inventory-drift".to_owned());
-        }
-        let content = fs::read_to_string(&path).map_err(|_| "adr-inventory-drift".to_owned())?;
+        let rel = format!("docs/decisions/{name}");
+        let confined = resolve_confined_existing_path(repo_root, Path::new(&rel), true, false)
+            .map_err(|_| "adr-inventory-drift".to_owned())?;
+        let content =
+            fs::read_to_string(&confined).map_err(|_| "adr-inventory-drift".to_owned())?;
         if content.trim().is_empty() {
             return Err("adr-inventory-drift".to_owned());
         }
-        discovered.insert(format!("docs/decisions/{name}"));
+        discovered.insert(rel);
     }
     if discovered != declared_set {
         return Err("adr-inventory-drift".to_owned());
@@ -879,69 +891,6 @@ fn deny_allows_apache_2(deny_toml: &str) -> bool {
     };
     parse_strict_toml_string_array(&array_body, "invalid")
         .is_ok_and(|items| items.iter().any(|item| item == "Apache-2.0"))
-}
-
-/// Count `[[exemptions.<pkg>]]` entries in `supply-chain/config.toml`, returning `None` if any
-/// vet-exemption governance record in `governance/exceptions.toml` is past `review_by`.
-pub(crate) fn count_active_vet_exemptions(
-    vet_config_toml: &str,
-    exceptions_toml: &str,
-    today_utc: (u32, u32, u32),
-) -> Option<usize> {
-    let mut exemption_count = 0usize;
-    for raw_line in vet_config_toml.lines() {
-        let trimmed = strip_toml_comment(raw_line).trim();
-        if trimmed.starts_with("[[exemptions.") && trimmed.ends_with("]]") {
-            exemption_count += 1;
-        }
-    }
-
-    let mut in_exception = false;
-    let mut has_vet_exemptions = false;
-    let mut status_closed = false;
-    let mut review_by: Option<String> = None;
-
-    let check_entry = |has_vet: bool, closed: bool, review: &Option<String>| -> bool {
-        if !has_vet || closed {
-            return true;
-        }
-        let Some(raw_date) = review else {
-            return false;
-        };
-        parse_iso_date_ymd(raw_date).is_ok_and(|deadline| today_utc <= deadline)
-    };
-
-    for raw_line in exceptions_toml.lines() {
-        let trimmed = strip_toml_comment(raw_line).trim();
-        if trimmed == "[[exceptions]]" {
-            if in_exception && !check_entry(has_vet_exemptions, status_closed, &review_by) {
-                return None;
-            }
-            in_exception = true;
-            has_vet_exemptions = false;
-            status_closed = false;
-            review_by = None;
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if key == "vet_exemptions" {
-                has_vet_exemptions = true;
-            } else if key == "status" {
-                if let Ok(s) = parse_toml_basic_string(val, "invalid") {
-                    status_closed = s == "closed";
-                }
-            } else if key == "review_by" {
-                review_by = parse_toml_basic_string(val, "invalid").ok();
-            }
-        }
-    }
-    if in_exception && !check_entry(has_vet_exemptions, status_closed, &review_by) {
-        return None;
-    }
-
-    Some(exemption_count)
 }
 
 fn has_zero_survivor_mutation_policy(gates_toml: &str) -> bool {
@@ -1333,8 +1282,12 @@ pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String>
         let title = title.trim().trim_end_matches('#').trim();
         let mut base = String::new();
         for ch in title.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                base.push(ch.to_ascii_lowercase());
+            if ch.is_alphanumeric() {
+                for lower in ch.to_lowercase() {
+                    base.push(lower);
+                }
+            } else if ch == '-' || ch == '_' {
+                base.push(ch);
             } else if ch == ' ' {
                 base.push('-');
             }
@@ -1354,10 +1307,44 @@ pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String>
     slugs
 }
 
-/// Extract all Markdown inline link targets (`[...](target)` and `![...](target)`) outside fenced
-/// code blocks and inline code spans.
+fn parse_markdown_destination(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix('<') {
+        let close = after_open.find('>')?;
+        let dest = after_open[..close].trim();
+        return (!dest.is_empty()).then_some(dest);
+    }
+    let dest = trimmed.split_ascii_whitespace().next().unwrap_or("");
+    (!dest.is_empty()).then_some(dest)
+}
+
+fn normalize_markdown_ref_label(raw: &str) -> String {
+    raw.split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn parse_markdown_reference_definition(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let (raw_label, after_colon) = rest.split_once("]:")?;
+    if raw_label.contains('[') || raw_label.contains(']') {
+        return None;
+    }
+    let label = normalize_markdown_ref_label(raw_label);
+    if label.is_empty() {
+        return None;
+    }
+    let dest = parse_markdown_destination(after_colon)?;
+    Some((label, dest.to_owned()))
+}
+
+/// Extract all Markdown inline links (`[...](target)` and `![...](target)`), reference links
+/// (`[text][label]`, `[label][]`, `[label]`), and HTTP(S) autolinks (`<https://...>`) outside
+/// fenced code blocks and inline code spans.
 pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
-    let mut links = Vec::new();
+    let mut ref_defs: BTreeMap<String, String> = BTreeMap::new();
     let mut fence_marker: Option<&'static str> = None;
 
     for raw_line in markdown.lines() {
@@ -1377,45 +1364,116 @@ pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
             fence_marker = Some("~~~");
             continue;
         }
+        if let Some((label, dest)) = parse_markdown_reference_definition(line) {
+            ref_defs.entry(label).or_insert(dest);
+        }
+    }
+
+    let mut links = Vec::new();
+    fence_marker = None;
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence_marker {
+            if trimmed.starts_with(marker) {
+                fence_marker = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence_marker = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence_marker = Some("~~~");
+            continue;
+        }
+        if parse_markdown_reference_definition(line).is_some() {
+            continue;
+        }
 
         let mut in_code = false;
-        let mut prev_was_rbracket = false;
-        let mut paren_depth: usize = 0;
-        let mut buf = String::new();
-        for ch in line.chars() {
-            if paren_depth > 0 {
-                if ch == '(' {
-                    paren_depth = paren_depth.saturating_add(1);
-                    buf.push(ch);
-                } else if ch == ')' {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    if paren_depth == 0 {
-                        let raw_target = buf.trim();
-                        let target = raw_target
-                            .split_ascii_whitespace()
-                            .next()
-                            .unwrap_or("")
-                            .trim_matches(|c| c == '<' || c == '>');
-                        if !target.is_empty() {
+        let mut bracket_starts: Vec<usize> = Vec::new();
+        let bytes = line.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'`' {
+                in_code = !in_code;
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if in_code {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if b == b'<'
+                && let Some(rel_close) = line[idx + 1..].find('>')
+            {
+                let candidate = &line[idx + 1..idx + 1 + rel_close];
+                if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+                    && !candidate
+                        .bytes()
+                        .any(|c| c.is_ascii_whitespace() || c == b'<')
+                {
+                    links.push(candidate.to_owned());
+                    idx = idx.saturating_add(rel_close).saturating_add(2);
+                    continue;
+                }
+            }
+            if b == b'[' {
+                bracket_starts.push(idx + 1);
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if b == b']' {
+                let text_span = bracket_starts.pop().map(|start| &line[start..idx]);
+                if bytes.get(idx + 1) == Some(&b'(') {
+                    let mut depth = 1usize;
+                    let mut scan = idx + 2;
+                    while scan < bytes.len() && depth > 0 {
+                        match bytes[scan] {
+                            b'(' => depth = depth.saturating_add(1),
+                            b')' => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        scan = scan.saturating_add(1);
+                    }
+                    if depth == 0 {
+                        let raw_target = &line[idx + 2..scan - 1];
+                        if let Some(target) = parse_markdown_destination(raw_target) {
                             links.push(target.to_owned());
                         }
-                        buf.clear();
-                    } else {
-                        buf.push(ch);
+                        idx = scan;
+                        continue;
                     }
-                } else {
-                    buf.push(ch);
+                } else if bytes.get(idx + 1) == Some(&b'[')
+                    && let Some(rel_end) = line[idx + 2..].find(']')
+                {
+                    let raw_ref = &line[idx + 2..idx + 2 + rel_end];
+                    if !raw_ref.contains('[') && !raw_ref.contains('`') {
+                        let lookup = if raw_ref.trim().is_empty() {
+                            text_span.map(normalize_markdown_ref_label)
+                        } else {
+                            Some(normalize_markdown_ref_label(raw_ref))
+                        };
+                        if let Some(key) = lookup
+                            && let Some(dest) = ref_defs.get(&key)
+                        {
+                            links.push(dest.clone());
+                            idx = idx.saturating_add(rel_end).saturating_add(3);
+                            continue;
+                        }
+                    }
+                } else if let Some(span) = text_span {
+                    let key = normalize_markdown_ref_label(span);
+                    if let Some(dest) = ref_defs.get(&key) {
+                        links.push(dest.clone());
+                    }
                 }
-            } else if ch == '`' {
-                in_code = !in_code;
-                prev_was_rbracket = false;
-            } else if !in_code && prev_was_rbracket && ch == '(' {
-                prev_was_rbracket = false;
-                paren_depth = 1;
-                buf.clear();
-            } else {
-                prev_was_rbracket = !in_code && ch == ']';
             }
+            idx = idx.saturating_add(1);
         }
     }
     links
@@ -1534,14 +1592,10 @@ fn validate_single_doc_links(
         let Some(rel_target) = normalize_relative_repo_target(doc_rel_path, raw_path) else {
             return Err("doc-link-broken".to_owned());
         };
-        let full_target = repo_root.join(&rel_target);
-        if !full_target.exists() {
-            return Err("doc-link-broken".to_owned());
-        }
+        let full_target =
+            resolve_confined_existing_path(repo_root, &rel_target, fragment.is_some(), false)
+                .map_err(|_| "doc-link-broken".to_owned())?;
         if let Some(frag) = fragment {
-            if !full_target.is_file() {
-                return Err("doc-link-broken".to_owned());
-            }
             let target_content =
                 fs::read_to_string(&full_target).map_err(|_| "doc-link-broken".to_owned())?;
             let slugs = extract_markdown_heading_slugs(&target_content);
@@ -1573,9 +1627,10 @@ pub(crate) fn validate_community_doc_links(
         validate_single_doc_links(repo_root, rel, content, repo_slug, repo_state)?;
     }
     for rel in OPTIONAL_COMMUNITY_DOCS {
-        let path = repo_root.join(rel);
-        if path.is_file() {
-            let content = fs::read_to_string(&path).map_err(|_| "doc-link-broken".to_owned())?;
+        if let Some(bytes) = read_confined_optional_bytes(repo_root, Path::new(rel))
+            .map_err(|_| "doc-link-broken".to_owned())?
+        {
+            let content = String::from_utf8(bytes).map_err(|_| "doc-link-broken".to_owned())?;
             validate_single_doc_links(repo_root, rel, &content, repo_slug, repo_state)?;
         }
     }
@@ -1583,12 +1638,97 @@ pub(crate) fn validate_community_doc_links(
 }
 
 fn load_repo_state_snapshot(repo_root: &Path) -> Result<RepoStateSnapshot, String> {
-    let path = repo_root.join("governance/repository-state.toml");
-    if !path.is_file() {
+    let Some(bytes) =
+        read_confined_optional_bytes(repo_root, Path::new("governance/repository-state.toml"))
+            .map_err(|_| "doc-link-broken".to_owned())?
+    else {
         return Ok(RepoStateSnapshot::default());
-    }
-    let text = fs::read_to_string(&path).map_err(|_| "doc-link-broken".to_owned())?;
+    };
+    let text = String::from_utf8(bytes).map_err(|_| "doc-link-broken".to_owned())?;
     parse_repo_state_snapshot(&text)
+}
+
+fn read_maturity_base_file(repo_root: &Path, raw_path: &str) -> Result<String, String> {
+    let candidate = Path::new(raw_path);
+    let resolved = if candidate.is_relative() {
+        resolve_confined_existing_path(repo_root, candidate, true, false)
+            .map_err(|_| "crate-registry-invalid".to_owned())?
+    } else {
+        let meta =
+            fs::symlink_metadata(candidate).map_err(|_| "crate-registry-invalid".to_owned())?;
+        // `symlink_metadata` reports symlinks, directories, and special files as `!is_file()`.
+        if !meta.file_type().is_file() {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        candidate.to_path_buf()
+    };
+    fs::read_to_string(&resolved).map_err(|_| "crate-registry-invalid".to_owned())
+}
+
+static README_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_readme_atomically(repo_root: &Path, content: &str) -> Result<(), String> {
+    write_readme_atomically_with_seq(repo_root, content, &README_WRITE_SEQ)
+}
+
+fn write_readme_atomically_with_seq(
+    repo_root: &Path,
+    content: &str,
+    seq_counter: &AtomicU64,
+) -> Result<(), String> {
+    let target = resolve_confined_existing_path(repo_root, Path::new("README.md"), true, false)
+        .map_err(|e| format!("write-readme-failed: {e}"))?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "write-readme-failed: missing-parent".to_owned())?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".README.md.xtask-tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let mut guard = TempFileGuard::new(tmp_path.clone());
+                file.write_all(content.as_bytes())
+                    .map_err(|e| format!("write-readme-failed: {e}"))?;
+                file.sync_all()
+                    .map_err(|e| format!("write-readme-failed: {e}"))?;
+                drop(file);
+                fs::rename(&tmp_path, &target).map_err(|e| format!("write-readme-failed: {e}"))?;
+                guard.disarm();
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("write-readme-failed: {err}")),
+        }
+    }
+    Err("write-readme-failed: temp-path-exhausted".to_owned())
 }
 
 fn build_rendered_blocks(
@@ -1597,22 +1737,23 @@ fn build_rendered_blocks(
     registry: &CrateRegistry,
     changelog: &str,
     toolchain_channel: &str,
-    today_utc: (u32, u32, u32),
+    vet_exemption_count: usize,
 ) -> Result<(String, RenderedBlocks), String> {
     let repo_slug = extract_repo_slug(root_cargo_toml)?;
-    let ci_yml_path = repo_root.join(".github/workflows/ci.yml");
-    let has_ci_workflow = ci_yml_path.is_file();
-    let ci_yml = if has_ci_workflow {
-        fs::read_to_string(&ci_yml_path).unwrap_or_default()
-    } else {
-        String::new()
+    let ci_yml_bytes =
+        read_confined_optional_bytes(repo_root, Path::new(".github/workflows/ci.yml"))?;
+    let has_ci_workflow = ci_yml_bytes.is_some();
+    let ci_yml = match ci_yml_bytes {
+        Some(bytes) => String::from_utf8(bytes).map_err(|e| format!("io-error: {e}"))?,
+        None => String::new(),
     };
 
-    let license_canonical = fs::read(repo_root.join("LICENSE")).is_ok_and(|bytes| {
-        bytes.len() == CANONICAL_APACHE_2_LICENSE_LEN
-            && try_sha256_hex(&bytes)
-                .is_ok_and(|digest| digest == CANONICAL_APACHE_2_LICENSE_SHA256)
-    });
+    let license_canonical = read_confined_optional_bytes(repo_root, Path::new("LICENSE"))?
+        .is_some_and(|bytes| {
+            bytes.len() == CANONICAL_APACHE_2_LICENSE_LEN
+                && try_sha256_hex(&bytes)
+                    .is_ok_and(|digest| digest == CANONICAL_APACHE_2_LICENSE_SHA256)
+        });
 
     let badges = render_badges_block(&BadgeEvidence {
         repo_slug: repo_slug.clone(),
@@ -1630,8 +1771,6 @@ fn build_rendered_blocks(
     let gates_toml = read_text(repo_root, "ci/gates.toml")?;
     let ruleset_json = read_text(repo_root, ".github/rulesets/branches.json")?;
     let deny_toml = read_text(repo_root, "deny.toml")?;
-    let vet_config_toml = read_text(repo_root, "supply-chain/config.toml")?;
-    let exceptions_toml = read_text(repo_root, "governance/exceptions.toml")?;
 
     let kani_harness_count = parse_kani_gate_config(&gates_toml).ok().and_then(|cfg| {
         ruleset_has_required_context(&ruleset_json, "Bounded Kani Formal Verification")
@@ -1670,11 +1809,8 @@ fn build_rendered_blocks(
             Vec::new()
         };
 
-    let vet_exemption_count = if deny_allows_apache_2(&deny_toml) {
-        count_active_vet_exemptions(&vet_config_toml, &exceptions_toml, today_utc)
-    } else {
-        None
-    };
+    let validated_vet_exemption_count =
+        deny_allows_apache_2(&deny_toml).then_some(vet_exemption_count);
 
     let assurance = render_assurance_block(&AssuranceEvidence {
         kani_harness_count,
@@ -1682,7 +1818,7 @@ fn build_rendered_blocks(
         cli_coverage_floor,
         zero_survivor_mutation,
         postgres_majors,
-        vet_exemption_count,
+        vet_exemption_count: validated_vet_exemption_count,
     });
 
     Ok((
@@ -1697,15 +1833,23 @@ fn build_rendered_blocks(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal entry point accepts pre-validated policy inputs to avoid duplicate parsing and subprocess work."
+)]
 fn execute_docs_status_with_inputs(
     repo_root: &Path,
     cargo_metadata_json: &str,
     hygiene_policy: &TextHygienePolicy,
     toolchain_channel: &str,
-    today_utc: (u32, u32, u32),
+    vet_exemption_count: usize,
     mode: DocsStatusMode,
-    maturity_base: Option<&Path>,
+    maturity_base: Option<&str>,
+    maturity_base_rev: Option<&str>,
 ) -> Result<(), String> {
+    if maturity_base.is_some() && maturity_base_rev.is_some() {
+        return Err("crate-registry-invalid".to_owned());
+    }
     let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
     let crates_toml = read_text(repo_root, "governance/crates.toml")
         .map_err(|_| "crate-registry-invalid".to_owned())?;
@@ -1733,10 +1877,23 @@ fn execute_docs_status_with_inputs(
     let metadata_members = parse_metadata_workspace_members(cargo_metadata_json)?;
     validate_registry_matches_workspace(&registry, &member_order, &metadata_members)?;
 
-    if let Some(base_path) = maturity_base {
-        let base_toml =
-            fs::read_to_string(base_path).map_err(|_| "crate-registry-invalid".to_owned())?;
+    if let Some(base_raw) = maturity_base {
+        let base_toml = read_maturity_base_file(repo_root, base_raw)?;
         let base_registry = parse_crate_registry(&base_toml)?;
+        validate_maturity_transitions(&base_registry, &registry, &changelog)?;
+    } else if let Some(base_rev) = maturity_base_rev {
+        let base_registry = match read_git_file_at_rev_optional(
+            repo_root,
+            base_rev,
+            "governance/crates.toml",
+            MAX_HYGIENE_FILE_BYTES,
+        )? {
+            Some(base_toml) => parse_crate_registry(&base_toml)?,
+            None => CrateRegistry {
+                crates: Vec::new(),
+                root_paths: Vec::new(),
+            },
+        };
         validate_maturity_transitions(&base_registry, &registry, &changelog)?;
     }
 
@@ -1748,7 +1905,7 @@ fn execute_docs_status_with_inputs(
         &registry,
         &changelog,
         toolchain_channel,
-        today_utc,
+        vet_exemption_count,
     )?;
 
     let rewritten = rewrite_generated_blocks(&readme, &rendered)?;
@@ -1766,8 +1923,7 @@ fn execute_docs_status_with_inputs(
         DocsStatusMode::Write => {
             validate_readme_name_isolation(&rewritten, hygiene_policy)?;
             validate_community_doc_links(repo_root, &repo_slug, Some(&rewritten), repo_state)?;
-            fs::write(repo_root.join("README.md"), rewritten)
-                .map_err(|e| format!("write-readme-failed: {e}"))
+            write_readme_atomically(repo_root, &rewritten)
         }
     }
 }
@@ -1779,16 +1935,19 @@ pub(crate) fn validate_docs_status(
     cargo_metadata_json: &str,
     hygiene_policy: &TextHygienePolicy,
     toolchain_channel: &str,
-    today_utc: (u32, u32, u32),
+    vet_exemption_count: usize,
+    maturity_base: Option<&str>,
+    maturity_base_rev: Option<&str>,
 ) -> Result<(), String> {
     execute_docs_status_with_inputs(
         repo_root,
         cargo_metadata_json,
         hygiene_policy,
         toolchain_channel,
-        today_utc,
+        vet_exemption_count,
         DocsStatusMode::Check,
-        None,
+        maturity_base,
+        maturity_base_rev,
     )
 }
 
@@ -1797,21 +1956,29 @@ pub(crate) fn run_docs_status(
     repo_root: &Path,
     mode: DocsStatusMode,
     maturity_base: Option<&str>,
+    maturity_base_rev: Option<&str>,
 ) -> Result<(), String> {
     let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
     let cargo_metadata_json =
         crate::quality::read_workspace_cargo_metadata(repo_root, &toolchain_channel)?;
     let hygiene_policy = load_pinned_text_hygiene_rules(repo_root)?;
     let today_utc = current_utc_date()?;
-    let resolved_base = maturity_base.map(|p| crate::cli::resolve_input_path(repo_root, p));
+    let exceptions_toml = read_text(repo_root, "governance/exceptions.toml")?;
+    let identities_toml = read_text(repo_root, "governance/identities.toml")?;
+    let vet_config_toml = read_text(repo_root, "supply-chain/config.toml")?;
+    let validated_exceptions =
+        validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
+    let vet_exemption_count =
+        validate_supply_chain_vet_exemptions(&vet_config_toml, &validated_exceptions)?;
     execute_docs_status_with_inputs(
         repo_root,
         &cargo_metadata_json,
         &hygiene_policy,
         &toolchain_channel,
-        today_utc,
+        vet_exemption_count,
         mode,
-        resolved_base.as_deref(),
+        maturity_base,
+        maturity_base_rev,
     )
 }
 
@@ -1958,6 +2125,28 @@ mod tests {
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
             Err("crate-registry-invalid".to_owned())
+        );
+        // Stable maturity cannot pair with unreleased since
+        let mut bad = base.clone();
+        bad.crates[0].maturity = "stable".to_owned();
+        bad.crates[0].since = "unreleased".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Stable maturity with a released version passes
+        let mut good_stable = base.clone();
+        good_stable.crates[0].maturity = "stable".to_owned();
+        good_stable.crates[0].since = "0.1.0".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(
+                &good_stable,
+                &areas,
+                &released,
+                &empty_hygiene(),
+                "demo"
+            ),
+            Ok(())
         );
         // Unknown since version
         let mut bad = base.clone();
@@ -2151,6 +2340,31 @@ mod tests {
             validate_maturity_transitions(&base, &promoted, "# Changelog\n"),
             Err("changelog-transition-missing".to_owned())
         );
+
+        // Newly added crates starting at unassessed/experimental need no changelog bullet,
+        // whereas newly added crates starting at preview/stable require one.
+        let empty_base = CrateRegistry {
+            crates: Vec::new(),
+            root_paths: Vec::new(),
+        };
+        assert_eq!(
+            validate_maturity_transitions(&empty_base, &base, "# Changelog\n"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_maturity_transitions(&empty_base, &promoted, "# Changelog\n"),
+            Err("changelog-transition-missing".to_owned())
+        );
+        assert_eq!(
+            validate_maturity_transitions(&empty_base, &promoted, changelog),
+            Ok(())
+        );
+        let mut new_stable = base;
+        new_stable.crates[0].maturity = "stable".to_owned();
+        assert_eq!(
+            validate_maturity_transitions(&empty_base, &new_stable, changelog),
+            Err("changelog-transition-missing".to_owned())
+        );
     }
 
     #[test]
@@ -2339,30 +2553,45 @@ See [issues](https://github.com/org/demo/issues/new/choose).\n";
 \n\
 ## Verify It Yourself\n\
 \n\
+## Sécurité & Prüfung\n\
+\n\
 ```sh\n\
 [ignored](broken.md)\n\
+[ignored-ref]: broken-ref.md\n\
+<https://ignored.example>\n\
 ```\n\
 \n\
-Inline `[also-ignored](nope.md)` and real [link](docs/a.md#verify-it-yourself-1)\n\
-and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
+Inline `[also-ignored](nope.md)` and `<https://also-ignored.example>` and real [link](docs/a.md#verify-it-yourself-1)\n\
+and spaced [guide](<docs/my guide.md> \"title\") and badge [![CI](https://example.com/a.svg)](LICENSE)\n\
+and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://example.com/auto>.\n\
+\n\
+[guide ref]: <docs/ref guide.md> \"ref title\"\n\
+[collapsed]: docs/collapsed.md\n\
+[shortcut]: docs/shortcut.md\n";
         let slugs = extract_markdown_heading_slugs(md);
         assert!(slugs.contains("top-heading"));
         assert!(slugs.contains("verify-it-yourself"));
         assert!(slugs.contains("verify-it-yourself-1"));
+        assert!(slugs.contains("sécurité--prüfung"));
 
         let links = extract_markdown_links(md);
         assert_eq!(
             links,
             vec![
                 "docs/a.md#verify-it-yourself-1".to_owned(),
+                "docs/my guide.md".to_owned(),
                 "https://example.com/a.svg".to_owned(),
                 "LICENSE".to_owned(),
+                "docs/ref guide.md".to_owned(),
+                "docs/collapsed.md".to_owned(),
+                "docs/shortcut.md".to_owned(),
+                "https://example.com/auto".to_owned(),
             ]
         );
     }
 
     #[test]
-    fn ci_and_vet_helpers_evaluate_predicates_accurately() {
+    fn ci_and_repo_slug_helpers_evaluate_predicates_accurately() {
         let ci = concat!(
             "on:\n",
             "  pull_request:\n",
@@ -2386,18 +2615,6 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
         assert_eq!(
             extract_postgres_majors_from_ci(ci),
             vec!["15".to_owned(), "18".to_owned(), "19".to_owned()]
-        );
-
-        let vet_cfg = "[[exemptions.a]]\nversion = \"1.0\"\n[[exemptions.b]]\nversion = \"2.0\"\n";
-        let valid_exc = "[[exceptions]]\nstatus = \"accepted\"\nvet_exemptions = [\"a 1.0\"]\nreview_by = \"2027-03-07\"\n";
-        let expired_exc = "[[exceptions]]\nstatus = \"accepted\"\nvet_exemptions = [\"a 1.0\"]\nreview_by = \"2026-01-01\"\n";
-        assert_eq!(
-            count_active_vet_exemptions(vet_cfg, valid_exc, (2026, 12, 27)),
-            Some(2)
-        );
-        assert_eq!(
-            count_active_vet_exemptions(vet_cfg, expired_exc, (2026, 12, 27)),
-            None
         );
 
         assert_eq!(
@@ -2800,46 +3017,6 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
             "[licenses]\nallow = [\"MIT\", \"Apache-2.0\"]\n"
         ));
 
-        // count_active_vet_exemptions multiple records, closed, missing review_by, non-vet
-        let vet_cfg = "[[exemptions.a]]\nversion = \"1.0\"\n";
-        let closed_and_non_vet = concat!(
-            "[[exceptions]]\n",
-            "status = \"closed\"\n",
-            "vet_exemptions = [\"a 1.0\"]\n",
-            "review_by = \"2020-01-01\"\n",
-            "[[exceptions]]\n",
-            "status = \"accepted\"\n",
-            "review_by = \"2020-01-01\"\n",
-            "[[exceptions]]\n",
-            "status = \"accepted\"\n",
-            "vet_exemptions = [\"a 1.0\"]\n",
-            "review_by = \"2026-12-27\"\n",
-        );
-        assert_eq!(
-            count_active_vet_exemptions(vet_cfg, closed_and_non_vet, (2026, 12, 27)),
-            Some(1)
-        );
-        let first_expired = concat!(
-            "[[exceptions]]\n",
-            "status = \"accepted\"\n",
-            "vet_exemptions = [\"a 1.0\"]\n",
-            "review_by = \"2026-01-01\"\n",
-            "[[exceptions]]\n",
-            "status = \"accepted\"\n",
-            "vet_exemptions = [\"a 1.0\"]\n",
-            "review_by = \"2027-01-01\"\n",
-        );
-        assert_eq!(
-            count_active_vet_exemptions(vet_cfg, first_expired, (2026, 12, 27)),
-            None
-        );
-        let missing_review =
-            "[[exceptions]]\nstatus = \"accepted\"\nvet_exemptions = [\"a 1.0\"]\n";
-        assert_eq!(
-            count_active_vet_exemptions(vet_cfg, missing_review, (2026, 12, 27)),
-            None
-        );
-
         // has_zero_survivor_mutation_policy & format_natural_list
         assert!(has_zero_survivor_mutation_policy(concat!(
             "[coverage.xtask_decisions]\n",
@@ -3237,29 +3414,38 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
         );
         // Check detects drift
         assert_eq!(
-            validate_docs_status(
-                &tmp,
-                &meta_json,
-                &empty_hygiene(),
-                "1.100.1",
-                (2026, 12, 27)
-            ),
+            validate_docs_status(&tmp, &meta_json, &empty_hygiene(), "1.100.1", 0, None, None,),
             Err("readme-generated-block-drift".to_owned())
         );
-        // Write reconciles README.md
+        // Reject mutually exclusive maturity_base + maturity_base_rev
         assert_eq!(
             execute_docs_status_with_inputs(
                 &tmp,
                 &meta_json,
                 &empty_hygiene(),
                 "1.100.1",
-                (2026, 12, 27),
+                0,
+                DocsStatusMode::Check,
+                Some("base-crates.toml"),
+                Some("HEAD"),
+            ),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Write reconciles README.md atomically
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                0,
                 DocsStatusMode::Write,
+                None,
                 None,
             ),
             Ok(())
         );
-        // Check now passes with maturity_base documented in CHANGELOG
+        // Check now passes with relative and absolute maturity_base documented in CHANGELOG
         let base_crates = tmp.join("base-crates.toml");
         assert!(
             fs::write(
@@ -3274,34 +3460,136 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
                 &meta_json,
                 &empty_hygiene(),
                 "1.100.1",
-                (2026, 12, 27),
+                0,
                 DocsStatusMode::Check,
-                Some(&base_crates),
+                Some("base-crates.toml"),
+                None,
             ),
             Ok(())
         );
-        // Missing maturity_base file fails
+        let abs_base = base_crates.to_string_lossy().into_owned();
         assert_eq!(
             execute_docs_status_with_inputs(
                 &tmp,
                 &meta_json,
                 &empty_hygiene(),
                 "1.100.1",
-                (2026, 12, 27),
+                0,
                 DocsStatusMode::Check,
-                Some(&tmp.join("nonexistent.toml")),
+                Some(&abs_base),
+                None,
+            ),
+            Ok(())
+        );
+        // Escaping or missing maturity_base file fails
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                0,
+                DocsStatusMode::Check,
+                Some("../outside.toml"),
+                None,
+            ),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                0,
+                DocsStatusMode::Check,
+                Some("nonexistent.toml"),
+                None,
             ),
             Err("crate-registry-invalid".to_owned())
         );
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinks must be rejected across optional docs, repo-state, links, ADRs, and maturity-base
+            let outside_file = base.join(format!("munio-outside-{}.md", std::process::id()));
+            let _ = fs::write(&outside_file, "# Outside\n");
+            let sym_support = tmp.join("SUPPORT.md");
+            let _ = fs::remove_file(&sym_support);
+            if symlink(&outside_file, &sym_support).is_ok() {
+                assert_eq!(
+                    validate_community_doc_links(&tmp, "org/repo", None, default_state),
+                    Err("doc-link-broken".to_owned())
+                );
+                let _ = fs::remove_file(&sym_support);
+            }
+            let sym_state = tmp.join("governance/repository-state.toml");
+            let _ = fs::remove_file(&sym_state);
+            if symlink(&outside_file, &sym_state).is_ok() {
+                assert_eq!(
+                    load_repo_state_snapshot(&tmp),
+                    Err("doc-link-broken".to_owned())
+                );
+                let _ = fs::remove_file(&sym_state);
+            }
+            let sym_link_target = tmp.join("linked.md");
+            if symlink(&outside_file, &sym_link_target).is_ok() {
+                assert_eq!(
+                    validate_community_doc_links(
+                        &tmp,
+                        "org/repo",
+                        Some("# Demo\n\n[Out](linked.md)\n"),
+                        default_state,
+                    ),
+                    Err("doc-link-broken".to_owned())
+                );
+                let _ = fs::remove_file(&sym_link_target);
+            }
+            let sym_adr = decisions.join("0099-sym.md");
+            if symlink(&outside_file, &sym_adr).is_ok() {
+                assert_eq!(
+                    validate_adr_inventory(&tmp, inv),
+                    Err("adr-inventory-drift".to_owned())
+                );
+                let _ = fs::remove_file(&sym_adr);
+            }
+            let sym_base = tmp.join("sym-base.toml");
+            if symlink(&base_crates, &sym_base).is_ok() {
+                assert_eq!(
+                    read_maturity_base_file(&tmp, "sym-base.toml"),
+                    Err("crate-registry-invalid".to_owned())
+                );
+                let sym_base_abs = sym_base.to_string_lossy().into_owned();
+                assert_eq!(
+                    read_maturity_base_file(&tmp, &sym_base_abs),
+                    Err("crate-registry-invalid".to_owned())
+                );
+                let _ = fs::remove_file(&sym_base);
+            }
+            let _ = fs::remove_file(&outside_file);
+        }
+
         let _ = fs::remove_dir_all(&tmp);
 
-        // 4. Exercise run_docs_status in-process against the live repository root
+        // 4. Exercise run_docs_status in-process against the live repository root (including HEAD
+        //    rev when `.git` is present; stripped mutation-test scratch copies omit `.git` and must
+        //    fail closed with `git-repository-not-found`).
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         if let Some(repo_root) = manifest_dir.parent() {
             assert_eq!(
-                run_docs_status(repo_root, DocsStatusMode::Check, None),
+                run_docs_status(repo_root, DocsStatusMode::Check, None, None),
                 Ok(())
+            );
+            let head_expected = if repo_root.join(".git").exists() {
+                Ok(())
+            } else {
+                Err("git-repository-not-found".to_owned())
+            };
+            assert_eq!(
+                run_docs_status(repo_root, DocsStatusMode::Check, None, Some("HEAD")),
+                head_expected
             );
         }
     }
@@ -3446,10 +3734,22 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
         );
         assert!(ci_has_push_and_schedule_triggers(ci_comment_on));
 
-        // 8. count_active_vet_exemptions malformed headers ignored
+        // 8. parse_markdown_destination and reference definition edge cases
         assert_eq!(
-            count_active_vet_exemptions("[[exemptions.broken\nfoo]]\n", "", (2026, 12, 27)),
-            Some(0)
+            parse_markdown_destination("<docs/a b.md> \"t\""),
+            Some("docs/a b.md")
+        );
+        assert_eq!(parse_markdown_destination("<unclosed"), None);
+        assert_eq!(parse_markdown_destination("<>"), None);
+        assert_eq!(parse_markdown_destination("   "), None);
+        assert_eq!(
+            parse_markdown_reference_definition("[a[b]]: docs/a.md"),
+            None
+        );
+        assert_eq!(parse_markdown_reference_definition("[ ]: docs/a.md"), None);
+        assert_eq!(
+            extract_markdown_links("Not autolink <http://bad space.example> or <ftp://x.example>"),
+            Vec::<String>::new()
         );
 
         // 9. rewrite_generated_blocks CRLF-only and missing-trailing-newline-only rejections
@@ -3601,7 +3901,7 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
             &exact_bounds,
             "# Changelog\n",
             "1.100.1",
-            (2026, 12, 27),
+            0,
         );
         assert!(built_no_ci.is_ok());
         if let Ok((_, blocks)) = built_no_ci {
@@ -3634,7 +3934,7 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
             &exact_bounds,
             "# Changelog\n",
             "1.100.1",
-            (2026, 12, 27),
+            0,
         );
         assert!(built_non_zero_mut.is_ok());
         if let Ok((_, blocks)) = built_non_zero_mut {
@@ -3664,7 +3964,7 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
                 &exact_bounds,
                 "# Changelog\n",
                 "1.100.1",
-                (2026, 12, 27),
+                0,
             ) {
                 assert!(!blocks.assurance.contains("bounded Kani harnesses"));
                 assert!(blocks.assurance.contains("Zero surviving viable mutants"));
@@ -3682,7 +3982,7 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
                 &exact_bounds,
                 "# Changelog\n",
                 "1.100.1",
-                (2026, 12, 27),
+                0,
             ) {
                 assert!(blocks.assurance.contains("bounded Kani harnesses"));
             }
@@ -3700,6 +4000,72 @@ and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
         assert!(!ci_has_push_and_schedule_triggers(
             "on:\n  push:\n    schedule:\n"
         ));
+
+        // Markdown reference definitions: single '[' or single ']' in label must fail closed
+        assert_eq!(
+            parse_markdown_reference_definition("[a[b]: https://example.com"),
+            None
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[a]b]: https://example.com"),
+            None
+        );
+
+        // Autolink advance (+= rel_close + 2): a trailing backtick inside the autolink catches
+        // under-advance (toggling inline code) and over-advance (skipping the following link).
+        assert_eq!(
+            extract_markdown_links("p <https://a.example/`>[b](c.md)"),
+            vec!["https://a.example/`".to_owned(), "c.md".to_owned()]
+        );
+
+        // Reference link with multi-char label (>2 bytes) followed immediately by an inline link
+        // or `(tail.md)` (which distinguishes full-reference matching from shortcut fallback),
+        // plus backtick-containing reference label rejected despite matching ref_defs entry.
+        assert_eq!(
+            extract_markdown_links(
+                "[text]: docs/wrong.md\n[longref]: docs/guide.md\n[text][longref][tail](tail.md)\n"
+            ),
+            vec!["docs/guide.md".to_owned(), "tail.md".to_owned()]
+        );
+        assert_eq!(
+            extract_markdown_links("[longref]: docs/guide.md\n[text][longref](tail.md)\n"),
+            vec!["docs/guide.md".to_owned()]
+        );
+        assert_eq!(
+            extract_markdown_links("[a`b]: https://example.com\n[text][a`b]\n"),
+            Vec::<String>::new()
+        );
+
+        // TempFileGuard: armed guard deletes on drop; disarmed guard preserves file on drop
+        let armed_file = tmp.join("armed.tmp");
+        assert!(fs::write(&armed_file, "x").is_ok());
+        {
+            let _guard = TempFileGuard::new(armed_file.clone());
+        }
+        assert!(!armed_file.exists());
+
+        let disarmed_file = tmp.join("disarmed.tmp");
+        assert!(fs::write(&disarmed_file, "x").is_ok());
+        {
+            let mut guard = TempFileGuard::new(disarmed_file.clone());
+            guard.disarm();
+        }
+        assert!(disarmed_file.exists());
+        let _ = fs::remove_file(&disarmed_file);
+
+        // write_readme_atomically_with_seq retries past AlreadyExists collisions
+        let collision_path = tmp.join(format!(".README.md.xtask-tmp-{}-0", std::process::id()));
+        assert!(fs::write(&collision_path, "stale").is_ok());
+        let local_seq = AtomicU64::new(0);
+        assert_eq!(
+            write_readme_atomically_with_seq(&tmp, "# Atomic\n", &local_seq),
+            Ok(())
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.join("README.md")).ok().as_deref(),
+            Some("# Atomic\n")
+        );
+        let _ = fs::remove_file(&collision_path);
 
         let _ = fs::remove_dir_all(&tmp);
     }

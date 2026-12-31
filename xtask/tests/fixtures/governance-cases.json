@@ -2,18 +2,18 @@
   "required_policy_check_cases": [
     {
       "id": "ban-package-spec-positive",
-      "deny_toml": "[bans]\ndeny = [{ crate = \"openssl-sys\", reason = \"ADR-0005: no bundled native code\" }]\n",
+      "deny_toml": "[licenses]\nallow = [\"Apache-2.0\"]\n\n[bans]\ndeny = [{ crate = \"openssl-sys\", reason = \"ADR-0005: no bundled native code\" }]\n",
       "expected_exit": 0
     },
     {
       "id": "ban-name-keyed-selector",
-      "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", reason = \"legacy selector\" }]\n",
+      "deny_toml": "[licenses]\nallow = [\"Apache-2.0\"]\n\n[bans]\ndeny = [{ name = \"openssl-sys\", reason = \"legacy selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
     },
     {
       "id": "ban-mixed-name-and-crate-selector",
-      "deny_toml": "[bans]\ndeny = [{ name = \"openssl-sys\", crate = \"openssl-sys\", reason = \"mixed selector\" }]\n",
+      "deny_toml": "[licenses]\nallow = [\"Apache-2.0\"]\n\n[bans]\ndeny = [{ name = \"openssl-sys\", crate = \"openssl-sys\", reason = \"mixed selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
     },
@@ -68,13 +68,13 @@
     },
     {
       "id": "ban-blank-reason",
-      "deny_toml": "[bans]\ndeny = [{ crate = \"ring\", reason = \"\" }]\n",
+      "deny_toml": "[licenses]\nallow = [\"Apache-2.0\"]\n\n[bans]\ndeny = [{ crate = \"ring\", reason = \"\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
     },
     {
       "id": "ban-version-selector",
-      "deny_toml": "[bans]\ndeny = [{ crate = \"ring\", version = \"0.17\", reason = \"legacy version selector\" }]\n",
+      "deny_toml": "[licenses]\nallow = [\"Apache-2.0\"]\n\n[bans]\ndeny = [{ crate = \"ring\", version = \"0.17\", reason = \"legacy version selector\" }]\n",
       "expected_exit": 1,
       "expected_reason": "deprecated-ban-package-spec"
     },
