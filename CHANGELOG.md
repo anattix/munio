@@ -355,6 +355,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Subprocess LLVM coverage isolation and byte-gate test determinism (`xtask`, `munio-store-local`, `munio-trust-anchor`):**
+  Redirected `LLVM_PROFILE_FILE` into a test-scoped temporary directory for abruptly-killed
+  self-re-exec test helpers in `xtask/src/hygiene/tests/git.rs` and
+  `crates/munio-store-local/src/floor_store/tests.rs` so `SIGKILL` cannot leave truncated
+  `.profraw` files inside `CARGO_LLVM_COV_TARGET_DIR`, and widened scheduling margins in
+  `crates/munio-trust-anchor/src/authority/tests.rs`
+  (`cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis`) to eliminate spurious
+  queue-enqueue timeout flakes on loaded macOS runners.
 - **Primary Linux governance job step enforcement & custody precondition contract (`xtask`):**
   Hardened `validate_primary_linux_executor_job` in `xtask/src/policy/matrix.rs` to require every
   declared primary Linux governance step (pinned toolchain verification, cached `cargo-nextest`
