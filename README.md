@@ -33,6 +33,7 @@ whole system is correct.
 | Crate | Area | Role | Maturity | Since | Summary |
 |---|---|---|---|---|---|
 | `munio` | cli | binary | unassessed | unreleased | Command-line interface binary |
+| `munio-app` | kernel | library | unassessed | unreleased | Mode-neutral application orchestration for plans, bundles, and trust |
 | `munio-approver` | approver | library | unassessed | unreleased | Tenant hardware quorum approval ceremony and verification |
 | `munio-approver-app` | approver | binary | unassessed | unreleased | Isolated approver and freshness-anchor host binary |
 | `munio-approver-verify` | approver | library | unassessed | unreleased | Signing-free executor quorum and plan integrity verifier |

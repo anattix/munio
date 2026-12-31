@@ -11,6 +11,16 @@ summary = "Command-line interface binary"
 limitations = ""
 
 [[crates]]
+package = "munio-app"
+path = "crates/munio-app"
+area = "kernel"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Mode-neutral application orchestration for plans, bundles, and trust"
+limitations = ""
+
+[[crates]]
 package = "munio-approver"
 path = "crates/munio-approver"
 area = "approver"
@@ -269,27 +279,3 @@ maturity = "unassessed"
 since = "unreleased"
 summary = "Executable governance, hygiene, and quality gate runner"
 limitations = ""
-
-[[root_paths]]
-path = "governance/"
-area = "governance"
-
-[[root_paths]]
-path = ".github/workflows/"
-area = "ci"
-
-[[root_paths]]
-path = ".github/actions/"
-area = "ci"
-
-[[root_paths]]
-path = "ci/"
-area = "ci"
-
-[[root_paths]]
-path = "supply-chain/"
-area = "supply-chain"
-
-[[root_paths]]
-path = "deny.toml"
-area = "supply-chain"

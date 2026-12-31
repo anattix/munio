@@ -53,15 +53,8 @@ pub(crate) struct CrateEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RootPathEntry {
-    pub(crate) path: String,
-    pub(crate) area: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CrateRegistry {
     pub(crate) crates: Vec<CrateEntry>,
-    pub(crate) root_paths: Vec<RootPathEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,15 +67,6 @@ pub(crate) struct ReleaseHeading {
 pub(crate) struct RepoStateSnapshot {
     pub(crate) has_discussions: bool,
     pub(crate) private_vulnerability_reporting: bool,
-}
-
-impl Default for RepoStateSnapshot {
-    fn default() -> Self {
-        Self {
-            has_discussions: false,
-            private_vulnerability_reporting: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,20 +164,12 @@ fn parse_strict_toml_string_array(array_body: &str, err_code: &str) -> Result<Ve
     Ok(items)
 }
 
-fn is_safe_relative_path(raw: &str, allow_trailing_slash: bool) -> bool {
+fn is_safe_relative_path(raw: &str) -> bool {
     if raw.is_empty() || raw.contains('\\') || raw.bytes().any(|b| b.is_ascii_control()) {
         return false;
     }
-    let trimmed = if allow_trailing_slash {
-        raw.strip_suffix('/').unwrap_or(raw)
-    } else {
-        raw
-    };
-    if trimmed.is_empty() {
-        return false;
-    }
     let mut saw_segment = false;
-    for seg in trimmed.split('/') {
+    for seg in raw.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return false;
         }
@@ -257,7 +233,6 @@ pub(crate) fn latest_stable_train_release(releases: &[ReleaseHeading]) -> Option
 enum RegistrySection {
     TopLevel,
     Crate,
-    RootPath,
 }
 
 fn finalize_crate_fields(fields: BTreeMap<String, String>) -> Result<CrateEntry, String> {
@@ -287,18 +262,6 @@ fn finalize_crate_fields(fields: BTreeMap<String, String>) -> Result<CrateEntry,
     })
 }
 
-fn finalize_root_path_fields(fields: BTreeMap<String, String>) -> Result<RootPathEntry, String> {
-    let path = fields
-        .get("path")
-        .cloned()
-        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
-    let area = fields
-        .get("area")
-        .cloned()
-        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
-    Ok(RootPathEntry { path, area })
-}
-
 /// Strictly parse `governance/crates.toml`.
 pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, String> {
     if crates_toml.contains('\r') {
@@ -307,7 +270,6 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
     let mut section = RegistrySection::TopLevel;
     let mut saw_schema_version = false;
     let mut crates = Vec::new();
-    let mut root_paths = Vec::new();
     let mut current_fields: BTreeMap<String, String> = BTreeMap::new();
 
     for raw_line in crates_toml.split('\n') {
@@ -316,20 +278,11 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
             continue;
         }
         if trimmed.starts_with('[') {
-            match section {
-                RegistrySection::TopLevel => {}
-                RegistrySection::Crate => {
-                    crates.push(finalize_crate_fields(std::mem::take(&mut current_fields))?);
-                }
-                RegistrySection::RootPath => {
-                    root_paths.push(finalize_root_path_fields(std::mem::take(
-                        &mut current_fields,
-                    ))?);
-                }
+            if section == RegistrySection::Crate {
+                crates.push(finalize_crate_fields(std::mem::take(&mut current_fields))?);
             }
             section = match trimmed {
                 "[[crates]]" => RegistrySection::Crate,
-                "[[root_paths]]" => RegistrySection::RootPath,
                 _ => return Err("crate-registry-invalid".to_owned()),
             };
             continue;
@@ -365,31 +318,18 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
                 let parsed = parse_toml_basic_string(val, "crate-registry-invalid")?;
                 current_fields.insert(key.to_owned(), parsed);
             }
-            RegistrySection::RootPath => {
-                if !matches!(key, "path" | "area") || current_fields.contains_key(key) {
-                    return Err("crate-registry-invalid".to_owned());
-                }
-                let parsed = parse_toml_basic_string(val, "crate-registry-invalid")?;
-                current_fields.insert(key.to_owned(), parsed);
-            }
         }
     }
 
-    match section {
-        RegistrySection::TopLevel => {}
-        RegistrySection::Crate => {
-            crates.push(finalize_crate_fields(current_fields)?);
-        }
-        RegistrySection::RootPath => {
-            root_paths.push(finalize_root_path_fields(current_fields)?);
-        }
+    if section == RegistrySection::Crate {
+        crates.push(finalize_crate_fields(current_fields)?);
     }
 
     if !saw_schema_version || crates.is_empty() {
         return Err("crate-registry-invalid".to_owned());
     }
 
-    Ok(CrateRegistry { crates, root_paths })
+    Ok(CrateRegistry { crates })
 }
 
 /// Extract valid `area/*` label suffixes from the declared label catalog.
@@ -467,7 +407,7 @@ pub(crate) fn validate_crate_registry_entries(
         {
             return Err("crate-registry-invalid".to_owned());
         }
-        if !is_safe_relative_path(&entry.path, false) {
+        if !is_safe_relative_path(&entry.path) {
             return Err("crate-registry-invalid".to_owned());
         }
         if !declared_areas.contains(&entry.area) {
@@ -508,16 +448,6 @@ pub(crate) fn validate_crate_registry_entries(
                 .map_err(|_| "crate-registry-invalid".to_owned())?;
         }
     }
-
-    let mut seen_root_paths = BTreeSet::new();
-    for entry in &registry.root_paths {
-        if !is_safe_relative_path(&entry.path, true)
-            || !declared_areas.contains(&entry.area)
-            || !seen_root_paths.insert(entry.path.as_str())
-        {
-            return Err("crate-registry-invalid".to_owned());
-        }
-    }
     Ok(())
 }
 
@@ -544,7 +474,7 @@ fn normalize_member_rel_path(workspace_root: &str, manifest_path: &str) -> Resul
     let dir = rel
         .strip_suffix("/Cargo.toml")
         .ok_or_else(|| "crate-registry-drift".to_owned())?;
-    if !is_safe_relative_path(dir, false) {
+    if !is_safe_relative_path(dir) {
         return Err("crate-registry-drift".to_owned());
     }
     Ok(dir.to_owned())
@@ -653,28 +583,49 @@ fn extract_unreleased_changelog_section(changelog: &str) -> Option<String> {
     in_section.then(|| lines.join("\n"))
 }
 
-/// Verify that every crate maturity transition relative to `base_registry` is documented in an
-/// `[Unreleased]` bullet in `CHANGELOG.md`.
+/// Verify that every crate maturity transition, release-baseline (`since`) change, or crate
+/// removal relative to `base_registry` is documented in an `[Unreleased]` bullet in `CHANGELOG.md`.
 pub(crate) fn validate_maturity_transitions(
     base_registry: &CrateRegistry,
     current_registry: &CrateRegistry,
     changelog: &str,
 ) -> Result<(), String> {
-    let base_map: BTreeMap<&str, &str> = base_registry
+    let base_map: BTreeMap<&str, (&str, &str)> = base_registry
         .crates
         .iter()
-        .map(|entry| (entry.package.as_str(), entry.maturity.as_str()))
+        .map(|entry| {
+            (
+                entry.package.as_str(),
+                (entry.maturity.as_str(), entry.since.as_str()),
+            )
+        })
         .collect();
-    let mut transitions = Vec::new();
+    let mut current_packages = BTreeSet::new();
+    let mut transitions: Vec<(&str, Option<&str>)> = Vec::new();
     for entry in &current_registry.crates {
+        current_packages.insert(entry.package.as_str());
         match base_map.get(entry.package.as_str()) {
-            Some(prev_maturity) if *prev_maturity != entry.maturity.as_str() => {
-                transitions.push((entry.package.as_str(), entry.maturity.as_str()));
+            Some(&(prev_maturity, prev_since)) => {
+                if prev_maturity != entry.maturity.as_str() {
+                    transitions.push((entry.package.as_str(), Some(entry.maturity.as_str())));
+                }
+                if prev_since != entry.since.as_str() {
+                    transitions.push((entry.package.as_str(), Some(entry.since.as_str())));
+                }
             }
-            None if matches!(entry.maturity.as_str(), "preview" | "stable") => {
-                transitions.push((entry.package.as_str(), entry.maturity.as_str()));
+            None => {
+                if matches!(entry.maturity.as_str(), "preview" | "stable") {
+                    transitions.push((entry.package.as_str(), Some(entry.maturity.as_str())));
+                }
+                if entry.since != "unreleased" {
+                    transitions.push((entry.package.as_str(), Some(entry.since.as_str())));
+                }
             }
-            _ => {}
+        }
+    }
+    for &package in base_map.keys() {
+        if !current_packages.contains(package) {
+            transitions.push((package, None));
         }
     }
     if transitions.is_empty() {
@@ -688,10 +639,10 @@ pub(crate) fn validate_maturity_transitions(
         .map(str::trim_start)
         .filter(|line| line.starts_with("- ") || line.starts_with("* "))
         .collect();
-    for (package, new_maturity) in transitions {
+    for (package, required_token) in transitions {
         let documented = bullets.iter().any(|bullet| {
             contains_token_delimited(bullet, package)
-                && contains_token_delimited(bullet, new_maturity)
+                && required_token.is_none_or(|token| contains_token_delimited(bullet, token))
         });
         if !documented {
             return Err("changelog-transition-missing".to_owned());
@@ -716,7 +667,7 @@ pub(crate) fn parse_inventory_adrs(inventory_toml: &str) -> Result<Vec<String>, 
     let adrs = parse_strict_toml_string_array(&array_body, "adr-inventory-drift")?;
     let mut seen = BTreeSet::new();
     for item in &adrs {
-        if !is_safe_relative_path(item, false) || !seen.insert(item.as_str()) {
+        if !is_safe_relative_path(item) || !seen.insert(item.as_str()) {
             return Err("adr-inventory-drift".to_owned());
         }
     }
@@ -845,6 +796,83 @@ pub(crate) fn ci_has_push_and_schedule_triggers(ci_yml: &str) -> bool {
         }
     }
     has_push && has_schedule
+}
+
+fn yaml_inline_branch_list_contains_main(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    inner.split(',').any(|item| {
+        let val = item.trim().trim_matches('"').trim_matches('\'');
+        val == "main"
+    })
+}
+
+/// Return true when `.github/workflows/ci.yml` declares both `pull_request` and `push` to `main`
+/// triggers and defines a job named `Bounded Kani Formal Verification`.
+pub(crate) fn ci_runs_kani_on_pr_and_main(ci_yml: &str) -> bool {
+    let mut in_on = false;
+    let mut in_push = false;
+    let mut in_push_branches = false;
+    let mut has_pr = false;
+    let mut has_push_main = false;
+    let mut in_jobs = false;
+    let mut has_kani_job = false;
+
+    for raw_line in ci_yml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_on = line == "on:";
+            in_jobs = line == "jobs:";
+            in_push = false;
+            in_push_branches = false;
+            continue;
+        }
+        if in_on {
+            if line.starts_with("  ") && !line.starts_with("   ") {
+                in_push_branches = false;
+                if trimmed.starts_with("pull_request:") {
+                    has_pr = true;
+                    in_push = false;
+                } else {
+                    in_push = trimmed.starts_with("push:");
+                }
+            } else if in_push && line.starts_with("    ") && !line.starts_with("     ") {
+                if let Some(rhs) = trimmed.strip_prefix("branches:") {
+                    let rhs = rhs.trim();
+                    if rhs.is_empty() {
+                        in_push_branches = true;
+                    } else {
+                        in_push_branches = false;
+                        if yaml_inline_branch_list_contains_main(rhs) {
+                            has_push_main = true;
+                        }
+                    }
+                } else {
+                    in_push_branches = false;
+                }
+            } else if in_push_branches
+                && let Some(item) = trimmed.strip_prefix('-')
+                && item.trim().trim_matches('"').trim_matches('\'') == "main"
+            {
+                has_push_main = true;
+            }
+        } else if in_jobs
+            && line.starts_with("    ")
+            && !line.starts_with("     ")
+            && let Some(rhs) = trimmed.strip_prefix("name:")
+            && rhs.trim().trim_matches('"').trim_matches('\'') == "Bounded Kani Formal Verification"
+        {
+            has_kani_job = true;
+        }
+    }
+
+    has_pr && has_push_main && has_kani_job
 }
 
 /// Return true when `.github/rulesets/branches.json` lists `context` as a required status check.
@@ -1510,39 +1538,53 @@ fn normalize_relative_repo_target(doc_rel_path: &str, link_path: &str) -> Option
     Some(normalized)
 }
 
-/// Parse optional `governance/repository-state.toml` feature flags (`has_discussions`,
-/// `private_vulnerability_reporting`).
+/// Strictly parse `governance/repository-state.toml` feature flags (`has_discussions`,
+/// `private_vulnerability_reporting`). Rejects missing, duplicate, or unknown keys, non-boolean
+/// values, and section headers fail-closed.
 pub(crate) fn parse_repo_state_snapshot(toml_text: &str) -> Result<RepoStateSnapshot, String> {
-    let mut state = RepoStateSnapshot::default();
+    let mut has_discussions: Option<bool> = None;
+    let mut private_vulnerability_reporting: Option<bool> = None;
     for raw_line in toml_text.lines() {
         let trimmed = strip_toml_comment(raw_line).trim();
-        if trimmed.is_empty() || trimmed.starts_with('[') {
+        if trimmed.is_empty() {
             continue;
+        }
+        if trimmed.starts_with('[') {
+            return Err("doc-link-broken".to_owned());
         }
         let Some((k, v)) = trimmed.split_once('=') else {
             return Err("doc-link-broken".to_owned());
         };
         let key = k.trim();
-        let val = v.trim();
+        let val = match v.trim() {
+            "true" => true,
+            "false" => false,
+            _ => return Err("doc-link-broken".to_owned()),
+        };
         match key {
             "has_discussions" => {
-                state.has_discussions = match val {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err("doc-link-broken".to_owned()),
-                };
+                if has_discussions.replace(val).is_some() {
+                    return Err("doc-link-broken".to_owned());
+                }
             }
             "private_vulnerability_reporting" => {
-                state.private_vulnerability_reporting = match val {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err("doc-link-broken".to_owned()),
-                };
+                if private_vulnerability_reporting.replace(val).is_some() {
+                    return Err("doc-link-broken".to_owned());
+                }
             }
-            _ => {}
+            _ => return Err("doc-link-broken".to_owned()),
         }
     }
-    Ok(state)
+    let Some(has_discussions) = has_discussions else {
+        return Err("doc-link-broken".to_owned());
+    };
+    let Some(private_vulnerability_reporting) = private_vulnerability_reporting else {
+        return Err("doc-link-broken".to_owned());
+    };
+    Ok(RepoStateSnapshot {
+        has_discussions,
+        private_vulnerability_reporting,
+    })
 }
 
 fn validate_single_doc_links(
@@ -1638,13 +1680,8 @@ pub(crate) fn validate_community_doc_links(
 }
 
 fn load_repo_state_snapshot(repo_root: &Path) -> Result<RepoStateSnapshot, String> {
-    let Some(bytes) =
-        read_confined_optional_bytes(repo_root, Path::new("governance/repository-state.toml"))
-            .map_err(|_| "doc-link-broken".to_owned())?
-    else {
-        return Ok(RepoStateSnapshot::default());
-    };
-    let text = String::from_utf8(bytes).map_err(|_| "doc-link-broken".to_owned())?;
+    let text = read_text(repo_root, "governance/repository-state.toml")
+        .map_err(|_| "doc-link-broken".to_owned())?;
     parse_repo_state_snapshot(&text)
 }
 
@@ -1701,6 +1738,10 @@ fn write_readme_atomically_with_seq(
 ) -> Result<(), String> {
     let target = resolve_confined_existing_path(repo_root, Path::new("README.md"), true, false)
         .map_err(|e| format!("write-readme-failed: {e}"))?;
+    #[cfg(unix)]
+    let orig_perms = fs::metadata(&target)
+        .map_err(|e| format!("write-readme-failed: {e}"))?
+        .permissions();
     let parent = target
         .parent()
         .ok_or_else(|| "write-readme-failed: missing-parent".to_owned())?;
@@ -1708,19 +1749,41 @@ fn write_readme_atomically_with_seq(
     for _ in 0..64 {
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".README.md.xtask-tmp-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            open_opts.mode(orig_perms.mode());
+        }
+        match open_opts.open(&tmp_path) {
             Ok(mut file) => {
                 let mut guard = TempFileGuard::new(tmp_path.clone());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let actual_mode = file
+                        .metadata()
+                        .map_err(|e| format!("write-readme-failed: {e}"))?
+                        .permissions()
+                        .mode();
+                    if actual_mode != orig_perms.mode() {
+                        file.set_permissions(orig_perms.clone())
+                            .map_err(|e| format!("write-readme-failed: {e}"))?;
+                    }
+                }
                 file.write_all(content.as_bytes())
                     .map_err(|e| format!("write-readme-failed: {e}"))?;
                 file.sync_all()
                     .map_err(|e| format!("write-readme-failed: {e}"))?;
                 drop(file);
                 fs::rename(&tmp_path, &target).map_err(|e| format!("write-readme-failed: {e}"))?;
+                #[cfg(unix)]
+                {
+                    fs::File::open(parent)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(|e| format!("write-readme-failed: {e}"))?;
+                }
                 guard.disarm();
                 return Ok(());
             }
@@ -1773,8 +1836,9 @@ fn build_rendered_blocks(
     let deny_toml = read_text(repo_root, "deny.toml")?;
 
     let kani_harness_count = parse_kani_gate_config(&gates_toml).ok().and_then(|cfg| {
-        ruleset_has_required_context(&ruleset_json, "Bounded Kani Formal Verification")
-            .then_some(cfg.harnesses.len())
+        (ruleset_has_required_context(&ruleset_json, "Bounded Kani Formal Verification")
+            && ci_runs_kani_on_pr_and_main(&ci_yml))
+        .then_some(cfg.harnesses.len())
     });
 
     let (decision_coverage_floor, cli_coverage_floor) =
@@ -1889,10 +1953,7 @@ fn execute_docs_status_with_inputs(
             MAX_HYGIENE_FILE_BYTES,
         )? {
             Some(base_toml) => parse_crate_registry(&base_toml)?,
-            None => CrateRegistry {
-                crates: Vec::new(),
-                root_paths: Vec::new(),
-            },
+            None => CrateRegistry { crates: Vec::new() },
         };
         validate_maturity_transitions(&base_registry, &registry, &changelog)?;
     }
@@ -2013,10 +2074,6 @@ mod tests {
             "since = \"0.1.0\"\n",
             "summary = \"Repository automation runner\"\n",
             "limitations = \"Offline checks only\"\n",
-            "\n",
-            "[[root_paths]]\n",
-            "path = \"governance/\"\n",
-            "area = \"governance\"\n",
         )
     }
 
@@ -2036,7 +2093,6 @@ mod tests {
             None => return,
         };
         assert_eq!(reg.crates.len(), 2);
-        assert_eq!(reg.root_paths.len(), 1);
         let released: BTreeSet<String> = ["0.1.0".to_owned()].into_iter().collect();
         assert_eq!(
             validate_crate_registry_entries(
@@ -2049,7 +2105,7 @@ mod tests {
             Ok(())
         );
 
-        // Reject CRLF, bad schema version, unknown section, duplicate key, missing required key
+        // Reject CRLF, bad schema version, unknown/removed section, duplicate key, missing required key
         assert_eq!(
             parse_crate_registry(&sample_registry_toml().replace('\n', "\r\n")),
             Err("crate-registry-invalid".to_owned())
@@ -2062,6 +2118,13 @@ mod tests {
         );
         assert_eq!(
             parse_crate_registry(&format!("{}\n[extra]\na = \"b\"\n", sample_registry_toml())),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(&format!(
+                "{}\n[[root_paths]]\npath = \"governance/\"\narea = \"governance\"\n",
+                sample_registry_toml()
+            )),
             Err("crate-registry-invalid".to_owned())
         );
         assert_eq!(
@@ -2080,14 +2143,6 @@ mod tests {
         );
         assert_eq!(
             parse_crate_registry("schema_version = 1\n[[crates]]\nunknown = \"x\"\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\n[[root_paths]]\nunknown = \"x\"\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\n[[root_paths]]\npath = \"ci/\"\n"),
             Err("crate-registry-invalid".to_owned())
         );
         assert_eq!(
@@ -2194,24 +2249,8 @@ mod tests {
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
             Err("crate-registry-invalid".to_owned())
         );
-        let mut bad = base.clone();
-        bad.crates[0].path = "../escape".to_owned();
-        assert_eq!(
-            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        // Duplicate root path and invalid root path area
-        let mut bad = base.clone();
-        bad.root_paths.push(RootPathEntry {
-            path: "governance/".to_owned(),
-            area: "governance".to_owned(),
-        });
-        assert_eq!(
-            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
-        );
         let mut bad = base;
-        bad.root_paths[0].area = "nonexistent".to_owned();
+        bad.crates[0].path = "../escape".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
             Err("crate-registry-invalid".to_owned())
@@ -2341,29 +2380,69 @@ mod tests {
             Err("changelog-transition-missing".to_owned())
         );
 
-        // Newly added crates starting at unassessed/experimental need no changelog bullet,
-        // whereas newly added crates starting at preview/stable require one.
-        let empty_base = CrateRegistry {
-            crates: Vec::new(),
-            root_paths: Vec::new(),
-        };
+        // Newly added crates starting at unassessed/experimental with since="unreleased" need no
+        // changelog bullet, whereas newly added crates starting at preview/stable OR with a
+        // released `since` version require one.
+        let empty_base = CrateRegistry { crates: Vec::new() };
+        let mut unreleased_base = base.clone();
+        unreleased_base.crates[1].since = "unreleased".to_owned();
         assert_eq!(
-            validate_maturity_transitions(&empty_base, &base, "# Changelog\n"),
+            validate_maturity_transitions(&empty_base, &unreleased_base, "# Changelog\n"),
             Ok(())
         );
         assert_eq!(
-            validate_maturity_transitions(&empty_base, &promoted, "# Changelog\n"),
+            validate_maturity_transitions(&empty_base, &base, "# Changelog\n"),
+            Err("changelog-transition-missing".to_owned())
+        );
+        let added_since_changelog =
+            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` baseline at `0.1.0`.\n";
+        assert_eq!(
+            validate_maturity_transitions(&empty_base, &base, added_since_changelog),
+            Ok(())
+        );
+        let mut promoted_unreleased = unreleased_base.clone();
+        promoted_unreleased.crates[0].maturity = "preview".to_owned();
+        assert_eq!(
+            validate_maturity_transitions(&empty_base, &promoted_unreleased, "# Changelog\n"),
             Err("changelog-transition-missing".to_owned())
         );
         assert_eq!(
-            validate_maturity_transitions(&empty_base, &promoted, changelog),
+            validate_maturity_transitions(&empty_base, &promoted_unreleased, changelog),
             Ok(())
         );
-        let mut new_stable = base;
+        let mut new_stable = unreleased_base.clone();
         new_stable.crates[0].maturity = "stable".to_owned();
         assert_eq!(
             validate_maturity_transitions(&empty_base, &new_stable, changelog),
             Err("changelog-transition-missing".to_owned())
+        );
+
+        // Changing `since` on an existing crate requires a changelog bullet mentioning package + since.
+        let mut since_bumped = base.clone();
+        since_bumped.crates[0].since = "0.1.0".to_owned();
+        assert_eq!(
+            validate_maturity_transitions(&base, &since_bumped, changelog),
+            Err("changelog-transition-missing".to_owned())
+        );
+        let since_changelog =
+            "# Changelog\n\n## [Unreleased]\n\n- Tag `demo-core` release baseline `0.1.0`.\n";
+        assert_eq!(
+            validate_maturity_transitions(&base, &since_bumped, since_changelog),
+            Ok(())
+        );
+
+        // Removing a crate from governance/crates.toml requires an [Unreleased] changelog bullet.
+        let mut removed_one = base.clone();
+        removed_one.crates.pop();
+        assert_eq!(
+            validate_maturity_transitions(&base, &removed_one, changelog),
+            Err("changelog-transition-missing".to_owned())
+        );
+        let removed_changelog =
+            "# Changelog\n\n## [Unreleased]\n\n- Remove `xtask` from the workspace.\n";
+        assert_eq!(
+            validate_maturity_transitions(&base, &removed_one, removed_changelog),
+            Ok(())
         );
     }
 
@@ -2600,6 +2679,8 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "  schedule:\n",
             "    - cron: '0 3 * * *'\n",
             "jobs:\n",
+            "  kani-proofs:\n",
+            "    name: Bounded Kani Formal Verification\n",
             "  postgres-rls-conformance-matrix:\n",
             "    strategy:\n",
             "      matrix:\n",
@@ -2612,10 +2693,61 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "      - run: echo \"pg_version: 99\"\n",
         );
         assert!(ci_has_push_and_schedule_triggers(ci));
+        assert!(ci_runs_kani_on_pr_and_main(ci));
         assert_eq!(
             extract_postgres_majors_from_ci(ci),
             vec!["15".to_owned(), "18".to_owned(), "19".to_owned()]
         );
+
+        // Block-list push branches, quotes, comments, blank lines, and negative cases for Kani CI predicate
+        let ci_block_branches = concat!(
+            "on:\n",
+            "\n",
+            "  # comment inside on:\n",
+            "  pull_request:\n",
+            "  push:\n",
+            "    branches:\n",
+            "      - develop\n",
+            "      - 'main'\n",
+            "jobs:\n",
+            "  kani:\n",
+            "    name: \"Bounded Kani Formal Verification\"\n",
+        );
+        assert!(ci_runs_kani_on_pr_and_main(ci_block_branches));
+        assert!(ci_runs_kani_on_pr_and_main(
+            "on:\n  pull_request:\n  push:\n    branches: [dev, \"main\"]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n"
+        ));
+        for failing_ci in [
+            // Missing pull_request
+            "on:\n  push:\n    branches: [main]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // Missing push to main (only develop)
+            "on:\n  pull_request:\n  push:\n    branches: [develop]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // Missing Kani job
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  k:\n    name: Other Job\n",
+            // Step-level 8-space name must not count as job-level name
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  k:\n    steps:\n      - name: Bounded Kani Formal Verification\n        name: Bounded Kani Formal Verification\n",
+            // 2-space job key named `name:` must not count as job-level name
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  name: Bounded Kani Formal Verification\n",
+            // Branches under pull_request must not satisfy push.branches
+            "on:\n  pull_request:\n    branches: [main]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // Non-bracket inline branches syntax rejected
+            "on:\n  pull_request:\n  push:\n    branches: main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // `paths:` after `branches:` resets `in_push_branches`
+            "on:\n  pull_request:\n  push:\n    branches:\n      - develop\n    paths:\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // Inline `branches: [dev]` resets `in_push_branches`
+            "on:\n  pull_request:\n  push:\n    branches: [dev]\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // Subsequent 2-space trigger resets `in_push` and `in_push_branches`
+            "on:\n  pull_request:\n  push:\n    branches:\n  workflow_dispatch:\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // Top-level key resets `in_on`, `in_push`, and `in_push_branches`
+            "on:\n  pull_request:\n  push:\n    branches:\npermissions:\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            // 4-space nested `pull_request:` under `push:` must not satisfy top-level `pull_request:`
+            "on:\n  push:\n    pull_request:\n    branches: [main]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+        ] {
+            assert!(
+                !ci_runs_kani_on_pr_and_main(failing_ci),
+                "expected false for:\n{failing_ci}"
+            );
+        }
 
         assert_eq!(
             extract_repo_slug(
@@ -2633,34 +2765,33 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
     fn repo_state_snapshot_parser_handles_feature_toggles() {
         assert_eq!(
             parse_repo_state_snapshot(
-                "has_discussions = true\nprivate_vulnerability_reporting = false\n"
+                "# tracked repository state\n\nhas_discussions = true\nprivate_vulnerability_reporting = false\n"
             ),
             Ok(RepoStateSnapshot {
                 has_discussions: true,
                 private_vulnerability_reporting: false,
             })
         );
-        assert_eq!(
-            parse_repo_state_snapshot("has_discussions = maybe\n"),
-            Err("doc-link-broken".to_owned())
-        );
-        assert_eq!(
-            parse_repo_state_snapshot("private_vulnerability_reporting = maybe\n"),
-            Err("doc-link-broken".to_owned())
-        );
-        assert_eq!(
-            parse_repo_state_snapshot("not-a-key-value\n"),
-            Err("doc-link-broken".to_owned())
-        );
-        assert_eq!(
-            parse_repo_state_snapshot(
-                "[state]\n# comment\nhas_discussions = false\nprivate_vulnerability_reporting = true\nignored = true\n"
-            ),
-            Ok(RepoStateSnapshot {
-                has_discussions: false,
-                private_vulnerability_reporting: true,
-            })
-        );
+        for bad in [
+            "has_discussions = maybe\nprivate_vulnerability_reporting = true\n",
+            "has_discussions = false\nprivate_vulnerability_reporting = maybe\n",
+            "not-a-key-value\n",
+            // Missing required key
+            "has_discussions = false\n",
+            "private_vulnerability_reporting = true\n",
+            // Duplicate keys
+            "has_discussions = false\nhas_discussions = false\nprivate_vulnerability_reporting = true\n",
+            "has_discussions = false\nprivate_vulnerability_reporting = true\nprivate_vulnerability_reporting = true\n",
+            // Unknown key or section header rejected fail-closed
+            "[state]\nhas_discussions = false\nprivate_vulnerability_reporting = true\n",
+            "has_discussions = false\nprivate_vulnerability_reporting = true\nunknown = true\n",
+        ] {
+            assert_eq!(
+                parse_repo_state_snapshot(bad),
+                Err("doc-link-broken".to_owned()),
+                "expected failure for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -2706,17 +2837,16 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         );
 
         // is_safe_relative_path
-        assert!(is_safe_relative_path("crates/a", false));
-        assert!(!is_safe_relative_path("crates/a/", false));
-        assert!(is_safe_relative_path("governance/", true));
-        assert!(!is_safe_relative_path("/", true));
-        assert!(!is_safe_relative_path("", true));
-        assert!(!is_safe_relative_path("a\\b", false));
-        assert!(!is_safe_relative_path("a\0b", false));
-        assert!(!is_safe_relative_path("a//b", false));
-        assert!(!is_safe_relative_path(".", false));
-        assert!(!is_safe_relative_path("a/./b", false));
-        assert!(!is_safe_relative_path("a/../b", false));
+        assert!(is_safe_relative_path("crates/a"));
+        assert!(!is_safe_relative_path("crates/a/"));
+        assert!(!is_safe_relative_path("/"));
+        assert!(!is_safe_relative_path(""));
+        assert!(!is_safe_relative_path("a\\b"));
+        assert!(!is_safe_relative_path("a\0b"));
+        assert!(!is_safe_relative_path("a//b"));
+        assert!(!is_safe_relative_path("."));
+        assert!(!is_safe_relative_path("a/./b"));
+        assert!(!is_safe_relative_path("a/../b"));
 
         // semver and stable train
         assert!(is_canonical_semver_triplet("0.1.0"));
@@ -2748,12 +2878,9 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
 
     #[test]
     fn registry_and_token_and_metadata_edge_cases_are_covered() {
-        // [[root_paths]] followed by [[crates]] + omitted optional limitations
-        let reordered = concat!(
+        // Omitted optional limitations
+        let minimal = concat!(
             "schema_version = 1\n",
-            "[[root_paths]]\n",
-            "path = \"ci/\"\n",
-            "area = \"ci\"\n",
             "[[crates]]\n",
             "package = \"demo-core\"\n",
             "path = \"crates/demo-core\"\n",
@@ -2763,26 +2890,21 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "since = \"unreleased\"\n",
             "summary = \"Core types\"\n",
         );
-        let parsed = parse_crate_registry(reordered);
+        let parsed = parse_crate_registry(minimal);
         assert!(parsed.is_ok());
         let Ok(parsed) = parsed else {
             return;
         };
         assert_eq!(parsed.crates.len(), 1);
         assert_eq!(parsed.crates[0].limitations, "");
-        assert_eq!(parsed.root_paths.len(), 1);
 
-        // Missing schema_version / duplicate schema_version / missing root_paths path
+        // Missing schema_version / duplicate schema_version
         assert_eq!(
             parse_crate_registry("[[crates]]\npackage = \"a\"\n"),
             Err("crate-registry-invalid".to_owned())
         );
         assert_eq!(
             parse_crate_registry("schema_version = 1\nschema_version = 1\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\n[[root_paths]]\narea = \"ci\"\n"),
             Err("crate-registry-invalid".to_owned())
         );
 
@@ -2842,14 +2964,8 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
             Err("crate-registry-invalid".to_owned())
         );
-        let mut bad = parsed.clone();
-        bad.crates[0].package = String::new();
-        assert_eq!(
-            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
-        );
         let mut bad = parsed;
-        bad.root_paths[0].path = "../escape".to_owned();
+        bad.crates[0].package = String::new();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
             Err("crate-registry-invalid".to_owned())
@@ -2935,7 +3051,6 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                     limitations: String::new(),
                 },
             ],
-            root_paths: Vec::new(),
         };
         let order = vec!["crates/a".to_owned(), "crates/b".to_owned()];
         let meta: BTreeMap<String, String> = [
@@ -3223,10 +3338,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         );
         let _ = fs::remove_file(decisions.join("0002-extra.md"));
 
-        // 2. Community doc links & repository-state.toml
+        // 2. Community doc links & repository-state.toml (must fail closed when absent)
         assert_eq!(
             load_repo_state_snapshot(&tmp),
-            Ok(RepoStateSnapshot::default())
+            Err("doc-link-broken".to_owned())
         );
         assert!(fs::create_dir_all(tmp.join("governance")).is_ok());
         assert!(
@@ -3243,7 +3358,13 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 private_vulnerability_reporting: false,
             })
         );
-        let _ = fs::remove_file(tmp.join("governance/repository-state.toml"));
+        assert!(
+            fs::write(
+                tmp.join("governance/repository-state.toml"),
+                "has_discussions = false\nprivate_vulnerability_reporting = true\n"
+            )
+            .is_ok()
+        );
 
         assert!(fs::write(tmp.join("LICENSE"), "custom").is_ok());
         assert!(
@@ -3276,7 +3397,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             .is_ok()
         );
 
-        let default_state = RepoStateSnapshot::default();
+        let default_state = RepoStateSnapshot {
+            has_discussions: false,
+            private_vulnerability_reporting: true,
+        };
         assert_eq!(
             validate_community_doc_links(&tmp, "org/repo", None, default_state),
             Ok(())
@@ -3596,7 +3720,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
 
     #[test]
     fn mutant_killing_boundary_assertions_cover_every_predicate_and_loop() {
-        // 1. Complete [[crates]] and [[root_paths]] with duplicate key or unknown key
+        // 1. Complete [[crates]] with duplicate key or unknown key
         let complete_crate = concat!(
             "schema_version = 1\n",
             "[[crates]]\n",
@@ -3614,16 +3738,6 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         );
         assert_eq!(
             parse_crate_registry(&format!("{complete_crate}extra = \"nope\"\n")),
-            Err("crate-registry-invalid".to_owned())
-        );
-        let complete_root_path =
-            format!("{complete_crate}[[root_paths]]\npath = \"ci/\"\narea = \"ci\"\n");
-        assert_eq!(
-            parse_crate_registry(&format!("{complete_root_path}path = \"dup/\"\n")),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry(&format!("{complete_root_path}extra = \"nope\"\n")),
             Err("crate-registry-invalid".to_owned())
         );
 
@@ -3863,7 +3977,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 &tmp,
                 "org/repo",
                 Some("# Demo\n\n[License](LICENSE)\n"),
-                RepoStateSnapshot::default(),
+                RepoStateSnapshot {
+                    has_discussions: false,
+                    private_vulnerability_reporting: true,
+                },
             ),
             Ok(())
         );
@@ -3951,7 +4068,8 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
         }
 
-        // Now use real ci/gates.toml with empty ruleset -> Kani omitted; with Kani ruleset -> Kani included
+        // Now use real ci/gates.toml with empty ruleset -> Kani omitted; with Kani ruleset but
+        // ci.yml lacking PR/main+Kani job -> Kani STILL omitted; with both ruleset + ci.yml -> included
         let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .map(Path::to_path_buf)
@@ -3973,6 +4091,33 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 fs::write(
                     tmp.join(".github/rulesets/branches.json"),
                     r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Bounded Kani Formal Verification"}]}}]}"#
+                )
+                .is_ok()
+            );
+            if let Ok((_, blocks)) = build_rendered_blocks(
+                &tmp,
+                cargo_toml,
+                &exact_bounds,
+                "# Changelog\n",
+                "1.100.1",
+                0,
+            ) {
+                assert!(!blocks.assurance.contains("bounded Kani harnesses"));
+            }
+            assert!(
+                fs::write(
+                    tmp.join(".github/workflows/ci.yml"),
+                    concat!(
+                        "on:\n",
+                        "  pull_request:\n",
+                        "  push:\n",
+                        "    branches: [main]\n",
+                        "  schedule:\n",
+                        "    - cron: '0 3 * * *'\n",
+                        "jobs:\n",
+                        "  kani:\n",
+                        "    name: Bounded Kani Formal Verification\n",
+                    )
                 )
                 .is_ok()
             );
@@ -4066,6 +4211,47 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             Some("# Atomic\n")
         );
         let _ = fs::remove_file(&collision_path);
+
+        // On Unix, atomic README rewrites must preserve both tighter (0o600) and wider-than-umask
+        // (0o666) file modes without widening permissions or dropping mode bits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+            let readme_path = tmp.join("README.md");
+            let _ = fs::remove_file(&readme_path);
+            let tight = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&readme_path);
+            assert!(tight.is_ok());
+            drop(tight);
+            assert_eq!(
+                write_readme_atomically_with_seq(&tmp, "# Tight\n", &local_seq),
+                Ok(())
+            );
+            let tight_mode = fs::metadata(&readme_path)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777);
+            assert_eq!(tight_mode, Some(0o600));
+
+            match fs::set_permissions(&readme_path, fs::Permissions::from_mode(0o666)) {
+                Ok(()) => {
+                    assert_eq!(
+                        write_readme_atomically_with_seq(&tmp, "# Wide\n", &local_seq),
+                        Ok(())
+                    );
+                    let wide_mode = fs::metadata(&readme_path)
+                        .ok()
+                        .map(|m| m.permissions().mode() & 0o777);
+                    assert_eq!(wide_mode, Some(0o666));
+                }
+                Err(err) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
