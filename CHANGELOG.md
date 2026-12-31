@@ -15,6 +15,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
+  `.github/PULL_REQUEST_TEMPLATE.md`):**
+  - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,
+    `feature-rfc.yml`, `security-hardening.yml`, `compliance-policy-pack.yml`, `question.yml`)
+    aligned with the declared `.github/labels.json` catalog, removed legacy `feature.yml`, and
+    kept `config.yml` scoped strictly to private vulnerability reporting with blank issues
+    disabled.
+  - Updated `.github/PULL_REQUEST_TEMPLATE.md` with structured classification, scope and risk,
+    CI-aligned verification evidence, and provenance/compliance checklists.
 - **Repository label catalog, contract validation, and idempotent sync tooling
   (`.github/labels.json`, `ci/scripts/sync-labels.py`, `CONTRIBUTING.md`, `xtask`):**
   - Added the canonical repository label catalog in `.github/labels.json` covering `kind/*`,
@@ -382,6 +391,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Deterministic UTC date conversion mutation coverage (`xtask`):**
+  Extracted `utc_date_from_unix_secs` from `current_utc_date` in `xtask/src/policy/mod.rs` and
+  added fixed-timestamp boundary and intraday offset tests so mutating `/` to `%` is caught
+  deterministically at every hour of the day instead of depending on runner wall-clock time.
+- **Subprocess LLVM coverage isolation and byte-gate test determinism (`xtask`, `munio-store-local`, `munio-trust-anchor`):**
+  Redirected `LLVM_PROFILE_FILE` into a test-scoped temporary directory for abruptly-killed
+  self-re-exec test helpers in `xtask/src/hygiene/tests/git.rs` and
+  `crates/munio-store-local/src/floor_store/tests.rs` so `SIGKILL` cannot leave truncated
+  `.profraw` files inside `CARGO_LLVM_COV_TARGET_DIR`, and widened scheduling margins in
+  `crates/munio-trust-anchor/src/authority/tests.rs`
+  (`cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis`) to eliminate spurious
+  queue-enqueue timeout flakes on loaded macOS runners.
 - **Primary Linux governance job step enforcement & custody precondition contract (`xtask`):**
   Hardened `validate_primary_linux_executor_job` in `xtask/src/policy/matrix.rs` to require every
   declared primary Linux governance step (pinned toolchain verification, cached `cargo-nextest`

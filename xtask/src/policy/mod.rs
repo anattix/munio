@@ -1527,13 +1527,17 @@ fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
     )
 }
 
+fn utc_date_from_unix_secs(secs: u64) -> Result<(u32, u32, u32), String> {
+    let days = i64::try_from(secs / 86_400).map_err(|_| "system-clock-overflow".to_owned())?;
+    Ok(civil_from_unix_days(days))
+}
+
 fn current_utc_date() -> Result<(u32, u32, u32), String> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system-clock-before-unix-epoch".to_owned())?
         .as_secs();
-    let days = i64::try_from(secs / 86_400).map_err(|_| "system-clock-overflow".to_owned())?;
-    Ok(civil_from_unix_days(days))
+    utc_date_from_unix_secs(secs)
 }
 
 pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
@@ -3982,6 +3986,15 @@ review_by = "2026-12-20"
                 "expected malformed-governance-exception for {bad:?}"
             );
         }
+        assert_eq!(utc_date_from_unix_secs(0), Ok((1970, 1, 1)));
+        assert_eq!(utc_date_from_unix_secs(86_399), Ok((1970, 1, 1)));
+        assert_eq!(utc_date_from_unix_secs(86_400), Ok((1970, 1, 2)));
+        // Intraday timestamps where `secs % 86_400` would map to a different year.
+        assert_eq!(utc_date_from_unix_secs(1_767_225_600), Ok((2026, 1, 1)));
+        assert_eq!(
+            utc_date_from_unix_secs(1_767_225_600 + 25_000),
+            Ok((2026, 1, 1))
+        );
         let (utc_y, utc_m, utc_d) = current_utc_date().unwrap_or_default();
         assert!((2026..=2100).contains(&utc_y));
         assert!((1..=12).contains(&utc_m));
