@@ -664,6 +664,42 @@ pub(crate) fn validate_diagnostics_output_path(
     Ok(())
 }
 
+/// Validate metadata for an existing diagnostics destination or newly created temporary file:
+/// symlinks, non-regular entries (directories, FIFOs, devices, sockets), and multi-linked files
+/// on Unix (`nlink != 1`) are rejected fail-closed.
+pub(crate) fn validate_diagnostics_target_metadata(
+    is_symlink: bool,
+    is_file: bool,
+    nlink: Option<u64>,
+) -> Result<(), String> {
+    if is_symlink {
+        return Err("diagnostics-file-symlink-forbidden".to_owned());
+    }
+    if !is_file {
+        return Err("diagnostics-file-not-regular".to_owned());
+    }
+    if let Some(links) = nlink
+        && links != 1
+    {
+        return Err("diagnostics-file-hardlink-forbidden".to_owned());
+    }
+    Ok(())
+}
+
+/// Verify that the validated diagnostics parent directory retains the same `(dev, ino)` identity
+/// across staging and atomic replacement on Unix hosts.
+pub(crate) fn validate_diagnostics_parent_identity(
+    expected: Option<(u64, u64)>,
+    observed: Option<(u64, u64)>,
+) -> Result<(), String> {
+    if let Some(exp) = expected
+        && observed != Some(exp)
+    {
+        return Err("diagnostics-parent-dir-changed".to_owned());
+    }
+    Ok(())
+}
+
 fn build_signed_plan(
     head_oid: String,
     base_oid: Option<String>,
@@ -942,6 +978,8 @@ pub(crate) fn plan_mutations_with_diagnostics(
 
     let closure = expand_reverse_dependency_closure(&changed_packages, &rev_deps);
     let closure_vec: Vec<String> = closure.iter().cloned().collect();
+    let scoped_targets = select_targets_for_packages(&closure, declared_targets, package_roots);
+    let closure_target_count = scoped_targets.len();
     if closure_contains_xtask(&closure) {
         let plan = build_signed_plan(
             head_oid,
@@ -959,15 +997,13 @@ pub(crate) fn plan_mutations_with_diagnostics(
             non_inert_non_scoped_paths,
             affected_packages_vec,
             closure_vec,
-            0,
+            closure_target_count,
             declared_count,
             None,
         );
         return Ok((plan, diag));
     }
 
-    let scoped_targets = select_targets_for_packages(&closure, declared_targets, package_roots);
-    let closure_target_count = scoped_targets.len();
     if scoped_targets.is_empty() {
         let plan = build_signed_plan(
             head_oid,
@@ -1383,11 +1419,17 @@ pub(crate) struct MutationShardTimings {
     pub(crate) total_test_ms: u64,
 }
 
+const MAX_OUTCOME_DURATION_SECS_U64: u64 = 1_000_000_000_000;
+
 fn parse_json_duration_ms(val: &JsonValue) -> Result<u64, String> {
     match val {
-        JsonValue::Number(JsonNumber::Uint(secs)) => secs
-            .checked_mul(1000)
-            .ok_or_else(|| "invalid-outcomes-json".to_owned()),
+        JsonValue::Number(JsonNumber::Uint(secs)) => {
+            if *secs > MAX_OUTCOME_DURATION_SECS_U64 {
+                return Err("invalid-outcomes-json".to_owned());
+            }
+            secs.checked_mul(1000)
+                .ok_or_else(|| "invalid-outcomes-json".to_owned())
+        }
         JsonValue::Number(JsonNumber::Other(raw)) => {
             let secs = raw
                 .parse::<f64>()
@@ -1552,7 +1594,7 @@ mod tests {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    fn plan_mutations(
+    fn plan_only(
         git: &dyn GitRunner,
         diff_base: Option<&str>,
         declared_targets: &[String],
@@ -2183,23 +2225,23 @@ members = [
 
         // Invalid targets, workspace member lists, or shard bounds fail closed.
         assert_eq!(
-            plan_mutations(&git, None, &[], &packages, meta, 2, 4),
+            plan_only(&git, None, &[], &packages, meta, 2, 4),
             Err("empty-mutation-targets".to_owned())
         );
         assert_eq!(
-            plan_mutations(&git, None, &targets, &[], meta, 2, 4),
+            plan_only(&git, None, &targets, &[], meta, 2, 4),
             Err("empty-workspace-members".to_owned())
         );
         assert_eq!(
-            plan_mutations(&git, None, &targets, &vec_s(&["crates/*"]), meta, 2, 4),
+            plan_only(&git, None, &targets, &vec_s(&["crates/*"]), meta, 2, 4),
             Err("invalid-workspace-members".to_owned())
         );
         assert_eq!(
-            plan_mutations(&git, None, &vec_s(&["../bad.rs"]), &packages, meta, 2, 4),
+            plan_only(&git, None, &vec_s(&["../bad.rs"]), &packages, meta, 2, 4),
             Err("invalid-mutation-targets".to_owned())
         );
         assert_eq!(
-            plan_mutations(
+            plan_only(
                 &git,
                 None,
                 &vec_s(&["crates/leaf/src/a.rs", "crates/leaf/src/a.rs"]),
@@ -2211,7 +2253,7 @@ members = [
             Err("invalid-mutation-targets".to_owned())
         );
         assert_eq!(
-            plan_mutations(
+            plan_only(
                 &git,
                 None,
                 &vec_s(&["crates/unlisted/src/lib.rs"]),
@@ -2231,14 +2273,14 @@ members = [
         ] {
             for diff_base in [Some("origin/main"), None] {
                 assert_eq!(
-                    plan_mutations(&git, diff_base, &targets, &packages, meta, pr, full),
+                    plan_only(&git, diff_base, &targets, &packages, meta, pr, full),
                     Err("invalid-shard-count".to_owned()),
                     "bounds ({pr}, {full}, {diff_base:?})"
                 );
             }
         }
         assert_eq!(
-            plan_mutations(&git, Some("-bad"), &targets, &packages, meta, 2, 4),
+            plan_only(&git, Some("-bad"), &targets, &packages, meta, 2, 4),
             Err("invalid-diff-base-argument".to_owned())
         );
 
@@ -2248,7 +2290,7 @@ members = [
             ..MockGit::clean_with_diff(b"")
         };
         assert_eq!(
-            plan_mutations(&bad_head_git, None, &targets, &packages, meta, 2, 4),
+            plan_only(&bad_head_git, None, &targets, &packages, meta, 2, 4),
             Err("git-head-resolution-failed".to_owned())
         );
         let non_utf8_head_git = MockGit {
@@ -2256,13 +2298,13 @@ members = [
             ..MockGit::clean_with_diff(b"")
         };
         assert_eq!(
-            plan_mutations(&non_utf8_head_git, None, &targets, &packages, meta, 2, 4),
+            plan_only(&non_utf8_head_git, None, &targets, &packages, meta, 2, 4),
             Err("git-head-resolution-failed".to_owned())
         );
 
         // Direct full-workspace request (push to main / nightly schedule) succeeds even when
         // offline metadata is unavailable, with pr == full == MAX.
-        let full_max = plan_mutations(
+        let full_max = plan_only(
             &git,
             None,
             &targets,
@@ -2286,7 +2328,7 @@ members = [
             status: Ok(b" M crates/leaf/src/a.rs\0".to_vec()),
             ..MockGit::clean_with_diff(b"crates/leaf/src/a.rs\0")
         };
-        let dirty_plan = plan_mutations(
+        let dirty_plan = plan_only(
             &dirty_git,
             Some("origin/main"),
             &targets,
@@ -2329,7 +2371,7 @@ members = [
             },
             MockGit::clean_with_diff(b"../escape.rs\0"),
         ] {
-            let res = plan_mutations(
+            let res = plan_only(
                 &bad_git,
                 Some("origin/main"),
                 &targets,
@@ -2350,7 +2392,7 @@ members = [
 
         // Empty diff fails closed to Full.
         let empty_git = MockGit::clean_with_diff(b"");
-        let empty_plan = plan_mutations(
+        let empty_plan = plan_only(
             &empty_git,
             Some("origin/main"),
             &targets,
@@ -2388,7 +2430,7 @@ members = [
         ] {
             let diff = format!("crates/leaf/src/a.rs\0{path}\0");
             let g = MockGit::clean_with_diff(diff.as_bytes());
-            let res = plan_mutations(&g, Some("origin/main"), &targets, &packages, meta, 2, 3);
+            let res = plan_only(&g, Some("origin/main"), &targets, &packages, meta, 2, 3);
             assert!(res.is_ok(), "path={path}");
             if let Ok(plan) = res {
                 assert_eq!(plan.mode, MutationMode::Full, "path={path}");
@@ -2401,7 +2443,7 @@ members = [
 
         // Metadata errors fail closed to Full when a scoped Rust path changed.
         for bad_meta in [Err("cargo metadata failed"), Ok("invalid json")] {
-            let res = plan_mutations(
+            let res = plan_only(
                 &git,
                 Some("origin/main"),
                 &targets,
@@ -2423,7 +2465,7 @@ members = [
         // Changing a crate whose reverse-dependency closure includes `xtask` fails closed to Full
         // even when `xtask` has zero declared mutation targets.
         let xtask_git = MockGit::clean_with_diff(b"crates/core/src/a.rs\0");
-        let xtask_plan = plan_mutations(
+        let xtask_plan = plan_only(
             &xtask_git,
             Some("origin/main"),
             &targets,
@@ -2456,7 +2498,7 @@ members = [
                 ("crates/empty-leaf", &[]),
             ],
         );
-        let xtask_zero_plan = plan_mutations(
+        let xtask_zero_plan = plan_only(
             &xtask_git,
             Some("origin/main"),
             &no_xtask_targets,
@@ -2474,7 +2516,7 @@ members = [
         // Changing a non-inert `.rs` file in a crate with zero declared targets in its closure
         // fails closed to Full rather than downgrading to Skip.
         let empty_leaf_git = MockGit::clean_with_diff(b"crates/empty-leaf/src/lib.rs\0");
-        let empty_leaf_plan = plan_mutations(
+        let empty_leaf_plan = plan_only(
             &empty_leaf_git,
             Some("origin/main"),
             &targets,
@@ -2495,7 +2537,7 @@ members = [
         // declared targets (> 50%), failing closed to Full.
         let over_threshold_git =
             MockGit::clean_with_diff(b"crates/mid/src/a.rs\0crates/other/src/a.rs\0");
-        let over_threshold_plan = plan_mutations(
+        let over_threshold_plan = plan_only(
             &over_threshold_git,
             Some("origin/main"),
             &targets,
@@ -2515,7 +2557,7 @@ members = [
         // Changing an integration test in `crates/mid` expands across reverse-dependency closure
         // `{mid, leaf}` = 4/8 declared targets (exact 50% boundary -> Scoped) in canonical order.
         let mid_test_git = MockGit::clean_with_diff(b"crates/mid/tests/integration.rs\0");
-        let mid_test_plan = plan_mutations(
+        let mid_test_plan = plan_only(
             &mid_test_git,
             Some("origin/main"),
             &targets,
@@ -2545,7 +2587,7 @@ members = [
 
         // Leaf crate source + inert file stays scoped strictly to `crates/leaf`.
         let scoped_git = MockGit::clean_with_diff(b"crates/leaf/src/b.rs\0CHANGELOG.md\0");
-        let scoped_plan = plan_mutations(
+        let scoped_plan = plan_only(
             &scoped_git,
             Some("origin/main"),
             &targets,
@@ -2571,7 +2613,7 @@ members = [
         // Inert-only PR selects explicit Skip mode with zero targets and zero shards even when
         // metadata is unavailable.
         let inert_git = MockGit::clean_with_diff(b"CHANGELOG.md\0docs/rfcs/template.md\0");
-        let inert_plan = plan_mutations(
+        let inert_plan = plan_only(
             &inert_git,
             Some("origin/main"),
             &targets,
@@ -2598,7 +2640,7 @@ members = [
         let (targets, packages, metadata) = fixture_workspace();
         let meta = Ok(metadata.as_str());
         let scoped_git = MockGit::clean_with_diff(b"crates/mid/tests/integration.rs\0");
-        let scoped_plan = plan_mutations(
+        let scoped_plan = plan_only(
             &scoped_git,
             Some("origin/main"),
             &targets,
@@ -3201,7 +3243,7 @@ members = [
     fn worker_verification_rejects_scoped_plan_without_base_oid() -> Result<(), String> {
         let (targets, roots, metadata) = fixture_workspace();
         let git = MockGit::clean_with_diff(b"crates/leaf/src/a.rs\0");
-        let mut plan = plan_mutations(
+        let mut plan = plan_only(
             &git,
             Some("origin/main"),
             &targets,
@@ -3588,6 +3630,7 @@ members = [
             8,
         )?;
         assert_eq!(xtask_diag.reason, "xtask-in-reverse-dependency-closure");
+        assert_eq!(xtask_diag.closure_target_count, 7);
         assert!(
             xtask_diag
                 .reverse_dependency_closure
@@ -3657,6 +3700,49 @@ members = [
                 "bad_name={bad_name:?}"
             );
         }
+
+        assert_eq!(
+            validate_diagnostics_target_metadata(false, true, Some(1)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_diagnostics_target_metadata(false, true, None),
+            Ok(())
+        );
+        assert_eq!(
+            validate_diagnostics_target_metadata(true, true, Some(1)),
+            Err("diagnostics-file-symlink-forbidden".to_owned())
+        );
+        assert_eq!(
+            validate_diagnostics_target_metadata(false, false, Some(1)),
+            Err("diagnostics-file-not-regular".to_owned())
+        );
+        assert_eq!(
+            validate_diagnostics_target_metadata(false, true, Some(0)),
+            Err("diagnostics-file-hardlink-forbidden".to_owned())
+        );
+        assert_eq!(
+            validate_diagnostics_target_metadata(false, true, Some(2)),
+            Err("diagnostics-file-hardlink-forbidden".to_owned())
+        );
+
+        assert_eq!(
+            validate_diagnostics_parent_identity(Some((7, 42)), Some((7, 42))),
+            Ok(())
+        );
+        assert_eq!(validate_diagnostics_parent_identity(None, None), Ok(()));
+        assert_eq!(
+            validate_diagnostics_parent_identity(None, Some((7, 42))),
+            Ok(())
+        );
+        assert_eq!(
+            validate_diagnostics_parent_identity(Some((7, 42)), Some((7, 43))),
+            Err("diagnostics-parent-dir-changed".to_owned())
+        );
+        assert_eq!(
+            validate_diagnostics_parent_identity(Some((7, 42)), None),
+            Err("diagnostics-parent-dir-changed".to_owned())
+        );
     }
 
     #[test]
@@ -3768,6 +3854,7 @@ members = [
             r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":"1"}]}]}"#,
             r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":-0.1}]}]}"#,
             r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":1000000000001.0}]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":1000000000001}]}]}"#,
             r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":18446744073709551615}]}]}"#,
         ] {
             assert_eq!(
@@ -3776,6 +3863,10 @@ members = [
                 "bad outcomes json: {bad}"
             );
         }
+        let max_int = parse_cargo_mutants_outcomes_timings(
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":1000000000000}]}]}"#,
+        )?;
+        assert_eq!(max_int.baseline_build_ms, Some(1_000_000_000_000_000));
         Ok(())
     }
 }
