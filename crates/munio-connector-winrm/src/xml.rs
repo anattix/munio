@@ -663,10 +663,9 @@ impl<'a> XmlParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        let bytes = self.bytes();
-        while self.pos < bytes.len() && is_xml_ws(bytes[self.pos]) {
-            self.pos += 1;
-        }
+        let rest = &self.bytes()[self.pos..];
+        let ws_len = rest.iter().take_while(|&&b| is_xml_ws(b)).count();
+        self.pos += ws_len;
     }
 
     fn skip_ws_and_comments(&mut self) -> Result<(), WinRmError> {

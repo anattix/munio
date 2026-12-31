@@ -1977,13 +1977,23 @@ pub(crate) mod tests {
             Err(WinRmError::HostKeyMismatch)
         );
 
-        // Downgraded TLS 1.2 fails with TransportFloorRefused.
+        // Downgraded TLS 1.2 fails with TransportFloorRefused (version floor error, never the
+        // exception-branch group error) for both hybrid PQ and classical named groups.
         let mut tls12 = obs.clone();
         tls12.tls_version = TlsVersion::Tls12;
-        assert!(matches!(
+        assert_eq!(
             policy.verify_observation(&tls12, None),
-            Err(WinRmError::TransportFloorRefused(_))
-        ));
+            Err(WinRmError::TransportFloorRefused(
+                "negotiated TLS version falls below WinRM transport floor"
+            ))
+        );
+        tls12.tls_named_group = String::from("secp384r1");
+        assert_eq!(
+            policy.verify_observation(&tls12, None),
+            Err(WinRmError::TransportFloorRefused(
+                "negotiated TLS version falls below WinRM transport floor"
+            ))
+        );
 
         // Classical non-PQ group fails with TransportFloorRefused.
         let mut classical = obs;

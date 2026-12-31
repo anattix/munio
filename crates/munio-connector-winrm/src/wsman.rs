@@ -1893,6 +1893,31 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn decode_base64_secret_uses_exact_output_capacity_and_relates_to_count_guard_is_exact()
+    -> Result<(), WinRmError> {
+        let secret =
+            decode_base64_secret("Zm9v").map_err(|_| WinRmError::WsMan("base64 decode failed"))?;
+        assert_eq!(secret.as_slice(), b"foo");
+        assert_eq!(secret.capacity(), 3);
+
+        let one_relates_to = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>uuid:one</a:RelatesTo></s:Header><s:Body><Ok/></s:Body></s:Envelope>"
+        );
+        assert!(parse_soap_body_and_check_fault(one_relates_to.as_bytes(), None).is_ok());
+
+        let two_relates_to = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>uuid:one</a:RelatesTo><a:RelatesTo>uuid:two</a:RelatesTo></s:Header><s:Body><Ok/></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_soap_body_and_check_fault(two_relates_to.as_bytes(), None),
+            Err(WinRmError::WsMan(
+                "SOAP response contains duplicate RelatesTo headers"
+            ))
+        );
+        Ok(())
+    }
 }
 
 #[cfg(kani)]

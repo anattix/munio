@@ -3624,6 +3624,78 @@ mod tests {
         assert_eq!(r.retired_through, 3);
         assert!(r.completed_above_frontier.is_empty());
 
+        // Bounded completed history eviction at capacity:
+        // 1) Completing an object older than `completed_above_frontier[0]` retires that object
+        //    directly without evicting `completed_above_frontier[0]` or re-inserting `object_id`.
+        let mut r_older = PsrpReassembler {
+            max_completed_history: 2,
+            ..Default::default()
+        };
+        for obj_id in [4u64, 6u64] {
+            assert_eq!(
+                r_older.push(PsrpFragment {
+                    object_id: obj_id,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x11],
+                })?,
+                Some(vec![0x11])
+            );
+        }
+        assert_eq!(r_older.retired_through, 0);
+        assert_eq!(r_older.completed_above_frontier, vec![4, 6]);
+        assert_eq!(
+            r_older.push(PsrpFragment {
+                object_id: 2,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![0x22],
+            })?,
+            Some(vec![0x22])
+        );
+        assert_eq!(r_older.retired_through, 2);
+        assert_eq!(r_older.completed_above_frontier, vec![4, 6]);
+        assert!(
+            r_older
+                .push(PsrpFragment {
+                    object_id: 4,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x11],
+                })
+                .is_err()
+        );
+
+        // 2) Completing an object newer than `completed_above_frontier[0]` retires `first`
+        //    (`4`), evicts it from `completed_above_frontier`, and retains `[6, 8]`.
+        let mut r_newer = PsrpReassembler {
+            max_completed_history: 2,
+            ..Default::default()
+        };
+        for obj_id in [4u64, 6u64, 8u64] {
+            assert_eq!(
+                r_newer.push(PsrpFragment {
+                    object_id: obj_id,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x33],
+                })?,
+                Some(vec![0x33])
+            );
+        }
+        assert_eq!(r_newer.retired_through, 4);
+        assert_eq!(r_newer.completed_above_frontier, vec![6, 8]);
+        assert!(
+            r_newer
+                .push(PsrpFragment {
+                    object_id: 8,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x33],
+                })
+                .is_err()
+        );
+
         // 8-hex PSRP escape boundary checks: non-underscore delimiters stay literal; out-of-range
         // high nibbles (h0, h1) reject in strict decode and substitute U+FFFD in lossy decode.
         assert_eq!(decode_psrp_string("Ax0001F600_")?, "Ax0001F600_");
