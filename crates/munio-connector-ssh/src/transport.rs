@@ -4,9 +4,11 @@
 
 use munio_contracts::digest::Sha512Digest;
 use munio_crypto::digest::try_sha512;
+use munio_crypto::registry::CryptoProfile;
 use munio_execution::{
-    ConnectorTransport, NegotiatedTransportProperties, SSH_PQ_KEX_LATTICE_ONLY,
-    SSH_PQ_KEX_PREFERRED, TransportAppraisalInput, VerifiedTransportAppraisal,
+    ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX, ConnectorTransport, NegotiatedTransportProperties,
+    SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED, TransportAppraisalInput,
+    VerifiedTransportAppraisal,
 };
 
 use crate::adapter::{AdapterPlatform, MIN_WINDOWS_OPENSSH_VERSION};
@@ -21,8 +23,8 @@ use crate::wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,
     ADMITTED_SSH_NON_AEAD_CIPHERS, DEFAULT_OFFERED_SSH_KEX, LegacyNonKexCategory,
     SSH_HOST_KEY_BINDINGS, SSH_STRICT_KEX_CLIENT_EXT, SshBanner, SshKexInit,
-    classify_legacy_non_kex_algorithm, find_host_key_binding, is_kex_signaling_marker,
-    negotiate_kexinit, validate_algorithm_name,
+    classify_legacy_non_kex_algorithm, find_host_key_binding, negotiate_kexinit,
+    validate_algorithm_name,
 };
 
 /// Standard SSH listener port (`22`).
@@ -305,9 +307,14 @@ pub struct SshKexProbeResult {
     pub server_banner: SshBanner,
     /// Parsed peer `SSH_MSG_KEXINIT` algorithm offers.
     pub server_kexinit: SshKexInit,
-    /// Best offerable KEX advertised by the peer from Munio's preference order
-    /// (`mlkem768x25519-sha256` first, otherwise the peer's first non-marker algorithm excluding
-    /// `sntrup761x25519-sha512`), if any.
+    /// Best offerable KEX advertised by the peer under default
+    /// [`CryptoProfile::HybridDefenseInDepth`] client preference order
+    /// (`mlkem768x25519-sha256` first, then [`ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX`] in canonical
+    /// client preference order, excluding signaling markers, `sntrup761x25519-sha512`, and
+    /// unadmitted classical algorithms), if any.
+    ///
+    /// Callers appraising under an explicit [`CryptoProfile`] (such as [`CryptoProfile::Cnsa2_0`])
+    /// should use [`Self::preferred_offered_kex_for_profile`] or [`Self::to_appraisal_input`].
     pub preferred_offered_kex: Option<String>,
     /// Optional host key or Host CA identity digest observed during probing (never trusted
     /// without zero-TOFU verification).
@@ -315,14 +322,26 @@ pub struct SshKexProbeResult {
 }
 
 impl SshKexProbeResult {
-    /// Build a [`TransportAppraisalInput`] for centralized floor checking in
-    /// `munio_execution::appraise_transport_floor` prior to credential acquisition.
+    /// Select the best offerable KEX advertised by the peer under `crypto_profile` in Munio's
+    /// canonical client preference order, excluding signaling markers, `sntrup761x25519-sha512`,
+    /// and unadmitted classical algorithms.
     #[must_use]
-    pub fn to_appraisal_input(&self) -> TransportAppraisalInput {
+    pub fn preferred_offered_kex_for_profile(
+        &self,
+        crypto_profile: CryptoProfile,
+    ) -> Option<String> {
+        select_probe_kex_for_profile(&self.server_kexinit.kex_algorithms, crypto_profile)
+    }
+
+    /// Build a [`TransportAppraisalInput`] for centralized floor checking in
+    /// `munio_execution::appraise_transport_floor` under `crypto_profile` prior to credential
+    /// acquisition.
+    #[must_use]
+    pub fn to_appraisal_input(&self, crypto_profile: CryptoProfile) -> TransportAppraisalInput {
         TransportAppraisalInput {
             tls_version: None,
             tls_named_group: None,
-            ssh_kex_algorithm: self.preferred_offered_kex.clone(),
+            ssh_kex_algorithm: self.preferred_offered_kex_for_profile(crypto_profile),
             presented_host_identity: self.presented_host_identity,
         }
     }
@@ -339,7 +358,10 @@ impl SshKexProbeResult {
     ) -> Result<Self, SshError> {
         let server_banner = SshBanner::parse(server_banner_line)?;
         let server_kexinit = SshKexInit::decode(server_kexinit_bytes)?;
-        let preferred_offered_kex = select_probe_kex(&server_kexinit.kex_algorithms);
+        let preferred_offered_kex = select_probe_kex_for_profile(
+            &server_kexinit.kex_algorithms,
+            CryptoProfile::HybridDefenseInDepth,
+        );
         Ok(Self {
             server_banner,
             server_kexinit,
@@ -349,19 +371,32 @@ impl SshKexProbeResult {
     }
 }
 
-fn select_probe_kex(server_kex: &[String]) -> Option<String> {
-    // Prefer RFC 10042 hybrid-PQ KEX, otherwise skip both signaling markers and
-    // `sntrup761x25519-sha512` (which Munio never offers or accepts on live handshakes) and
-    // select the peer's first offerable classical KEX so centralized floor appraisal evaluates
-    // the exact algorithm Munio would negotiate under default policy or an authorized
-    // `AgentlessTransportException`.
-    if server_kex.iter().any(|k| k == SSH_PQ_KEX_PREFERRED) {
-        return Some(SSH_PQ_KEX_PREFERRED.to_owned());
+fn select_probe_kex_for_profile(
+    server_kex: &[String],
+    crypto_profile: CryptoProfile,
+) -> Option<String> {
+    // Evaluate strictly against Munio's closed client-preference offer order for `crypto_profile`
+    // (mirroring `derive_offered_kex` and `munio_execution::appraise_transport_floor`, never
+    // selecting signaling markers, `sntrup761x25519-sha512`, or unadmitted classical algorithms
+    // such as `diffie-hellman-group14-sha256`):
+    // - `HybridDefenseInDepth`: `mlkem768x25519-sha256`, then `ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX`
+    //   in canonical client preference order.
+    // - `Cnsa2_0`: strictly `"ecdh-sha2-nistp384"` (the sole CNSA-aligned SSH exception KEX).
+    match crypto_profile {
+        CryptoProfile::HybridDefenseInDepth => {
+            if server_kex.iter().any(|k| k == SSH_PQ_KEX_PREFERRED) {
+                return Some(SSH_PQ_KEX_PREFERRED.to_owned());
+            }
+            ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX
+                .iter()
+                .find(|&&alg| server_kex.iter().any(|k| k == alg))
+                .map(|&alg| alg.to_owned())
+        }
+        CryptoProfile::Cnsa2_0 => server_kex
+            .iter()
+            .find(|k| k.as_str() == "ecdh-sha2-nistp384")
+            .cloned(),
     }
-    server_kex
-        .iter()
-        .find(|k| !is_kex_signaling_marker(k) && k.as_str() != SSH_PQ_KEX_LATTICE_ONLY)
-        .cloned()
 }
 
 /// Transport policy derived strictly from a verified [`VerifiedTransportAppraisal`].
@@ -753,19 +788,36 @@ impl SshSessionId {
     }
 }
 
-/// Cryptographically verified SSH exchange-hash (`H`) host signature.
+/// SSH exchange-hash (`H`) host signature verified by a caller-supplied
+/// [`SshHostSignatureVerifier`] over the exchange hash reported by the concrete [`SshTransport`].
 ///
-/// Constructible only via [`VerifiedExchangeHashSignature::verify`] using an
-/// [`SshHostSignatureVerifier`], ensuring callers outside this crate cannot forge a verified
-/// proof via struct literals:
+/// Constructible only via [`VerifiedExchangeHashSignature::verify`], ensuring callers outside
+/// this crate cannot forge or mutate a verified proof via struct literals or direct field writes:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
+/// use munio_connector_ssh::{
+///     SshSessionId, SshSkSignatureMetadata, VerifiedExchangeHashSignature,
+/// };
+///
+/// fn forge(
+///     session_id: SshSessionId,
+///     sk_metadata: Option<SshSkSignatureMetadata>,
+/// ) -> VerifiedExchangeHashSignature {
+///     VerifiedExchangeHashSignature {
+///         signature_algorithm: String::from("ssh-ed25519"),
+///         signer_public_key_blob: vec![1, 2, 3],
+///         session_id,
+///         sk_metadata,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
 /// use munio_connector_ssh::VerifiedExchangeHashSignature;
 ///
-/// let _forged = VerifiedExchangeHashSignature {
-///     signature_algorithm: String::from("ssh-ed25519"),
-///     signer_public_key_blob: vec![1, 2, 3],
-/// };
+/// fn mutate(mut sig: VerifiedExchangeHashSignature) {
+///     sig.signature_algorithm = String::from("ssh-rsa");
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedExchangeHashSignature {
@@ -897,7 +949,6 @@ fn expected_exchange_hash_len(kex: &str) -> Option<usize> {
     match kex {
         "mlkem768x25519-sha256" | "curve25519-sha256" | "curve25519-sha256@libssh.org" => Some(32),
         "ecdh-sha2-nistp384" => Some(48),
-        "sntrup761x25519-sha512" => Some(64),
         _ => None,
     }
 }
@@ -932,21 +983,26 @@ fn verify_host_key_and_signature_binding(
 /// Constructible only via [`VerifiedSshHandshake::verify`] so callers outside this crate cannot
 /// forge or mutate verified handshake properties:
 ///
-/// ```compile_fail
-/// use munio_connector_ssh::{SshBanner, VerifiedSshHandshake};
+/// ```compile_fail,E0451
+/// use munio_connector_ssh::{SshBanner, VerifiedExchangeHashSignature, VerifiedSshHandshake};
 /// use munio_contracts::digest::Sha512Digest;
 ///
-/// fn forge(banner: SshBanner) -> VerifiedSshHandshake {
+/// fn forge(
+///     banner: SshBanner,
+///     exchange_hash_signature: VerifiedExchangeHashSignature,
+/// ) -> VerifiedSshHandshake {
 ///     VerifiedSshHandshake {
 ///         banner,
 ///         observed_ssh_kex: String::from("mlkem768x25519-sha256"),
 ///         verified_host_identity: Sha512Digest::from_bytes([1u8; 64]),
 ///         negotiated_legacy_algorithms: Vec::new(),
+///         exchange_hash_signature,
+///         cert_validity_window: None,
 ///     }
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// use munio_connector_ssh::VerifiedSshHandshake;
 ///
 /// fn mutate(mut handshake: VerifiedSshHandshake) {
@@ -1129,7 +1185,9 @@ impl VerifiedSshHandshake {
         self.exchange_hash_signature.session_id()
     }
 
-    /// Cryptographically verified exchange-hash (`H`) host signature proof.
+    /// Exchange-hash (`H`) host signature proof verified by the caller-supplied
+    /// [`SshHostSignatureVerifier`] over the exchange hash reported by the concrete
+    /// [`SshTransport`].
     #[must_use]
     pub const fn exchange_hash_signature(&self) -> &VerifiedExchangeHashSignature {
         &self.exchange_hash_signature
@@ -1464,14 +1522,22 @@ mod tests {
             assert!(probe.is_ok());
             if let Ok(p) = probe {
                 assert_eq!(
-                    p.to_appraisal_input().ssh_kex_algorithm.as_deref(),
+                    p.to_appraisal_input(CryptoProfile::HybridDefenseInDepth)
+                        .ssh_kex_algorithm
+                        .as_deref(),
                     Some(SSH_PQ_KEX_PREFERRED)
+                );
+                assert_eq!(
+                    p.to_appraisal_input(CryptoProfile::Cnsa2_0)
+                        .ssh_kex_algorithm,
+                    None
                 );
             }
         }
 
-        // Probe skips sntrup761x25519-sha512 in favor of an offerable classical KEX, regardless of
-        // peer order or leading signaling markers.
+        // Probe skips signaling markers, sntrup761x25519-sha512, and unadmitted classical KEX
+        // (such as diffie-hellman-group14-sha256) and applies Munio's client preference order
+        // for the active CryptoProfile, regardless of server offer order.
         for peer_list in [
             vec![
                 SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
@@ -1484,6 +1550,8 @@ mod tests {
             vec![
                 crate::wire::SSH_STRICT_KEX_SERVER_EXT.to_owned(),
                 SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+                "diffie-hellman-group14-sha256".to_owned(),
+                "ecdh-sha2-nistp384".to_owned(),
                 "curve25519-sha256".to_owned(),
             ],
         ] {
@@ -1496,20 +1564,83 @@ mod tests {
                         p.preferred_offered_kex.as_deref(),
                         Some("curve25519-sha256")
                     );
+                    assert_eq!(
+                        p.preferred_offered_kex_for_profile(CryptoProfile::HybridDefenseInDepth)
+                            .as_deref(),
+                        Some("curve25519-sha256")
+                    );
                 }
             }
         }
 
-        // Peer advertising only signaling markers and sntrup761x25519-sha512 has no offerable KEX.
+        // Reversed server list containing unsupported first entry, P-384, and Curve25519 selects
+        // client-preferred curve25519-sha256 under HybridDefenseInDepth and ecdh-sha2-nistp384
+        // under Cnsa2_0.
+        kex.kex_algorithms = vec![
+            "diffie-hellman-group14-sha256".to_owned(),
+            "ecdh-sha2-nistp384".to_owned(),
+            "curve25519-sha256@libssh.org".to_owned(),
+        ];
+        if let Ok(bytes) = kex.encode() {
+            let probe = SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
+            assert!(probe.is_ok());
+            if let Ok(p) = probe {
+                assert_eq!(
+                    p.to_appraisal_input(CryptoProfile::HybridDefenseInDepth)
+                        .ssh_kex_algorithm
+                        .as_deref(),
+                    Some("curve25519-sha256@libssh.org")
+                );
+                assert_eq!(
+                    p.to_appraisal_input(CryptoProfile::Cnsa2_0)
+                        .ssh_kex_algorithm
+                        .as_deref(),
+                    Some("ecdh-sha2-nistp384")
+                );
+            }
+        }
+
+        // Peer offering mlkem768x25519-sha256 plus ecdh-sha2-nistp384 selects mlkem under
+        // HybridDefenseInDepth and ecdh-sha2-nistp384 under Cnsa2_0.
+        kex.kex_algorithms = vec![
+            "ecdh-sha2-nistp384".to_owned(),
+            SSH_PQ_KEX_PREFERRED.to_owned(),
+        ];
+        if let Ok(bytes) = kex.encode() {
+            let probe = SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_10.0", &bytes, None);
+            assert!(probe.is_ok());
+            if let Ok(p) = probe {
+                assert_eq!(
+                    p.to_appraisal_input(CryptoProfile::HybridDefenseInDepth)
+                        .ssh_kex_algorithm
+                        .as_deref(),
+                    Some(SSH_PQ_KEX_PREFERRED)
+                );
+                assert_eq!(
+                    p.to_appraisal_input(CryptoProfile::Cnsa2_0)
+                        .ssh_kex_algorithm
+                        .as_deref(),
+                    Some("ecdh-sha2-nistp384")
+                );
+            }
+        }
+
+        // Peer advertising only signaling markers, sntrup761x25519-sha512, and unadmitted
+        // classical KEX has no offerable KEX under either profile.
         kex.kex_algorithms = vec![
             crate::wire::SSH_STRICT_KEX_SERVER_EXT.to_owned(),
             SSH_PQ_KEX_LATTICE_ONLY.to_owned(),
+            "diffie-hellman-group14-sha256".to_owned(),
         ];
         if let Ok(bytes) = kex.encode() {
             let probe = SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
             assert!(probe.is_ok());
             if let Ok(p) = probe {
                 assert_eq!(p.preferred_offered_kex, None);
+                assert_eq!(
+                    p.preferred_offered_kex_for_profile(CryptoProfile::Cnsa2_0),
+                    None
+                );
             }
         }
     }
@@ -1757,10 +1888,7 @@ mod tests {
             Some(32)
         );
         assert_eq!(expected_exchange_hash_len("ecdh-sha2-nistp384"), Some(48));
-        assert_eq!(
-            expected_exchange_hash_len("sntrup761x25519-sha512"),
-            Some(64)
-        );
+        assert_eq!(expected_exchange_hash_len("sntrup761x25519-sha512"), None);
         assert_eq!(expected_exchange_hash_len("unknown-kex"), None);
     }
 
@@ -1771,7 +1899,6 @@ mod tests {
         use munio_approver_verify::verifier::TrustedEpochFloors;
         use munio_contracts::ids::TenantId;
         use munio_crypto::digest::try_sha512;
-        use munio_crypto::registry::CryptoProfile;
         use munio_execution::{
             ConnectorCryptoFloor, ConnectorProfile, TlsVersion, TransportAppraisalContext,
             appraise_transport_floor,

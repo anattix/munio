@@ -388,6 +388,13 @@ fn validate_auth_mechanism_with_legacy_inner(
 /// Structurally validates `mechanism` first, rejecting prohibited authentication methods
 /// (`Password`, `KeyboardInteractive`, `None`) with [`SshError::LegacyMechanismRefused`].
 ///
+/// **Policy boundary:** This helper performs structural validation and RFC 4252 wire
+/// serialization only (allowing structurally valid legacy client algorithms so authorized legacy
+/// sessions can sign their payload). Callers must separately enforce default vs legacy client
+/// algorithm authorization (for example via [`crate::SshConnectorConfig`] and
+/// [`munio_execution::VerifiedTransportAppraisal::legacy_algorithm_allowlist`]) before signing or
+/// authenticating.
+///
 /// # Errors
 ///
 /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Validation`],

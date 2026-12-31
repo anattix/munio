@@ -714,6 +714,11 @@ pub struct SshKexInit {
     /// Offered server-to-client language tags.
     pub languages_s2c: Vec<String>,
     /// RFC 4253 `first_kex_packet_follows` flag.
+    ///
+    /// Concrete [`crate::transport::SshTransport`] backends remain responsible for RFC 4253 §7.1
+    /// speculative-packet handling: when `first_kex_packet_follows` is `true` and the peer's
+    /// guessed KEX or host-key algorithm does not match the negotiated selection, the backend must
+    /// discard the single guessed KEX packet before completing key exchange.
     pub first_kex_packet_follows: bool,
 }
 
@@ -744,6 +749,10 @@ impl SshKexInit {
 
     /// Decode and strictly validate an `SSH_MSG_KEXINIT` payload (requiring reserved `uint32 == 0`
     /// and zero trailing bytes).
+    ///
+    /// This parser preserves `first_kex_packet_follows` faithfully; concrete
+    /// [`crate::transport::SshTransport`] backends are responsible for applying RFC 4253 §7.1
+    /// wrong-guess packet discard semantics on the live socket.
     ///
     /// # Errors
     ///
@@ -1280,6 +1289,11 @@ mod kani_proofs {
         );
     }
 
+    /// Bounded model-checking proof over a representative finite algorithm domain (`4` client and
+    /// server KEX entries, `5` host-key identifiers, `6` ciphers including `"none"` and legacy CBC,
+    /// `4` MAC identifiers, and both client/server offer orderings, bounded at `#[kani::unwind(32)]`)
+    /// proving `negotiate_kexinit` never selects an unadmitted KEX, `"none"` cipher, or weak
+    /// non-allowlisted algorithm.
     #[kani::proof]
     #[kani::unwind(32)]
     fn kani_ssh_kexinit_negotiation_never_selects_unadmitted_kex_or_none_cipher() {

@@ -645,7 +645,7 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
         &tenant,
         &profile,
         CryptoProfile::HybridDefenseInDepth,
-        &probe.to_appraisal_input(),
+        &probe.to_appraisal_input(CryptoProfile::HybridDefenseInDepth),
         1_700_000_100,
     )?;
     assert!(!appraisal.lattice_only_pq());
@@ -770,7 +770,7 @@ fn classical_only_peer_fails_lim_ssh_pq_before_credential_acquisition()
         &tenant,
         &profile,
         CryptoProfile::HybridDefenseInDepth,
-        &probe.to_appraisal_input(),
+        &probe.to_appraisal_input(CryptoProfile::HybridDefenseInDepth),
         1_700_000_100,
     );
     assert!(matches!(
@@ -859,7 +859,7 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
         &tenant,
         &profile,
         CryptoProfile::HybridDefenseInDepth,
-        &probe.to_appraisal_input(),
+        &probe.to_appraisal_input(CryptoProfile::HybridDefenseInDepth),
         1_700_000_100,
     );
     assert!(matches!(
@@ -914,7 +914,7 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
             &tenant,
             &only_profile,
             CryptoProfile::HybridDefenseInDepth,
-            &only_probe.to_appraisal_input(),
+            &only_probe.to_appraisal_input(CryptoProfile::HybridDefenseInDepth),
             1_700_000_100,
         ),
         Err(ExecutionError::CryptoProfileUnavailable {
@@ -1821,5 +1821,73 @@ fn openssh_sk_host_key_signature_framing_verified_end_to_end()
     );
     assert_eq!(connector.transport_ref().captured_auth_tokens.len(), 1);
     connector.release(session);
+    Ok(())
+}
+
+#[test]
+fn probe_kex_selection_ignores_unsupported_first_server_entry_and_respects_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host_key_blob = encode_ed25519_public_key_blob(&[0x33; 32])?;
+    let host_pin = try_sha512(&host_key_blob)?;
+    let (auth_mech, _) = make_client_pk_auth("munio_svc", 0x55)?;
+    let cfg = SshConnectorConfig::new(
+        SshEndpoint::parse("mixed-kex.example:22")?,
+        SshHostIdentityPolicy::PinnedHostKey {
+            wire_key_type: String::from("ssh-ed25519"),
+            expected_sha512: host_pin,
+        },
+        auth_mech,
+        FixedSignedAdapter::new(
+            AdapterPlatform::Unix,
+            "/usr/libexec/munio/munio-ssh-adapter",
+            digest(0x44),
+        )?,
+        ChannelLimits::default(),
+    )?;
+
+    // Server leads with an unsupported legacy DH group and reverses P-384 ahead of Curve25519.
+    let server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_8.9",
+        &[
+            "diffie-hellman-group14-sha256",
+            "ecdh-sha2-nistp384",
+            "curve25519-sha256",
+        ],
+        Some(host_key_blob.clone()),
+    );
+    let mut connector = SshConnector::new(
+        cfg,
+        server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        MockUserCaVerifier,
+        MockHostSigVerifier::for_key(host_key_blob),
+        FixedClock(1_700_000_100),
+    );
+
+    let probe = connector.probe_kexinit()?;
+    let hybrid_input = probe.to_appraisal_input(CryptoProfile::HybridDefenseInDepth);
+    assert_eq!(
+        hybrid_input.ssh_kex_algorithm.as_deref(),
+        Some("curve25519-sha256")
+    );
+    assert!(munio_execution::is_admitted_ssh_exception_kex(
+        CryptoProfile::HybridDefenseInDepth,
+        hybrid_input.ssh_kex_algorithm.as_deref(),
+    ));
+
+    let cnsa_input = probe.to_appraisal_input(CryptoProfile::Cnsa2_0);
+    assert_eq!(
+        cnsa_input.ssh_kex_algorithm.as_deref(),
+        Some("ecdh-sha2-nistp384")
+    );
+    assert!(munio_execution::is_admitted_ssh_exception_kex(
+        CryptoProfile::Cnsa2_0,
+        cnsa_input.ssh_kex_algorithm.as_deref(),
+    ));
+    assert_eq!(connector.auth_provider_ref().calls, 0);
+    assert_eq!(connector.transport_ref().connect_calls, 0);
     Ok(())
 }
