@@ -163,20 +163,6 @@ fn parse_psrp_escape_8(bytes: &[u8]) -> Option<u32> {
     )
 }
 
-#[cfg(kani)]
-fn format_psrp_code_unit(unit: u16) -> [u8; 7] {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    [
-        b'_',
-        b'x',
-        HEX[usize::from((unit >> 12) & 0x0F)],
-        HEX[usize::from((unit >> 8) & 0x0F)],
-        HEX[usize::from((unit >> 4) & 0x0F)],
-        HEX[usize::from(unit & 0x0F)],
-        b'_',
-    ]
-}
-
 fn push_psrp_code_unit(out: &mut String, unit: u16) -> Result<(), WinRmError> {
     const HEX: [&str; 16] = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
@@ -3742,6 +3728,19 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    fn format_psrp_code_unit(unit: u16) -> [u8; 7] {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        [
+            b'_',
+            b'x',
+            HEX[usize::from((unit >> 12) & 0x0F)],
+            HEX[usize::from((unit >> 8) & 0x0F)],
+            HEX[usize::from((unit >> 4) & 0x0F)],
+            HEX[usize::from(unit & 0x0F)],
+            b'_',
+        ]
+    }
+
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_psrp_fragment_header_roundtrip_and_reserved_flag_rejection() {
@@ -3939,6 +3938,8 @@ mod kani_proofs {
                 .is_err()
         );
         assert_eq!(stalled.inflight_count(), 1);
+        kani::cover!(stalled.inflight_count() == 1);
+        kani::cover!(id1 == 2 && id2 == 3);
     }
 
     #[kani::proof]
@@ -3998,7 +3999,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(6)]
     fn kani_psrp_full_string_escape_roundtrip() {
         // Bounded multi-character encode_psrp_step -> decode_psrp_escape_at roundtrip over
         // every escape-triggering class: single literal, `_x`/`_X` lookahead, `__`, `_0`, `_\0`,
@@ -4067,15 +4068,10 @@ mod kani_proofs {
                             let mut tmp = [0u8; 4];
                             let s = ch.encode_utf8(&mut tmp).as_bytes();
                             let n = s.len();
-                            enc_buf[enc_len] = s[0];
-                            if n > 1 {
-                                enc_buf[enc_len + 1] = s[1];
-                            }
-                            if n > 2 {
-                                enc_buf[enc_len + 2] = s[2];
-                            }
-                            if n > 3 {
-                                enc_buf[enc_len + 3] = s[3];
+                            let mut i = 0usize;
+                            while i < n {
+                                enc_buf[enc_len + i] = s[i];
+                                i += 1;
                             }
                             enc_len += n;
                         }
@@ -4097,15 +4093,10 @@ mod kani_proofs {
                     let mut tmp = [0u8; 4];
                     let s = ch.encode_utf8(&mut tmp).as_bytes();
                     let n = s.len();
-                    dec_buf[dec_len] = s[0];
-                    if n > 1 {
-                        dec_buf[dec_len + 1] = s[1];
-                    }
-                    if n > 2 {
-                        dec_buf[dec_len + 2] = s[2];
-                    }
-                    if n > 3 {
-                        dec_buf[dec_len + 3] = s[3];
+                    let mut i = 0usize;
+                    while i < n {
+                        dec_buf[dec_len + i] = s[i];
+                        i += 1;
                     }
                     dec_len += n;
                     pos += consumed;
@@ -4118,15 +4109,10 @@ mod kani_proofs {
         }
         assert_eq!(pos, enc_len);
         assert_eq!(dec_len, raw_bytes.len());
-        assert_eq!(dec_buf[0], raw_bytes[0]);
-        if raw_bytes.len() > 1 {
-            assert_eq!(dec_buf[1], raw_bytes[1]);
-        }
-        if raw_bytes.len() > 2 {
-            assert_eq!(dec_buf[2], raw_bytes[2]);
-        }
-        if raw_bytes.len() > 3 {
-            assert_eq!(dec_buf[3], raw_bytes[3]);
+        let mut i = 0usize;
+        while i < raw_bytes.len() {
+            assert_eq!(dec_buf[i], raw_bytes[i]);
+            i += 1;
         }
         kani::cover!(enc_len != raw_bytes.len());
         kani::cover!(enc_len == raw_bytes.len());
