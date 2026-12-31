@@ -563,6 +563,7 @@ pub(super) struct WorkflowJob {
     pub(super) has_matrix_include: bool,
     pub(super) matrix_include: Vec<BTreeMap<String, String>>,
     pub(super) matrix_axes: BTreeMap<String, String>,
+    pub(super) outputs: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) container_images: Vec<String>,
     pub(super) steps: Vec<WorkflowStep>,
@@ -822,7 +823,6 @@ pub(super) fn parse_workflow_jobs_raw(
     let mut in_jobs = false;
     let mut seen_job_ids = BTreeSet::new();
     let mut seen_job_keys = BTreeSet::new();
-    let mut seen_output_keys = BTreeSet::new();
     let mut seen_matrix_keys = BTreeSet::new();
     let mut seen_service_ids = BTreeSet::new();
     let mut seen_container_keys = BTreeSet::new();
@@ -951,7 +951,6 @@ pub(super) fn parse_workflow_jobs_raw(
             step_section = StepNestedSection::None;
             in_service = false;
             seen_job_keys.clear();
-            seen_output_keys.clear();
             seen_matrix_keys.clear();
             seen_service_ids.clear();
             seen_container_keys.clear();
@@ -1139,7 +1138,7 @@ pub(super) fn parse_workflow_jobs_raw(
                 match parse_yaml_kv_strict(trimmed) {
                     Ok(Some((k, v))) => match unquote_yaml_scalar_strict(v) {
                         Ok(val) if !val.is_empty() => {
-                            if !seen_output_keys.insert(k) {
+                            if current_job.outputs.insert(k, val).is_some() {
                                 record_err(&mut current_job_err, "duplicate-workflow-yaml-key");
                             }
                         }

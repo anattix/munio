@@ -922,19 +922,42 @@ fn load_workspace_package_roots(repo_root: &Path) -> Result<Vec<String>, String>
 /// shard outcome manifests without permitting unbounded heap growth on malformed runner files).
 const MAX_MUTANTS_OUTCOMES_BYTES: u64 = 67_108_864;
 
+fn format_unavailable_timings_line(pass_label: &str, shard: Option<&str>, reason: &str) -> String {
+    let shard_label = shard.unwrap_or("all");
+    format!(
+        "mutation-shard-timings: pass={pass_label} shard={shard_label} status=unavailable reason={reason}"
+    )
+}
+
 fn render_mutation_shard_timings_output(
     out_root: &Path,
     pass_label: &str,
     shard: Option<&str>,
-) -> Option<String> {
-    let dir = resolve_mutants_out_dir(out_root).ok()?;
-    let outcomes_path = dir.join("outcomes.json");
-    let text = read_bounded_utf8_file(&outcomes_path, MAX_MUTANTS_OUTCOMES_BYTES).ok()?;
-    let line = match parse_cargo_mutants_outcomes_timings(&text) {
-        Ok(timings) => format_mutation_shard_timings_line(pass_label, shard, &timings),
-        Err(err) => format!("mutation-shard-timings: pass={pass_label} parse_error={err}"),
+) -> String {
+    let Ok(dir) = resolve_mutants_out_dir(out_root) else {
+        return format_unavailable_timings_line(pass_label, shard, "output-dir-unresolved");
     };
-    Some(line)
+    let outcomes_path = dir.join("outcomes.json");
+    let text = match read_bounded_utf8_file(&outcomes_path, MAX_MUTANTS_OUTCOMES_BYTES) {
+        Ok(text) => text,
+        Err(_) => {
+            let reason = if outcomes_path.exists() {
+                "outcomes-read-failed"
+            } else {
+                "outcomes-missing"
+            };
+            return format_unavailable_timings_line(pass_label, shard, reason);
+        }
+    };
+    match parse_cargo_mutants_outcomes_timings(&text) {
+        Ok(timings) => format_mutation_shard_timings_line(pass_label, shard, &timings),
+        Err(err) => {
+            let shard_label = shard.unwrap_or("all");
+            format!(
+                "mutation-shard-timings: pass={pass_label} shard={shard_label} status=unavailable reason=parse-error detail={err}"
+            )
+        }
+    }
 }
 
 fn emit_mutation_shard_timings_to(
@@ -942,15 +965,20 @@ fn emit_mutation_shard_timings_to(
     out_root: &Path,
     pass_label: &str,
     shard: Option<&str>,
-) {
-    if let Some(line) = render_mutation_shard_timings_output(out_root, pass_label, shard) {
-        let _ = writeln!(writer, "{line}");
-    }
+) -> std::io::Result<()> {
+    let line = render_mutation_shard_timings_output(out_root, pass_label, shard);
+    writeln!(writer, "{line}")
 }
 
 fn emit_mutation_shard_timings(out_root: &Path, pass_label: &str, shard: Option<&str>) {
     let mut stderr = std::io::stderr();
-    emit_mutation_shard_timings_to(&mut stderr, out_root, pass_label, shard);
+    // Best-effort diagnostic logging: stderr write errors must never alter the mutation gate outcome.
+    drop(emit_mutation_shard_timings_to(
+        &mut stderr,
+        out_root,
+        pass_label,
+        shard,
+    ));
 }
 
 fn execute_cargo_mutants(
@@ -1176,6 +1204,14 @@ fn create_exclusive_diagnostics_temp_file(
     ))
 }
 
+/// Write auxiliary mutation-plan diagnostics JSON strictly outside the repository checkout.
+///
+/// Trust assumption: `raw_path` targets a caller-controlled local scratch directory (such as
+/// `RUNNER_TEMP`). Retaining the parent directory handle and re-verifying `(dev, ino)` before
+/// `fs::rename` detects parent replacement between staging and rename on Unix, but path-based
+/// temporary-file creation and `fs::rename` are not atomic against a concurrent local writer
+/// with permission to alter the parent directory ancestry (descriptor-relative `openat`/`renameat`
+/// is intentionally omitted so `xtask` avoids adding OS-FFI crate dependencies).
 fn write_mutation_plan_diagnostics(
     repo_root: &Path,
     raw_path: &str,
@@ -2563,12 +2599,40 @@ mod tests {
 
         let timings_dir = workspace.join("timings-out");
         fs::create_dir_all(&timings_dir).map_err(|e| format!("mkdir timings: {e}"))?;
-        let missing_out =
+        let unresolved_out =
             render_mutation_shard_timings_output(&timings_dir, "default", Some("1/4"));
-        assert_eq!(missing_out, None);
-        let mut missing_buf = Vec::new();
-        emit_mutation_shard_timings_to(&mut missing_buf, &timings_dir, "default", Some("1/4"));
-        assert!(missing_buf.is_empty());
+        assert_eq!(
+            unresolved_out,
+            "mutation-shard-timings: pass=default shard=1/4 status=unavailable reason=output-dir-unresolved"
+        );
+        let mut unresolved_buf = Vec::new();
+        emit_mutation_shard_timings_to(&mut unresolved_buf, &timings_dir, "default", Some("1/4"))
+            .map_err(|e| format!("emit unresolved: {e}"))?;
+        assert_eq!(
+            String::from_utf8(unresolved_buf).map_err(|e| format!("utf8: {e}"))?,
+            "mutation-shard-timings: pass=default shard=1/4 status=unavailable reason=output-dir-unresolved\n"
+        );
+
+        let unreadable_dir = workspace.join("timings-unreadable");
+        fs::create_dir_all(unreadable_dir.join("mutants.out/outcomes.json"))
+            .map_err(|e| format!("mkdir unreadable outcomes dir: {e}"))?;
+        let unreadable_out = render_mutation_shard_timings_output(&unreadable_dir, "default", None);
+        assert_eq!(
+            unreadable_out,
+            "mutation-shard-timings: pass=default shard=all status=unavailable reason=outcomes-read-failed"
+        );
+
+        let missing_outcomes_dir = workspace.join("timings-missing-outcomes");
+        fs::create_dir_all(missing_outcomes_dir.join("mutants.out"))
+            .map_err(|e| format!("mkdir missing outcomes dir: {e}"))?;
+        fs::write(missing_outcomes_dir.join("mutants.out/caught.txt"), "")
+            .map_err(|e| format!("write marker: {e}"))?;
+        let missing_outcomes_out =
+            render_mutation_shard_timings_output(&missing_outcomes_dir, "default", Some("3/4"));
+        assert_eq!(
+            missing_outcomes_out,
+            "mutation-shard-timings: pass=default shard=3/4 status=unavailable reason=outcomes-missing"
+        );
 
         fs::write(
             timings_dir.join("outcomes.json"),
@@ -2577,7 +2641,8 @@ mod tests {
         .map_err(|e| format!("write outcomes: {e}"))?;
         assert_eq!(resolve_mutants_out_dir(&timings_dir)?, timings_dir);
         let mut ok_buf = Vec::new();
-        emit_mutation_shard_timings_to(&mut ok_buf, &timings_dir, "default", Some("1/4"));
+        emit_mutation_shard_timings_to(&mut ok_buf, &timings_dir, "default", Some("1/4"))
+            .map_err(|e| format!("emit ok: {e}"))?;
         let ok_line = String::from_utf8(ok_buf).map_err(|e| format!("utf8: {e}"))?;
         assert_eq!(
             ok_line,
@@ -2585,16 +2650,39 @@ mod tests {
         );
         emit_mutation_shard_timings(&timings_dir, "default", Some("1/4"));
 
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "simulated stderr failure",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            emit_mutation_shard_timings_to(
+                &mut FailingWriter,
+                &timings_dir,
+                "default",
+                Some("1/4")
+            )
+            .is_err()
+        );
+
         let bad_timings_dir = workspace.join("timings-bad");
         fs::create_dir_all(&bad_timings_dir).map_err(|e| format!("mkdir bad timings: {e}"))?;
         fs::write(bad_timings_dir.join("outcomes.json"), "{not-json")
             .map_err(|e| format!("write bad outcomes: {e}"))?;
         let mut bad_buf = Vec::new();
-        emit_mutation_shard_timings_to(&mut bad_buf, &bad_timings_dir, "default", Some("2/4"));
+        emit_mutation_shard_timings_to(&mut bad_buf, &bad_timings_dir, "default", Some("2/4"))
+            .map_err(|e| format!("emit bad: {e}"))?;
         let bad_line = String::from_utf8(bad_buf).map_err(|e| format!("utf8: {e}"))?;
         assert_eq!(
             bad_line,
-            "mutation-shard-timings: pass=default parse_error=invalid-outcomes-json\n"
+            "mutation-shard-timings: pass=default shard=2/4 status=unavailable reason=parse-error detail=invalid-outcomes-json\n"
         );
 
         Ok(())

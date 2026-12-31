@@ -575,12 +575,9 @@ fn git_changed_paths_against_base(
     Ok((merge_base, changed_paths))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper assembling all structured diagnostic fields alongside a signed plan"
-)]
-fn build_diagnostics(
-    plan: &MutationPlan,
+struct PlanClassification {
+    head_oid: String,
+    base_oid: Option<String>,
     changed_paths_total: usize,
     inert_paths: Vec<String>,
     scoped_rust_paths: Vec<String>,
@@ -589,26 +586,53 @@ fn build_diagnostics(
     reverse_dependency_closure: Vec<String>,
     closure_target_count: usize,
     declared_target_count: usize,
-    preparation_failure_class: Option<&str>,
-) -> MutationPlanDiagnostics {
-    MutationPlanDiagnostics {
-        schema_version: MUTATION_PLAN_DIAGNOSTICS_SCHEMA_VERSION,
-        head_oid: plan.head_oid.clone(),
-        base_oid: plan.base_oid.clone(),
-        mode: plan.mode,
-        reason: plan.reason.clone(),
-        plan_digest: plan.plan_digest.clone(),
-        changed_paths_total,
-        inert_paths,
-        scoped_rust_paths,
-        non_inert_non_scoped_paths,
-        affected_packages,
-        reverse_dependency_closure,
-        closure_target_count,
-        declared_target_count,
-        selected_target_count: plan.targets.len(),
-        shard_count: plan.shards.len(),
-        preparation_failure_class: preparation_failure_class.map(str::to_owned),
+}
+
+impl PlanClassification {
+    fn new(head_oid: String, declared_target_count: usize) -> Self {
+        Self {
+            head_oid,
+            base_oid: None,
+            changed_paths_total: 0,
+            inert_paths: Vec::new(),
+            scoped_rust_paths: Vec::new(),
+            non_inert_non_scoped_paths: Vec::new(),
+            affected_packages: Vec::new(),
+            reverse_dependency_closure: Vec::new(),
+            closure_target_count: 0,
+            declared_target_count,
+        }
+    }
+
+    fn finish(
+        self,
+        mode: MutationMode,
+        reason: &str,
+        targets: Vec<String>,
+        shards: Vec<String>,
+        preparation_failure_class: Option<&str>,
+    ) -> Result<(MutationPlan, MutationPlanDiagnostics), String> {
+        let plan = build_signed_plan(self.head_oid, self.base_oid, mode, reason, targets, shards)?;
+        let diag = MutationPlanDiagnostics {
+            schema_version: MUTATION_PLAN_DIAGNOSTICS_SCHEMA_VERSION,
+            head_oid: plan.head_oid.clone(),
+            base_oid: plan.base_oid.clone(),
+            mode: plan.mode,
+            reason: plan.reason.clone(),
+            plan_digest: plan.plan_digest.clone(),
+            changed_paths_total: self.changed_paths_total,
+            inert_paths: self.inert_paths,
+            scoped_rust_paths: self.scoped_rust_paths,
+            non_inert_non_scoped_paths: self.non_inert_non_scoped_paths,
+            affected_packages: self.affected_packages,
+            reverse_dependency_closure: self.reverse_dependency_closure,
+            closure_target_count: self.closure_target_count,
+            declared_target_count: self.declared_target_count,
+            selected_target_count: plan.targets.len(),
+            shard_count: plan.shards.len(),
+            preparation_failure_class: preparation_failure_class.map(str::to_owned),
+        };
+        Ok((plan, diag))
     }
 }
 
@@ -687,7 +711,12 @@ pub(crate) fn validate_diagnostics_target_metadata(
 }
 
 /// Verify that the validated diagnostics parent directory retains the same `(dev, ino)` identity
-/// across staging and atomic replacement on Unix hosts.
+/// between staging and atomic replacement on Unix hosts.
+///
+/// This is a best-effort local check against a caller-controlled scratch directory (such as
+/// `RUNNER_TEMP`) outside the repository checkout; path-based temporary creation and `fs::rename`
+/// remain non-atomic against a concurrent local writer with permission to rewrite directory
+/// ancestry.
 pub(crate) fn validate_diagnostics_parent_identity(
     expected: Option<(u64, u64)>,
     observed: Option<(u64, u64)>,
@@ -729,8 +758,24 @@ fn build_signed_plan(
     })
 }
 
-/// Compute a fail-closed, digest-bound [`MutationPlan`] together with out-of-checkout
+/// Compute a fail-closed, digest-bound [`MutationPlan`] together with auxiliary out-of-checkout
 /// [`MutationPlanDiagnostics`] using the provided [`GitRunner`] and offline workspace metadata.
+///
+/// - Resolving `HEAD` is mandatory so every plan is cryptographically bound to an immutable commit.
+/// - When `diff_base` is `None`, selects a full-workspace sweep across `full_shards`.
+/// - When `diff_base` is `Some(_)`, checks working tree cleanliness and computes changed paths
+///   between `merge-base(diff_base, HEAD)` and `HEAD`.
+/// - Any dirty tree, Git failure, empty diff, or changed path outside the explicit opt-in inert
+///   allowlist and non-`xtask` workspace Rust files (`src/**/*.rs`, `tests/**/*.rs`) fails closed
+///   to a full-workspace sweep.
+/// - When only explicitly allowlisted inert files change, selects `Skip` mode with zero shards.
+/// - When one or more non-`xtask` workspace Rust files change (plus optional inert files), expands
+///   the changed packages across their full transitive reverse-dependency closure (normal, dev,
+///   build, and target-specific workspace edges). Any metadata error, `xtask` inclusion in the
+///   closure, empty target set for changed packages, or closure exceeding 50% of declared
+///   workspace targets fails closed to a full-workspace sweep; otherwise selects `Scoped` mode in
+///   canonical `declared_targets` order across `pr_shards`.
+/// - Diagnostics are purely observational and never influence the canonical plan or its digest.
 pub(crate) fn plan_mutations_with_diagnostics(
     git: &dyn GitRunner,
     diff_base: Option<&str>,
@@ -752,78 +797,37 @@ pub(crate) fn plan_mutations_with_diagnostics(
     let head_oid =
         git_resolve_commit_oid(git, "HEAD").map_err(|_| "git-head-resolution-failed".to_owned())?;
     let declared_count = declared_targets.len();
+    let mut classification = PlanClassification::new(head_oid.clone(), declared_count);
 
     let Some(base_rev) = diff_base else {
-        let plan = build_signed_plan(
-            head_oid,
-            None,
+        return classification.finish(
             MutationMode::Full,
             "full-workspace-requested",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            0,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            0,
-            declared_count,
             None,
         );
-        return Ok((plan, diag));
     };
 
     match git_is_working_tree_clean(git) {
         Ok(true) => {}
         Ok(false) => {
-            let plan = build_signed_plan(
-                head_oid,
-                None,
+            return classification.finish(
                 MutationMode::Full,
                 "dirty-working-tree",
                 declared_targets.to_vec(),
                 full_shard_specs,
-            )?;
-            let diag = build_diagnostics(
-                &plan,
-                0,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                0,
-                declared_count,
                 Some("dirty-working-tree"),
             );
-            return Ok((plan, diag));
         }
         Err(_) => {
-            let plan = build_signed_plan(
-                head_oid,
-                None,
+            return classification.finish(
                 MutationMode::Full,
                 "diff-computation-failed",
                 declared_targets.to_vec(),
                 full_shard_specs,
-            )?;
-            let diag = build_diagnostics(
-                &plan,
-                0,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                0,
-                declared_count,
                 Some("git-status-failed"),
             );
-            return Ok((plan, diag));
         }
     }
 
@@ -831,247 +835,119 @@ pub(crate) fn plan_mutations_with_diagnostics(
     {
         Ok(pair) => pair,
         Err(failure_class) => {
-            let plan = build_signed_plan(
-                head_oid,
-                None,
+            return classification.finish(
                 MutationMode::Full,
                 "diff-computation-failed",
                 declared_targets.to_vec(),
                 full_shard_specs,
-            )?;
-            let diag = build_diagnostics(
-                &plan,
-                0,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                0,
-                declared_count,
                 Some(failure_class),
             );
-            return Ok((plan, diag));
         }
     };
+    classification.base_oid = Some(merge_base);
 
     if changed_paths.is_empty() {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+        return classification.finish(
             MutationMode::Full,
             "empty-diff-range",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            0,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            0,
-            declared_count,
             Some("empty-diff-range"),
         );
-        return Ok((plan, diag));
     }
 
-    let changed_total = changed_paths.len();
-    let mut inert_paths = Vec::new();
-    let mut scoped_rust_paths = Vec::new();
-    let mut non_inert_non_scoped_paths = Vec::new();
+    classification.changed_paths_total = changed_paths.len();
     let mut changed_packages: BTreeSet<&str> = BTreeSet::new();
     for path in &changed_paths {
         if is_scoped_package_rust_path(path, package_roots) {
-            scoped_rust_paths.push(path.clone());
+            classification.scoped_rust_paths.push(path.clone());
             if let Some(pkg) = owning_package_root(path, package_roots) {
                 changed_packages.insert(pkg);
             }
         } else if is_inert_path(path) {
-            inert_paths.push(path.clone());
+            classification.inert_paths.push(path.clone());
         } else {
-            non_inert_non_scoped_paths.push(path.clone());
+            classification.non_inert_non_scoped_paths.push(path.clone());
         }
     }
-    let affected_packages_vec: Vec<String> = changed_packages
+    classification.affected_packages = changed_packages
         .iter()
         .map(|pkg| (*pkg).to_owned())
         .collect();
 
-    if !non_inert_non_scoped_paths.is_empty() {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+    if !classification.non_inert_non_scoped_paths.is_empty() {
+        return classification.finish(
             MutationMode::Full,
             "non-inert-path-changed",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            changed_total,
-            inert_paths,
-            scoped_rust_paths,
-            non_inert_non_scoped_paths,
-            affected_packages_vec,
-            Vec::new(),
-            0,
-            declared_count,
             None,
         );
-        return Ok((plan, diag));
     }
 
     if changed_packages.is_empty() {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+        return classification.finish(
             MutationMode::Skip,
             "inert-files-only",
             Vec::new(),
             Vec::new(),
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            changed_total,
-            inert_paths,
-            scoped_rust_paths,
-            non_inert_non_scoped_paths,
-            affected_packages_vec,
-            Vec::new(),
-            0,
-            declared_count,
             None,
         );
-        return Ok((plan, diag));
     }
 
     let Ok(rev_deps) = metadata_json
         .map_err(|_| "workspace-metadata-failed".to_owned())
         .and_then(|json| parse_workspace_reverse_dependencies(json, package_roots))
     else {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+        return classification.finish(
             MutationMode::Full,
             "workspace-metadata-failed",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            changed_total,
-            inert_paths,
-            scoped_rust_paths,
-            non_inert_non_scoped_paths,
-            affected_packages_vec,
-            Vec::new(),
-            0,
-            declared_count,
             Some("workspace-metadata-failed"),
         );
-        return Ok((plan, diag));
     };
 
     let closure = expand_reverse_dependency_closure(&changed_packages, &rev_deps);
-    let closure_vec: Vec<String> = closure.iter().cloned().collect();
+    classification.reverse_dependency_closure = closure.iter().cloned().collect();
     let scoped_targets = select_targets_for_packages(&closure, declared_targets, package_roots);
-    let closure_target_count = scoped_targets.len();
+    classification.closure_target_count = scoped_targets.len();
     if closure_contains_xtask(&closure) {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+        return classification.finish(
             MutationMode::Full,
             "xtask-in-reverse-dependency-closure",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            changed_total,
-            inert_paths,
-            scoped_rust_paths,
-            non_inert_non_scoped_paths,
-            affected_packages_vec,
-            closure_vec,
-            closure_target_count,
-            declared_count,
             None,
         );
-        return Ok((plan, diag));
     }
 
     if scoped_targets.is_empty() {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+        return classification.finish(
             MutationMode::Full,
             "no-declared-targets-for-changed-packages",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            changed_total,
-            inert_paths,
-            scoped_rust_paths,
-            non_inert_non_scoped_paths,
-            affected_packages_vec,
-            closure_vec,
-            closure_target_count,
-            declared_count,
             None,
         );
-        return Ok((plan, diag));
     }
-    if exceeds_scoped_target_threshold(closure_target_count, declared_count) {
-        let plan = build_signed_plan(
-            head_oid,
-            Some(merge_base),
+    if exceeds_scoped_target_threshold(classification.closure_target_count, declared_count) {
+        return classification.finish(
             MutationMode::Full,
             "reverse-dependency-closure-exceeds-threshold",
             declared_targets.to_vec(),
             full_shard_specs,
-        )?;
-        let diag = build_diagnostics(
-            &plan,
-            changed_total,
-            inert_paths,
-            scoped_rust_paths,
-            non_inert_non_scoped_paths,
-            affected_packages_vec,
-            closure_vec,
-            closure_target_count,
-            declared_count,
             None,
         );
-        return Ok((plan, diag));
     }
 
-    let plan = build_signed_plan(
-        head_oid,
-        Some(merge_base),
+    classification.finish(
         MutationMode::Scoped,
         "target-files-scoped",
         scoped_targets,
         pr_shard_specs,
-    )?;
-    let diag = build_diagnostics(
-        &plan,
-        changed_total,
-        inert_paths,
-        scoped_rust_paths,
-        non_inert_non_scoped_paths,
-        affected_packages_vec,
-        closure_vec,
-        closure_target_count,
-        declared_count,
         None,
-    );
-    Ok((plan, diag))
+    )
 }
 
 fn require_json_str<'a>(

@@ -1145,6 +1145,21 @@ fn step_runs_primary_mutation_plan(step: &WorkflowStep) -> bool {
         ]
 }
 
+const REQUIRED_PRIMARY_MUTATION_PLAN_OUTPUTS: [(&str, &str); 5] = [
+    ("mode", "${{ steps.plan.outputs.mode }}"),
+    ("reason", "${{ steps.plan.outputs.reason }}"),
+    ("shards", "${{ steps.plan.outputs.shards }}"),
+    ("plan_digest", "${{ steps.plan.outputs.plan_digest }}"),
+    ("plan_json", "${{ steps.plan.outputs.plan_json }}"),
+];
+
+fn job_exports_primary_mutation_plan_outputs(job: &WorkflowJob) -> bool {
+    job.outputs.len() == REQUIRED_PRIMARY_MUTATION_PLAN_OUTPUTS.len()
+        && REQUIRED_PRIMARY_MUTATION_PLAN_OUTPUTS
+            .iter()
+            .all(|(key, expected)| job.outputs.get(*key).map(String::as_str) == Some(*expected))
+}
+
 fn validate_primary_mutation_plan_job(
     job: &WorkflowJob,
     primary_runner: &str,
@@ -1159,6 +1174,7 @@ fn validate_primary_mutation_plan_job(
             .is_some_and(|mins| mins <= MAX_PRIMARY_MUTATION_PLAN_TIMEOUT_MINUTES)
         || !job.env.is_empty()
         || !job.needs.is_empty()
+        || !job_exports_primary_mutation_plan_outputs(job)
         || job.runs_on.as_deref() != Some(primary_runner)
         || job.strategy_fail_fast.is_some()
         || job.has_matrix_include
@@ -6790,5 +6806,52 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             ),
             Err("unsupported-workflow-yaml".to_owned())
         );
+
+        // Regression tests for mutation-plan job exported output map bindings:
+        // constant value, missing key, extra key, renamed key, wrong producer step id,
+        // swapped mapping, and omitted outputs block must all be rejected.
+        for bad_outputs_ci in [
+            SAMPLE_CI.replace(
+                "      mode: ${{ steps.plan.outputs.mode }}\n",
+                "      mode: skip\n",
+            ),
+            SAMPLE_CI.replace(
+                "      shards: ${{ steps.plan.outputs.shards }}\n",
+                "      shards: \"[]\"\n",
+            ),
+            SAMPLE_CI.replace("      reason: ${{ steps.plan.outputs.reason }}\n", ""),
+            SAMPLE_CI.replace(
+                "      plan_json: ${{ steps.plan.outputs.plan_json }}\n",
+                "      plan_json: ${{ steps.plan.outputs.plan_json }}\n      extra: ${{ steps.plan.outputs.extra }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      mode: ${{ steps.plan.outputs.mode }}\n",
+                "      plan_mode: ${{ steps.plan.outputs.mode }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n",
+                "      plan_digest: ${{ steps.other.outputs.plan_digest }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      mode: ${{ steps.plan.outputs.mode }}\n",
+                "      mode: ${{ steps.plan.outputs.reason }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n",
+                "",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &bad_outputs_ci,
+                    "1.100.1",
+                ),
+                Err("ci-matrix-job-drift".to_owned()),
+                "expected ci-matrix-job-drift for mutated mutation-plan outputs:\n{bad_outputs_ci}"
+            );
+        }
     }
 }

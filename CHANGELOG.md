@@ -19,7 +19,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   confinement (`xtask`, `.github/workflows/ci.yml`):**
   - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured
     diagnostics (mode, reason, changed-path classification, affected packages, reverse-dependency
-    closure, closure target ratio, and preparation failure class) strictly outside the repository
+    closure, closure/selected/declared target counts, shard count, and preparation failure class)
+    strictly outside the repository
     checkout and outside canonical plan stdout while keeping the canonical plan schema, digest,
     modes, and reasons byte-identical.
   - Wired the CI `mutation-plan` job to write diagnostics under `${RUNNER_TEMP}` and append a
