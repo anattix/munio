@@ -102,3 +102,23 @@ advisory_review_required = true
 recheck_at = ["tool-update", "before-release"]
 matching_wasm_bindgen_cli_and_library_required = true
 browser_and_webdriver_pins_required = true
+
+[github_actions.checkout]
+repository = "actions/checkout"
+version = "v4.2.2"
+commit = "11bd71901bbe5b1630ceea73d27597364c9af683"
+
+[github_actions.dependency-review-action]
+repository = "actions/dependency-review-action"
+version = "v5.0.1"
+commit = "bbc44d14a204704ccc493733616cd1e93a0321ec"
+
+[github_actions.codeql-upload-sarif]
+repository = "github/codeql-action/upload-sarif"
+version = "v4.39.7"
+commit = "536ab0cf61cdc964bbc218ac93b5274e7c297b2c"
+
+[github_actions.scorecard-action]
+repository = "ossf/scorecard-action"
+version = "v2.6.0"
+commit = "23f22cd43608bae7a1f1fa2603d7314dee9538a5"

@@ -1,0 +1,29 @@
+# Advisory security automation: flags vulnerable dependency diffs on pull requests.
+# Merge-blocking supply-chain enforcement is provided by `Supply-Chain Gates` in `.github/workflows/ci.yml`
+# as required by `.github/rulesets/branches.json`.
+name: Dependency Review
+
+on:
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+jobs:
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Review dependency diff
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never

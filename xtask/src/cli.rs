@@ -68,6 +68,14 @@ pub(crate) struct DepsUpdateArgs<'a> {
     pub(crate) min_age_days: u64,
 }
 
+/// Parsed arguments for `xtask deps-age`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DepsAgeArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) diff_base: &'a str,
+    pub(crate) offline: bool,
+}
+
 /// Parsed arguments for `xtask ci`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CiArgs<'a> {
@@ -626,6 +634,64 @@ pub(crate) fn parse_deps_update_args<'a>(args: &'a [String]) -> Result<DepsUpdat
     Ok(DepsUpdateArgs {
         as_of,
         min_age_days,
+    })
+}
+
+/// Parse arguments for `xtask deps-age` (`--check`, `--diff-base <rev>`, `--root <dir>`,
+/// `--offline`).
+pub(crate) fn parse_deps_age_args<'a>(
+    args: &'a [String],
+    default_root: &Path,
+) -> Result<DepsAgeArgs<'a>, String> {
+    let mut check = false;
+    let mut root: Option<PathBuf> = None;
+    let mut diff_base: Option<&'a str> = None;
+    let mut offline = false;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--check" => {
+                if check {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                check = true;
+            }
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--diff-base" => {
+                if diff_base.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-diff-base-argument")?;
+                validate_git_rev_arg(val)?;
+                diff_base = Some(val);
+            }
+            "--offline" => {
+                if offline {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                offline = true;
+            }
+            _ => return Err("unknown-deps-age-flag".to_owned()),
+        }
+    }
+
+    if !check {
+        return Err("deps-age-requires-check-flag".to_owned());
+    }
+    let diff_base = diff_base.ok_or_else(|| "missing-diff-base-argument".to_owned())?;
+    Ok(DepsAgeArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        diff_base,
+        offline,
     })
 }
 
@@ -1843,7 +1909,6 @@ mod tests {
         assert!(validate_tightening_override("KANI_T", Some("abc"), 120).is_err());
         assert!(validate_tightening_override("KANI_T", Some("121"), 120).is_err());
     }
-
     #[test]
     fn parse_notice_args_enforces_exact_mode_and_flags() {
         let def = Path::new("/default");
@@ -1879,6 +1944,114 @@ mod tests {
                 parse_notice_args(&args, def),
                 Err(expected.to_owned()),
                 "notice({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_deps_age_args_validates_required_and_optional_flags() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_deps_age_args(&vec_s(&["--check", "--diff-base", "origin/main"]), def),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/default"),
+                diff_base: "origin/main",
+                offline: false,
+            })
+        );
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--check",
+                    "--root",
+                    "/repo",
+                    "--diff-base",
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "--offline",
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/repo"),
+                diff_base: "0123456789abcdef0123456789abcdef01234567",
+                offline: true,
+            })
+        );
+        for (args, expected) in [
+            (
+                vec_s(&["--diff-base", "main"]),
+                "deps-age-requires-check-flag",
+            ),
+            (vec_s(&["--check"]), "missing-diff-base-argument"),
+            (
+                vec_s(&["--check", "--diff-base"]),
+                "missing-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "--bad"]),
+                "missing-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "a..b"]),
+                "invalid-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "main", "--check"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "main", "--root"]),
+                "missing-root-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--diff-base",
+                    "main",
+                    "--root",
+                    "/a",
+                    "--root",
+                    "/b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "a", "--diff-base", "b"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--diff-base",
+                    "main",
+                    "--as-of",
+                    "2026-12-27T00:00:00Z",
+                ]),
+                "unknown-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--diff-base",
+                    "main",
+                    "--pubtime-fixture",
+                    "a.json",
+                ]),
+                "unknown-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "main", "--offline", "--offline"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "main", "--unknown"]),
+                "unknown-deps-age-flag",
+            ),
+        ] {
+            assert_eq!(
+                parse_deps_age_args(&args, def),
+                Err(expected.to_owned()),
+                "deps-age({args:?})"
             );
         }
     }

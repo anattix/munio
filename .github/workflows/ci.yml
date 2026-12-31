@@ -363,6 +363,14 @@ jobs:
         run: cargo deny --locked --offline --all-features check
       - name: Cargo vet check
         run: cargo vet --locked
+      - name: Dependency minimum publish age check
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${PR_BASE_SHA}" | grep -Eq '^[0-9a-f]{40}$'
+          cargo xtask deps-age --check --diff-base "${PR_BASE_SHA}"
 
   # Internal fan-out jobs aggregated by the required `Coverage & Mutation Gates` check below.
   coverage-check:

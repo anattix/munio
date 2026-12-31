@@ -1,0 +1,82 @@
+# Advisory security automation: publishes cargo-deny SARIF alerts to GitHub code scanning.
+# Merge-blocking supply-chain enforcement is provided by `Supply-Chain Gates` in `.github/workflows/ci.yml`
+# as required by `.github/rulesets/branches.json`.
+name: Security Scan
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+jobs:
+  cargo-deny-sarif:
+    name: Cargo Deny SARIF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Provision pinned cargo-deny
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
+          python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.22.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1
+      - name: Fetch locked dependencies, advisory database, and generate validated SARIF
+        id: cargo-deny-sarif
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo deny --locked --all-features fetch db
+          sarif_file="${RUNNER_TEMP}/cargo-deny.sarif"
+          deny_rc=0
+          cargo deny --locked --offline --all-features --format sarif check > "${sarif_file}" || deny_rc=$?
+          python3 -c '
+          import json, pathlib, sys
+          path = pathlib.Path(sys.argv[1])
+          raw = path.read_text(encoding="utf-8")
+          if not raw.strip():
+              raise SystemExit("empty cargo-deny SARIF output")
+          doc = json.loads(raw)
+          if not isinstance(doc, dict) or doc.get("version") != "2.1.0":
+              raise SystemExit("invalid SARIF version")
+          runs = doc.get("runs")
+          if not isinstance(runs, list) or not runs:
+              raise SystemExit("missing SARIF runs")
+          first = runs[0]
+          driver = (first.get("tool") or {}).get("driver") if isinstance(first, dict) else None
+          if not isinstance(driver, dict) or not isinstance(driver.get("name"), str) or not driver["name"]:
+              raise SystemExit("missing SARIF tool driver")
+          if not isinstance(first.get("results"), list):
+              raise SystemExit("missing SARIF results list")
+          ' "${sarif_file}"
+          printf 'deny_rc=%s\n' "${deny_rc}" >> "${GITHUB_OUTPUT}"
+      - name: Upload cargo-deny SARIF
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          sarif_file: ${{ runner.temp }}/cargo-deny.sarif
+          category: cargo-deny
+      - name: Enforce cargo-deny exit status
+        env:
+          DENY_RC: ${{ steps.cargo-deny-sarif.outputs.deny_rc }}
+        run: |
+          set -euo pipefail
+          if [ "${DENY_RC}" != "0" ]; then
+            exit "${DENY_RC}"
+          fi

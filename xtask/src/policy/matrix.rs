@@ -1034,6 +1034,38 @@ fn step_runs_supply_chain_vet_check(step: &WorkflowStep) -> bool {
     lines == ["cargo vet --locked"]
 }
 
+fn step_runs_supply_chain_deps_age_check(step: &WorkflowStep) -> bool {
+    let shell_ok = step.shell.is_none() || step.shell.as_deref() == Some("bash");
+    if step.id.is_some()
+        || step.uses.is_some()
+        || step.if_expr.as_deref() != Some("github.event_name == 'pull_request'")
+        || !shell_ok
+        || is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        || step.env.len() != 1
+    {
+        return false;
+    }
+    let Some(base_var) = find_env_var_for_expr(&step.env, "github.event.pull_request.base.sha")
+    else {
+        return false;
+    };
+    if !is_valid_shell_ident(base_var) {
+        return false;
+    }
+    let Some(script) = step.run.as_deref() else {
+        return false;
+    };
+    let Ok(lines) = parse_exact_logical_shell_lines(script) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail".to_owned(),
+            format!("printf '%s' \"${{{base_var}}}\" | grep -Eq '^[0-9a-f]{{40}}$'"),
+            format!("cargo xtask deps-age --check --diff-base \"${{{base_var}}}\""),
+        ]
+}
+
 fn step_runs_primary_kani_shard(step: &WorkflowStep) -> bool {
     if step.env.len() != 1 {
         return false;
@@ -1461,6 +1493,7 @@ fn validate_primary_supply_chain_job(
         save_registry,
         deny_check,
         vet_check,
+        deps_age_check,
     ] = job.steps.as_slice()
     else {
         return false;
@@ -1477,6 +1510,7 @@ fn validate_primary_supply_chain_job(
         && step_saves_locked_registry_cache(save_registry)
         && step_runs_supply_chain_deny_check(deny_check)
         && step_runs_supply_chain_vet_check(vet_check)
+        && step_runs_supply_chain_deps_age_check(deps_age_check)
 }
 
 fn validate_primary_coverage_job(
@@ -2629,6 +2663,14 @@ jobs:
         run: cargo deny --locked --offline --all-features check
       - name: Cargo vet check
         run: cargo vet --locked
+      - name: Dependency minimum publish age check
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'
+          cargo xtask deps-age --check --diff-base \"${PR_BASE_SHA}\"
   coverage-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -4194,6 +4236,22 @@ jobs:
             SAMPLE_CI.replace(
                 "      - name: Cargo vet check\n        run: cargo vet --locked\n",
                 "",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Dependency minimum publish age check\n        if: github.event_name == 'pull_request'\n",
+                "      - name: Dependency minimum publish age check\n        if: github.event_name == 'push'\n",
+            ),
+            SAMPLE_CI.replace(
+                "          cargo xtask deps-age --check --diff-base \"${PR_BASE_SHA}\"\n",
+                "          cargo xtask deps-age --check --diff-base origin/main\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Dependency minimum publish age check\n",
+                "      - name: Dependency minimum publish age check\n        continue-on-error: true\n",
             ),
             // Primary `coverage-check` job & step drift.
             SAMPLE_CI.replace(
@@ -6593,6 +6651,22 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 "          if [ \"${PG_MATRIX_RESULT}\" != \"success\" ]; then\n",
                 "          if [ \"${PG_MATRIX_RESULT}\" == \"failure\" ]; then\n",
             ),
+            SAMPLE_CI.replace(
+                "      - name: Dependency minimum publish age check\n",
+                "      - name: Dependency minimum publish age check\n        id: deps-age\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Dependency minimum publish age check\n",
+                "      - name: Dependency minimum publish age check\n        shell: sh\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Dependency minimum publish age check\n",
+                "      - name: Dependency minimum publish age check\n        continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          EXTRA: \"1\"\n",
+            ),
         ] {
             assert_ne!(drifted, SAMPLE_CI);
             assert_eq!(
@@ -6607,6 +6681,54 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 "expected ci-matrix-job-drift for drifted workflow"
             );
         }
+        let explicit_bash_deps_age = SAMPLE_CI.replace(
+            "      - name: Dependency minimum publish age check\n",
+            "      - name: Dependency minimum publish age check\n        shell: bash\n",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &explicit_bash_deps_age,
+                "1.100.1",
+            ),
+            Ok(())
+        );
+
+        let mut base_step = WorkflowStep {
+            id: None,
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            if_expr: Some("github.event_name == 'pull_request'".to_owned()),
+            shell: None,
+            continue_on_error: None,
+            env: BTreeMap::from([(
+                "PR_BASE_SHA".to_owned(),
+                "${{ github.event.pull_request.base.sha }}".to_owned(),
+            )]),
+            run: Some(
+                "set -euo pipefail\n\
+                 printf '%s' \"${PR_BASE_SHA}\" | grep -Eq '^[0-9a-f]{40}$'\n\
+                 cargo xtask deps-age --check --diff-base \"${PR_BASE_SHA}\"\n"
+                    .to_owned(),
+            ),
+        };
+        assert!(step_runs_supply_chain_deps_age_check(&base_step));
+        base_step.shell = Some("bash".to_owned());
+        assert!(step_runs_supply_chain_deps_age_check(&base_step));
+        base_step.shell = Some("sh".to_owned());
+        assert!(!step_runs_supply_chain_deps_age_check(&base_step));
+        base_step.shell = None;
+        base_step.uses = Some("actions/checkout@deadbeef".to_owned());
+        assert!(!step_runs_supply_chain_deps_age_check(&base_step));
+        base_step.uses = None;
+        base_step.id = Some("deps-age".to_owned());
+        assert!(!step_runs_supply_chain_deps_age_check(&base_step));
+        base_step.id = None;
+        base_step.continue_on_error = Some("true".to_owned());
+        assert!(!step_runs_supply_chain_deps_age_check(&base_step));
         Ok(())
     }
 

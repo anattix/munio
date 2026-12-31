@@ -152,13 +152,17 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "governance/legal-register.toml",
         "governance/ownership.toml",
         ".github/CODEOWNERS",
+        ".github/dependabot.yml",
         ".github/labels.json",
         ".github/actions/verify-cargo-config/action.yml",
         ".github/rulesets/branches.json",
         ".github/rulesets/tags.json",
         ".github/workflows/ci.yml",
+        ".github/workflows/dependency-review.yml",
         ".github/workflows/pr-metadata.yml",
         ".github/workflows/scheduled.yml",
+        ".github/workflows/scorecard.yml",
+        ".github/workflows/security-scan.yml",
         "xtask/src/quality.rs",
         "xtask/src/main.rs",
         "xtask/src/lib.rs",
@@ -483,8 +487,28 @@ fn normative_governance_cases_fixture_has_16_cases_and_all_match() -> Result<(),
                 kept.push_str(&gates);
                 kept
             };
-            fs::write(seed.join("ci/gates.toml"), final_gates)
+            fs::write(seed.join("ci/gates.toml"), &final_gates)
                 .map_err(|e| format!("write gates: {e}"))?;
+            // Keep `.github/dependabot.yml` cooldown aligned when a fixture overrides
+            // `[dependency_updates].minimum_publish_age_days`, so cooldown-projection cases
+            // isolate Cargo cooldown validation cleanly.
+            if let Some(days) = final_gates.lines().find_map(|line| {
+                let trimmed = line.trim();
+                trimmed
+                    .strip_prefix("minimum_publish_age_days")
+                    .and_then(|rest| rest.trim().strip_prefix('='))
+                    .map(|val| val.trim())
+            }) && days.bytes().all(|b| b.is_ascii_digit())
+                && !days.is_empty()
+            {
+                let dep_path = seed.join(".github/dependabot.yml");
+                let dep_raw = fs::read_to_string(&dep_path)
+                    .map_err(|e| format!("read seed dependabot: {e}"))?;
+                let dep_updated =
+                    dep_raw.replace("default-days: 7", &format!("default-days: {days}"));
+                fs::write(&dep_path, dep_updated)
+                    .map_err(|e| format!("write seed dependabot: {e}"))?;
+            }
         }
         if let Some(gk) = parse_json_string_field(case, "gatekeeper_toml") {
             fs::write(seed.join("governance/gatekeeper.toml"), gk)
@@ -787,6 +811,7 @@ fn is_process_alive(pid: &str) -> Result<bool, String> {
 #[cfg(unix)]
 const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/cli.rs",
+    "xtask/src/deps_age.rs",
     "xtask/src/policy/mod.rs",
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/matrix.rs",
@@ -1156,13 +1181,17 @@ impl CiFullFixture {
             "governance/legal-register.toml",
             "governance/ownership.toml",
             ".github/CODEOWNERS",
+            ".github/dependabot.yml",
             ".github/labels.json",
             ".github/actions/verify-cargo-config/action.yml",
             ".github/rulesets/branches.json",
             ".github/rulesets/tags.json",
             ".github/workflows/ci.yml",
+            ".github/workflows/dependency-review.yml",
             ".github/workflows/pr-metadata.yml",
             ".github/workflows/scheduled.yml",
+            ".github/workflows/scorecard.yml",
+            ".github/workflows/security-scan.yml",
             "xtask/src/quality.rs",
             "xtask/src/main.rs",
             "xtask/src/lib.rs",
@@ -12862,26 +12891,15 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
     );
     fs::remove_file(&legacy_md).map_err(|e| format!("remove legacy.md: {e}"))?;
 
-    // Undeclared label, sequence-entry block-scalar sibling, or flow mapping in
-    // `.github/dependabot.yml` fails closed.
+    // Undeclared label in `.github/dependabot.yml` fails closed, cooldown bypass keys in
+    // `.github/dependabot.yml` fail closed, and any alternate `.github/dependabot.yaml` fails
+    // closed as a forbidden Dependabot config path.
     let dependabot_path = seed.join(".github/dependabot.yml");
+    let orig_dependabot =
+        fs::read_to_string(&dependabot_path).map_err(|e| format!("read dependabot: {e}"))?;
     fs::write(
         &dependabot_path,
-        "version: 2\nupdates:\n  - description: |\n      text\n    labels: [\"kind/after-block\"]\n",
-    )
-    .map_err(|e| format!("write block-scalar sibling dependabot: {e}"))?;
-    let err = run_policy_check_clean_env(seed_str)
-        .err()
-        .ok_or_else(|| "expected undeclared-yaml-label after seq block scalar".to_owned())?;
-    assert!(
-        err.starts_with("undeclared-yaml-label: ")
-            && err.contains(".github/dependabot.yml")
-            && err.contains("kind/after-block"),
-        "unexpected error: {err}"
-    );
-    fs::write(
-        &dependabot_path,
-        "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels:\n      - \"kind/missing\"\n",
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 7\n    open-pull-requests-limit: 1\n    labels:\n      - \"kind/missing\"\n",
     )
     .map_err(|e| format!("write bad dependabot: {e}"))?;
     let err = run_policy_check_clean_env(seed_str)
@@ -12893,22 +12911,35 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
             && err.contains("kind/missing"),
         "unexpected error: {err}"
     );
-    fs::write(
-        &dependabot_path,
-        "version: 2\nupdates:\n  - { package-ecosystem: cargo, labels: [\"kind/nope\"] }\n",
-    )
-    .map_err(|e| format!("write flow-mapping dependabot: {e}"))?;
-    let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
-        "expected invalid-yaml-labels failure on flow-mapping dependabot".to_owned()
-    })?;
+    for bypass in [
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 7\n      exclude:\n        - \"actions/*\"\n    open-pull-requests-limit: 1\n",
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 7\n      semver-major-days: 0\n    open-pull-requests-limit: 1\n",
+    ] {
+        fs::write(&dependabot_path, bypass)
+            .map_err(|e| format!("write cooldown-bypass dependabot: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str)
+            .err()
+            .ok_or_else(|| "expected dependabot-cooldown-mismatch".to_owned())?;
+        assert_eq!(err, "dependabot-cooldown-mismatch");
+    }
+    fs::write(&dependabot_path, &orig_dependabot)
+        .map_err(|e| format!("restore dependabot: {e}"))?;
+
+    let dependabot_yaml_path = seed.join(".github/dependabot.yaml");
+    fs::write(&dependabot_yaml_path, &orig_dependabot)
+        .map_err(|e| format!("write alternate dependabot.yaml: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected forbidden-dependabot-config-path on dependabot.yaml".to_owned())?;
     assert!(
-        err.starts_with("invalid-yaml-labels: ") && err.contains(".github/dependabot.yml"),
+        err.starts_with("forbidden-dependabot-config-path: ")
+            && err.contains(".github/dependabot.yaml"),
         "unexpected error: {err}"
     );
-    fs::remove_file(&dependabot_path).map_err(|e| format!("remove dependabot: {e}"))?;
+    fs::remove_file(&dependabot_yaml_path).map_err(|e| format!("remove dependabot.yaml: {e}"))?;
 
     // Optional `.github/release.{yml,yaml}` validates declared labels (admitting `*` wildcard),
-    // while failing closed on undeclared labels and non-regular paths.
+    // including sequence-entry block-scalar siblings and flow-mapping rejection.
     for rel in [".github/release.yml", ".github/release.yaml"] {
         let release_path = seed.join(rel);
         fs::write(
@@ -12935,24 +12966,68 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
         fs::remove_file(&release_path).map_err(|e| format!("remove {rel}: {e}"))?;
     }
 
-    // Dangling optional-file symlink fails closed with path context instead of being skipped.
+    let release_yaml_path = seed.join(".github/release.yaml");
+    fs::write(
+        &release_yaml_path,
+        "changelog:\n  categories:\n    - title: |\n        text\n      labels: [\"kind/after-block\"]\n",
+    )
+    .map_err(|e| format!("write block-scalar sibling release.yaml: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label after seq block scalar".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ")
+            && err.contains(".github/release.yaml")
+            && err.contains("kind/after-block"),
+        "unexpected error: {err}"
+    );
+    fs::write(
+        &release_yaml_path,
+        "changelog:\n  categories:\n    - { title: Bad, labels: [\"kind/nope\"] }\n",
+    )
+    .map_err(|e| format!("write flow-mapping release.yaml: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+        "expected invalid-yaml-labels failure on flow-mapping release.yaml".to_owned()
+    })?;
+    assert!(
+        err.starts_with("invalid-yaml-labels: ") && err.contains(".github/release.yaml"),
+        "unexpected error: {err}"
+    );
+    fs::remove_file(&release_yaml_path).map_err(|e| format!("remove release.yaml: {e}"))?;
+
+    // Dangling optional-file symlink fails closed with path context instead of being skipped,
+    // and dangling `.github/dependabot.yaml` symlink fails closed as a forbidden Dependabot path.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
 
-        let dangling_dep = seed.join(".github/dependabot.yml");
+        let dangling_dep = seed.join(".github/dependabot.yaml");
         symlink(seed.join("does-not-exist.yml"), &dangling_dep)
-            .map_err(|e| format!("symlink dangling dependabot: {e}"))?;
+            .map_err(|e| format!("symlink dangling dependabot.yaml: {e}"))?;
         let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
-            "expected unsupported-label-config-path on dangling symlink".to_owned()
+            "expected forbidden-dependabot-config-path on dangling dependabot.yaml".to_owned()
         })?;
         assert!(
-            err.starts_with("unsupported-label-config-path: ")
-                && err.contains(".github/dependabot.yml"),
+            err.starts_with("forbidden-dependabot-config-path: ")
+                && err.contains(".github/dependabot.yaml"),
             "unexpected error: {err}"
         );
         fs::remove_file(&dangling_dep)
-            .map_err(|e| format!("remove dangling dependabot symlink: {e}"))?;
+            .map_err(|e| format!("remove dangling dependabot.yaml symlink: {e}"))?;
+
+        let dangling_rel = seed.join(".github/release.yaml");
+        symlink(seed.join("does-not-exist.yml"), &dangling_rel)
+            .map_err(|e| format!("symlink dangling release.yaml: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+            "expected unsupported-label-config-path on dangling release.yaml".to_owned()
+        })?;
+        assert!(
+            err.starts_with("unsupported-label-config-path: ")
+                && err.contains(".github/release.yaml"),
+            "unexpected error: {err}"
+        );
+        fs::remove_file(&dangling_rel)
+            .map_err(|e| format!("remove dangling release.yaml symlink: {e}"))?;
     }
 
     // Standalone CR and Unicode line separators fail closed across YAML and Markdown issue
@@ -13438,5 +13513,365 @@ assert non_ascii_undeclared == sorted(["STRASSE", "Straße", "\u212aind/bug"]), 
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn policy_check_enforces_dependabot_and_security_workflows_contract() -> Result<(), String> {
+    let seed = make_temp_seed("dependabot-security-workflows")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Baseline seed with tracked dependabot.yml + security workflows passes `policy-check`.
+    run_policy_check_clean_env(seed_str)?;
+
+    // 1. Dependabot for Cargo is forbidden (prevents unvetted dependency churn).
+    let dependabot_path = seed.join(".github/dependabot.yml");
+    let orig_dependabot =
+        fs::read_to_string(&dependabot_path).map_err(|e| format!("read dependabot: {e}"))?;
+    fs::write(
+        &dependabot_path,
+        "version: 2\nupdates:\n  - package-ecosystem: \"cargo\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 7\n    open-pull-requests-limit: 1\n",
+    )
+    .map_err(|e| format!("write cargo dependabot: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("forbidden-dependabot-ecosystem".to_owned())
+    );
+
+    // 2. Cooldown drift from `ci/gates.toml` `[dependency_updates].minimum_publish_age_days` fails closed.
+    fs::write(
+        &dependabot_path,
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 3\n    open-pull-requests-limit: 1\n",
+    )
+    .map_err(|e| format!("write drifted cooldown dependabot: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("dependabot-cooldown-mismatch".to_owned())
+    );
+    // 2b. Omitting `schedule:` in `.github/dependabot.yml` fails closed.
+    fs::write(
+        &dependabot_path,
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    cooldown:\n      default-days: 7\n    open-pull-requests-limit: 1\n",
+    )
+    .map_err(|e| format!("write scheduleless dependabot: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("invalid-dependabot-config".to_owned())
+    );
+    fs::write(&dependabot_path, &orig_dependabot)
+        .map_err(|e| format!("restore dependabot: {e}"))?;
+
+    // 3. `dependency-review.yml` must not request `security-events: write` (top-level or job-level).
+    let dep_review_path = seed.join(".github/workflows/dependency-review.yml");
+    let orig_dep_review = fs::read_to_string(&dep_review_path)
+        .map_err(|e| format!("read dependency-review.yml: {e}"))?;
+    let escalated = orig_dep_review.replace(
+        "  contents: read\n",
+        "  contents: read\n  security-events: write\n",
+    );
+    assert_ne!(escalated, orig_dep_review);
+    fs::write(&dep_review_path, &escalated)
+        .map_err(|e| format!("write escalated dependency-review.yml: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str)
+            .is_err_and(|e| e.contains("missing-readonly-permissions")),
+        "dependency-review.yml must not escalate top-level permissions to security-events: write"
+    );
+    let escalated_job = orig_dep_review.replace(
+        "    runs-on: ubuntu-24.04\n",
+        "    runs-on: ubuntu-24.04\n    permissions:\n      security-events: write\n",
+    );
+    assert_ne!(escalated_job, orig_dep_review);
+    fs::write(&dep_review_path, &escalated_job)
+        .map_err(|e| format!("write job-escalated dependency-review.yml: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("forbidden-job-permission")),
+        "dependency-review.yml must not escalate job permissions to security-events: write"
+    );
+    fs::write(&dep_review_path, &orig_dep_review)
+        .map_err(|e| format!("restore dependency-review.yml: {e}"))?;
+
+    // 4. `security-scan.yml` must not request `contents: write` or `id-token: write`.
+    let sec_scan_path = seed.join(".github/workflows/security-scan.yml");
+    let orig_sec_scan =
+        fs::read_to_string(&sec_scan_path).map_err(|e| format!("read security-scan.yml: {e}"))?;
+    let escalated_sec =
+        orig_sec_scan.replacen("      contents: read\n", "      contents: write\n", 1);
+    assert_ne!(escalated_sec, orig_sec_scan);
+    fs::write(&sec_scan_path, &escalated_sec)
+        .map_err(|e| format!("write escalated security-scan.yml: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("forbidden-job-permission")),
+        "security-scan.yml must not escalate job permissions to contents: write"
+    );
+    let escalated_sec_id_token = orig_sec_scan.replace(
+        "      security-events: write\n",
+        "      security-events: write\n      id-token: write\n",
+    );
+    assert_ne!(escalated_sec_id_token, orig_sec_scan);
+    fs::write(&sec_scan_path, &escalated_sec_id_token)
+        .map_err(|e| format!("write id-token escalated security-scan.yml: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("forbidden-job-permission")),
+        "security-scan.yml must not escalate job permissions to id-token: write"
+    );
+    fs::write(&sec_scan_path, &orig_sec_scan)
+        .map_err(|e| format!("restore security-scan.yml: {e}"))?;
+
+    // 4b. `scorecard.yml` must not request `contents: write` at job level.
+    let scorecard_path = seed.join(".github/workflows/scorecard.yml");
+    let orig_scorecard =
+        fs::read_to_string(&scorecard_path).map_err(|e| format!("read scorecard.yml: {e}"))?;
+    let escalated_scorecard =
+        orig_scorecard.replacen("      contents: read\n", "      contents: write\n", 1);
+    assert_ne!(escalated_scorecard, orig_scorecard);
+    fs::write(&scorecard_path, &escalated_scorecard)
+        .map_err(|e| format!("write escalated scorecard.yml: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("forbidden-job-permission")),
+        "scorecard.yml must not escalate job permissions to contents: write"
+    );
+    fs::write(&scorecard_path, &orig_scorecard)
+        .map_err(|e| format!("restore scorecard.yml: {e}"))?;
+
+    // 4c. Drifting an action SHA or input in security workflows fails closed against `ci/tools.lock.toml`.
+    let drifted_dep_review =
+        orig_dep_review.replace("fail-on-severity: high", "fail-on-severity: critical");
+    assert_ne!(drifted_dep_review, orig_dep_review);
+    fs::write(&dep_review_path, &drifted_dep_review)
+        .map_err(|e| format!("write drifted dependency-review.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("dependency-review-workflow-drift".to_owned())
+    );
+    fs::write(&dep_review_path, &orig_dep_review)
+        .map_err(|e| format!("restore dependency-review.yml: {e}"))?;
+
+    // 5. Missing `.github/dependabot.yml` fails closed.
+    fs::remove_file(&dependabot_path).map_err(|e| format!("remove dependabot: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err(),
+        "missing .github/dependabot.yml must fail closed"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn deps_age_cli_subcommand_checks_live_repo_head_and_rejects_bad_args() -> Result<(), String> {
+    let seed = make_temp_seed("deps-age-cli")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Missing `--check` fails closed on every OS.
+    let missing_check = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["deps-age", "--root", seed_str])
+        .output()
+        .map_err(|e| format!("spawn xtask deps-age without --check: {e}"))?;
+    assert!(
+        !missing_check.status.success(),
+        "deps-age without --check must fail closed"
+    );
+
+    // Invalid `--diff-base` fails closed on every OS.
+    let bad_base = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "deps-age",
+            "--check",
+            "--root",
+            seed_str,
+            "--diff-base",
+            "-bad",
+        ])
+        .output()
+        .map_err(|e| format!("spawn xtask deps-age with bad diff-base: {e}"))?;
+    assert!(
+        !bad_base.status.success(),
+        "deps-age with option-like diff-base must fail closed"
+    );
+
+    // Clock/fixture bypass flags must be rejected fail-closed at the CLI boundary.
+    for forbidden_flag in [
+        ["--as-of", "2099-01-01T00:00:00Z"],
+        ["--pubtime-fixture", "fixture.json"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "deps-age",
+                "--check",
+                "--root",
+                seed_str,
+                "--diff-base",
+                "HEAD~1",
+                forbidden_flag[0],
+                forbidden_flag[1],
+            ])
+            .output()
+            .map_err(|e| format!("spawn xtask deps-age with {}: {e}", forbidden_flag[0]))?;
+        assert!(
+            !out.status.success(),
+            "deps-age must reject {} fail-closed",
+            forbidden_flag[0]
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let format_rfc3339_utc = |unix_secs: u64| -> String {
+            let days = (unix_secs / 86_400) as i64;
+            let rem = unix_secs % 86_400;
+            let hour = rem / 3_600;
+            let min = (rem % 3_600) / 60;
+            let sec = rem % 60;
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z.rem_euclid(146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = (yoe as i64) + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = y + i64::from(m <= 2);
+            format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+        };
+
+        let fake_bin_dir = seed.join("fake-bin");
+        fs::create_dir_all(&fake_bin_dir).map_err(|e| format!("mkdir fake-bin: {e}"))?;
+        let base_lock_path = seed.join("base-Cargo.lock");
+        let base_lock = "version = 4\n\n[[package]]\nname = \"old\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        fs::write(&base_lock_path, base_lock).map_err(|e| format!("write base lock: {e}"))?;
+        fs::write(seed.join("Cargo.lock"), base_lock)
+            .map_err(|e| format!("write head lock: {e}"))?;
+
+        let fake_git = fake_bin_dir.join("git");
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o755)
+            .open(&fake_git)
+            .map_err(|e| format!("create fake git: {e}"))?;
+        writeln!(
+            f,
+            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *:Cargo.lock) cat \"{}\" ;;\n  *:ci/gates.toml) cat \"{}\" ;;\n  *:governance/exceptions.toml) cat \"{}\" ;;\n  *:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac",
+            base_lock_path.display(),
+            seed.join("ci/gates.toml").display(),
+            seed.join("governance/exceptions.toml").display(),
+            seed.join("governance/identities.toml").display(),
+        )
+        .map_err(|e| format!("write fake git: {e}"))?;
+        drop(f);
+
+        let path_env = match std::env::var_os("PATH") {
+            Some(existing) => {
+                let mut combined = std::ffi::OsString::from(&fake_bin_dir);
+                combined.push(":");
+                combined.push(existing);
+                combined
+            }
+            None => std::ffi::OsString::from(&fake_bin_dir),
+        };
+
+        // 1. Unchanged Cargo.lock passes offline.
+        let ok_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "deps-age",
+                "--check",
+                "--root",
+                seed_str,
+                "--diff-base",
+                "HEAD~1",
+                "--offline",
+            ])
+            .env("PATH", &path_env)
+            .output()
+            .map_err(|e| format!("spawn xtask deps-age unchanged: {e}"))?;
+        if !ok_out.status.success() {
+            return Err(format!(
+                "xtask deps-age unchanged failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&ok_out.stdout),
+                String::from_utf8_lossy(&ok_out.stderr)
+            ));
+        }
+
+        // 2. Added fresh crate fails closed against real clock + CARGO_HOME sparse index cache.
+        let head_lock = "version = 4\n\n[[package]]\nname = \"old\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"fresh\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        fs::write(seed.join("Cargo.lock"), head_lock)
+            .map_err(|e| format!("write head lock with fresh: {e}"))?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("system clock before epoch: {e}"))?
+            .as_secs();
+        let recent_pubtime = format_rfc3339_utc(now_unix.saturating_sub(86_400));
+        let fake_cargo_home = seed.join("cargo-home");
+        let cache_dir = fake_cargo_home.join("registry/index/index.crates.io-test/.cache/fr/es");
+        fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir sparse cache: {e}"))?;
+        fs::write(
+            cache_dir.join("fresh"),
+            format!(r#"{{"name":"fresh","vers":"2.0.0","pubtime":"{recent_pubtime}"}}"#),
+        )
+        .map_err(|e| format!("write sparse cache entry: {e}"))?;
+
+        let fresh_fail = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "deps-age",
+                "--check",
+                "--root",
+                seed_str,
+                "--diff-base",
+                "HEAD~1",
+                "--offline",
+            ])
+            .env("PATH", &path_env)
+            .env("CARGO_HOME", &fake_cargo_home)
+            .output()
+            .map_err(|e| format!("spawn xtask deps-age fresh: {e}"))?;
+        assert!(
+            !fresh_fail.status.success(),
+            "deps-age must reject fresh crate via CLI"
+        );
+        let stderr_text = String::from_utf8_lossy(&fresh_fail.stderr);
+        assert!(
+            stderr_text.contains("dependency-publish-age: fresh 2.0.0"),
+            "unexpected stderr: {stderr_text}"
+        );
+
+        // 3. Unsupported non-crates.io source (git+) fails closed via CLI.
+        let git_lock = "version = 4\n\n[[package]]\nname = \"old\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"sneaky\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/repo.git#0123456789abcdef0123456789abcdef01234567\"\n";
+        fs::write(seed.join("Cargo.lock"), git_lock)
+            .map_err(|e| format!("write git head lock: {e}"))?;
+        let git_fail = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args([
+                "deps-age",
+                "--check",
+                "--root",
+                seed_str,
+                "--diff-base",
+                "HEAD~1",
+                "--offline",
+            ])
+            .env("PATH", &path_env)
+            .env("CARGO_HOME", &fake_cargo_home)
+            .output()
+            .map_err(|e| format!("spawn xtask deps-age git source: {e}"))?;
+        assert!(
+            !git_fail.status.success(),
+            "deps-age must reject non-crates.io git source via CLI"
+        );
+        let git_stderr = String::from_utf8_lossy(&git_fail.stderr);
+        assert!(
+            git_stderr.contains("unsupported-dependency-source: sneaky 0.1.0"),
+            "unexpected stderr: {git_stderr}"
+        );
+    }
+
     Ok(())
 }
