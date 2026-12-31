@@ -15,6 +15,48 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
+  `.github/PULL_REQUEST_TEMPLATE.md`):**
+  - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,
+    `feature-rfc.yml`, `security-hardening.yml`, `compliance-policy-pack.yml`, `question.yml`)
+    aligned with the declared `.github/labels.json` catalog, removed legacy `feature.yml`, and
+    kept `config.yml` scoped strictly to private vulnerability reporting with blank issues
+    disabled.
+  - Updated `.github/PULL_REQUEST_TEMPLATE.md` with structured classification, scope and risk,
+    CI-aligned verification evidence, and provenance/compliance checklists.
+- **Repository label catalog, contract validation, and idempotent sync tooling
+  (`.github/labels.json`, `ci/scripts/sync-labels.py`, `CONTRIBUTING.md`, `xtask`):**
+  - Added the canonical repository label catalog in `.github/labels.json` covering `kind/*`,
+    `area/*`, `priority/*`, `release/*`, `status/*`, and community labels with unique colors
+    disjoint from surviving default labels, and documented the label taxonomy and triage flow in
+    `CONTRIBUTING.md`.
+  - Added `labels-contract` validation in `xtask/src/policy/labels.rs` (wired into
+    `cargo xtask policy-check`) verifying strict JSON structure, ASCII case-folded name
+    uniqueness, taxonomy grammar, prefix-group consistency, color uniqueness and surviving
+    default-color exclusion, description length and neutrality hygiene, a pinned LF-normalized
+    SHA-256 digest for `ci/scripts/sync-labels.py`, and fail-closed cross-file label declarations
+    across `.github/ISSUE_TEMPLATE/*.{yml,yaml,md}` (including Markdown YAML front-matter
+    validation with unterminated-fence rejection and rejection of standalone CR and Unicode line
+    separators across YAML and Markdown templates), optional `.github/dependabot.{yml,yaml}`, and
+    optional `.github/release.{yml,yaml}` (admitting GitHub's `"*"` catch-all release-notes
+    wildcard), rejecting symlinks and non-regular config paths with file-scoped diagnostics.
+  - Added `ci/scripts/sync-labels.py`, an idempotent dry-run-by-default label synchronization
+    script using the `gh` CLI that validates strict GitHub `owner/repo` syntax, rejects symlinks
+    and non-regular catalog paths before opening, matches live labels case-insensitively, refuses
+    ambiguous rename conflicts before applying mutations, renames standard default labels in
+    place, upserts catalog colors and descriptions, re-fetches live labels after apply to report
+    undeclared labels with all-state usage counts (even after partial apply failure), and never
+    deletes labels.
+- **Pull-request mutation shard parallelism cap (`ci/gates.toml`, `.github/workflows/ci.yml`,
+  `xtask`):**
+  - Added `[ci_capacity].pr_mutation_max_parallel` (`36`) in `ci/gates.toml` and pinned
+    `max-parallel: ${{ github.event_name == 'pull_request' && 36 || 64 }}` on the
+    `mutation-shards` strategy in `.github/workflows/ci.yml` so full-fallback pull requests leave
+    runner capacity available for `main` while `push` and `schedule` runs stay uncapped at `64`.
+  - Extended `cargo xtask policy-check` so `strategy.max-parallel` is admitted solely on
+    `mutation-shards` as the exact pinned expression bound to `[ci_capacity].pr_mutation_max_parallel`
+    (`1..=64`), rejecting bare literals, arbitrary expressions, duplicate keys, or `max-parallel`
+    declarations on any other job.
 - **Canonical Apache-2.0 `LICENSE` text and deterministic `NOTICE` generation (`LICENSE`,
   `NOTICE`, `.gitattributes`, `governance/legal-register.toml`, `xtask`):**
   - Replaced `LICENSE` with the verbatim 11,357-byte Apache License, Version 2.0 text (LF-only,
@@ -28,6 +70,42 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Linux privileged host adapter backend and local IPC transport (`munio-host-linux`, `xtask`, `ci/gates.toml`, `governance/exceptions.toml`, `supply-chain/config.toml`):**
   - Added the `#![forbid(unsafe_code)]` `munio-host-linux` crate implementing `munio_host::HostStepBackend` for all seven typed host actions (`InspectFacts`, `ManageFile`, `ApplyPolicySetting`, `ManageService`, `ManagePackage`, `ScheduleReboot`, and `VerifyPostcondition`), fail-closed Linux path/mode/identifier/sysctl confinement (supporting dot- and slash-separated `sysctl(8)` encodings), deterministic Linux `os-release` (`/etc/os-release` with `/usr/lib/os-release` fallback), `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/sys/kernel/random/boot_id`, `/sys/class/net`, and security-posture evidence parsers, monotonic deadline-bounded Unix domain socket IPC and `SO_PEERCRED` peer-identity validation, and target-gated Linux OS adapters using safe `rustix` (`O_PATH | O_NOFOLLOW` leaf verification, `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` and `ENOSYS`/`EPERM` fallback to dirfd-anchored `O_NOFOLLOW` `openat`, trusted ancestor-walk directory authority checks, sysroot-confined fact and sysfs symlink traversal, owner-only `0600` staged creation with POSIX access ACL clearing and `fchown`-before-`fchmod` ordering, live atomic `EnsurePresent` via a `LinuxContentSource` seam with `linux-managed-file-too-large` bounded replacement, confined `EnsureAbsent` removal with post-mutation durability failure evidence preservation, live `InspectFacts` / `FileDigest` / `BootGeneration`, and explicit fail-closed errors for unattached service, package, policy, and reboot runners).
   - Added four bounded Kani proofs covering Linux managed-root confinement, `/proc/sys` sysctl path mapping, file mode bit restrictions, and IPC timeout/`SO_PEERCRED` bounds, and extended `xtask` dependency firewalls to isolate `munio-host-linux` from management-plane surfaces, trust-anchor, and management stores while enforcing per-crate `rustix` feature ceilings.
+- **Mode-neutral application orchestration crate and canonical anchor/store port contracts
+  (`munio-app`, `munio-contracts`, `munio-kernel`, `munio-trust-anchor`, `munio-store-local`,
+  `xtask`, `ci/gates.toml`):**
+  - Added the pure-Rust, zero-external-dependency `munio-app` crate providing mode-neutral
+    application use cases wired strictly through `munio-contracts` ports: deterministic plan
+    orchestration and authorization gating, portable `MNB-1` bundle export/verify/verify-before-commit
+    import and round-trip checking, anchor-first two-phase trust-floor advancement with read-back
+    verification, canonical Evidence `0.2` verification and OCSF `1.10.0` projection,
+    support-profile capability inspection, and fail-closed `MNE-3` protected-origin enforcement
+    gates.
+  - Moved `PendingAdvance`, `AnchorAckRecord`, and `AnchorAckState` from `munio-kernel::trust`
+    into `munio-contracts::ports` (preserving public fields on `PendingAdvance`, encapsulating
+    `AnchorAckRecord` fields, and making `AnchorAckState` opaque), replaced
+    `munio-kernel::trust::MAX_RECONCILABLE_FLOOR` with
+    `munio-contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`, added opaque witness-gated restore and
+    reconciliation anchor observations (`AssertedRestoreAnchorRead`,
+    `AssertedReconcileAnchorRead`), and gated asserted-verified witness constructors
+    (`AssertedAnchorCheckpoint::asserted_verified`, `AnchorAckRecord::asserted_verified`,
+    `AnchorAckState::asserted_verified`, `AssertedRestoreAnchorRead::asserted_verified`,
+    `AssertedReconcileAnchorRead::asserted_verified`) behind the
+    `munio-contracts/anchor-witness-gate` feature.
+  - Updated `munio-contracts::ports` and adapters: `FreshnessAnchor::latest_anchor` now returns
+    `Result<Option<AssertedAnchorCheckpoint>, Self::Error>`, `FreshnessAnchor::acknowledge` is
+    replaced by `FreshnessAnchor::acknowledge_pending` returning `AnchorAckState` with
+    `FreshnessAnchor::Error: FreshnessAnchorError`, `DurableReceiptStore::Error` now requires
+    `ReceiptStoreError`, `AnchoredFloorStore` adds the anchor-first persistence port implemented by
+    `munio-store-local`, `munio-app::trust::{check_restore_admission, reconcile_restored_floors}`
+    now require witness-gated `AssertedRestoreAnchorRead` / `AssertedReconcileAnchorRead` inputs,
+    and `munio-trust-anchor` adapters now emit asserted-verified checkpoints, acknowledgements,
+    restore anchor reads, and reconciliation anchor reads through `anchor-witness-gate`.
+  - Registered all seven `munio-app` decision modules in `ci/gates.toml` (`>= 95%` per-file line
+    coverage and `0` surviving mutants) and enforced workspace dependency and Cargo-target-derived
+    source firewalls in `xtask` isolating `munio-app` from management stores (`munio-store-*`),
+    `munio-trust-anchor`, delivery surfaces (`munio`, `munio-cli`, `munio-api`), approver crates,
+    and third-party non-dev crates, while confining `anchor-witness-gate` and `asserted_verified`
+    production usage exclusively to `munio-contracts` and `munio-trust-anchor`.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,
@@ -344,6 +422,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Deterministic UTC date conversion mutation coverage (`xtask`):**
+  Extracted `utc_date_from_unix_secs` from `current_utc_date` in `xtask/src/policy/mod.rs` and
+  added fixed-timestamp boundary and intraday offset tests so mutating `/` to `%` is caught
+  deterministically at every hour of the day instead of depending on runner wall-clock time.
+- **Subprocess LLVM coverage isolation and byte-gate test determinism (`xtask`, `munio-store-local`, `munio-trust-anchor`):**
+  Redirected `LLVM_PROFILE_FILE` into a test-scoped temporary directory for abruptly-killed
+  self-re-exec test helpers in `xtask/src/hygiene/tests/git.rs` and
+  `crates/munio-store-local/src/floor_store/tests.rs` so `SIGKILL` cannot leave truncated
+  `.profraw` files inside `CARGO_LLVM_COV_TARGET_DIR`, and widened scheduling margins in
+  `crates/munio-trust-anchor/src/authority/tests.rs`
+  (`cold_load_byte_gate_bounds_concurrent_loads_and_standalone_apis`) to eliminate spurious
+  queue-enqueue timeout flakes on loaded macOS runners.
 - **Primary Linux governance job step enforcement & custody precondition contract (`xtask`):**
   Hardened `validate_primary_linux_executor_job` in `xtask/src/policy/matrix.rs` to require every
   declared primary Linux governance step (pinned toolchain verification, cached `cargo-nextest`
@@ -1217,8 +1307,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   release-validated domain separation tags (`munio-contracts::digest::{DomainTag, DomainTagError}`)
   and centralized rotation-WAL SHA-256 domain separation constants, and streaming domain-separated
   SHA-256 / SHA-512 hashing (`munio-crypto::digest::{sha256_domain, sha512_domain}`).
-- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `AssertedAnchor`,
-  `MAX_ADMITTED_FLOOR_EPOCH`, `MAX_ANCHORED_EPOCH_ADVANCE`, `FloorJournalCompaction`,
+- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`,
+  `MAX_ANCHORED_EPOCH_ADVANCE`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
   write-ahead commit recovery (`commit.wal` with dedicated `MAX_COMMIT_WAL_RECORD_BYTES` /
   `MAX_COMMIT_WAL_BYTES` bounds decoupled from journal capacity), verified external-anchor witness

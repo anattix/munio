@@ -465,6 +465,81 @@ pub const SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE: &str =
 /// digests.
 pub const DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512: &[u8] =
     b"munio:connector-ssh:adapter-evidence:mcj1:sha512:v1\0";
+
+/// Canonical profile identifier for non-protected application `mne2` recipient envelope public
+/// headers (domain tag without trailing NUL).
+pub const APP_UNPROTECTED_ENVELOPE_HEADER_PROFILE: &str = "munio:app:envelope-class:unprotected:v1";
+
+/// Domain-separation prefix bound into the authenticated public header of non-protected
+/// application `mne2` recipient envelopes.
+pub const DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER: &[u8] =
+    b"munio:app:envelope-class:unprotected:v1\0";
+
+/// Canonical profile identifier for canonical clear `TenantId` application encodings.
+pub const APP_CLEAR_TENANT_ID_PROFILE: &str = "munio:app:clear:tenant-id:v1";
+
+/// Domain-separation prefix for canonical clear `TenantId` application encodings.
+pub const DOMAIN_APP_CLEAR_TENANT_ID: &[u8] = b"munio:app:clear:tenant-id:v1\0";
+
+/// Canonical profile identifier for canonical clear `PrincipalId` application encodings.
+pub const APP_CLEAR_PRINCIPAL_ID_PROFILE: &str = "munio:app:clear:principal-id:v1";
+
+/// Domain-separation prefix for canonical clear `PrincipalId` application encodings.
+pub const DOMAIN_APP_CLEAR_PRINCIPAL_ID: &[u8] = b"munio:app:clear:principal-id:v1\0";
+
+/// Canonical profile identifier for canonical clear SHA-256 digest application encodings.
+pub const APP_CLEAR_SHA256_PROFILE: &str = "munio:app:clear:sha256:v1";
+
+/// Domain-separation prefix for canonical clear SHA-256 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA256: &[u8] = b"munio:app:clear:sha256:v1\0";
+
+/// Canonical profile identifier for canonical clear SHA-384 digest application encodings.
+pub const APP_CLEAR_SHA384_PROFILE: &str = "munio:app:clear:sha384:v1";
+
+/// Domain-separation prefix for canonical clear SHA-384 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA384: &[u8] = b"munio:app:clear:sha384:v1\0";
+
+/// Canonical profile identifier for canonical clear SHA-512 digest application encodings.
+pub const APP_CLEAR_SHA512_PROFILE: &str = "munio:app:clear:sha512:v1";
+
+/// Domain-separation prefix for canonical clear SHA-512 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA512: &[u8] = b"munio:app:clear:sha512:v1\0";
+
+/// Canonical profile identifier for canonical clear SHA3-512 digest application encodings.
+pub const APP_CLEAR_SHA3_512_PROFILE: &str = "munio:app:clear:sha3-512:v1";
+
+/// Domain-separation prefix for canonical clear SHA3-512 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA3_512: &[u8] = b"munio:app:clear:sha3-512:v1\0";
+
+/// Canonical profile identifier for canonical clear `PayloadClass` application encodings.
+pub const APP_CLEAR_PAYLOAD_CLASS_PROFILE: &str = "munio:app:clear:payload-class:v1";
+
+/// Domain-separation prefix for canonical clear `PayloadClass` application encodings.
+pub const DOMAIN_APP_CLEAR_PAYLOAD_CLASS: &[u8] = b"munio:app:clear:payload-class:v1\0";
+
+/// Canonical profile identifier for canonical clear `PayloadMode` application encodings.
+pub const APP_CLEAR_PAYLOAD_MODE_PROFILE: &str = "munio:app:clear:payload-mode:v1";
+
+/// Domain-separation prefix for canonical clear `PayloadMode` application encodings.
+pub const DOMAIN_APP_CLEAR_PAYLOAD_MODE: &[u8] = b"munio:app:clear:payload-mode:v1\0";
+
+/// Canonical profile identifier for canonical clear `RequiredSuite` application encodings.
+pub const APP_CLEAR_REQUIRED_SUITE_PROFILE: &str = "munio:app:clear:required-suite:v1";
+
+/// Domain-separation prefix for canonical clear `RequiredSuite` application encodings.
+pub const DOMAIN_APP_CLEAR_REQUIRED_SUITE: &[u8] = b"munio:app:clear:required-suite:v1\0";
+
+/// Canonical profile identifier for canonical clear `u64` application encodings.
+pub const APP_CLEAR_U64_PROFILE: &str = "munio:app:clear:u64:v1";
+
+/// Domain-separation prefix for canonical clear `u64` application encodings.
+pub const DOMAIN_APP_CLEAR_U64: &[u8] = b"munio:app:clear:u64:v1\0";
+
+/// Canonical profile identifier for canonical clear `bool` application encodings.
+pub const APP_CLEAR_BOOL_PROFILE: &str = "munio:app:clear:bool:v1";
+
+/// Domain-separation prefix for canonical clear `bool` application encodings.
+pub const DOMAIN_APP_CLEAR_BOOL: &[u8] = b"munio:app:clear:bool:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -754,6 +829,48 @@ pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG: DomainTag<'static> =
 /// digests.
 pub const DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512);
+
+/// Validated [`DomainTag`] for non-protected application `mne2` recipient envelope public headers.
+pub const DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER);
+
+/// Validated [`DomainTag`] for canonical clear `TenantId` application encodings.
+pub const DOMAIN_APP_CLEAR_TENANT_ID_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_APP_CLEAR_TENANT_ID);
+
+/// Validated [`DomainTag`] for canonical clear `PrincipalId` application encodings.
+pub const DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_APP_CLEAR_PRINCIPAL_ID);
+
+/// Validated [`DomainTag`] for canonical clear SHA-256 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_APP_CLEAR_SHA256);
+
+/// Validated [`DomainTag`] for canonical clear SHA-384 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA384_TAG: DomainTag<'static> = DomainTag(DOMAIN_APP_CLEAR_SHA384);
+
+/// Validated [`DomainTag`] for canonical clear SHA-512 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_APP_CLEAR_SHA512);
+
+/// Validated [`DomainTag`] for canonical clear SHA3-512 digest application encodings.
+pub const DOMAIN_APP_CLEAR_SHA3_512_TAG: DomainTag<'static> = DomainTag(DOMAIN_APP_CLEAR_SHA3_512);
+
+/// Validated [`DomainTag`] for canonical clear `PayloadClass` application encodings.
+pub const DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_APP_CLEAR_PAYLOAD_CLASS);
+
+/// Validated [`DomainTag`] for canonical clear `PayloadMode` application encodings.
+pub const DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_APP_CLEAR_PAYLOAD_MODE);
+
+/// Validated [`DomainTag`] for canonical clear `RequiredSuite` application encodings.
+pub const DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_APP_CLEAR_REQUIRED_SUITE);
+
+/// Validated [`DomainTag`] for canonical clear `u64` application encodings.
+pub const DOMAIN_APP_CLEAR_U64_TAG: DomainTag<'static> = DomainTag(DOMAIN_APP_CLEAR_U64);
+
+/// Validated [`DomainTag`] for canonical clear `bool` application encodings.
+pub const DOMAIN_APP_CLEAR_BOOL_TAG: DomainTag<'static> = DomainTag(DOMAIN_APP_CLEAR_BOOL);
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
@@ -807,6 +924,18 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG,
     DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG,
     DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
+    DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG,
+    DOMAIN_APP_CLEAR_TENANT_ID_TAG,
+    DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG,
+    DOMAIN_APP_CLEAR_SHA256_TAG,
+    DOMAIN_APP_CLEAR_SHA384_TAG,
+    DOMAIN_APP_CLEAR_SHA512_TAG,
+    DOMAIN_APP_CLEAR_SHA3_512_TAG,
+    DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG,
+    DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG,
+    DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG,
+    DOMAIN_APP_CLEAR_U64_TAG,
+    DOMAIN_APP_CLEAR_BOOL_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1607,6 +1736,102 @@ mod tests {
                 profile: SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE,
                 prefix: DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512,
                 tag: DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_UNPROTECTED_ENVELOPE_HEADER_PROFILE",
+                prefix_name: "DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER",
+                tag_name: "DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG",
+                profile: APP_UNPROTECTED_ENVELOPE_HEADER_PROFILE,
+                prefix: DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER,
+                tag: DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_TENANT_ID_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_TENANT_ID",
+                tag_name: "DOMAIN_APP_CLEAR_TENANT_ID_TAG",
+                profile: APP_CLEAR_TENANT_ID_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_TENANT_ID,
+                tag: DOMAIN_APP_CLEAR_TENANT_ID_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_PRINCIPAL_ID_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_PRINCIPAL_ID",
+                tag_name: "DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG",
+                profile: APP_CLEAR_PRINCIPAL_ID_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_PRINCIPAL_ID,
+                tag: DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_SHA256_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_SHA256",
+                tag_name: "DOMAIN_APP_CLEAR_SHA256_TAG",
+                profile: APP_CLEAR_SHA256_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_SHA256,
+                tag: DOMAIN_APP_CLEAR_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_SHA384_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_SHA384",
+                tag_name: "DOMAIN_APP_CLEAR_SHA384_TAG",
+                profile: APP_CLEAR_SHA384_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_SHA384,
+                tag: DOMAIN_APP_CLEAR_SHA384_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_SHA512_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_SHA512",
+                tag_name: "DOMAIN_APP_CLEAR_SHA512_TAG",
+                profile: APP_CLEAR_SHA512_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_SHA512,
+                tag: DOMAIN_APP_CLEAR_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_SHA3_512_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_SHA3_512",
+                tag_name: "DOMAIN_APP_CLEAR_SHA3_512_TAG",
+                profile: APP_CLEAR_SHA3_512_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_SHA3_512,
+                tag: DOMAIN_APP_CLEAR_SHA3_512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_PAYLOAD_CLASS_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_PAYLOAD_CLASS",
+                tag_name: "DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG",
+                profile: APP_CLEAR_PAYLOAD_CLASS_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_PAYLOAD_CLASS,
+                tag: DOMAIN_APP_CLEAR_PAYLOAD_CLASS_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_PAYLOAD_MODE_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_PAYLOAD_MODE",
+                tag_name: "DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG",
+                profile: APP_CLEAR_PAYLOAD_MODE_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_PAYLOAD_MODE,
+                tag: DOMAIN_APP_CLEAR_PAYLOAD_MODE_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_REQUIRED_SUITE_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_REQUIRED_SUITE",
+                tag_name: "DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG",
+                profile: APP_CLEAR_REQUIRED_SUITE_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_REQUIRED_SUITE,
+                tag: DOMAIN_APP_CLEAR_REQUIRED_SUITE_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_U64_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_U64",
+                tag_name: "DOMAIN_APP_CLEAR_U64_TAG",
+                profile: APP_CLEAR_U64_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_U64,
+                tag: DOMAIN_APP_CLEAR_U64_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "APP_CLEAR_BOOL_PROFILE",
+                prefix_name: "DOMAIN_APP_CLEAR_BOOL",
+                tag_name: "DOMAIN_APP_CLEAR_BOOL_TAG",
+                profile: APP_CLEAR_BOOL_PROFILE,
+                prefix: DOMAIN_APP_CLEAR_BOOL,
+                tag: DOMAIN_APP_CLEAR_BOOL_TAG,
             },
         ];
 

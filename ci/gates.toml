@@ -10,9 +10,11 @@ paths = [
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/rust_lexer.rs",
     "xtask/src/policy/custody_seal.rs",
-    "xtask/src/policy/dependency_firewalls.rs",
+    "xtask/src/policy/dependency_firewalls/mod.rs",
+    "xtask/src/policy/dependency_firewalls/source_scan.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/io_boundary.rs",
+    "xtask/src/policy/labels.rs",
     "xtask/src/policy/legal.rs",
     "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene/mod.rs",
@@ -114,6 +116,13 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-app/src/bundle.rs",
+    "crates/munio-app/src/capability.rs",
+    "crates/munio-app/src/error.rs",
+    "crates/munio-app/src/evidence.rs",
+    "crates/munio-app/src/plan.rs",
+    "crates/munio-app/src/protection.rs",
+    "crates/munio-app/src/trust.rs",
     "crates/munio-approver-app/src/args.rs",
     "crates/munio-approver-app/src/commands.rs",
     "crates/munio-approver-app/src/lib.rs",
@@ -574,3 +583,6 @@ cover_exempt_harnesses = []
 schedule = "weekly"
 minimum_publish_age_days = 7
 pending_vet_stubs_are_approval = false
+
+[ci_capacity]
+pr_mutation_max_parallel = 36

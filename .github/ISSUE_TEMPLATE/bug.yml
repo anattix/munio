@@ -1,25 +1,82 @@
-name: Bug Report
-description: Report a reproducible defect in Munio
-labels: ["kind/bug"]
+name: Bug report
+description: "Report a reproducible defect. Do not include secrets or personal data."
+labels:
+  - "kind/bug"
+  - "status/triage"
 body:
-  - type: textarea
-    id: summary
+  - type: markdown
     attributes:
-      label: Defect Summary
-      description: Clear description of expected vs observed behavior.
-    validations:
-      required: true
-  - type: textarea
-    id: reproduction
+      value: "Security vulnerabilities must be reported privately (see SECURITY.md), not here."
+  - type: dropdown
+    id: area
     attributes:
-      label: Minimal Reproduction
-      description: Exact commands, versions, target platform, and fixture inputs.
+      label: "Area"
+      options:
+        - "kernel"
+        - "contracts"
+        - "crypto"
+        - "approver"
+        - "authz"
+        - "policy"
+        - "evidence"
+        - "host"
+        - "store"
+        - "cli"
+        - "governance"
+        - "ci"
+        - "supply-chain"
+        - "not sure"
     validations:
       required: true
   - type: input
-    id: environment
+    id: version
     attributes:
-      label: Environment
-      description: OS, architecture, Rust toolchain / Munio version.
+      label: "Version or commit"
+      description: "Release tag (v0.1.x) or full commit SHA."
     validations:
       required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "Observed behavior"
+      description: "Include the exact error output."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: "Minimal reproduction"
+      description: "Exact commands and synthetic inputs. Redact any secrets."
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: "Environment"
+      description: "Operating system, architecture, Rust toolchain."
+    validations:
+      required: true
+  - type: dropdown
+    id: regression
+    attributes:
+      label: "Did this work in an earlier version?"
+      options:
+        - "No or unknown"
+        - "Yes (name the version above)"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "Checks"
+      options:
+        - label: "I searched existing issues."
+          required: true
+        - label: "This report contains no credentials, private keys or personal data."
+          required: true

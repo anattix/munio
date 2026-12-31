@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::FloorCheckpoint;
-use munio_kernel::trust::{PendingAdvance, evaluate_trust_floor};
+use munio_contracts::ports::{FloorCheckpoint, MAX_ADMITTED_FLOOR_EPOCH, PendingAdvance};
+use munio_kernel::trust::evaluate_trust_floor;
 
 use crate::LocalStoreError;
 use crate::staging::{
@@ -25,7 +25,7 @@ use crate::staging::{
 };
 
 use super::{
-    AssertedAnchor, COMMIT_WAL_FILE, FLOOR_RECORD_VERSION, FLOORS_JOURNAL_FILE, LocalFloorStore,
+    COMMIT_WAL_FILE, FLOOR_RECORD_VERSION, FLOORS_JOURNAL_FILE, LocalFloorStore,
     MAX_COMMIT_WAL_BYTES, PENDING_JOURNAL_FILE, PENDING_RECORD_VERSION, WAL_ANCHOR_NONE_TAG,
     WAL_ANCHOR_SOME_TAG, WAL_RECORD_VERSION, floor_file_name,
     validate_anchored_epoch_ceiling_and_step,
@@ -447,8 +447,12 @@ impl LocalFloorStore {
                     "active floor file does not match latest floor journal entry",
                 ));
             }
-            if let Some(ref anchor) = wal_entry.anchor {
-                let _ = AssertedAnchor::asserted_verified(anchor.clone())?;
+            if let Some(ref anchor) = wal_entry.anchor
+                && (anchor.epoch == 0 || anchor.epoch > MAX_ADMITTED_FLOOR_EPOCH)
+            {
+                return Err(LocalStoreError::InvalidInput(
+                    "asserted anchor epoch must be in 1..=MAX_ADMITTED_FLOOR_EPOCH",
+                ));
             }
             let _ = evaluate_trust_floor(current.as_ref(), wal_entry.anchor.as_ref(), &target)?;
             validate_anchored_epoch_ceiling_and_step(
