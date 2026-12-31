@@ -37,8 +37,18 @@ thread_local! {
     static TEST_SCRUB_STATS: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
 }
 
+#[cfg(test)]
+pub(crate) fn reset_scrub_observer() {
+    TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
+}
+
+#[cfg(test)]
+pub(crate) fn scrub_observer_stats() -> (usize, usize) {
+    TEST_SCRUB_STATS.with(core::cell::Cell::get)
+}
+
 /// Scrub a mutable byte slice in place with an optimization barrier.
-fn scrub_bytes(buf: &mut [u8]) {
+pub(crate) fn scrub_bytes(buf: &mut [u8]) {
     #[cfg(test)]
     TEST_SCRUB_STATS.with(|stats| {
         let (calls, bytes) = stats.get();
@@ -58,8 +68,9 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Opaque password buffer that scrubs itself on drop and never exposes secret bytes in `Debug`.
-#[derive(Clone, PartialEq, Eq)]
+/// Opaque single-use password buffer that scrubs itself on drop and never exposes secret bytes in
+/// `Debug`. Deliberately omits `Clone`, `PartialEq`, and `Eq` so secret bytes are never copied
+/// unintentionally or compared in non-constant time.
 pub struct ScramSecret {
     bytes: Vec<u8>,
 }
@@ -106,9 +117,15 @@ impl Drop for ScramSecret {
 /// Channel-binding mode for PostgreSQL SCRAM authentication.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ScramChannelBinding {
-    /// No channel binding (`n,,`, uses `SCRAM-SHA-256`). Appropriate for peer-authenticated or
-    /// local Unix domain sockets, or verified TLS sessions without `tls-server-end-point` data.
+    /// Client does not support channel binding (`n,,`, uses `SCRAM-SHA-256`). Appropriate for
+    /// local Unix domain sockets or TLS sessions where no `tls-server-end-point` binding data is
+    /// available.
     None,
+    /// Client supports channel binding over TLS (`y,,`, uses `SCRAM-SHA-256`) because the server
+    /// did not advertise `SCRAM-SHA-256-PLUS` and the caller explicitly allowed fallback. Per
+    /// RFC 5802 Section 6, `y,,` lets the server detect an active MITM that stripped `-PLUS` from
+    /// the mechanism list.
+    SupportedNotUsed,
     /// RFC 5929 `tls-server-end-point` certificate hash (`p=tls-server-end-point,,`, requires
     /// `SCRAM-SHA-256-PLUS` and fails closed on downgrade).
     TlsServerEndPoint(Vec<u8>),
@@ -118,6 +135,7 @@ impl fmt::Debug for ScramChannelBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::None => f.write_str("ScramChannelBinding::None"),
+            Self::SupportedNotUsed => f.write_str("ScramChannelBinding::SupportedNotUsed"),
             Self::TlsServerEndPoint(b) => f
                 .debug_tuple("ScramChannelBinding::TlsServerEndPoint")
                 .field(&b.len())
@@ -132,6 +150,7 @@ impl ScramChannelBinding {
     pub const fn gs2_header(&self) -> &'static str {
         match self {
             Self::None => "n,,",
+            Self::SupportedNotUsed => "y,,",
             Self::TlsServerEndPoint(_) => "p=tls-server-end-point,,",
         }
     }
@@ -165,7 +184,7 @@ impl ScramChannelBinding {
                     ))
                 }
             }
-            Self::None => {
+            Self::None | Self::SupportedNotUsed => {
                 if server_mechanisms.iter().any(|m| m == SASL_SCRAM_SHA_256) {
                     Ok(SASL_SCRAM_SHA_256)
                 } else {
@@ -179,7 +198,7 @@ impl ScramChannelBinding {
 
     fn channel_binding_bytes(&self) -> &[u8] {
         match self {
-            Self::None => &[],
+            Self::None | Self::SupportedNotUsed => &[],
             Self::TlsServerEndPoint(data) => data.as_slice(),
         }
     }
@@ -296,8 +315,9 @@ pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, PgStoreError> {
 pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<[u8; 32], PgStoreError> {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = try_sha256(key)?;
-        key_block[..32].copy_from_slice(hashed.as_bytes());
+        let mut hashed = *try_sha256(key)?.as_bytes();
+        key_block[..32].copy_from_slice(&hashed);
+        scrub_bytes(&mut hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -307,19 +327,20 @@ pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<[u8; 32], PgStor
         inner_input.push(byte ^ 0x36);
     }
     inner_input.extend_from_slice(message);
-    let inner_digest = try_sha256(&inner_input)?;
+    let mut inner_digest = *try_sha256(&inner_input)?.as_bytes();
     scrub_bytes(&mut inner_input);
 
     let mut outer_input = [0u8; 96];
     for (idx, byte) in key_block.iter().enumerate() {
         outer_input[idx] = byte ^ 0x5c;
     }
-    outer_input[64..96].copy_from_slice(inner_digest.as_bytes());
+    outer_input[64..96].copy_from_slice(&inner_digest);
+    scrub_bytes(&mut inner_digest);
     scrub_bytes(&mut key_block);
 
-    let outer_digest = try_sha256(&outer_input)?;
+    let outer_digest = *try_sha256(&outer_input)?.as_bytes();
     scrub_bytes(&mut outer_input);
-    Ok(*outer_digest.as_bytes())
+    Ok(outer_digest)
 }
 
 /// Pure-Rust PBKDF2-HMAC-SHA-256 (`Hi(str, salt, i)` per RFC 5802 / RFC 7677).
@@ -341,14 +362,262 @@ pub(crate) fn pbkdf2_hmac_sha256(
 
     let mut out = u_prev;
     for _ in 1..iterations {
-        let u_next = hmac_sha256(password, &u_prev)?;
+        let mut u_next = hmac_sha256(password, &u_prev)?;
         for (acc, byte) in out.iter_mut().zip(u_next.iter()) {
             *acc ^= *byte;
         }
-        u_prev = u_next;
+        u_prev.copy_from_slice(&u_next);
+        scrub_bytes(&mut u_next);
     }
     scrub_bytes(&mut u_prev);
     Ok(out)
+}
+
+/// RFC 3454 Table B.1 (commonly mapped to nothing).
+const fn is_saslprep_mapped_to_nothing(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{1806}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// RFC 3454 Table C.1.2 (non-ASCII space characters mapped to ASCII space `0x20`).
+const fn is_saslprep_non_ascii_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200B}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// RFC 4013 / RFC 3454 prohibited character tables (C.1.2, C.2.1, C.2.2, C.3, C.4, C.6, C.7, C.8,
+/// C.9). Surrogates (C.5) cannot occur in valid Rust `char`.
+const fn is_saslprep_prohibited(ch: char) -> bool {
+    let cp = ch as u32;
+    if is_saslprep_non_ascii_space(ch) {
+        return true;
+    }
+    // C.2.1 ASCII control characters + C.2.2 non-ASCII control characters.
+    if matches!(
+        cp,
+        0x0000..=0x001F
+            | 0x007F..=0x009F
+            | 0x06DD
+            | 0x070F
+            | 0x180E
+            | 0x200C
+            | 0x200D
+            | 0x2028
+            | 0x2029
+            | 0x2060..=0x2063
+            | 0x206A..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFC
+            | 0x1D173..=0x1D17A
+    ) {
+        return true;
+    }
+    // C.3 Private use.
+    if matches!(
+        cp,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    ) {
+        return true;
+    }
+    // C.4 Non-character code points.
+    if matches!(cp, 0xFDD0..=0xFDEF) || (cp & 0xFFFF) == 0xFFFE || (cp & 0xFFFF) == 0xFFFF {
+        return true;
+    }
+    // C.6 Inappropriate for plain text, C.7 canonical representation, C.8 display/deprecated,
+    // C.9 tagging characters.
+    matches!(
+        cp,
+        0xFFF9..=0xFFFD
+            | 0x2FF0..=0x2FFB
+            | 0x0340
+            | 0x0341
+            | 0x200E
+            | 0x200F
+            | 0x202A..=0x202E
+            | 0x206A..=0x206F
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Apply NFKC compatibility decomposition for common Unicode compatibility characters (fullwidth
+/// ASCII, superscripts, ligatures, singleton equivalences).
+fn push_nfkc_compat_decomp(ch: char, out: &mut Vec<char>) {
+    let cp = ch as u32;
+    if (0xFF01..=0xFF5E).contains(&cp)
+        && let Some(ascii) = char::from_u32(cp - 0xFEE0)
+    {
+        out.push(ascii);
+        return;
+    }
+    match ch {
+        '\u{00B2}' => out.push('2'),
+        '\u{00B3}' => out.push('3'),
+        '\u{00B9}' => out.push('1'),
+        '\u{00AA}' => out.push('a'),
+        '\u{00BA}' => out.push('o'),
+        '\u{00B5}' => out.push('\u{03BC}'),
+        '\u{2126}' => out.push('\u{03A9}'),
+        '\u{212A}' => out.push('K'),
+        '\u{212B}' => out.push('\u{00C5}'),
+        '\u{FB00}' => out.extend(['f', 'f']),
+        '\u{FB01}' => out.extend(['f', 'i']),
+        '\u{FB02}' => out.extend(['f', 'l']),
+        '\u{FB03}' => out.extend(['f', 'f', 'i']),
+        '\u{FB04}' => out.extend(['f', 'f', 'l']),
+        '\u{FB05}' | '\u{FB06}' => out.extend(['s', 't']),
+        other => out.push(other),
+    }
+}
+
+/// Compose an ASCII Latin base character with a common Unicode combining diacritic into its NFC
+/// precomposed Latin-1 code point.
+const fn compose_latin_combining(base: char, mark: char) -> Option<char> {
+    match (base, mark) {
+        ('A', '\u{0300}') => Some('\u{00C0}'),
+        ('A', '\u{0301}') => Some('\u{00C1}'),
+        ('A', '\u{0302}') => Some('\u{00C2}'),
+        ('A', '\u{0303}') => Some('\u{00C3}'),
+        ('A', '\u{0308}') => Some('\u{00C4}'),
+        ('A', '\u{030A}') => Some('\u{00C5}'),
+        ('C', '\u{0327}') => Some('\u{00C7}'),
+        ('E', '\u{0300}') => Some('\u{00C8}'),
+        ('E', '\u{0301}') => Some('\u{00C9}'),
+        ('E', '\u{0302}') => Some('\u{00CA}'),
+        ('E', '\u{0308}') => Some('\u{00CB}'),
+        ('I', '\u{0300}') => Some('\u{00CC}'),
+        ('I', '\u{0301}') => Some('\u{00CD}'),
+        ('I', '\u{0302}') => Some('\u{00CE}'),
+        ('I', '\u{0308}') => Some('\u{00CF}'),
+        ('N', '\u{0303}') => Some('\u{00D1}'),
+        ('O', '\u{0300}') => Some('\u{00D2}'),
+        ('O', '\u{0301}') => Some('\u{00D3}'),
+        ('O', '\u{0302}') => Some('\u{00D4}'),
+        ('O', '\u{0303}') => Some('\u{00D5}'),
+        ('O', '\u{0308}') => Some('\u{00D6}'),
+        ('U', '\u{0300}') => Some('\u{00D9}'),
+        ('U', '\u{0301}') => Some('\u{00DA}'),
+        ('U', '\u{0302}') => Some('\u{00DB}'),
+        ('U', '\u{0308}') => Some('\u{00DC}'),
+        ('Y', '\u{0301}') => Some('\u{00DD}'),
+        ('a', '\u{0300}') => Some('\u{00E0}'),
+        ('a', '\u{0301}') => Some('\u{00E1}'),
+        ('a', '\u{0302}') => Some('\u{00E2}'),
+        ('a', '\u{0303}') => Some('\u{00E3}'),
+        ('a', '\u{0308}') => Some('\u{00E4}'),
+        ('a', '\u{030A}') => Some('\u{00E5}'),
+        ('c', '\u{0327}') => Some('\u{00E7}'),
+        ('e', '\u{0300}') => Some('\u{00E8}'),
+        ('e', '\u{0301}') => Some('\u{00E9}'),
+        ('e', '\u{0302}') => Some('\u{00EA}'),
+        ('e', '\u{0308}') => Some('\u{00EB}'),
+        ('i', '\u{0300}') => Some('\u{00EC}'),
+        ('i', '\u{0301}') => Some('\u{00ED}'),
+        ('i', '\u{0302}') => Some('\u{00EE}'),
+        ('i', '\u{0308}') => Some('\u{00EF}'),
+        ('n', '\u{0303}') => Some('\u{00F1}'),
+        ('o', '\u{0300}') => Some('\u{00F2}'),
+        ('o', '\u{0301}') => Some('\u{00F3}'),
+        ('o', '\u{0302}') => Some('\u{00F4}'),
+        ('o', '\u{0303}') => Some('\u{00F5}'),
+        ('o', '\u{0308}') => Some('\u{00F6}'),
+        ('u', '\u{0300}') => Some('\u{00F9}'),
+        ('u', '\u{0301}') => Some('\u{00FA}'),
+        ('u', '\u{0302}') => Some('\u{00FB}'),
+        ('u', '\u{0308}') => Some('\u{00FC}'),
+        ('y', '\u{0301}') => Some('\u{00FD}'),
+        ('y', '\u{0308}') => Some('\u{00FF}'),
+        _ => None,
+    }
+}
+
+/// Apply RFC 4013 / PostgreSQL-compatible SASLprep preparation to a UTF-8 SCRAM password.
+///
+/// Mirrors PostgreSQL's `pg_saslprep` / `scram_SaltedPassword` behavior:
+/// - Pure printable ASCII (`0x20..=0x7E`) passes through unchanged.
+/// - Strips RFC 3454 B.1 mapped-to-nothing code points (e.g. soft hyphen `U+00AD`) and maps
+///   C.1.2 non-ASCII spaces (e.g. `U+00A0`, `U+3000`) to ASCII space `' '`.
+/// - Applies NFKC compatibility decomposition and canonical composition (fullwidth ASCII,
+///   compatibility characters, Latin combining sequences, and Hangul Jamo).
+/// - If any RFC 4013 prohibited character remains, returns `None` so callers fall back to the
+///   raw UTF-8 password bytes exactly as PostgreSQL `libpq` and the server do.
+pub(crate) fn saslprep_for_scram(password: &[u8]) -> Option<Vec<u8>> {
+    if password.iter().all(u8::is_ascii) {
+        if password.iter().any(|&b| b < 0x20 || b == 0x7F) {
+            return None;
+        }
+        return Some(password.to_vec());
+    }
+    let text = core::str::from_utf8(password).ok()?;
+    let mut mapped: Vec<char> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_saslprep_mapped_to_nothing(ch) {
+            continue;
+        }
+        if is_saslprep_non_ascii_space(ch) {
+            mapped.push(' ');
+            continue;
+        }
+        push_nfkc_compat_decomp(ch, &mut mapped);
+    }
+
+    // Canonical composition for Latin combining sequences and Hangul Jamo (U+1100..U+11C2).
+    let mut composed: Vec<char> = Vec::with_capacity(mapped.len());
+    for ch in mapped {
+        if let Some(&prev) = composed.last() {
+            if let Some(precomposed) = compose_latin_combining(prev, ch) {
+                if let Some(slot) = composed.last_mut() {
+                    *slot = precomposed;
+                }
+                continue;
+            }
+            let p = prev as u32;
+            let c = ch as u32;
+            if (0x1100..=0x1112).contains(&p)
+                && (0x1161..=0x1175).contains(&c)
+                && let Some(lv) = char::from_u32(0xAC00 + ((p - 0x1100) * 21 + (c - 0x1161)) * 28)
+            {
+                if let Some(slot) = composed.last_mut() {
+                    *slot = lv;
+                }
+                continue;
+            }
+            if (0xAC00..=0xD7A3).contains(&p)
+                && (p - 0xAC00).is_multiple_of(28)
+                && (0x11A8..=0x11C2).contains(&c)
+                && let Some(lvt) = char::from_u32(p + (c - 0x11A7))
+            {
+                if let Some(slot) = composed.last_mut() {
+                    *slot = lvt;
+                }
+                continue;
+            }
+        }
+        composed.push(ch);
+    }
+
+    if composed.iter().copied().any(is_saslprep_prohibited) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(password.len());
+    let mut utf8_buf = [0u8; 4];
+    for ch in composed {
+        out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+    }
+    scrub_bytes(&mut utf8_buf);
+    Some(out)
 }
 
 /// Return `true` iff `iterations` lies within [`SCRAM_MIN_ITERATIONS`]..=[`SCRAM_MAX_ITERATIONS`].
@@ -592,9 +861,13 @@ impl ScramClient {
             PgStoreError::AuthenticationFailed("invalid SCRAM iteration count".to_owned())
         })?;
 
-        let mut salted_password = pbkdf2_hmac_sha256(self.password.as_bytes(), &salt, iterations)?;
+        let mut prepared_password = saslprep_for_scram(self.password.as_bytes())
+            .unwrap_or_else(|| self.password.as_bytes().to_vec());
+        let salted_res = pbkdf2_hmac_sha256(&prepared_password, &salt, iterations);
+        scrub_bytes(&mut prepared_password);
         scrub_bytes(&mut salt);
         self.password.scrub();
+        let mut salted_password = salted_res?;
 
         let mut client_key = hmac_sha256(&salted_password, b"Client Key")?;
         let mut stored_key = *try_sha256(&client_key)?.as_bytes();
@@ -855,8 +1128,17 @@ mod tests {
             format!("{:?}", ScramChannelBinding::None),
             "ScramChannelBinding::None"
         );
-
+        assert_eq!(
+            format!("{:?}", ScramChannelBinding::SupportedNotUsed),
+            "ScramChannelBinding::SupportedNotUsed"
+        );
         let only_plain = vec![SASL_SCRAM_SHA_256.to_owned()];
+        assert_eq!(ScramChannelBinding::SupportedNotUsed.gs2_header(), "y,,");
+        assert_eq!(
+            ScramChannelBinding::SupportedNotUsed.select_mechanism(&only_plain)?,
+            SASL_SCRAM_SHA_256
+        );
+
         assert!(matches!(
             cb.select_mechanism(&only_plain),
             Err(PgStoreError::AuthenticationFailed(_))
@@ -1140,6 +1422,160 @@ mod tests {
         let (drop_calls, drop_bytes) = TEST_SCRUB_STATS.with(core::cell::Cell::get);
         assert!(drop_calls >= 2);
         assert_eq!(drop_bytes, 32);
+
+        // SASLprep normalization equivalence (non-ASCII space, mapped-to-nothing, fullwidth,
+        // combining diacritics, Hangul Jamo) and prohibited-character fallback.
+        assert_eq!(
+            saslprep_for_scram("a\u{00A0}b".as_bytes()),
+            Some(b"a b".to_vec())
+        );
+        assert_eq!(
+            saslprep_for_scram("a\u{00AD}b".as_bytes()),
+            Some(b"ab".to_vec())
+        );
+        assert_eq!(
+            saslprep_for_scram("\u{FF21}\u{FF11}".as_bytes()),
+            Some(b"A1".to_vec())
+        );
+        assert_eq!(
+            saslprep_for_scram("cafe\u{0301}".as_bytes()),
+            Some("caf\u{00E9}".as_bytes().to_vec())
+        );
+        assert_eq!(
+            saslprep_for_scram("\u{1100}\u{1161}\u{11A8}".as_bytes()),
+            Some("\u{AC01}".as_bytes().to_vec())
+        );
+        assert!(saslprep_for_scram(b"bad\x07ctrl").is_none());
+        assert!(saslprep_for_scram("priv\u{E000}use".as_bytes()).is_none());
+        assert!(saslprep_for_scram("non\u{FDD0}char".as_bytes()).is_none());
+        assert!(saslprep_for_scram("bad\u{FFFE}cp".as_bytes()).is_none());
+        assert!(saslprep_for_scram("bad\u{2FF0}c7".as_bytes()).is_none());
+        assert!(is_saslprep_prohibited('\u{00A0}'));
+
+        // Exhaustively exercise all NFKC compatibility decompositions and Latin combining rules.
+        let compat_in = "\u{00B2}\u{00B3}\u{00B9}\u{00AA}\u{00BA}\u{00B5}\u{2126}\u{212A}\u{212B}\u{FB00}\u{FB01}\u{FB02}\u{FB03}\u{FB04}\u{FB05}\u{FB06}";
+        let compat_expected = "231ao\u{03BC}\u{03A9}K\u{00C5}fffiflffifflstst";
+        assert_eq!(
+            saslprep_for_scram(compat_in.as_bytes()),
+            Some(compat_expected.as_bytes().to_vec())
+        );
+
+        let combining_pairs: &[(char, char, char)] = &[
+            ('A', '\u{0300}', '\u{00C0}'),
+            ('A', '\u{0301}', '\u{00C1}'),
+            ('A', '\u{0302}', '\u{00C2}'),
+            ('A', '\u{0303}', '\u{00C3}'),
+            ('A', '\u{0308}', '\u{00C4}'),
+            ('A', '\u{030A}', '\u{00C5}'),
+            ('C', '\u{0327}', '\u{00C7}'),
+            ('E', '\u{0300}', '\u{00C8}'),
+            ('E', '\u{0301}', '\u{00C9}'),
+            ('E', '\u{0302}', '\u{00CA}'),
+            ('E', '\u{0308}', '\u{00CB}'),
+            ('I', '\u{0300}', '\u{00CC}'),
+            ('I', '\u{0301}', '\u{00CD}'),
+            ('I', '\u{0302}', '\u{00CE}'),
+            ('I', '\u{0308}', '\u{00CF}'),
+            ('N', '\u{0303}', '\u{00D1}'),
+            ('O', '\u{0300}', '\u{00D2}'),
+            ('O', '\u{0301}', '\u{00D3}'),
+            ('O', '\u{0302}', '\u{00D4}'),
+            ('O', '\u{0303}', '\u{00D5}'),
+            ('O', '\u{0308}', '\u{00D6}'),
+            ('U', '\u{0300}', '\u{00D9}'),
+            ('U', '\u{0301}', '\u{00DA}'),
+            ('U', '\u{0302}', '\u{00DB}'),
+            ('U', '\u{0308}', '\u{00DC}'),
+            ('Y', '\u{0301}', '\u{00DD}'),
+            ('a', '\u{0300}', '\u{00E0}'),
+            ('a', '\u{0301}', '\u{00E1}'),
+            ('a', '\u{0302}', '\u{00E2}'),
+            ('a', '\u{0303}', '\u{00E3}'),
+            ('a', '\u{0308}', '\u{00E4}'),
+            ('a', '\u{030A}', '\u{00E5}'),
+            ('c', '\u{0327}', '\u{00E7}'),
+            ('e', '\u{0300}', '\u{00E8}'),
+            ('e', '\u{0301}', '\u{00E9}'),
+            ('e', '\u{0302}', '\u{00EA}'),
+            ('e', '\u{0308}', '\u{00EB}'),
+            ('i', '\u{0300}', '\u{00EC}'),
+            ('i', '\u{0301}', '\u{00ED}'),
+            ('i', '\u{0302}', '\u{00EE}'),
+            ('i', '\u{0308}', '\u{00EF}'),
+            ('n', '\u{0303}', '\u{00F1}'),
+            ('o', '\u{0300}', '\u{00F2}'),
+            ('o', '\u{0301}', '\u{00F3}'),
+            ('o', '\u{0302}', '\u{00F4}'),
+            ('o', '\u{0303}', '\u{00F5}'),
+            ('o', '\u{0308}', '\u{00F6}'),
+            ('u', '\u{0300}', '\u{00F9}'),
+            ('u', '\u{0301}', '\u{00FA}'),
+            ('u', '\u{0302}', '\u{00FB}'),
+            ('u', '\u{0308}', '\u{00FC}'),
+            ('y', '\u{0301}', '\u{00FD}'),
+            ('y', '\u{0308}', '\u{00FF}'),
+        ];
+        let mut combined_in = String::new();
+        let mut combined_out = String::new();
+        for &(base, mark, expected) in combining_pairs {
+            combined_in.push(base);
+            combined_in.push(mark);
+            combined_out.push(expected);
+        }
+        assert_eq!(
+            saslprep_for_scram(combined_in.as_bytes()),
+            Some(combined_out.as_bytes().to_vec())
+        );
+
+        // Exact ASCII boundary checks (0x1F prohibited, 0x20/0x7E allowed, 0x7F prohibited),
+        // non-BMP C.4 non-characters (U+1FFFE / U+1FFFF), and non-trivial Hangul Jamo L+V+T
+        // canonical composition where all offsets exceed 1.
+        assert_eq!(saslprep_for_scram(b"\x1f"), None);
+        assert_eq!(saslprep_for_scram(b" "), Some(b" ".to_vec()));
+        assert_eq!(saslprep_for_scram(b"~"), Some(b"~".to_vec()));
+        assert_eq!(saslprep_for_scram(b"\x7f"), None);
+        assert_eq!(saslprep_for_scram("a\u{1FFFE}b".as_bytes()), None);
+        assert_eq!(saslprep_for_scram("a\u{1FFFF}b".as_bytes()), None);
+        assert_eq!(
+            saslprep_for_scram("\u{1102}\u{1164}\u{11AA}".as_bytes()),
+            Some("\u{B0EF}".as_bytes().to_vec())
+        );
+
+        // ScramClient derives identical proof for SASLprep-equivalent passwords, falls back to raw
+        // password bytes on prohibited characters, and rejects mismatched server signatures.
+        let fixed_nonce = runtime_test_ascii(16);
+        let fixed_server_nonce = format!("{fixed_nonce}{}", runtime_test_ascii(12));
+        let fixed_sf = format!("r={fixed_server_nonce},s={min_salt_b64},i=4096");
+        let mut c_plain = ScramClient::with_nonce(
+            "user",
+            ScramSecret::new("A b caf\u{00E9}")?,
+            ScramChannelBinding::SupportedNotUsed,
+            fixed_nonce.clone(),
+        )?;
+        let mut c_unicode = ScramClient::with_nonce(
+            "user",
+            ScramSecret::new("\u{FF21}\u{00A0}b\u{00AD} cafe\u{0301}")?,
+            ScramChannelBinding::SupportedNotUsed,
+            fixed_nonce.clone(),
+        )?;
+        assert!(c_plain.client_first_message().starts_with("y,,"));
+        let fin_plain = c_plain.process_server_first(&fixed_sf)?;
+        let fin_unicode = c_unicode.process_server_first(&fixed_sf)?;
+        assert!(fin_plain.starts_with("c=eSws,"));
+        assert_eq!(fin_plain, fin_unicode);
+
+        let mut c_raw_fallback = ScramClient::with_nonce(
+            "user",
+            ScramSecret::new("priv\u{E000}use")?,
+            ScramChannelBinding::None,
+            fixed_nonce,
+        )?;
+        let _ = c_raw_fallback.process_server_first(&fixed_sf)?;
+        let wrong_sig = format!("v={}", encode_base64(&[0u8; 32]));
+        assert!(matches!(
+            c_raw_fallback.verify_server_final(&wrong_sig),
+            Err(PgStoreError::AuthenticationFailed(_))
+        ));
         Ok(())
     }
 }

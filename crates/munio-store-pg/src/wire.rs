@@ -10,7 +10,7 @@
 //! runtime values are never interpolated into SQL strings.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
@@ -780,7 +780,8 @@ pub trait PgConnection {
 
 /// Verify on connection setup that the pooler or server does not operate in statement-pooling
 /// mode by opening an explicit transaction and checking that two consecutive queries observe the
-/// exact same `(pg_backend_pid(), txid_current())` pair before rolling back.
+/// exact same `(pg_backend_pid(), virtualtransaction)` pair via `pg_catalog.pg_locks` before
+/// rolling back (without consuming a permanent 32-bit PostgreSQL transaction ID).
 ///
 /// On mismatch, poisons `conn` and returns [`PgStoreError::StatementPoolingRefused`].
 ///
@@ -794,9 +795,10 @@ pub fn probe_connection_pooling<C: PgConnection + ?Sized>(
     if conn.health() == ConnectionHealth::Poisoned {
         return Err(PgStoreError::ConnectionPoisoned);
     }
+    const PROBE_SQL: &str = "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1";
     conn.query_simple("BEGIN")?;
-    let first = conn.query_simple("SELECT pg_backend_pid()::bigint, txid_current()::bigint");
-    let second = conn.query_simple("SELECT pg_backend_pid()::bigint, txid_current()::bigint");
+    let first = conn.query_simple(PROBE_SQL);
+    let second = conn.query_simple(PROBE_SQL);
     let rollback = if conn.health() == ConnectionHealth::Poisoned {
         Ok(QueryResult::default())
     } else {
@@ -824,11 +826,11 @@ pub fn probe_connection_pooling<C: PgConnection + ?Sized>(
         return Err(PgStoreError::StatementPoolingRefused);
     };
     let pid1 = row1.get_u64(0)?;
-    let txid1 = row1.get_u64(1)?;
+    let vxid1 = row1.get_str(1)?;
     let pid2 = row2.get_u64(0)?;
-    let txid2 = row2.get_u64(1)?;
+    let vxid2 = row2.get_str(1)?;
 
-    if pid1 != pid2 || txid1 != txid2 {
+    if vxid1.is_empty() || pid1 != pid2 || vxid1 != vxid2 {
         conn.mark_poisoned();
         return Err(PgStoreError::StatementPoolingRefused);
     }
@@ -883,16 +885,32 @@ pub trait PgTlsConnector {
 #[derive(Debug)]
 pub enum PgTcpAuth {
     /// Authenticate via RFC 7677 `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS`.
+    ///
+    /// Prefer [`PgTcpAuth::scram_sha256`], which sets `require_channel_binding: true` so TLS
+    /// connections fail closed unless `SCRAM-SHA-256-PLUS` with `tls-server-end-point` channel
+    /// binding is negotiated.
     ScramSha256 {
         /// Scrubbed password secret.
         password: ScramSecret,
-        /// When `true`, refuse fallback to plain `SCRAM-SHA-256` and require
+        /// When `true` (recommended default), refuse fallback to plain `SCRAM-SHA-256` and require
         /// `SCRAM-SHA-256-PLUS` with `tls-server-end-point` channel binding.
         require_channel_binding: bool,
     },
     /// Authenticate via verified mTLS client certificate (`AuthenticationOk` admitted only over a
     /// verified TLS session).
     VerifiedClientCertMtls,
+}
+
+impl PgTcpAuth {
+    /// Construct the recommended fail-closed SCRAM-SHA-256 TCP authentication configuration with
+    /// `require_channel_binding: true` (`SCRAM-SHA-256-PLUS` required).
+    #[must_use]
+    pub const fn scram_sha256(password: ScramSecret) -> Self {
+        Self::ScramSha256 {
+            password,
+            require_channel_binding: true,
+        }
+    }
 }
 
 /// Authentication strategy required for a local Unix domain socket PostgreSQL connection.
@@ -907,7 +925,7 @@ pub enum PgUnixAuth {
 
 enum StartupAuthMode {
     Scram {
-        password: ScramSecret,
+        password: Option<ScramSecret>,
         tls_server_end_point: Option<Vec<u8>>,
         require_channel_binding: bool,
     },
@@ -955,8 +973,37 @@ impl<S: Read + Write> PgStreamConnection<S> {
                 "TLS server_name must be non-empty".to_owned(),
             ));
         }
-        let mut tcp = TcpStream::connect(addr)
-            .map_err(|err| PgStoreError::TransportIo(format!("connect `{addr}` failed: {err}")))?;
+        let addrs: Vec<_> = addr
+            .to_socket_addrs()
+            .map_err(|err| PgStoreError::TransportIo(format!("resolve `{addr}` failed: {err}")))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(PgStoreError::TransportIo(format!(
+                "resolve `{addr}` returned no socket addresses"
+            )));
+        }
+        let mut last_err = None;
+        let mut connected = None;
+        for sock_addr in addrs {
+            match TcpStream::connect_timeout(&sock_addr, PG_DEFAULT_IO_TIMEOUT) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let mut tcp = match connected {
+            Some(stream) => stream,
+            None => {
+                let detail = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no reachable address".to_owned());
+                return Err(PgStoreError::TransportIo(format!(
+                    "connect `{addr}` failed: {detail}"
+                )));
+            }
+        };
         tcp.set_read_timeout(Some(PG_DEFAULT_IO_TIMEOUT))
             .map_err(|err| PgStoreError::TransportIo(format!("set_read_timeout failed: {err}")))?;
         tcp.set_write_timeout(Some(PG_DEFAULT_IO_TIMEOUT))
@@ -1006,7 +1053,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                 password,
                 require_channel_binding,
             } => StartupAuthMode::Scram {
-                password,
+                password: Some(password),
                 tls_server_end_point,
                 require_channel_binding,
             },
@@ -1142,11 +1189,20 @@ impl<S: Read + Write> PgStreamConnection<S> {
                                     password,
                                     tls_server_end_point,
                                     require_channel_binding,
-                                } => (
-                                    password.clone(),
-                                    tls_server_end_point.as_deref(),
-                                    *require_channel_binding,
-                                ),
+                                } => {
+                                    let Some(secret) = password.take() else {
+                                        self.health = ConnectionHealth::Poisoned;
+                                        return Err(PgStoreError::AuthenticationFailed(
+                                            "SCRAM secret already consumed during startup"
+                                                .to_owned(),
+                                        ));
+                                    };
+                                    (
+                                        secret,
+                                        tls_server_end_point.as_deref(),
+                                        *require_channel_binding,
+                                    )
+                                }
                                 StartupAuthMode::AllowAuthOk => {
                                     self.health = ConnectionHealth::Poisoned;
                                     return Err(PgStoreError::AuthenticationFailed(
@@ -1170,7 +1226,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                                             .to_owned(),
                                     ));
                                 } else if offers_plain {
-                                    (SASL_SCRAM_SHA_256, ScramChannelBinding::None)
+                                    (SASL_SCRAM_SHA_256, ScramChannelBinding::SupportedNotUsed)
                                 } else {
                                     self.health = ConnectionHealth::Poisoned;
                                     return Err(PgStoreError::AuthenticationFailed(
@@ -1339,8 +1395,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                             Some(from_str)
                         }
                         (Some(from_str), None) => Some(from_str),
-                        (None, Some(from_num)) => Some(from_num),
-                        (None, None) => None,
+                        (None, _) => None,
                     };
                     return Ok(());
                 }
@@ -1479,7 +1534,7 @@ impl PgStreamConnection<UnixStream> {
         let mode = match auth {
             PgUnixAuth::Peer => StartupAuthMode::AllowAuthOk,
             PgUnixAuth::ScramSha256(password) => StartupAuthMode::Scram {
-                password,
+                password: Some(password),
                 tls_server_end_point: None,
                 require_channel_binding: false,
             },
@@ -1988,11 +2043,11 @@ mod tests {
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4242".to_owned()),
-                    Some("9001".to_owned()),
+                    Some("3/9001".to_owned()),
                 ])]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4242".to_owned()),
-                    Some("9001".to_owned()),
+                    Some("3/9001".to_owned()),
                 ])]),
                 ok_rows(vec![]),
             ],
@@ -2011,11 +2066,11 @@ mod tests {
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4242".to_owned()),
-                    Some("9001".to_owned()),
+                    Some("3/9001".to_owned()),
                 ])]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4243".to_owned()),
-                    Some("9002".to_owned()),
+                    Some("4/9002".to_owned()),
                 ])]),
                 ok_rows(vec![]),
             ],
@@ -2036,11 +2091,11 @@ mod tests {
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4242".to_owned()),
-                    Some("9001".to_owned()),
+                    Some("3/9001".to_owned()),
                 ])]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4243".to_owned()),
-                    Some("9001".to_owned()),
+                    Some("3/9001".to_owned()),
                 ])]),
                 ok_rows(vec![]),
             ],
@@ -2051,26 +2106,47 @@ mod tests {
         );
         assert_eq!(pid_only_drifted.health(), ConnectionHealth::Poisoned);
 
-        let mut txid_only_drifted = MockProbeConn {
+        let mut vxid_only_drifted = MockProbeConn {
             health: ConnectionHealth::Healthy,
             responses: vec![
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4242".to_owned()),
-                    Some("9001".to_owned()),
+                    Some("3/9001".to_owned()),
                 ])]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("4242".to_owned()),
-                    Some("9002".to_owned()),
+                    Some("3/9002".to_owned()),
                 ])]),
                 ok_rows(vec![]),
             ],
         };
         assert_eq!(
-            probe_connection_pooling(&mut txid_only_drifted),
+            probe_connection_pooling(&mut vxid_only_drifted),
             Err(PgStoreError::StatementPoolingRefused)
         );
-        assert_eq!(txid_only_drifted.health(), ConnectionHealth::Poisoned);
+        assert_eq!(vxid_only_drifted.health(), ConnectionHealth::Poisoned);
+
+        let mut empty_vxid = MockProbeConn {
+            health: ConnectionHealth::Healthy,
+            responses: vec![
+                ok_rows(vec![]),
+                ok_rows(vec![PgRow::new(vec![
+                    Some("4242".to_owned()),
+                    Some(String::new()),
+                ])]),
+                ok_rows(vec![PgRow::new(vec![
+                    Some("4242".to_owned()),
+                    Some(String::new()),
+                ])]),
+                ok_rows(vec![]),
+            ],
+        };
+        assert_eq!(
+            probe_connection_pooling(&mut empty_vxid),
+            Err(PgStoreError::StatementPoolingRefused)
+        );
+        assert_eq!(empty_vxid.health(), ConnectionHealth::Poisoned);
 
         let mut query_err = MockProbeConn {
             health: ConnectionHealth::Healthy,
@@ -2093,11 +2169,11 @@ mod tests {
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("1".to_owned()),
-                    Some("2".to_owned()),
+                    Some("2/1".to_owned()),
                 ])]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("1".to_owned()),
-                    Some("2".to_owned()),
+                    Some("2/1".to_owned()),
                 ])]),
                 Err(PgStoreError::TransportIo("rollback fail".to_owned())),
             ],
@@ -2115,7 +2191,7 @@ mod tests {
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("1".to_owned()),
-                    Some("2".to_owned()),
+                    Some("2/1".to_owned()),
                 ])]),
                 ok_rows(vec![]),
             ],
@@ -2131,7 +2207,7 @@ mod tests {
                 ok_rows(vec![]),
                 ok_rows(vec![PgRow::new(vec![
                     Some("1".to_owned()),
-                    Some("2".to_owned()),
+                    Some("2/1".to_owned()),
                 ])]),
                 ok_rows(vec![]),
                 ok_rows(vec![]),
@@ -2349,7 +2425,7 @@ mod tests {
             let _ = srv.join();
         }
 
-        // 2. Empty server_name rejected.
+        // 2. Empty server_name and invalid socket address rejected.
         assert!(matches!(
             PgStreamConnection::connect_tls(
                 "127.0.0.1:1",
@@ -2361,6 +2437,18 @@ mod tests {
                 PgTcpAuth::VerifiedClientCertMtls
             ),
             Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            PgStreamConnection::connect_tls(
+                "not-a-valid-socket-addr",
+                "pg.munio.example",
+                &tls,
+                "u",
+                "d",
+                "a",
+                PgTcpAuth::scram_sha256(ScramSecret::new(&runtime_test_ascii(8))?)
+            ),
+            Err(PgStoreError::TransportIo(_))
         ));
 
         // 3. Server sends AuthenticationOk when SCRAM-SHA-256 was required -> AuthenticationFailed.
@@ -2614,17 +2702,17 @@ mod tests {
             ));
         }
 
-        // 2. server_version_num alone succeeds; conflicting server_version vs server_version_num fails.
+        // 2. server_version_num alone fails closed (cannot bypass prerelease detection);
+        //    conflicting server_version vs server_version_num also fails closed.
         {
             let mut rx = Vec::new();
             push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
             push_backend_frame(&mut rx, b'S', b"server_version_num\x00170012\0");
             push_backend_frame(&mut rx, b'Z', b"I");
-            let conn = open_mem_conn(rx, None, PgTcpAuth::VerifiedClientCertMtls)?;
-            assert_eq!(
-                conn.server_version().map(|v| (v.major, v.minor)),
-                Some((17, 12))
-            );
+            assert!(matches!(
+                open_mem_conn(rx, None, PgTcpAuth::VerifiedClientCertMtls),
+                Err(PgStoreError::WireProtocol(_))
+            ));
         }
 
         // 2b. PgStreamConnection::mark_poisoned transitions health and blocks subsequent queries,
@@ -2841,25 +2929,73 @@ mod tests {
                 Err(PgStoreError::WireProtocol(_))
             ));
         }
-        // TLS end-point present, server omits PLUS: require_cb=true -> fail; require_cb=false -> falls back to plain; unsupported mech -> fail
+        // TLS end-point present, server omits PLUS: require_cb=true -> fail;
+        // require_cb=false -> falls back to plain SCRAM-SHA-256 with RFC 5802 `y,,` header.
         {
             let mut rx = Vec::new();
             push_backend_frame(&mut rx, b'R', &auth10_plain);
             assert!(matches!(
-                open_mem_conn(rx, Some(vec![1u8; 32]), scram_auth(true)?),
+                open_mem_conn(
+                    rx,
+                    Some(vec![1u8; 32]),
+                    PgTcpAuth::scram_sha256(ScramSecret::new(&runtime_test_ascii(8))?)
+                ),
                 Err(PgStoreError::AuthenticationFailed(_))
             ));
         }
         {
+            struct CaptureTxStream {
+                rx: std::io::Cursor<Vec<u8>>,
+                tx: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            }
+            impl Read for CaptureTxStream {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    self.rx.read(buf)
+                }
+            }
+            impl Write for CaptureTxStream {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if let Ok(mut guard) = self.tx.lock() {
+                        guard.extend_from_slice(buf);
+                    }
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
             let mut rx = Vec::new();
             push_backend_frame(&mut rx, b'R', &auth10_plain);
             let mut auth11_bad = 11_i32.to_be_bytes().to_vec();
             auth11_bad.extend_from_slice(b"not-valid-scram");
             push_backend_frame(&mut rx, b'R', &auth11_bad);
+            let tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session = VerifiedTlsSession::new(
+                CaptureTxStream {
+                    rx: std::io::Cursor::new(rx),
+                    tx: std::sync::Arc::clone(&tx),
+                },
+                Some(vec![1u8; 32]),
+            );
             assert!(matches!(
-                open_mem_conn(rx, Some(vec![1u8; 32]), scram_auth(false)?),
+                PgStreamConnection::from_verified_tls_stream(
+                    session,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    scram_auth(false)?
+                ),
                 Err(PgStoreError::AuthenticationFailed(_))
             ));
+            let sent = tx
+                .lock()
+                .map_err(|_| PgStoreError::TransportIo("tx lock poisoned".to_owned()))?
+                .clone();
+            assert!(
+                sent.windows(5).any(|w| w == b"y,,n="),
+                "TLS fallback without PLUS must advertise GS2 `y,,` per RFC 5802"
+            );
         }
         {
             let mut rx = Vec::new();
@@ -2934,6 +3070,18 @@ mod tests {
             assert!(matches!(
                 open_mem_conn(rx, None, scram_auth(false)?),
                 Err(PgStoreError::AuthenticationFailed(_))
+            ));
+        }
+        // Duplicate AuthenticationSASL frame while SCRAM client is already active must fail
+        // immediately on the duplicate-frame guard (not fall through to secret-consumed).
+        {
+            let mut rx = Vec::new();
+            push_backend_frame(&mut rx, b'R', &auth10_plain);
+            push_backend_frame(&mut rx, b'R', &auth10_plain);
+            assert!(matches!(
+                open_mem_conn(rx, None, scram_auth(false)?),
+                Err(PgStoreError::AuthenticationFailed(ref msg))
+                    if msg.contains("unexpected duplicate AuthenticationSASL frame")
             ));
         }
 
@@ -3160,6 +3308,36 @@ mod tests {
                 Err(PgStoreError::TransportIo(_))
             ));
         }
+
+        // Additional wire protocol boundary error paths (version overflow, truncated DataRow cell,
+        // invalid UTF-8 C-string, unterminated ErrorResponse, and TCP connect refusal).
+        assert!(PgServerVersion::parse_server_version_string("99999999999999999999.1").is_err());
+        assert!(PgServerVersion::parse_server_version_string("18.99999999999999999999").is_err());
+        assert!(decode_error_fields(b"Mmissing_nul").is_err());
+        assert!(decode_data_row(&[0, 2, 0, 0, 0, 5, b'a', b'b', b'c', b'd', b'e']).is_err());
+        assert!(decode_cstr(&[0xFF, 0]).is_err());
+
+        let dead_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            probe
+                .local_addr()
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
+                .port()
+        };
+        let refused = PgStreamConnection::connect_tls(
+            &format!("127.0.0.1:{dead_port}"),
+            "127.0.0.1",
+            &LoopbackTlsConnector { end_point: None },
+            "munio_app",
+            "munio",
+            "test",
+            PgTcpAuth::ScramSha256 {
+                password: ScramSecret::new(&runtime_test_ascii(8))?,
+                require_channel_binding: false,
+            },
+        );
+        assert!(matches!(refused, Err(PgStoreError::TransportIo(_))));
 
         Ok(())
     }

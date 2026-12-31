@@ -56,7 +56,7 @@ impl GucRebindAlert {
         self.backend_pid
     }
 
-    /// PostgreSQL virtual transaction ID (`pg_locks.virtualtransaction` or `txid_current`).
+    /// Transaction correlation token (`tx_nonce` or `pg_locks.virtualtransaction`).
     #[must_use]
     pub fn virtual_xid(&self) -> &str {
         &self.virtual_xid
@@ -357,35 +357,59 @@ impl GuardAuditSink {
     }
 }
 
-/// Parse a PostgreSQL server log line containing a `munio_guc_guard` structured entry emitted by
-/// `RAISE LOG 'munio_guc_guard pid=% xid=% seq=% ctx=% arg=%'`.
-///
-/// Returns `None` for non-guard log lines or malformed lines.
-#[must_use]
-pub fn parse_guard_log_line(line: &str) -> Option<GuardLogRecord> {
-    let marker = "munio_guc_guard ";
-    let idx = line.find(marker)?;
-    let rest = &line[idx + marker.len()..];
+/// Parse the exact 5-field `munio_guc_guard pid=<u32> xid=<str> seq=<u64> ctx=<str> arg=<str>`
+/// message payload emitted by `RAISE LOG`. Rejects missing, duplicate, unknown, or trailing fields.
+fn parse_guard_message_payload(message: &str) -> Option<GuardLogRecord> {
+    let rest = message.strip_prefix("munio_guc_guard ")?;
 
     let mut pid: Option<u32> = None;
     let mut xid: Option<String> = None;
     let mut seq: Option<u64> = None;
     let mut ctx: Option<String> = None;
     let mut arg: Option<String> = None;
+    let mut count = 0usize;
 
-    for token in rest.split_whitespace().take(5) {
+    for token in rest.split_whitespace() {
+        count += 1;
+        if count > 5 {
+            return None;
+        }
         let (key, val) = token.split_once('=')?;
         if val.is_empty() {
             return None;
         }
         match key {
-            "pid" => pid = val.parse::<u32>().ok(),
-            "xid" => xid = Some(val.to_owned()),
-            "seq" => seq = val.parse::<u64>().ok(),
-            "ctx" => ctx = Some(val.to_owned()),
-            "arg" => arg = Some(val.to_owned()),
+            "pid" => {
+                if pid.replace(val.parse::<u32>().ok()?).is_some() {
+                    return None;
+                }
+            }
+            "xid" => {
+                if xid.replace(val.to_owned()).is_some() {
+                    return None;
+                }
+            }
+            "seq" => {
+                if seq.replace(val.parse::<u64>().ok()?).is_some() {
+                    return None;
+                }
+            }
+            "ctx" => {
+                if ctx.replace(val.to_owned()).is_some() {
+                    return None;
+                }
+            }
+            "arg" => {
+                if arg.replace(val.to_owned()).is_some() {
+                    return None;
+                }
+            }
             _ => return None,
         }
+    }
+
+    if count != 5 {
+        return None;
     }
 
     Some(GuardLogRecord {
@@ -395,6 +419,334 @@ pub fn parse_guard_log_line(line: &str) -> Option<GuardLogRecord> {
         context_digest_hex: ctx?,
         arg_digest_hex: arg?,
     })
+}
+
+fn skip_json_ws(bytes: &[u8], pos: usize) -> usize {
+    let ws_len = bytes
+        .get(pos..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    pos.saturating_add(ws_len)
+}
+
+fn parse_json_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
+    let slice = bytes.get(pos..pos.checked_add(4)?)?;
+    let hex = core::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn scan_ascii_digits(bytes: &[u8], start: usize) -> Option<usize> {
+    let digit_len = bytes
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&b| b.is_ascii_digit())
+        .count();
+    if digit_len == 0 {
+        None
+    } else {
+        start.checked_add(digit_len)
+    }
+}
+
+fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut rest = bytes.get(start..)?.strip_prefix(b"\"")?;
+    let mut out = String::new();
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'"' {
+            let consumed = bytes.len() - tail.len();
+            return Some((out, consumed));
+        }
+        if b == b'\\' {
+            let (&esc, after_esc) = tail.split_first()?;
+            rest = after_esc;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let unit = parse_json_hex4(rest, 0)?;
+                    rest = rest.get(4..)?;
+                    if (0xD800..=0xDBFF).contains(&unit) {
+                        rest = rest.strip_prefix(b"\\u")?;
+                        let low = parse_json_hex4(rest, 0)?;
+                        rest = rest.get(4..)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        let cp = 0x10000
+                            + ((u32::from(unit) - 0xD800) << 10)
+                            + (u32::from(low) - 0xDC00);
+                        out.push(char::from_u32(cp)?);
+                    } else if (0xDC00..=0xDFFF).contains(&unit) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(u32::from(unit))?);
+                    }
+                }
+                _ => return None,
+            }
+        } else if b < 0x20 {
+            return None;
+        } else {
+            let tail_str = core::str::from_utf8(rest).ok()?;
+            let ch = tail_str.chars().next()?;
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    None
+}
+
+enum JsonFieldValue {
+    String(String),
+    UnsignedInt(u32),
+    Other,
+}
+
+fn skip_json_value(bytes: &[u8], start: usize, depth: usize) -> Option<(JsonFieldValue, usize)> {
+    if depth > 16 {
+        return None;
+    }
+    let pos = skip_json_ws(bytes, start);
+    let first = *bytes.get(pos)?;
+    match first {
+        b'"' => {
+            let (s, next) = parse_json_string(bytes, pos)?;
+            Some((JsonFieldValue::String(s), next))
+        }
+        b'{' => {
+            let mut cur = skip_json_ws(bytes, pos + 1);
+            if bytes.get(cur).copied() == Some(b'}') {
+                return Some((JsonFieldValue::Other, cur + 1));
+            }
+            loop {
+                let (_, after_key) = parse_json_string(bytes, cur)?;
+                cur = skip_json_ws(bytes, after_key);
+                if bytes.get(cur).copied() != Some(b':') {
+                    return None;
+                }
+                let (_, after_val) = skip_json_value(bytes, cur + 1, depth + 1)?;
+                cur = skip_json_ws(bytes, after_val);
+                match bytes.get(cur).copied()? {
+                    b',' => cur = skip_json_ws(bytes, cur.checked_add(1)?),
+                    b'}' => return Some((JsonFieldValue::Other, cur.checked_add(1)?)),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut cur = skip_json_ws(bytes, pos.checked_add(1)?);
+            if bytes.get(cur).copied() == Some(b']') {
+                return Some((JsonFieldValue::Other, cur.checked_add(1)?));
+            }
+            loop {
+                let (_, after_elem) = skip_json_value(bytes, cur, depth + 1)?;
+                cur = skip_json_ws(bytes, after_elem);
+                match bytes.get(cur).copied()? {
+                    b',' => cur = skip_json_ws(bytes, cur.checked_add(1)?),
+                    b']' => return Some((JsonFieldValue::Other, cur.checked_add(1)?)),
+                    _ => return None,
+                }
+            }
+        }
+        b't' if bytes.get(pos..pos.checked_add(4)?) == Some(b"true") => {
+            Some((JsonFieldValue::Other, pos.checked_add(4)?))
+        }
+        b'f' if bytes.get(pos..pos.checked_add(5)?) == Some(b"false") => {
+            Some((JsonFieldValue::Other, pos.checked_add(5)?))
+        }
+        b'n' if bytes.get(pos..pos.checked_add(4)?) == Some(b"null") => {
+            Some((JsonFieldValue::Other, pos.checked_add(4)?))
+        }
+        b'-' | b'0'..=b'9' => {
+            let mut end = pos;
+            if bytes[end] == b'-' {
+                end = end.checked_add(1)?;
+            }
+            end = scan_ascii_digits(bytes, end)?;
+            let mut is_plain_uint = bytes[pos] != b'-';
+            if bytes.get(end).copied() == Some(b'.') {
+                is_plain_uint = false;
+                end = scan_ascii_digits(bytes, end.checked_add(1)?)?;
+            }
+            if matches!(bytes.get(end).copied(), Some(b'e' | b'E')) {
+                is_plain_uint = false;
+                end = end.checked_add(1)?;
+                if matches!(bytes.get(end).copied(), Some(b'+' | b'-')) {
+                    end = end.checked_add(1)?;
+                }
+                end = scan_ascii_digits(bytes, end)?;
+            }
+            let raw = core::str::from_utf8(&bytes[pos..end]).ok()?;
+            let val = if is_plain_uint {
+                raw.parse::<u32>()
+                    .map_or(JsonFieldValue::Other, JsonFieldValue::UnsignedInt)
+            } else {
+                JsonFieldValue::Other
+            };
+            Some((val, end))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a structured PostgreSQL `jsonlog` line (`log_destination = 'jsonlog'`).
+fn parse_jsonlog_guard_line(line: &str) -> Option<GuardLogRecord> {
+    let bytes = line.as_bytes();
+    let mut pos = skip_json_ws(bytes, 0);
+    if bytes.get(pos).copied() != Some(b'{') {
+        return None;
+    }
+    pos = skip_json_ws(bytes, pos + 1);
+    if bytes.get(pos).copied() == Some(b'}') {
+        return None;
+    }
+
+    let mut error_severity: Option<String> = None;
+    let mut message: Option<String> = None;
+    let mut outer_pid: Option<u32> = None;
+
+    loop {
+        let (key, after_key) = parse_json_string(bytes, pos)?;
+        pos = skip_json_ws(bytes, after_key);
+        if bytes.get(pos).copied() != Some(b':') {
+            return None;
+        }
+        let (val, after_val) = skip_json_value(bytes, pos + 1, 0)?;
+        match (key.as_str(), val) {
+            ("error_severity", JsonFieldValue::String(s)) => error_severity = Some(s),
+            ("message", JsonFieldValue::String(s)) => message = Some(s),
+            ("pid", JsonFieldValue::UnsignedInt(p)) => outer_pid = Some(p),
+            _ => {}
+        }
+        pos = skip_json_ws(bytes, after_val);
+        match bytes.get(pos).copied()? {
+            b',' => pos = skip_json_ws(bytes, pos + 1),
+            b'}' => {
+                pos = skip_json_ws(bytes, pos + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    if pos != bytes.len() {
+        return None;
+    }
+    if error_severity.as_deref() != Some("LOG") {
+        return None;
+    }
+    let rec = parse_guard_message_payload(message.as_deref()?)?;
+    if let Some(envelope_pid) = outer_pid
+        && envelope_pid != rec.backend_pid
+    {
+        return None;
+    }
+    Some(rec)
+}
+
+/// Parse a structured PostgreSQL `csvlog` line (`log_destination = 'csvlog'`).
+fn parse_csvlog_guard_line(line: &str) -> Option<GuardLogRecord> {
+    let mut rest = line;
+    let mut fields: Vec<String> = Vec::with_capacity(24);
+
+    loop {
+        if let Some(mut after_open) = rest.strip_prefix('"') {
+            let mut field = String::new();
+            let mut closed = false;
+            while let Some(ch) = after_open.chars().next() {
+                let tail = &after_open[ch.len_utf8()..];
+                if ch == '"' {
+                    if let Some(escaped_tail) = tail.strip_prefix('"') {
+                        field.push('"');
+                        after_open = escaped_tail;
+                    } else {
+                        rest = tail;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    field.push(ch);
+                    after_open = tail;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            fields.push(field);
+            if let Some(next) = rest.strip_prefix(',') {
+                rest = next;
+            } else if rest.is_empty() {
+                break;
+            } else {
+                return None;
+            }
+        } else {
+            let (raw, next_opt) = match rest.split_once(',') {
+                Some((chunk, tail)) => (chunk, Some(tail)),
+                None => (rest, None),
+            };
+            if raw.contains('"') {
+                return None;
+            }
+            fields.push(raw.to_owned());
+            match next_opt {
+                Some(next) => rest = next,
+                None => break,
+            }
+        }
+    }
+
+    // PostgreSQL csvlog schema: col 3 = process_id, col 11 = error_severity, col 13 = message.
+    if fields.len() < 14 {
+        return None;
+    }
+    if fields[11] != "LOG" {
+        return None;
+    }
+    let rec = parse_guard_message_payload(&fields[13])?;
+    if !fields[3].is_empty() {
+        let envelope_pid = fields[3].parse::<u32>().ok()?;
+        if envelope_pid != rec.backend_pid {
+            return None;
+        }
+    }
+    Some(rec)
+}
+
+/// Parse a structured PostgreSQL `jsonlog` or `csvlog` server log line containing a
+/// `munio_guc_guard` entry emitted by `RAISE LOG 'munio_guc_guard pid=% xid=% seq=% ctx=% arg=%'`.
+///
+/// Enforces fail-closed structured field validation:
+/// - Only structured `jsonlog` (JSON object) or `csvlog` (RFC 4180 CSV with >= 14 columns) records
+///   are accepted; raw unstructured stderr lines are rejected.
+/// - `error_severity` MUST equal `"LOG"` (`ERROR`, `DETAIL`, `STATEMENT`, `NOTICE`, etc. are
+///   rejected so user-supplied values or logged SQL text cannot forge guard records).
+/// - The structured `message` field MUST start with `"munio_guc_guard "` followed by exact 5
+///   `key=value` fields (`pid`, `xid`, `seq`, `ctx`, `arg`) with no trailing tokens.
+/// - When the structured envelope includes a backend `pid` / `process_id`, it must match the
+///   guard payload `pid`.
+///
+/// Returns `None` for non-guard log lines, non-`LOG` severities, or malformed lines.
+#[must_use]
+pub fn parse_guard_log_line(line: &str) -> Option<GuardLogRecord> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        parse_jsonlog_guard_line(trimmed)
+    } else {
+        parse_csvlog_guard_line(trimmed)
+    }
 }
 
 /// Violation discovered while reconciling the application guard journal against PostgreSQL logs.
@@ -854,10 +1206,137 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert!(sink.snapshot()?.is_empty());
 
-        let log_line = "2026-12-29 06:00:00.000 UTC [4242] LOG:  munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22";
-        let parsed = parse_guard_log_line(log_line);
+        let json_line = r#"{"timestamp":"2026-12-29 06:00:00.000 UTC","pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#;
+        let expected_record = GuardLogRecord {
+            backend_pid: 4242,
+            virtual_xid: "9001".to_owned(),
+            sequence: 1,
+            context_digest_hex: "aa11".to_owned(),
+            arg_digest_hex: "bb22".to_owned(),
+        };
         assert_eq!(
-            parsed,
+            parse_guard_log_line(json_line),
+            Some(expected_record.clone())
+        );
+
+        let csv_line = r#"2026-12-29 06:00:00.000 UTC,"munio_app","munio",4242,"[local]",6770,1,"SELECT",2026-12-29 05:59:59 UTC,3/1,0,LOG,00000,"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22",,,,,,,,,"munio-test","client backend",,0"#;
+        assert_eq!(parse_guard_log_line(csv_line), Some(expected_record));
+
+        // Unstructured stderr, non-LOG severities, mid-message injections, PID mismatch, and
+        // malformed / trailing payloads must all fail closed.
+        for rejected in [
+            "",
+            "2026-12-29 06:00:00.000 UTC [4242] LOG:  munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22",
+            r#"{"pid":4242,"error_severity":"ERROR","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"pid":4242,"error_severity":"DETAIL","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"pid":4242,"error_severity":"STATEMENT","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"ordinary message containing munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"pid":9999,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22 extra=1"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=bad xid=1 seq=1 ctx=a arg=b"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid= seq=1 ctx=a arg=b"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard foo=1 xid=1 seq=1 ctx=a arg=b"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=1 seq=1 ctx=a"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 pid=4242 seq=1 ctx=a arg=b"}"#,
+            r#"2026-12-29 06:00:00 UTC,"munio_app","munio",4242,"[local]",6770,1,"SELECT",2026-12-29,3/1,0,ERROR,23505,"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22""#,
+            r#"2026-12-29 06:00:00 UTC,"munio_app","munio",9999,"[local]",6770,1,"SELECT",2026-12-29,3/1,0,LOG,00000,"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22""#,
+            r#"2026-12-29 06:00:00 UTC,"munio_app","munio",4242,"[local]",6770,1,"SELECT",2026-12-29,3/1,0,LOG,00000,"prefix munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22""#,
+            r#"{"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"} trailing"#,
+            // Duplicate xid / seq / ctx / arg keys in payload.
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=1 xid=2 ctx=a arg=b"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 seq=1 seq=2 ctx=a arg=b"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=1 ctx=a ctx=b"}"#,
+            r#"{"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=1 seq=1 arg=a arg=b"}"#,
+            // Malformed JSON envelopes, strings, escapes, numbers, nesting, and delimiters.
+            r"{}",
+            r#"{"pid" 4242}"#,
+            r#"{"pid":4242;"error_severity":"LOG"}"#,
+            r#"{"pid":@}"#,
+            r#"{"pid":-}"#,
+            r#"{"pid":1.}"#,
+            r#"{"pid":1e}"#,
+            r#"{"pid":1e+}"#,
+            r#"{"nested":{"a" 1}}"#,
+            r#"{"nested":{"a":1;}}"#,
+            r#"{"arr":[1;]}"#,
+            r#"{"bad":truX,"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"bad":falsX,"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            r#"{"bad":nulX,"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}"#,
+            "{\"msg\":\"unterminated",
+            "{\"msg\":\"raw\x01ctrl\"}",
+            r#"{"msg":"bad\qescape"}"#,
+            r#"{"msg":"short\u12"}"#,
+            r#"{"msg":"badhex\uZZZZ"}"#,
+            r#"{"msg":"lonehigh\uD83D"}"#,
+            r#"{"msg":"badlow\uD83D\u0041"}"#,
+            r#"{"msg":"lonelow\uDC00"}"#,
+            // Malformed CSV lines (short row, unclosed quote, stray char after quote, mid-field quote).
+            r#"2026-12-29,"only","three""#,
+            r#"2026-12-29,"unclosed"#,
+            r#"2026-12-29,"bad"tail,4242"#,
+            r#"2026-12-29,bad"quote,4242"#,
+        ] {
+            assert!(
+                parse_guard_log_line(rejected).is_none(),
+                "expected guard log rejection for `{rejected}`"
+            );
+        }
+
+        // Structured jsonlog with escapes (\n, \r, \t, \b, \f, \/, \\, \", \uXXXX, surrogate
+        // pair), nested objects/arrays at exact depth 16 (accepted) and 17 (rejected), whitespace,
+        // booleans, null, signed/float/exponent/huge numbers, and csvlog with escaped double
+        // quotes must parse cleanly.
+        assert_eq!(
+            parse_json_string(br#""\uD83D\uDE80""#, 0),
+            Some(("\u{1F680}".to_owned(), 14))
+        );
+        let depth_16_arr_json = format!(
+            r#" {{ "deep" : {}1{} , "pid" : 4242 , "error_severity" : "LOG" , "message" : "munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22" }} "#,
+            "[".repeat(16),
+            "]".repeat(16)
+        );
+        let depth_16_obj_json = format!(
+            r#"{{"deep":{}1{},"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}}"#,
+            "{\"a\":".repeat(16),
+            "}".repeat(16)
+        );
+        let depth_17_arr_json = format!(
+            r#"{{"deep":{}1{},"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}}"#,
+            "[".repeat(17),
+            "]".repeat(17)
+        );
+        let depth_17_obj_json = format!(
+            r#"{{"deep":{}1{},"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22"}}"#,
+            "{\"a\":".repeat(17),
+            "}".repeat(17)
+        );
+        for over_depth in [&depth_17_arr_json, &depth_17_obj_json] {
+            assert!(
+                parse_guard_log_line(over_depth).is_none(),
+                "expected guard log rejection at depth 17 for `{over_depth}`"
+            );
+        }
+        let rich_json = r#"{"ok":true,"fail":false,"nil":null,"neg":-42,"flt":3.14,"exp":1e+2,"big":99999999999999999999,"empty_obj":{},"nested":{"k":"a\"b\\c\/d\be\ff\ng\rh\ti\u0041\uD83D\uDE80","arr":[1,2,[]]},"pid":4242,"error_severity":"LOG","message":"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=\u0061a11 arg=bb22"}"#;
+        for valid_json in [
+            depth_16_arr_json.as_str(),
+            depth_16_obj_json.as_str(),
+            rich_json,
+        ] {
+            assert_eq!(
+                parse_guard_log_line(valid_json),
+                Some(GuardLogRecord {
+                    backend_pid: 4242,
+                    virtual_xid: "9001".to_owned(),
+                    sequence: 1,
+                    context_digest_hex: "aa11".to_owned(),
+                    arg_digest_hex: "bb22".to_owned(),
+                }),
+                "expected valid jsonlog acceptance for `{valid_json}`"
+            );
+        }
+        let rich_csv = r#"2026-12-29 06:00:00.000 UTC,"munio""app","munio",4242,"[local]",6770,1,"SELECT",2026-12-29 05:59:59 UTC,3/1,0,LOG,00000,"munio_guc_guard pid=4242 xid=9001 seq=1 ctx=aa11 arg=bb22""#;
+        assert_eq!(
+            parse_guard_log_line(rich_csv),
             Some(GuardLogRecord {
                 backend_pid: 4242,
                 virtual_xid: "9001".to_owned(),
@@ -866,11 +1345,25 @@ mod tests {
                 arg_digest_hex: "bb22".to_owned(),
             })
         );
-        assert!(parse_guard_log_line("2026-12-29 LOG: ordinary message").is_none());
-        assert!(parse_guard_log_line("munio_guc_guard pid=bad xid=1 seq=1 ctx=a arg=b").is_none());
-        assert!(parse_guard_log_line("munio_guc_guard pid=1 xid= seq=1 ctx=a arg=b").is_none());
-        assert!(parse_guard_log_line("munio_guc_guard foo=1 xid=1 seq=1 ctx=a arg=b").is_none());
-        assert!(parse_guard_log_line("munio_guc_guard pid=1 xid=1 seq=1 ctx=a").is_none());
+
+        // Poisoned mutex recovery on push/extend and fail-closed ConnectionPoisoned on drain/snapshot.
+        let poisoned_sink = std::sync::Arc::new(GuardAuditSink::new());
+        let poisoner = std::sync::Arc::clone(&poisoned_sink);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.entries.lock();
+            std::panic::resume_unwind(Box::new("intentional mutex poison for audit sink test"));
+        })
+        .join();
+        poisoned_sink.push(entry.clone());
+        poisoned_sink.extend([entry]);
+        assert!(matches!(
+            poisoned_sink.drain(),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+        assert!(matches!(
+            poisoned_sink.snapshot(),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
         Ok(())
     }
 }

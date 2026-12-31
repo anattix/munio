@@ -252,6 +252,7 @@ impl MockRlsConn {
             .parse()
             .unwrap_or(0);
         let arg_digest = params.get(3).and_then(|p| *p).unwrap_or("");
+        let tx_nonce = params.get(4).and_then(|p| *p).unwrap_or("");
 
         let mut bindings = Vec::with_capacity(ContextGucStatement::ALL.len());
         for &stmt in ContextGucStatement::ALL {
@@ -267,7 +268,7 @@ impl MockRlsConn {
         if let Ok(mut db) = self.shared.lock() {
             db.guard_logs.push(GuardLogRecord {
                 backend_pid: self.backend_pid,
-                virtual_xid: self.current_xid.clone(),
+                virtual_xid: tx_nonce.to_owned(),
                 sequence: stmt_seq,
                 context_digest_hex: actual_digest.clone(),
                 arg_digest_hex: arg_digest.to_owned(),
@@ -292,7 +293,7 @@ impl MockRlsConn {
         let active_tenant = self.current_tenant_guc()?.to_owned();
 
         if sql == QueryTemplate::SelectLatestTrustFloor.sql() {
-            let req_tenant = params[4].unwrap_or("");
+            let req_tenant = params[5].unwrap_or("");
             let mut best: Option<(u64, String)> = None;
             for ((t, epoch), digest) in &self.staged.floors {
                 if t == &active_tenant && t == req_tenant {
@@ -331,18 +332,18 @@ impl MockRlsConn {
                     message: "injected floor insert failure".to_owned(),
                 });
             }
-            let row_tenant = params[4].unwrap_or("").to_owned();
+            let row_tenant = params[5].unwrap_or("").to_owned();
             if row_tenant != active_tenant {
                 return Err(PgStoreError::ServerError {
                     sqlstate: "42501".to_owned(),
                     message: "new row violates row-level security policy".to_owned(),
                 });
             }
-            let epoch: u64 = params[5]
+            let epoch: u64 = params[6]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid epoch param".to_owned()))?;
-            let digest = params[6].unwrap_or("").to_owned();
+            let digest = params[7].unwrap_or("").to_owned();
             let key = (row_tenant, epoch);
             if self.staged.floors.contains_key(&key) {
                 return Err(PgStoreError::ServerError {
@@ -358,7 +359,7 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::SelectRestoreFence.sql() {
-            let req_tenant = params[4].unwrap_or("");
+            let req_tenant = params[5].unwrap_or("");
             let rows = if req_tenant == active_tenant {
                 self.staged
                     .fences
@@ -382,20 +383,20 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::UpsertRestoreFence.sql() {
-            let row_tenant = params[4].unwrap_or("").to_owned();
+            let row_tenant = params[5].unwrap_or("").to_owned();
             if row_tenant != active_tenant {
                 return Err(PgStoreError::ServerError {
                     sqlstate: "42501".to_owned(),
                     message: "new row violates row-level security policy".to_owned(),
                 });
             }
-            let fenced = matches!(params[5].unwrap_or("false"), "t" | "true" | "TRUE" | "1");
-            let req_epoch: u64 = params[6]
+            let fenced = matches!(params[6].unwrap_or("false"), "t" | "true" | "TRUE" | "1");
+            let req_epoch: u64 = params[7]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid required_epoch".to_owned()))?;
-            let reason = params[7].unwrap_or("").to_owned();
-            let upd_epoch: u64 = params[8]
+            let reason = params[8].unwrap_or("").to_owned();
+            let upd_epoch: u64 = params[9]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid updated_at_epoch".to_owned()))?;
@@ -409,8 +410,8 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::SelectReceiptById.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let receipt_id = params[5].unwrap_or("");
+            let req_tenant = params[5].unwrap_or("");
+            let receipt_id = params[6].unwrap_or("");
             let rows = if req_tenant == active_tenant {
                 self.staged
                     .receipts
@@ -433,9 +434,9 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::ListReceipts.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let after_seq: u64 = params[5].unwrap_or("0").parse().unwrap_or(0);
-            let limit: usize = params[6].unwrap_or("100").parse().unwrap_or(100);
+            let req_tenant = params[5].unwrap_or("");
+            let after_seq: u64 = params[6].unwrap_or("0").parse().unwrap_or(0);
+            let limit: usize = params[7].unwrap_or("100").parse().unwrap_or(100);
             let mut items: Vec<(u64, String, u64, String)> = self
                 .staged
                 .receipts
@@ -465,19 +466,19 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::InsertReceipt.sql() {
-            let row_tenant = params[4].unwrap_or("").to_owned();
+            let row_tenant = params[5].unwrap_or("").to_owned();
             if row_tenant != active_tenant {
                 return Err(PgStoreError::ServerError {
                     sqlstate: "42501".to_owned(),
                     message: "new row violates row-level security policy".to_owned(),
                 });
             }
-            let receipt_id = params[5].unwrap_or("").to_owned();
-            let floor_epoch: u64 = params[6]
+            let receipt_id = params[6].unwrap_or("").to_owned();
+            let floor_epoch: u64 = params[7]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid floor_epoch".to_owned()))?;
-            let digest = params[7].unwrap_or("").to_owned();
+            let digest = params[8].unwrap_or("").to_owned();
             let key = (row_tenant, receipt_id);
             if self.staged.receipts.contains_key(&key) {
                 return Err(PgStoreError::ServerError {
@@ -495,18 +496,18 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::InsertOutboxEvent.sql() {
-            let row_tenant = params[4].unwrap_or("").to_owned();
+            let row_tenant = params[5].unwrap_or("").to_owned();
             if row_tenant != active_tenant {
                 return Err(PgStoreError::ServerError {
                     sqlstate: "42501".to_owned(),
                     message: "RLS violation".to_owned(),
                 });
             }
-            let event_id = params[5].unwrap_or("").to_owned();
-            let kind = params[6].unwrap_or("").to_owned();
-            let digest = params[7].unwrap_or("").to_owned();
-            let status = params[8].unwrap_or("").to_owned();
-            let exp: i64 = params[9]
+            let event_id = params[6].unwrap_or("").to_owned();
+            let kind = params[7].unwrap_or("").to_owned();
+            let digest = params[8].unwrap_or("").to_owned();
+            let status = params[9].unwrap_or("").to_owned();
+            let exp: i64 = params[10]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid expires_at".to_owned()))?;
@@ -528,11 +529,11 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::ClaimPendingOutboxEvents.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let worker_id = params[5].unwrap_or("").to_owned();
-            let now: i64 = params[6].unwrap_or("0").parse().unwrap_or(0);
-            let lease_until: i64 = params[7].unwrap_or("0").parse().unwrap_or(0);
-            let limit: usize = params[8].unwrap_or("0").parse().unwrap_or(0);
+            let req_tenant = params[5].unwrap_or("");
+            let worker_id = params[6].unwrap_or("").to_owned();
+            let now: i64 = params[7].unwrap_or("0").parse().unwrap_or(0);
+            let lease_until: i64 = params[8].unwrap_or("0").parse().unwrap_or(0);
+            let limit: usize = params[9].unwrap_or("0").parse().unwrap_or(0);
             let eligible_keys: Vec<(String, String)> = self
                 .staged
                 .outbox
@@ -572,9 +573,9 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::MarkOutboxEventDelivered.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let eid = params[5].unwrap_or("");
-            let worker_id = params[6].unwrap_or("");
+            let req_tenant = params[5].unwrap_or("");
+            let eid = params[6].unwrap_or("");
+            let worker_id = params[7].unwrap_or("");
             let mut rows = Vec::new();
             if req_tenant == active_tenant
                 && let Some(entry) = self
@@ -595,8 +596,8 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::PurgeExpiredOutboxEvents.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let now: i64 = params[5].unwrap_or("0").parse().unwrap_or(0);
+            let req_tenant = params[5].unwrap_or("");
+            let now: i64 = params[6].unwrap_or("0").parse().unwrap_or(0);
             self.staged.outbox.retain(|(t, _), row| {
                 !(t == &active_tenant && t == req_tenant && row.expires_at <= now)
             });
@@ -607,8 +608,8 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::SelectIdempotencyOutcome.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let key = params[5].unwrap_or("");
+            let req_tenant = params[5].unwrap_or("");
+            let key = params[6].unwrap_or("");
             let rows = if req_tenant == active_tenant {
                 self.staged
                     .idempotency
@@ -632,17 +633,17 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::InsertIdempotencyOutcome.sql() {
-            let row_tenant = params[4].unwrap_or("").to_owned();
+            let row_tenant = params[5].unwrap_or("").to_owned();
             if row_tenant != active_tenant {
                 return Err(PgStoreError::ServerError {
                     sqlstate: "42501".to_owned(),
                     message: "RLS violation".to_owned(),
                 });
             }
-            let key = params[5].unwrap_or("").to_owned();
-            let req_d = params[6].unwrap_or("").to_owned();
-            let resp_d = params[7].unwrap_or("").to_owned();
-            let exp: i64 = params[8]
+            let key = params[6].unwrap_or("").to_owned();
+            let req_d = params[7].unwrap_or("").to_owned();
+            let resp_d = params[8].unwrap_or("").to_owned();
+            let exp: i64 = params[9]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid expires_at".to_owned()))?;
@@ -656,8 +657,8 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::PurgeExpiredIdempotencyOutcomes.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let now: i64 = params[5].unwrap_or("0").parse().unwrap_or(0);
+            let req_tenant = params[5].unwrap_or("");
+            let now: i64 = params[6].unwrap_or("0").parse().unwrap_or(0);
             self.staged.idempotency.retain(|(t, _), (_, _, exp)| {
                 !(t == &active_tenant && t == req_tenant && *exp <= now)
             });
@@ -668,7 +669,7 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::SelectTenantById.sql() {
-            let req_tenant = params[4].unwrap_or("");
+            let req_tenant = params[5].unwrap_or("");
             let rows = if req_tenant == active_tenant {
                 self.staged
                     .tenants
@@ -693,9 +694,9 @@ impl MockRlsConn {
         }
 
         if sql == QueryTemplate::UpdateTenantLifecycle.sql() {
-            let req_tenant = params[4].unwrap_or("");
-            let new_state = params[5].unwrap_or("").to_owned();
-            let new_rev: u64 = params[6].unwrap_or("1").parse().unwrap_or(1);
+            let req_tenant = params[5].unwrap_or("");
+            let new_state = params[6].unwrap_or("").to_owned();
+            let new_rev: u64 = params[7].unwrap_or("1").parse().unwrap_or(1);
             if req_tenant == active_tenant
                 && let Some(entry) = self.staged.tenants.get_mut(req_tenant)
             {
@@ -749,14 +750,18 @@ impl PgConnection for MockRlsConn {
                     Some("f".to_owned()),
                     Some("f".to_owned()),
                     Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
                 ])],
                 command_tag: "SELECT 1".to_owned(),
             });
         }
         if sql == RuntimeRole::member_roles_check_sql() {
             return Ok(QueryResult {
-                rows: Vec::new(),
-                command_tag: "SELECT 0".to_owned(),
+                rows: vec![PgRow::new(vec![Some(self.role.as_str().to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
             });
         }
         if sql == RuntimeRole::ownership_check_sql() {
@@ -765,11 +770,13 @@ impl PgConnection for MockRlsConn {
                 command_tag: "SELECT 1".to_owned(),
             });
         }
-        if sql == "SELECT pg_backend_pid()::bigint, txid_current()::bigint" {
+        if sql
+            == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
+        {
             return Ok(QueryResult {
                 rows: vec![PgRow::new(vec![
                     Some(self.backend_pid.to_string()),
-                    Some(self.current_xid.clone()),
+                    Some(format!("3/{}", self.current_xid)),
                 ])],
                 command_tag: "SELECT 1".to_owned(),
             });
@@ -792,12 +799,6 @@ impl PgConnection for MockRlsConn {
             return Ok(QueryResult {
                 rows: Vec::new(),
                 command_tag: "BEGIN".to_owned(),
-            });
-        }
-        if sql == "SELECT txid_current()::text" {
-            return Ok(QueryResult {
-                rows: vec![PgRow::new(vec![Some(self.current_xid.clone())])],
-                command_tag: "SELECT 1".to_owned(),
             });
         }
         if sql == "COMMIT" {
@@ -1756,8 +1757,15 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     let pool_mode = probe_connection_pooling(&mut admin_conn)?;
     assert_eq!(pool_mode, PgBouncerMode::TransactionOrSession);
 
-    // Build an ephemeral test-only password for disposable local SCRAM-SHA-256 role logins.
-    let role_pw = format!("munio-rls-live-{}-{}", std::process::id(), version.major);
+    // Build an ephemeral test-only password including a Unicode character with distinct NFD/NFKC
+    // forms so live SCRAM-SHA-256 authentication also verifies SASLprep normalization against
+    // PostgreSQL.
+    let role_pw = format!("munio-rls-live-é-{}-{}", std::process::id(), version.major);
+    let role_pw_nfd = format!(
+        "munio-rls-live-e\u{0301}-{}-{}",
+        std::process::id(),
+        version.major
+    );
 
     // Reset disposable schema and create/configure all 8 non-superuser, non-owner runtime roles.
     let _ = admin_conn.query_simple("DROP SCHEMA IF EXISTS \"munio\" CASCADE")?;
@@ -1765,9 +1773,9 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         let sql = format!(
             "DO $$ BEGIN \
                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN \
-                 CREATE ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{pw}'; \
+                 CREATE ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '{pw}'; \
                ELSE \
-                 ALTER ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{pw}'; \
+                 ALTER ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '{pw}'; \
                END IF; \
              END $$;",
             r = role.as_str(),
@@ -1778,6 +1786,16 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
 
     let schema = CanonicalPgSchema::build()?;
     let _ = admin_conn.query_simple(schema.full_ddl())?;
+
+    // Verify SASLprep NFD->NFKC password equivalence directly against live PostgreSQL SCRAM-SHA-256.
+    let saslprep_probe = PgStreamConnection::connect_unix_socket(
+        std::path::Path::new(&socket_path),
+        RuntimeRole::App.as_str(),
+        &database,
+        "munio-live-saslprep-probe",
+        PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw_nfd)?),
+    )?;
+    drop(saslprep_probe);
 
     let ta = tenant_a()?;
     let tb = tenant_b()?;
@@ -2051,6 +2069,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
             Some("live-mu001-salt"),
             Some("1"),
             Some(bogus_digest.as_str()),
+            Some("00000000000000000000000000000001"),
             Some(ta.as_str()),
         ],
     );
@@ -2072,6 +2091,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
             Some("live-mu001-salt"),
             Some("2"),
             Some(bogus_digest.as_str()),
+            Some("00000000000000000000000000000002"),
             Some(ta.as_str()),
             Some("suspended"),
             Some("99"),
@@ -2087,35 +2107,41 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     );
     let _ = mu001_conn.query_simple("ROLLBACK");
 
-    // 7. Reconcile every application GuardJournalEntry 1-to-1 against PostgreSQL server logs.
+    // 7. Reconcile every application GuardJournalEntry 1-to-1 against PostgreSQL structured
+    //    jsonlog/csvlog server logs (`MUNIO_TEST_PG_LOG_PATH`).
     let require_live = std::env::var("MUNIO_REQUIRE_LIVE_PG")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
     if let Ok(log_path) = std::env::var("MUNIO_TEST_PG_LOG_PATH") {
         let mut matched_logs = Vec::new();
-        let mut saw_mu001_log = false;
+        let mut mu001_log_count = 0usize;
         for _ in 0..30 {
             if let Ok(contents) = std::fs::read_to_string(&log_path) {
                 matched_logs.clear();
-                saw_mu001_log = false;
+                mu001_log_count = 0;
                 for line in contents.lines() {
                     if let Some(rec) = parse_guard_log_line(line) {
                         if clean_pids.contains(&rec.backend_pid) {
                             matched_logs.push(rec);
                         } else if rec.backend_pid == mu001_pid {
-                            saw_mu001_log = true;
+                            mu001_log_count += 1;
                         }
                     }
                 }
-                if matched_logs.len() >= clean_journal.len() && saw_mu001_log {
+                if matched_logs.len() >= clean_journal.len() && mu001_log_count >= 2 {
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(
-            saw_mu001_log,
-            "expected MU001 probe log record for backend_pid={mu001_pid} in {log_path}"
+        assert_eq!(
+            mu001_log_count, 2,
+            "expected exactly 2 MU001 probe log records (0-row SELECT + 0-row UPDATE) for backend_pid={mu001_pid} in {log_path}"
+        );
+        assert_eq!(
+            matched_logs.len(),
+            clean_journal.len(),
+            "expected exact 1-to-1 guard log count for clean transactions"
         );
         let violations = reconcile_guard_journal(&clean_journal, &matched_logs);
         assert!(

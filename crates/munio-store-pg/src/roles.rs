@@ -105,7 +105,7 @@ impl RuntimeRole {
     }
 
     /// Return the SQL query verifying authenticated connection identity, non-superuser /
-    /// non-`BYPASSRLS` posture, and absence of audit-tampering privileges.
+    /// non-`BYPASSRLS` / non-DDL-escalation posture, and absence of audit-tampering privileges.
     #[must_use]
     pub const fn posture_check_sql() -> &'static str {
         "SELECT current_user::text, session_user::text, r.rolsuper, r.rolbypassrls, \
@@ -114,7 +114,9 @@ impl RuntimeRole {
            SELECT 1 FROM pg_catalog.pg_proc p \
            WHERE p.proname = 'pg_stat_statements_reset' \
              AND pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE')\
-         ) \
+         ), \
+         r.rolcreaterole, r.rolcreatedb, r.rolreplication, \
+         pg_catalog.has_schema_privilege(current_user, 'munio', 'CREATE') \
          FROM pg_catalog.pg_roles r WHERE r.rolname = current_user"
     }
 
@@ -130,8 +132,9 @@ impl RuntimeRole {
          SELECT r.rolname::text FROM pg_catalog.pg_roles r JOIN m ON m.roleid = r.oid"
     }
 
-    /// Return the SQL query counting `munio` schema or relation ownership grants held directly or
-    /// indirectly by `current_user` (must be `0` for every least-privileged runtime role).
+    /// Return the SQL query counting `munio` schema, relation, or routine ownership grants held
+    /// directly or indirectly by `current_user` (must be `0` for every least-privileged runtime
+    /// role).
     #[must_use]
     pub const fn ownership_check_sql() -> &'static str {
         "SELECT count(*)::text FROM (\
@@ -139,6 +142,10 @@ impl RuntimeRole {
            UNION ALL \
            SELECT c.relowner AS owner_oid FROM pg_catalog.pg_class c \
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = 'munio' \
+           UNION ALL \
+           SELECT p.proowner AS owner_oid FROM pg_catalog.pg_proc p \
+           JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
            WHERE n.nspname = 'munio'\
          ) owned \
          WHERE pg_catalog.pg_has_role(current_user, owned.owner_oid, 'MEMBER')"
@@ -321,23 +328,34 @@ pub struct RolePosture {
     pub can_set_log_min_messages: bool,
     /// Whether the role can execute `pg_stat_statements_reset()`.
     pub can_reset_pg_stat_statements: bool,
-    /// Roles of which this connection is a member (excluding itself).
+    /// Whether `pg_roles.rolcreaterole` is set.
+    pub can_create_role: bool,
+    /// Whether `pg_roles.rolcreatedb` is set.
+    pub can_create_db: bool,
+    /// Whether `pg_roles.rolreplication` is set.
+    pub can_replicate: bool,
+    /// Whether the role holds `CREATE` privilege on the `munio` schema.
+    pub can_create_in_munio_schema: bool,
+    /// Roles of which this connection is a member (strict allowlist: only itself).
     pub member_roles: BTreeSet<String>,
-    /// Whether this connection directly or transitively owns the `munio` schema or any relation
-    /// within it.
+    /// Whether this connection directly or transitively owns the `munio` schema, any relation, or
+    /// any routine within it.
     pub owns_munio_objects: bool,
 }
 
 /// Verify that `posture` satisfies every security invariant for `expected_role`:
 /// - `current_user == expected_role.as_str()`
 /// - `session_user == expected_role.as_str()` (prevents `SET ROLE` or `munio_app` substitution)
-/// - `is_superuser == false`
-/// - `bypass_rls == false`
+/// - `is_superuser == false`, `bypass_rls == false`, `can_create_role == false`,
+///   `can_create_db == false`, `can_replicate == false`
 /// - `can_set_log_min_messages == false` (prevents silencing per-statement guard logs)
 /// - `can_reset_pg_stat_statements == false` (prevents clearing shape allowlist evidence)
-/// - `owns_munio_objects == false` (runtime roles never own schema/tables)
-/// - `member_roles` contains no other registered Munio runtime role or `pg_read_all_data` /
-///   `pg_write_all_data` / `pg_execute_server_program` / `pg_monitor` / `rds_superuser`.
+/// - `can_create_in_munio_schema == false` (prevents creating shadow objects/functions in `munio`)
+/// - `owns_munio_objects == false` (runtime roles never own schema, tables, or functions)
+/// - `member_roles` follows a strict allowlist containing ONLY `expected_role` itself (rejects
+///   all transitive memberships including `pg_read_all_data`, `pg_write_server_files`,
+///   `pg_signal_backend`, `pg_maintain`, `pg_create_subscription`, other Munio roles, or custom
+///   group roles).
 ///
 /// # Errors
 ///
@@ -389,27 +407,38 @@ pub fn verify_role_posture(
             reason: "runtime role must not execute pg_stat_statements_reset()".to_owned(),
         });
     }
+    if posture.can_create_role {
+        return Err(PgStoreError::RolePostureViolation {
+            expected_role,
+            reason: "runtime role must not hold CREATEROLE (rolcreaterole=true)".to_owned(),
+        });
+    }
+    if posture.can_create_db {
+        return Err(PgStoreError::RolePostureViolation {
+            expected_role,
+            reason: "runtime role must not hold CREATEDB (rolcreatedb=true)".to_owned(),
+        });
+    }
+    if posture.can_replicate {
+        return Err(PgStoreError::RolePostureViolation {
+            expected_role,
+            reason: "runtime role must not hold REPLICATION (rolreplication=true)".to_owned(),
+        });
+    }
+    if posture.can_create_in_munio_schema {
+        return Err(PgStoreError::RolePostureViolation {
+            expected_role,
+            reason: "runtime role must not hold CREATE privilege on schema munio".to_owned(),
+        });
+    }
     if posture.owns_munio_objects {
         return Err(PgStoreError::RolePostureViolation {
             expected_role,
-            reason: "runtime role must not own munio schema or tables".to_owned(),
+            reason: "runtime role must not own munio schema, tables, or routines".to_owned(),
         });
     }
     for member in &posture.member_roles {
-        if member == expected {
-            continue;
-        }
-        if RuntimeRole::parse(member).is_some()
-            || matches!(
-                member.as_str(),
-                "pg_read_all_data"
-                    | "pg_write_all_data"
-                    | "pg_execute_server_program"
-                    | "pg_monitor"
-                    | "pg_read_all_stats"
-                    | "rds_superuser"
-            )
-        {
+        if member != expected {
             return Err(PgStoreError::RolePostureViolation {
                 expected_role,
                 reason: format!("forbidden role membership `{member}`"),
@@ -544,6 +573,43 @@ impl<C: PgConnection> VerifiedRoleConnection<C> {
                 return Err(err);
             }
         };
+        let can_create_role = match row
+            .get_str(6)
+            .and_then(|v| parse_pg_bool(v, "rolcreaterole"))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let can_create_db = match row.get_str(7).and_then(|v| parse_pg_bool(v, "rolcreatedb")) {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let can_replicate = match row
+            .get_str(8)
+            .and_then(|v| parse_pg_bool(v, "rolreplication"))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let can_create_in_munio_schema = match row
+            .get_str(9)
+            .and_then(|v| parse_pg_bool(v, "munio_schema_create"))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
 
         let members_res = match conn.query_simple(RuntimeRole::member_roles_check_sql()) {
             Ok(res) => res,
@@ -599,6 +665,10 @@ impl<C: PgConnection> VerifiedRoleConnection<C> {
             bypass_rls,
             can_set_log_min_messages,
             can_reset_pg_stat_statements,
+            can_create_role,
+            can_create_db,
+            can_replicate,
+            can_create_in_munio_schema,
             member_roles,
             owns_munio_objects: owned_count > 0,
         };
@@ -662,6 +732,10 @@ mod tests {
             bypass_rls: false,
             can_set_log_min_messages: false,
             can_reset_pg_stat_statements: false,
+            can_create_role: false,
+            can_create_db: false,
+            can_replicate: false,
+            can_create_in_munio_schema: false,
             member_roles: BTreeSet::from([role.as_str().to_owned()]),
             owns_munio_objects: false,
         }
@@ -883,15 +957,48 @@ mod tests {
             Err(PgStoreError::RolePostureViolation { .. })
         ));
 
-        // Forbidden memberships rejected (other Munio role or built-in privileged role).
+        // CREATEROLE, CREATEDB, REPLICATION, and schema CREATE privileges rejected.
+        let mut createrole = healthy_posture(RuntimeRole::App);
+        createrole.can_create_role = true;
+        assert!(matches!(
+            verify_role_posture(RuntimeRole::App, &createrole),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+        let mut createdb = healthy_posture(RuntimeRole::App);
+        createdb.can_create_db = true;
+        assert!(matches!(
+            verify_role_posture(RuntimeRole::App, &createdb),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+        let mut replication = healthy_posture(RuntimeRole::App);
+        replication.can_replicate = true;
+        assert!(matches!(
+            verify_role_posture(RuntimeRole::App, &replication),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+        let mut schema_create = healthy_posture(RuntimeRole::App);
+        schema_create.can_create_in_munio_schema = true;
+        assert!(matches!(
+            verify_role_posture(RuntimeRole::App, &schema_create),
+            Err(PgStoreError::RolePostureViolation { .. })
+        ));
+
+        // Strict self-only allowlist rejects ALL non-self memberships (built-in privileged roles,
+        // other Munio roles, or arbitrary group roles).
         for forbidden in [
             "munio_worker_outbox",
             "pg_read_all_data",
             "pg_write_all_data",
             "pg_execute_server_program",
+            "pg_write_server_files",
+            "pg_read_server_files",
+            "pg_signal_backend",
+            "pg_maintain",
+            "pg_create_subscription",
             "pg_monitor",
             "pg_read_all_stats",
             "rds_superuser",
+            "munio_connection_pool",
         ] {
             let mut bad_member = healthy_posture(RuntimeRole::App);
             bad_member.member_roles.insert(forbidden.to_owned());
@@ -904,20 +1011,13 @@ mod tests {
             );
         }
 
-        // Schema/table ownership rejected.
+        // Schema/table/routine ownership rejected.
         let mut owner = healthy_posture(RuntimeRole::App);
         owner.owns_munio_objects = true;
         assert!(matches!(
             verify_role_posture(RuntimeRole::App, &owner),
             Err(PgStoreError::RolePostureViolation { .. })
         ));
-
-        // Benign non-privileged group membership is allowed.
-        let mut benign = healthy_posture(RuntimeRole::App);
-        benign
-            .member_roles
-            .insert("munio_connection_pool".to_owned());
-        assert!(verify_role_posture(RuntimeRole::App, &benign).is_ok());
     }
 
     struct PostureStubConn {
@@ -938,19 +1038,19 @@ mod tests {
                     is_prerelease: false,
                 }),
                 responses: vec![
-                    // probe_connection_pooling: BEGIN, SELECT (pid, xid) x2, ROLLBACK
+                    // probe_connection_pooling: BEGIN, SELECT (pid, virtualxid) x2, ROLLBACK
                     Ok(ok.clone()),
                     Ok(QueryResult {
                         rows: vec![PgRow::new(vec![
                             Some("1024".to_owned()),
-                            Some("42".to_owned()),
+                            Some("3/42".to_owned()),
                         ])],
                         command_tag: "SELECT 1".to_owned(),
                     }),
                     Ok(QueryResult {
                         rows: vec![PgRow::new(vec![
                             Some("1024".to_owned()),
-                            Some("42".to_owned()),
+                            Some("3/42".to_owned()),
                         ])],
                         command_tag: "SELECT 1".to_owned(),
                     }),
@@ -960,6 +1060,10 @@ mod tests {
                         rows: vec![PgRow::new(vec![
                             Some(role.as_str().to_owned()),
                             Some(role.as_str().to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
                             Some("f".to_owned()),
                             Some("f".to_owned()),
                             Some("f".to_owned()),
@@ -1126,10 +1230,14 @@ mod tests {
             Err(PgStoreError::WireProtocol(_))
         ));
 
-        // 3. Corrupt/NULL columns 0..=5 on posture row
+        // 3. Corrupt/NULL columns 0..=9 on posture row
         let base_cols = [
             Some("munio_app".to_owned()),
             Some("munio_app".to_owned()),
+            Some("f".to_owned()),
+            Some("f".to_owned()),
+            Some("f".to_owned()),
+            Some("f".to_owned()),
             Some("f".to_owned()),
             Some("f".to_owned()),
             Some("f".to_owned()),
@@ -1142,6 +1250,10 @@ mod tests {
             (3, Some("bad".to_owned())),
             (4, Some("bad".to_owned())),
             (5, Some("bad".to_owned())),
+            (6, Some("bad".to_owned())),
+            (7, Some("bad".to_owned())),
+            (8, Some("bad".to_owned())),
+            (9, Some("bad".to_owned())),
         ] {
             let mut cols = base_cols.clone().to_vec();
             cols[idx] = bad_val;

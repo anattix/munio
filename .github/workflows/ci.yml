@@ -735,6 +735,7 @@ jobs:
             "${PG_IMAGE}" \
             postgres \
               -c logging_collector=on \
+              -c log_destination=jsonlog \
               -c log_directory=/var/run/postgresql/log \
               -c log_filename=pg.log \
               -c log_file_mode=0644 \
@@ -767,7 +768,7 @@ jobs:
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture
           MUNIO_TEST_PG_SOCKET="${pg_run_dir}/.s.PGSQL.5432" \
-          MUNIO_TEST_PG_LOG_PATH="${pg_run_dir}/log/pg.log" \
+          MUNIO_TEST_PG_LOG_PATH="${pg_run_dir}/log/pg.json" \
           cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture
 
   postgres-rls-conformance:

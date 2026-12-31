@@ -44,6 +44,29 @@ pub const MAX_RECEIPT_PAGE_SIZE: u32 = 1_000;
 /// Hard maximum number of pages scanned by [`DurableReceiptStore::list_receipts`].
 pub const MAX_RECEIPT_SCAN_PAGES: usize = 1_000;
 
+/// Redacting, zeroizing wrapper around a transaction guard salt.
+#[derive(Clone)]
+struct GuardSalt(Vec<u8>);
+
+impl GuardSalt {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for GuardSalt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for GuardSalt {
+    fn drop(&mut self) {
+        crate::scram::scrub_bytes(&mut self.0);
+        self.0.clear();
+    }
+}
+
 /// Validated execution context passed to PostgreSQL stores for opening [`TenantTx`] instances.
 #[derive(Debug, Clone)]
 pub struct PgStoreContext {
@@ -51,7 +74,7 @@ pub struct PgStoreContext {
     resolved: ResolvedTenantContext,
     action: ActionScope,
     target_org_unit: Option<OrgUnitId>,
-    guard_salt: Vec<u8>,
+    guard_salt: GuardSalt,
 }
 
 impl PgStoreContext {
@@ -86,7 +109,7 @@ impl PgStoreContext {
             resolved,
             action,
             target_org_unit,
-            guard_salt,
+            guard_salt: GuardSalt(guard_salt),
         })
     }
 
@@ -123,7 +146,7 @@ impl PgStoreContext {
             &self.resolved,
             &self.action,
             self.target_org_unit.as_ref(),
-            &self.guard_salt,
+            self.guard_salt.as_slice(),
             isolation,
             Some(audit_sink),
         )
@@ -1318,11 +1341,13 @@ mod tests {
             if self.health == ConnectionHealth::Poisoned {
                 return Err(PgStoreError::ConnectionPoisoned);
             }
-            if sql == "SELECT pg_backend_pid()::bigint, txid_current()::bigint" {
+            if sql
+                == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
+            {
                 return Ok(QueryResult {
                     rows: vec![PgRow::new(vec![
                         Some("404".to_owned()),
-                        Some("5001".to_owned()),
+                        Some("3/5001".to_owned()),
                     ])],
                     command_tag: "SELECT 1".to_owned(),
                 });
@@ -1333,6 +1358,10 @@ mod tests {
                     rows: vec![PgRow::new(vec![
                         Some(r.clone()),
                         Some(r),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
                         Some("f".to_owned()),
                         Some("f".to_owned()),
                         Some("f".to_owned()),
@@ -1353,12 +1382,6 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
-            if sql == "SELECT txid_current()::text" {
-                return Ok(QueryResult {
-                    rows: vec![PgRow::new(vec![Some("5001".to_owned())])],
-                    command_tag: "SELECT 1".to_owned(),
-                });
-            }
             if sql == crate::tenant_tx::pre_commit_guc_reread_sql() {
                 let vals = if self.in_tx {
                     self.bound_gucs.iter().cloned().map(Some).collect()
@@ -1373,12 +1396,18 @@ mod tests {
             if sql.starts_with("BEGIN") {
                 self.in_tx = true;
                 self.bound_gucs.clear();
-                return Ok(QueryResult::default());
+                return Ok(QueryResult {
+                    rows: Vec::new(),
+                    command_tag: "BEGIN".to_owned(),
+                });
             }
             if sql == "COMMIT" || sql == "ROLLBACK" {
                 self.in_tx = false;
                 self.bound_gucs.clear();
-                return Ok(QueryResult::default());
+                return Ok(QueryResult {
+                    rows: Vec::new(),
+                    command_tag: sql.to_owned(),
+                });
             }
             Ok(QueryResult::default())
         }
@@ -1453,6 +1482,9 @@ mod tests {
             ctx.tenant_id().as_str(),
             "0193a8b2-7c4d-7e01-8a9b-0123456789aa"
         );
+        let debug_repr = format!("{ctx:?}");
+        assert!(debug_repr.contains("[REDACTED]"));
+        assert!(!debug_repr.contains("51, 51, 51"));
 
         // Role mismatch between VerifiedRoleConnection and PgStoreContext fails closed on all stores.
         let wrong_role_conn = MiniPgConn::with_results(RuntimeRole::WorkerOutbox, vec![])?;
@@ -1897,6 +1929,13 @@ mod tests {
         )?;
         let all_receipts = receipt_multi_page.list_receipts(ctx.tenant_id())?;
         assert_eq!(all_receipts.len(), page_len + 1);
+
+        // GuardSalt redacts Debug output and scrubs its backing bytes on drop.
+        let salt = GuardSalt(vec![0xAB; 24]);
+        assert_eq!(format!("{salt:?}"), "[REDACTED]");
+        crate::scram::reset_scrub_observer();
+        drop(salt);
+        assert_eq!(crate::scram::scrub_observer_stats(), (1, 24));
         Ok(())
     }
 }

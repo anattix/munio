@@ -49,11 +49,12 @@ impl TxIsolation {
 
 /// Closed registry of protected parameterized SQL query templates executed inside [`TenantTx`].
 ///
-/// Every template opens with the materialized `munio.munio_guc_guard($1, $2, $3, $4) AS ok` CTE,
+/// Every template opens with the materialized
+/// `munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok` CTE,
 /// forces unconditional guard evaluation even on 0-row or RLS-filtered scans (`FROM g WHERE g.ok`
 /// as sole source for `INSERT`, or scalar `InitPlan` `WHERE (SELECT g.ok FROM g)` for
 /// `SELECT`/`UPDATE`/`DELETE`), and binds all runtime arguments through PostgreSQL's extended
-/// query protocol (`$5`, `$6`, ...). Arbitrary SQL strings are never accepted by [`TenantTx`].
+/// query protocol (`$6`, `$7`, ...). Arbitrary SQL strings are never accepted by [`TenantTx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryTemplate {
     /// Read the highest persisted trust-floor epoch and state digest for the bound tenant.
@@ -205,7 +206,7 @@ impl QueryTemplate {
         }
     }
 
-    /// Exact number of domain arguments expected after the four guard parameters (`$1..=$4`).
+    /// Exact number of domain arguments expected after the five guard parameters (`$1..=$5`).
     #[must_use]
     pub const fn expected_arg_count(self) -> usize {
         match self {
@@ -227,32 +228,33 @@ impl QueryTemplate {
     }
 
     /// Fixed compile-time parameterized SQL statement prefixed with the materialized
-    /// `munio.munio_guc_guard($1, $2, $3, $4) AS ok` CTE and gating unconditionally on `g` even
-    /// when the target table returns 0 rows or RLS filters out all rows.
+    /// `munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok` CTE and
+    /// gating unconditionally on `g` even when the target table returns 0 rows or RLS filters out
+    /// all rows.
     #[must_use]
     pub const fn sql(self) -> &'static str {
         match self {
             Self::SelectLatestTrustFloor => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT epoch::text, state_digest FROM \"munio\".\"trust_floor_versions\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid ORDER BY epoch DESC LIMIT 1"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid ORDER BY epoch DESC LIMIT 1"
             }
             Self::InsertTrustFloor => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  INSERT INTO \"munio\".\"trust_floor_versions\" (tenant_id, epoch, state_digest) \
-                 SELECT $5::uuid, $6::bigint, $7 FROM g WHERE g.ok"
+                 SELECT $6::uuid, $7::bigint, $8 FROM g WHERE g.ok"
             }
             Self::SelectRestoreFence => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT fenced::text, required_epoch::text, reason, updated_at_epoch::text \
                  FROM \"munio\".\"trust_floor_restore_fences\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid"
             }
             Self::UpsertRestoreFence => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  INSERT INTO \"munio\".\"trust_floor_restore_fences\" \
                  (tenant_id, fenced, required_epoch, reason, updated_at_epoch) \
-                 SELECT $5::uuid, $6::boolean, $7::bigint, $8, $9::bigint FROM g WHERE g.ok \
+                 SELECT $6::uuid, $7::boolean, $8::bigint, $9, $10::bigint FROM g WHERE g.ok \
                  ON CONFLICT (tenant_id) DO UPDATE SET \
                  fenced = EXCLUDED.fenced, \
                  required_epoch = EXCLUDED.required_epoch, \
@@ -260,85 +262,85 @@ impl QueryTemplate {
                  updated_at_epoch = EXCLUDED.updated_at_epoch"
             }
             Self::SelectReceiptById => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT receipt_id, floor_epoch::text, payload_digest \
                  FROM \"munio\".\"durable_receipts\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND receipt_id = $6"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND receipt_id = $7"
             }
             Self::ListReceipts => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT seq::text, receipt_id, floor_epoch::text, payload_digest \
                  FROM \"munio\".\"durable_receipts\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND seq > $6::bigint \
-                 ORDER BY seq ASC LIMIT $7::bigint"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND seq > $7::bigint \
+                 ORDER BY seq ASC LIMIT $8::bigint"
             }
             Self::InsertReceipt => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  INSERT INTO \"munio\".\"durable_receipts\" \
                  (tenant_id, receipt_id, floor_epoch, payload_digest) \
-                 SELECT $5::uuid, $6, $7::bigint, $8 FROM g WHERE g.ok"
+                 SELECT $6::uuid, $7, $8::bigint, $9 FROM g WHERE g.ok"
             }
             Self::InsertOutboxEvent => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  INSERT INTO \"munio\".\"outbox_events\" \
                  (tenant_id, event_id, event_kind, payload_digest, status, expires_at_unix_secs) \
-                 SELECT $5::uuid, $6, $7, $8, $9, $10::bigint FROM g WHERE g.ok"
+                 SELECT $6::uuid, $7, $8, $9, $10, $11::bigint FROM g WHERE g.ok"
             }
             Self::ClaimPendingOutboxEvents => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok), \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok), \
                  candidate AS (\
                    SELECT o.event_id FROM \"munio\".\"outbox_events\" o \
-                   WHERE (SELECT g.ok FROM g) AND o.tenant_id = $5::uuid \
-                     AND (o.status = 'pending' OR (o.status = 'claimed' AND COALESCE(o.lease_expires_at_unix_secs, 0) <= $7::bigint)) \
-                   ORDER BY o.event_id ASC LIMIT $9::bigint \
+                   WHERE (SELECT g.ok FROM g) AND o.tenant_id = $6::uuid \
+                     AND (o.status = 'pending' OR (o.status = 'claimed' AND COALESCE(o.lease_expires_at_unix_secs, 0) <= $8::bigint)) \
+                   ORDER BY o.event_id ASC LIMIT $10::bigint \
                    FOR UPDATE OF o SKIP LOCKED\
                  ) \
                  UPDATE \"munio\".\"outbox_events\" o \
-                 SET status = 'claimed', claimed_by = $6, lease_expires_at_unix_secs = $8::bigint \
+                 SET status = 'claimed', claimed_by = $7, lease_expires_at_unix_secs = $9::bigint \
                  FROM candidate c \
-                 WHERE (SELECT g.ok FROM g) AND o.tenant_id = $5::uuid AND o.event_id = c.event_id \
+                 WHERE (SELECT g.ok FROM g) AND o.tenant_id = $6::uuid AND o.event_id = c.event_id \
                  RETURNING o.event_id, o.event_kind, o.payload_digest, o.status, \
                  o.expires_at_unix_secs::text, o.claimed_by, o.lease_expires_at_unix_secs::text"
             }
             Self::MarkOutboxEventDelivered => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  UPDATE \"munio\".\"outbox_events\" \
                  SET status = 'delivered', lease_expires_at_unix_secs = NULL \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND event_id = $6 \
-                   AND status = 'claimed' AND claimed_by = $7 \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND event_id = $7 \
+                   AND status = 'claimed' AND claimed_by = $8 \
                  RETURNING event_id"
             }
             Self::PurgeExpiredOutboxEvents => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  DELETE FROM \"munio\".\"outbox_events\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND expires_at_unix_secs <= $7::bigint"
             }
             Self::SelectIdempotencyOutcome => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT idempotency_key, request_digest, response_digest, expires_at_unix_secs::text \
                  FROM \"munio\".\"idempotency_outcomes\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND idempotency_key = $6"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND idempotency_key = $7"
             }
             Self::InsertIdempotencyOutcome => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  INSERT INTO \"munio\".\"idempotency_outcomes\" \
                  (tenant_id, idempotency_key, request_digest, response_digest, expires_at_unix_secs) \
-                 SELECT $5::uuid, $6, $7, $8, $9::bigint FROM g WHERE g.ok"
+                 SELECT $6::uuid, $7, $8, $9, $10::bigint FROM g WHERE g.ok"
             }
             Self::PurgeExpiredIdempotencyOutcomes => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  DELETE FROM \"munio\".\"idempotency_outcomes\" \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid AND expires_at_unix_secs <= $6::bigint"
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND expires_at_unix_secs <= $7::bigint"
             }
             Self::SelectTenantById => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT tenant_id::text, slug, lifecycle_state, msp_parent_id::text, revision::text \
-                 FROM \"munio\".\"tenants\" WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid"
+                 FROM \"munio\".\"tenants\" WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid"
             }
             Self::UpdateTenantLifecycle => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1, $2, $3, $4) AS ok) \
-                 UPDATE \"munio\".\"tenants\" SET lifecycle_state = $6, revision = $7::bigint \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $5::uuid"
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
+                 UPDATE \"munio\".\"tenants\" SET lifecycle_state = $7, revision = $8::bigint \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid"
             }
         }
     }
@@ -453,6 +455,7 @@ pub fn compute_salted_arg_digest(
     args: &[Option<&str>],
 ) -> Result<String, PgStoreError> {
     let mut buf = Vec::new();
+    buf.extend_from_slice(b"munio-guc-guard-arg\0");
     buf.extend_from_slice(guard_salt_hex.as_bytes());
     buf.push(0);
     buf.extend_from_slice(template_id.as_bytes());
@@ -722,23 +725,15 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             return Err(err);
         }
 
-        let virtual_xid = match raw.query_simple("SELECT txid_current()::text") {
-            Ok(res) => match res.rows.first().and_then(|r| r.get_str(0).ok()) {
-                Some(xid) if !xid.is_empty() => xid.to_owned(),
-                _ => {
-                    rollback_if_healthy(raw);
-                    raw.mark_poisoned();
-                    return Err(PgStoreError::WireProtocol(
-                        "txid_current() returned empty result".to_owned(),
-                    ));
-                }
-            },
-            Err(err) => {
-                rollback_if_healthy(raw);
-                raw.mark_poisoned();
-                return Err(err);
-            }
-        };
+        let mut nonce_raw = [0u8; 16];
+        if let Err(err) = getrandom::fill(&mut nonce_raw) {
+            rollback_if_healthy(raw);
+            raw.mark_poisoned();
+            return Err(PgStoreError::TransportIo(format!(
+                "OS CSPRNG failed while generating transaction nonce: {err}"
+            )));
+        }
+        let virtual_xid = encode_hex_lower(&nonce_raw);
 
         for (stmt, val) in &bindings {
             if let Err(err) = raw.query_params(stmt.sql(), &[Some(val.as_str())]) {
@@ -776,7 +771,8 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         self.role
     }
 
-    /// Return the PostgreSQL transaction identifier (`txid_current`) for journal correlation.
+    /// Return the transaction correlation nonce bound into every `munio_guc_guard` call for
+    /// journal reconciliation (never consumes a permanent 32-bit PostgreSQL transaction ID).
     #[must_use]
     pub fn virtual_xid(&self) -> &str {
         &self.virtual_xid
@@ -852,11 +848,12 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         };
 
         let query_res = {
-            let mut params: Vec<Option<&str>> = Vec::with_capacity(args.len() + 4);
+            let mut params: Vec<Option<&str>> = Vec::with_capacity(args.len() + 5);
             params.push(Some(self.context_digest_hex.as_str()));
             params.push(Some(self.guard_salt_hex.as_str()));
             params.push(Some(seq_str.as_str()));
             params.push(Some(entry.arg_digest_hex.as_str()));
+            params.push(Some(self.virtual_xid.as_str()));
             params.extend_from_slice(args);
             self.conn.conn_mut().query_params(template.sql(), &params)
         };
@@ -1008,7 +1005,15 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         }
 
         match self.conn.conn_mut().query_simple("COMMIT") {
-            Ok(_) => {
+            Ok(res) => {
+                if res.command_tag != "COMMIT" {
+                    self.conn.conn_mut().mark_poisoned();
+                    self.finished = true;
+                    return Err(PgStoreError::WireProtocol(format!(
+                        "COMMIT returned unexpected command tag `{}` (aborted transaction block)",
+                        res.command_tag
+                    )));
+                }
                 self.finished = true;
                 Ok(core::mem::take(&mut self.journal))
             }
@@ -1314,11 +1319,13 @@ mod tests {
                     ))
                 };
             }
-            if sql == "SELECT pg_backend_pid()::bigint, txid_current()::bigint" {
+            if sql
+                == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
+            {
                 return Ok(QueryResult {
                     rows: vec![PgRow::new(vec![
                         Some("707".to_owned()),
-                        Some("5001".to_owned()),
+                        Some("3/5001".to_owned()),
                     ])],
                     command_tag: "SELECT 1".to_owned(),
                 });
@@ -1329,6 +1336,10 @@ mod tests {
                     rows: vec![PgRow::new(vec![
                         Some(r.clone()),
                         Some(r),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
                         Some("f".to_owned()),
                         Some("f".to_owned()),
                         Some("f".to_owned()),
@@ -1407,13 +1418,6 @@ mod tests {
                 Some(String::new());
                 ContextGucStatement::ALL.len()
             ])],
-            command_tag: "SELECT 1".to_owned(),
-        })
-    }
-
-    fn single_col_result(val: Option<&str>) -> Result<QueryResult, PgStoreError> {
-        Ok(QueryResult {
-            rows: vec![PgRow::new(vec![val.map(str::to_owned)])],
             command_tag: "SELECT 1".to_owned(),
         })
     }
@@ -1627,59 +1631,10 @@ mod tests {
         ));
         assert_eq!(begin_err.health(), ConnectionHealth::Poisoned);
 
-        // 7. txid_current() empty or error poisons connection.
-        let mut empty_xid = verify_script(
-            RuntimeRole::App,
-            vec![
-                empty_baseline_result(),
-                Ok(QueryResult::default()),
-                single_col_result(Some("")),
-            ],
-            vec![],
-        )?;
-        assert!(matches!(
-            TenantTx::begin(
-                &mut empty_xid,
-                &resolved,
-                &action,
-                None,
-                &good_salt,
-                TxIsolation::ReadCommitted,
-            ),
-            Err(PgStoreError::WireProtocol(_))
-        ));
-        assert_eq!(empty_xid.health(), ConnectionHealth::Poisoned);
-
-        let mut err_xid = verify_script(
-            RuntimeRole::App,
-            vec![
-                empty_baseline_result(),
-                Ok(QueryResult::default()),
-                Err(PgStoreError::TransportIo("xid fail".to_owned())),
-            ],
-            vec![],
-        )?;
-        assert!(matches!(
-            TenantTx::begin(
-                &mut err_xid,
-                &resolved,
-                &action,
-                None,
-                &good_salt,
-                TxIsolation::ReadCommitted,
-            ),
-            Err(PgStoreError::TransportIo(_))
-        ));
-        assert_eq!(err_xid.health(), ConnectionHealth::Poisoned);
-
-        // 8. GUC binding failure rolls back & poisons connection.
+        // 7. GUC binding failure rolls back & poisons connection.
         let mut guc_err = verify_script(
             RuntimeRole::App,
-            vec![
-                empty_baseline_result(),
-                Ok(QueryResult::default()),
-                single_col_result(Some("12345")),
-            ],
+            vec![empty_baseline_result(), Ok(QueryResult::default())],
             vec![Err(PgStoreError::TransportIo("set_config fail".to_owned()))],
         )?;
         assert!(matches!(
@@ -1695,7 +1650,7 @@ mod tests {
         ));
         assert_eq!(guc_err.health(), ConnectionHealth::Poisoned);
 
-        // 9. Execute wrong arg count, generic server error, audit sink retention, savepoint error,
+        // 8. Execute wrong arg count, generic server error, audit sink retention, savepoint error,
         //    and clean rollback.
         let sink = GuardAuditSink::new();
         let mut exec_conn = verify_script(
@@ -1703,7 +1658,6 @@ mod tests {
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("7777")),
                 Err(PgStoreError::TransportIo("sp fail".to_owned())),
                 Ok(QueryResult::default()), // ROLLBACK
             ],
@@ -1734,7 +1688,12 @@ mod tests {
         )?;
         assert_eq!(tx.tenant_id().as_str(), tenant_str);
         assert_eq!(tx.role(), RuntimeRole::App);
-        assert_eq!(tx.virtual_xid(), "7777");
+        assert_eq!(tx.virtual_xid().len(), 32);
+        assert!(
+            tx.virtual_xid()
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
         assert_eq!(tx.context_digest_hex().len(), 64);
         assert!(tx.journal().is_empty());
 
@@ -1763,13 +1722,12 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(exec_conn.health(), ConnectionHealth::Healthy);
 
-        // 10. Execute-time 40001 rolls back cleanly WITHOUT poisoning connection.
+        // 9. Execute-time 40001 rolls back cleanly WITHOUT poisoning connection.
         let mut exec_40001 = verify_script(
             RuntimeRole::App,
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("7778")),
                 Ok(QueryResult::default()), // ROLLBACK
             ],
             vec![
@@ -1805,13 +1763,13 @@ mod tests {
         drop(tx_40001);
         assert_eq!(exec_40001.health(), ConnectionHealth::Healthy);
 
-        // 11. Commit reread error, reread empty rows, commit 40001, commit generic error, rollback error.
+        // 10. Commit reread error, reread empty rows, commit returning ROLLBACK tag on aborted tx,
+        //     commit 40001, commit generic error, rollback error.
         let mut commit_reread_err = verify_script(
             RuntimeRole::App,
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("8001")),
                 Err(PgStoreError::TransportIo("reread fail".to_owned())),
             ],
             vec![],
@@ -1832,7 +1790,6 @@ mod tests {
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("8002")),
                 Ok(QueryResult::default()),
             ],
             vec![],
@@ -1850,12 +1807,42 @@ mod tests {
 
         let bindings = resolved.context_guc_bindings(&action, None)?;
         let matching_row = PgRow::new(bindings.iter().map(|(_, v)| Some(v.clone())).collect());
+
+        let mut commit_aborted_rollback_tag = verify_script(
+            RuntimeRole::App,
+            vec![
+                empty_baseline_result(),
+                Ok(QueryResult::default()),
+                Ok(QueryResult {
+                    rows: vec![matching_row.clone()],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(QueryResult {
+                    rows: vec![],
+                    command_tag: "ROLLBACK".to_owned(),
+                }),
+            ],
+            vec![],
+        )?;
+        let tx = TenantTx::begin(
+            &mut commit_aborted_rollback_tag,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        assert!(matches!(tx.commit(), Err(PgStoreError::WireProtocol(_))));
+        assert_eq!(
+            commit_aborted_rollback_tag.health(),
+            ConnectionHealth::Poisoned
+        );
+
         let mut commit_40001 = verify_script(
             RuntimeRole::App,
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("8003")),
                 Ok(QueryResult {
                     rows: vec![matching_row.clone()],
                     command_tag: "SELECT 1".to_owned(),
@@ -1883,7 +1870,6 @@ mod tests {
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("8003b")),
                 Ok(QueryResult {
                     rows: vec![matching_row.clone()],
                     command_tag: "SELECT 1".to_owned(),
@@ -1914,7 +1900,6 @@ mod tests {
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("8004")),
                 Ok(QueryResult {
                     rows: vec![matching_row],
                     command_tag: "SELECT 1".to_owned(),
@@ -1939,7 +1924,6 @@ mod tests {
             vec![
                 empty_baseline_result(),
                 Ok(QueryResult::default()),
-                single_col_result(Some("8005")),
                 Err(PgStoreError::TransportIo("rb io".to_owned())),
             ],
             vec![],
@@ -1955,15 +1939,11 @@ mod tests {
         assert!(matches!(tx.rollback(), Err(PgStoreError::TransportIo(_))));
         assert_eq!(rb_err_conn.health(), ConnectionHealth::Poisoned);
 
-        // 12. Poisoned mid-tx rejects execute / savepoint / rollback_to / release / commit / rollback
+        // 11. Poisoned mid-tx rejects execute / savepoint / rollback_to / release / commit / rollback
         //     at the TenantTx guard BEFORE reaching the wire (including Drop skipping ROLLBACK).
         let mut mid_poison = verify_script(
             RuntimeRole::App,
-            vec![
-                empty_baseline_result(),
-                Ok(QueryResult::default()),
-                single_col_result(Some("8006")),
-            ],
+            vec![empty_baseline_result(), Ok(QueryResult::default())],
             vec![],
         )?;
         mid_poison.conn_mut().reject_poisoned_wire_calls = false;
@@ -1998,11 +1978,7 @@ mod tests {
 
         let mut mid_poison_rb = verify_script(
             RuntimeRole::App,
-            vec![
-                empty_baseline_result(),
-                Ok(QueryResult::default()),
-                single_col_result(Some("8007")),
-            ],
+            vec![empty_baseline_result(), Ok(QueryResult::default())],
             vec![],
         )?;
         mid_poison_rb.conn_mut().reject_poisoned_wire_calls = false;

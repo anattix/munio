@@ -1636,7 +1636,7 @@ fn step_runs_postgres_rls_conformance(step: &WorkflowStep) -> bool {
             "echo \"Failed to pull pinned PostgreSQL ${PG_VERSION} image after 3 attempts\" >&2",
             "exit 1",
             "fi",
-            "docker run --rm -d --name \"${container_name}\" -p 127.0.0.1:5432:5432 -v \"${pg_run_dir}:/var/run/postgresql\" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=\"${MUNIO_TEST_PG_USER}\" -e POSTGRES_DB=\"${MUNIO_TEST_PG_DB}\" \"${PG_IMAGE}\" postgres -c logging_collector=on -c log_directory=/var/run/postgresql/log -c log_filename=pg.log -c log_file_mode=0644 -c password_encryption=scram-sha-256",
+            "docker run --rm -d --name \"${container_name}\" -p 127.0.0.1:5432:5432 -v \"${pg_run_dir}:/var/run/postgresql\" -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=\"${MUNIO_TEST_PG_USER}\" -e POSTGRES_DB=\"${MUNIO_TEST_PG_DB}\" \"${PG_IMAGE}\" postgres -c logging_collector=on -c log_destination=jsonlog -c log_directory=/var/run/postgresql/log -c log_filename=pg.log -c log_file_mode=0644 -c password_encryption=scram-sha-256",
             "ready=0",
             "for _ in $(seq 1 60); do",
             "if docker exec \"${container_name}\" psql -h 127.0.0.1 -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" -At -c \"SELECT 1;\" >/dev/null 2>&1; then",
@@ -1664,7 +1664,7 @@ fn step_runs_postgres_rls_conformance(step: &WorkflowStep) -> bool {
             "'",
             "cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture",
             "cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture",
-            "MUNIO_TEST_PG_SOCKET=\"${pg_run_dir}/.s.PGSQL.5432\" MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.log\" cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture",
+            "MUNIO_TEST_PG_SOCKET=\"${pg_run_dir}/.s.PGSQL.5432\" MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.json\" cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture",
         ]
 }
 
@@ -2809,6 +2809,7 @@ jobs:
             \"${PG_IMAGE}\" \\
             postgres \\
               -c logging_collector=on \\
+              -c log_destination=jsonlog \\
               -c log_directory=/var/run/postgresql/log \\
               -c log_filename=pg.log \\
               -c log_file_mode=0644 \\
@@ -2841,7 +2842,7 @@ jobs:
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture
           MUNIO_TEST_PG_SOCKET=\"${pg_run_dir}/.s.PGSQL.5432\" \\
-          MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.log\" \\
+          MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.json\" \\
           cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture
   postgres-rls-conformance:
     name: PostgreSQL RLS Conformance
