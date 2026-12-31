@@ -142,7 +142,9 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "ci/matrix.toml",
         "ci/tools.lock.toml",
         "ci/scripts/provision-cargo-tool.py",
+        "ci/scripts/sync-labels.py",
         "ci/scripts/verify-cargo-config.py",
+        "ci/hygiene-rules.toml",
         "governance/identities.toml",
         "governance/exceptions.toml",
         "governance/gatekeeper.toml",
@@ -150,6 +152,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "governance/legal-register.toml",
         "governance/ownership.toml",
         ".github/CODEOWNERS",
+        ".github/labels.json",
         ".github/actions/verify-cargo-config/action.yml",
         ".github/rulesets/branches.json",
         ".github/rulesets/tags.json",
@@ -193,7 +196,26 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         let bytes = fs::read(&src).map_err(|e| format!("read-failed for {rel}: {e}"))?;
         fs::write(&dst, bytes).map_err(|e| format!("write-failed for {rel}: {e}"))?;
     }
+    copy_issue_templates(src_root, dst_root)?;
     write_minimal_offline_workspace(dst_root)?;
+    Ok(())
+}
+
+fn copy_issue_templates(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    let src_dir = src_root.join(".github/ISSUE_TEMPLATE");
+    let dst_dir = dst_root.join(".github/ISSUE_TEMPLATE");
+    fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir issue templates: {e}"))?;
+    let entries = fs::read_dir(&src_dir).map_err(|e| format!("read_dir issue templates: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry issue templates: {e}"))?;
+        let path = entry.path();
+        if path.is_file() {
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("read issue template {}: {e}", path.display()))?;
+            fs::write(dst_dir.join(entry.file_name()), bytes)
+                .map_err(|e| format!("write issue template {}: {e}", path.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -772,6 +794,7 @@ const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/policy/custody_seal.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/io_boundary.rs",
+    "xtask/src/policy/labels.rs",
     "xtask/src/policy/legal.rs",
     "xtask/src/policy/unsafe_boundary.rs",
     "xtask/src/hygiene/mod.rs",
@@ -1115,6 +1138,7 @@ impl CiFullFixture {
             "ci/matrix.toml",
             "ci/tools.lock.toml",
             "ci/scripts/provision-cargo-tool.py",
+            "ci/scripts/sync-labels.py",
             "ci/scripts/verify-cargo-config.py",
             "ci/hygiene-rules.toml",
             "governance/identities.toml",
@@ -1124,6 +1148,7 @@ impl CiFullFixture {
             "governance/legal-register.toml",
             "governance/ownership.toml",
             ".github/CODEOWNERS",
+            ".github/labels.json",
             ".github/actions/verify-cargo-config/action.yml",
             ".github/rulesets/branches.json",
             ".github/rulesets/tags.json",
@@ -1165,6 +1190,7 @@ impl CiFullFixture {
             fs::create_dir_all(parent).map_err(|e| format!("create fixture ocsf dir: {e}"))?;
         }
         fs::write(&fixture_ocsf, "{}\n").map_err(|e| format!("write fixture ocsf stub: {e}"))?;
+        copy_issue_templates(&root, &fixture_root)?;
         for adr in [
             "docs/decisions/0001-topology.md",
             "docs/decisions/0002-gatekeeper.md",
@@ -10583,11 +10609,14 @@ bad_bin_lock.write_text(
     let bin_dir = work.0.join("cargo-bin");
     let decoy_install_root = work.0.join("decoy-cargo-install-root");
     let evil_marker = work.0.join("evil-executed.marker");
+    let summary_path = work.0.join("github-step-summary.md");
 
-    let run_provision = |lockfile: &Path,
-                         archive: Option<&Path>,
-                         extra_args: &[&str],
-                         version_line: &str|
+    let run_provision_with_event = |lockfile: &Path,
+                                    target_cache_dir: &Path,
+                                    archive: Option<&Path>,
+                                    extra_args: &[&str],
+                                    version_line: &str,
+                                    event_name: &str|
      -> Result<std::process::Output, String> {
         let mut cmd = Command::new(&python_bin);
         cmd.arg("-B")
@@ -10611,7 +10640,7 @@ bad_bin_lock.write_text(
             ])
             .arg(lockfile)
             .arg("--cache-dir")
-            .arg(&cache_dir)
+            .arg(target_cache_dir)
             .arg("--bin-dir")
             .arg(&bin_dir);
         if let Some(archive_path) = archive {
@@ -10619,10 +10648,27 @@ bad_bin_lock.write_text(
         }
         cmd.args(extra_args)
             .env("CARGO_INSTALL_ROOT", &decoy_install_root)
+            .env("GITHUB_STEP_SUMMARY", &summary_path)
+            .env("GITHUB_EVENT_NAME", event_name)
             .env("MUNIO_MOCK_VERSION_LINE", version_line)
             .env("MUNIO_EVIL_MARKER", &evil_marker)
             .output()
             .map_err(|e| format!("spawn provision-cargo-tool.py: {e}"))
+    };
+
+    let run_provision = |lockfile: &Path,
+                         archive: Option<&Path>,
+                         extra_args: &[&str],
+                         version_line: &str|
+     -> Result<std::process::Output, String> {
+        run_provision_with_event(
+            lockfile,
+            &cache_dir,
+            archive,
+            extra_args,
+            version_line,
+            "pull_request",
+        )
     };
 
     // 1. --verify-only fails closed on empty cache.
@@ -10723,6 +10769,12 @@ bad_bin_lock.write_text(
     assert!(
         !evil_marker.exists(),
         "tampered cached binary must never be executed during recovery"
+    );
+    let summary_text = fs::read_to_string(&summary_path)
+        .map_err(|e| format!("read isolated step summary: {e}"))?;
+    assert!(
+        summary_text.contains("cache-integrity-mismatch: cargo-nextest@0.9.152"),
+        "tampered cache recovery must append cache-integrity-mismatch to isolated GITHUB_STEP_SUMMARY: {summary_text}"
     );
 
     // 6. Tampered identity.json metadata (toolchain mismatch) and unexpected extra file fail closed.
@@ -10868,6 +10920,58 @@ bad_bin_lock.write_text(
     assert!(
         !bin_dir.join(&bin_name).exists(),
         "failed post-extraction verification must not install unverified binary"
+    );
+
+    // 11. `GITHUB_EVENT_NAME=schedule` enforces cold execution for standard tool archives:
+    //     it fails closed on a populated cache root and provisions cleanly on an empty root.
+    let schedule_cache_dir = work.0.join("schedule-tool-cache");
+    let schedule_cold_ok = run_provision_with_event(
+        &tgz_lock,
+        &schedule_cache_dir,
+        Some(&tgz_archive),
+        &[],
+        "cargo-nextest 0.9.152 (test-fixture)",
+        "schedule",
+    )?;
+    assert!(
+        schedule_cold_ok.status.success(),
+        "schedule cold provisioning on empty cache failed: {}",
+        String::from_utf8_lossy(&schedule_cold_ok.stderr)
+    );
+    let schedule_cold_stderr = String::from_utf8_lossy(&schedule_cold_ok.stderr);
+    assert!(
+        schedule_cold_stderr.contains("cold: true (GITHUB_EVENT_NAME=schedule)"),
+        "schedule cold provisioning must log cold: true: {schedule_cold_stderr}"
+    );
+    let schedule_populated_fail = run_provision_with_event(
+        &tgz_lock,
+        &schedule_cache_dir,
+        Some(&tgz_archive),
+        &[],
+        "cargo-nextest 0.9.152 (test-fixture)",
+        "schedule",
+    )?;
+    assert!(
+        !schedule_populated_fail.status.success(),
+        "schedule event must fail closed when cache root is already populated"
+    );
+    let schedule_populated_stderr = String::from_utf8_lossy(&schedule_populated_fail.stderr);
+    assert!(
+        schedule_populated_stderr.contains("cache-dir-populated"),
+        "schedule populated cache failure must report cache-dir-populated: {schedule_populated_stderr}"
+    );
+    let schedule_unreachable_cache_dir = work.0.join("schedule-unreachable-cache");
+    let schedule_unreachable_fail = run_provision_with_event(
+        &tgz_lock,
+        &schedule_unreachable_cache_dir,
+        None,
+        &[],
+        "cargo-nextest 0.9.152 (test-fixture)",
+        "schedule",
+    )?;
+    assert!(
+        !schedule_unreachable_fail.status.success(),
+        "schedule event must fail closed when cold download is unreachable"
     );
 
     Ok(())
@@ -12457,5 +12561,717 @@ id_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
         .map_err(|e| format!("sibling marker must remain intact after cache rejection: {e}"))?;
     assert_eq!(preserved, "preserve-me\n");
 
+    Ok(())
+}
+
+#[test]
+fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_files()
+-> Result<(), String> {
+    let seed = make_temp_seed("labels-contract")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Baseline seed with tracked `.github/labels.json` and issue templates passes `policy-check`.
+    run_policy_check_clean_env(seed_str)?;
+
+    // Undeclared label in an issue template fails closed with file and label context.
+    let bug_template = seed.join(".github/ISSUE_TEMPLATE/bug.yml");
+    let orig_bug =
+        fs::read_to_string(&bug_template).map_err(|e| format!("read bug template: {e}"))?;
+    fs::write(
+        &bug_template,
+        "name: Bug report\nlabels: [\"kind/nonexistent\"]\n",
+    )
+    .map_err(|e| format!("write bad bug template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label failure".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ")
+            && err.contains(".github/ISSUE_TEMPLATE/bug.yml")
+            && err.contains("kind/nonexistent"),
+        "unexpected error: {err}"
+    );
+
+    // Alternate YAML key spellings (quoted key, whitespace before ':', tab separator, escapes)
+    // are parsed and validated rather than silently skipped.
+    fs::write(
+        &bug_template,
+        "name: Bug report\ndescription: |2\n  labels:\n    - kind/ignored-in-block\n\"labels\" :\t[\n  \"kind/\\u006e\\u006f\\u0074\\u0066\\u006f\\u0075\\u006e\\u0064\",\n]\n",
+    )
+    .map_err(|e| format!("write alternate bug template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label failure on quoted key".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ") && err.contains("kind/notfound"),
+        "unexpected error: {err}"
+    );
+    // Unsupported YAML constructs under `policy-check` fail closed:
+    // block-scalar `labels:`, tagged keys (`!!str labels:`), document-start same-line mappings
+    // (plain and quoted, declared and undeclared), multi-document streams, document-end markers,
+    // and YAML directives.
+    for bad_template in [
+        "name: Bug report\nlabels: >\n  kind/nope\n",
+        "name: Bug report\nlabels: |\n  kind/nope\n",
+        "name: Bug report\n!!str labels: [\"kind/nope\"]\n",
+        "--- labels: [kind/not-in-catalog]\n    name: Bug Report\n    description: Report a reproducible defect\n",
+        "--- labels: [kind/bug]\n    name: Bug Report\n    description: Report a reproducible defect\n",
+        "--- \"labels\": [kind/not-in-catalog]\n    name: Bug Report\n",
+        "--- 'labels': [kind/bug]\n    name: Bug Report\n",
+        "---\nname: Bug report\n---\nlabels: [kind/bug]\n",
+        "name: Bug report\nlabels: [kind/bug]\n...\n",
+        "%YAML 1.2\n---\nname: Bug report\nlabels: [kind/bug]\n",
+        "%TAG !e! tag:example.com,2000:app/\nname: Bug report\nlabels: [kind/bug]\n",
+    ] {
+        fs::write(&bug_template, bad_template)
+            .map_err(|e| format!("write unsupported bug template: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str)
+            .err()
+            .ok_or_else(|| format!("expected invalid-yaml-labels failure for {bad_template:?}"))?;
+        assert!(
+            err.starts_with("invalid-yaml-labels: ")
+                && err.contains(".github/ISSUE_TEMPLATE/bug.yml"),
+            "unexpected error for {bad_template:?}: {err}"
+        );
+    }
+    // Standalone leading `---` on a single-document YAML template still validates declared vs
+    // undeclared labels cleanly.
+    fs::write(
+        &bug_template,
+        "---\nname: Bug report\nlabels: [\"kind/bug\"]\n",
+    )
+    .map_err(|e| format!("write standalone doc-start valid template: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+    fs::write(
+        &bug_template,
+        "---\nname: Bug report\nlabels: [\"kind/docstart-missing\"]\n",
+    )
+    .map_err(|e| format!("write standalone doc-start invalid template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label failure after standalone ---".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ") && err.contains("kind/docstart-missing"),
+        "unexpected error: {err}"
+    );
+    // Leading BOM on YAML template cannot hide undeclared labels, and compact nested block
+    // sequences fail closed under `policy-check`.
+    fs::write(&bug_template, "\u{feff}labels: [\"kind/bom-missing\"]\n")
+        .map_err(|e| format!("write bom bug template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label failure on BOM template".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ") && err.contains("kind/bom-missing"),
+        "unexpected error: {err}"
+    );
+    fs::write(&bug_template, "- - labels: [\"kind/nope\"]\n")
+        .map_err(|e| format!("write compact nested seq template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected invalid-yaml-labels failure on compact nested seq".to_owned())?;
+    assert!(
+        err.starts_with("invalid-yaml-labels: ") && err.contains(".github/ISSUE_TEMPLATE/bug.yml"),
+        "unexpected error: {err}"
+    );
+    fs::write(&bug_template, &orig_bug).map_err(|e| format!("restore bug template: {e}"))?;
+
+    // Markdown issue template front matter is validated under `policy-check`.
+    let legacy_md = seed.join(".github/ISSUE_TEMPLATE/legacy.md");
+    fs::write(
+        &legacy_md,
+        "---\nname: Legacy\nlabels: kind/md-missing\n---\nbody\n",
+    )
+    .map_err(|e| format!("write legacy.md: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label failure on legacy.md".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ")
+            && err.contains(".github/ISSUE_TEMPLATE/legacy.md")
+            && err.contains("kind/md-missing"),
+        "unexpected error: {err}"
+    );
+    fs::remove_file(&legacy_md).map_err(|e| format!("remove legacy.md: {e}"))?;
+
+    // Undeclared label, sequence-entry block-scalar sibling, or flow mapping in
+    // `.github/dependabot.yml` fails closed.
+    let dependabot_path = seed.join(".github/dependabot.yml");
+    fs::write(
+        &dependabot_path,
+        "version: 2\nupdates:\n  - description: |\n      text\n    labels: [\"kind/after-block\"]\n",
+    )
+    .map_err(|e| format!("write block-scalar sibling dependabot: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label after seq block scalar".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ")
+            && err.contains(".github/dependabot.yml")
+            && err.contains("kind/after-block"),
+        "unexpected error: {err}"
+    );
+    fs::write(
+        &dependabot_path,
+        "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels:\n      - \"kind/missing\"\n",
+    )
+    .map_err(|e| format!("write bad dependabot: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label failure on dependabot".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ")
+            && err.contains(".github/dependabot.yml")
+            && err.contains("kind/missing"),
+        "unexpected error: {err}"
+    );
+    fs::write(
+        &dependabot_path,
+        "version: 2\nupdates:\n  - { package-ecosystem: cargo, labels: [\"kind/nope\"] }\n",
+    )
+    .map_err(|e| format!("write flow-mapping dependabot: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+        "expected invalid-yaml-labels failure on flow-mapping dependabot".to_owned()
+    })?;
+    assert!(
+        err.starts_with("invalid-yaml-labels: ") && err.contains(".github/dependabot.yml"),
+        "unexpected error: {err}"
+    );
+    fs::remove_file(&dependabot_path).map_err(|e| format!("remove dependabot: {e}"))?;
+
+    // Optional `.github/release.{yml,yaml}` validates declared labels (admitting `*` wildcard),
+    // while failing closed on undeclared labels and non-regular paths.
+    for rel in [".github/release.yml", ".github/release.yaml"] {
+        let release_path = seed.join(rel);
+        fs::write(
+            &release_path,
+            "changelog:\n  exclude:\n    labels:\n      - kind/docs\n  categories:\n    - title: Features\n      labels:\n        - kind/feature\n    - title: Other\n      labels:\n        - \"*\"\n",
+        )
+        .map_err(|e| format!("write valid {rel}: {e}"))?;
+        run_policy_check_clean_env(seed_str)?;
+
+        fs::write(
+            &release_path,
+            "changelog:\n  categories:\n    - title: Invalid\n      labels:\n        - kind/not-in-catalog\n",
+        )
+        .map_err(|e| format!("write bad {rel}: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str)
+            .err()
+            .ok_or_else(|| format!("expected undeclared-yaml-label failure on {rel}"))?;
+        assert!(
+            err.starts_with("undeclared-yaml-label: ")
+                && err.contains(rel)
+                && err.contains("kind/not-in-catalog"),
+            "unexpected error: {err}"
+        );
+        fs::remove_file(&release_path).map_err(|e| format!("remove {rel}: {e}"))?;
+    }
+
+    // Dangling optional-file symlink fails closed with path context instead of being skipped.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let dangling_dep = seed.join(".github/dependabot.yml");
+        symlink(seed.join("does-not-exist.yml"), &dangling_dep)
+            .map_err(|e| format!("symlink dangling dependabot: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+            "expected unsupported-label-config-path on dangling symlink".to_owned()
+        })?;
+        assert!(
+            err.starts_with("unsupported-label-config-path: ")
+                && err.contains(".github/dependabot.yml"),
+            "unexpected error: {err}"
+        );
+        fs::remove_file(&dangling_dep)
+            .map_err(|e| format!("remove dangling dependabot symlink: {e}"))?;
+    }
+
+    // Standalone CR and Unicode line separators fail closed across YAML and Markdown issue
+    // templates (including front-matter fence detection), while CRLF remains valid.
+    let cr_yaml_path = seed.join(".github/ISSUE_TEMPLATE/cr-regression.yml");
+    fs::write(&cr_yaml_path, "name: Bug\r\nlabels:\r\n  - kind/bug\r\n")
+        .map_err(|e| format!("write crlf template: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    fs::write(&cr_yaml_path, "name: Bug\rlabels: [kind/undeclared]\n")
+        .map_err(|e| format!("write standalone-cr template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected invalid-yaml-labels on standalone CR".to_owned())?;
+    assert!(
+        err.starts_with("invalid-yaml-labels: ")
+            && err.contains(".github/ISSUE_TEMPLATE/cr-regression.yml")
+            && err.contains("standalone CR"),
+        "unexpected error: {err}"
+    );
+
+    fs::write(
+        &cr_yaml_path,
+        "name: Bug\u{2028}labels: [kind/undeclared]\n",
+    )
+    .map_err(|e| format!("write unicode-sep template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected invalid-yaml-labels on U+2028".to_owned())?;
+    assert!(
+        err.starts_with("invalid-yaml-labels: ")
+            && err.contains(".github/ISSUE_TEMPLATE/cr-regression.yml")
+            && err.contains("Unicode separator"),
+        "unexpected error: {err}"
+    );
+    fs::remove_file(&cr_yaml_path).map_err(|e| format!("remove cr-regression.yml: {e}"))?;
+
+    let cr_md_path = seed.join(".github/ISSUE_TEMPLATE/cr-frontmatter.md");
+    fs::write(
+        &cr_md_path,
+        "---\r\nname: Legacy\r\nlabels: kind/bug\r\n---\r\nbody\r\n",
+    )
+    .map_err(|e| format!("write crlf md template: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    fs::write(&cr_md_path, "---\rlabels: [kind/undeclared]\r---\rbody")
+        .map_err(|e| format!("write standalone-cr md template: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected invalid-markdown-front-matter on standalone CR".to_owned())?;
+    assert!(
+        err.starts_with("invalid-markdown-front-matter: ")
+            && err.contains(".github/ISSUE_TEMPLATE/cr-frontmatter.md")
+            && err.contains("standalone CR"),
+        "unexpected error: {err}"
+    );
+    fs::remove_file(&cr_md_path).map_err(|e| format!("remove cr-frontmatter.md: {e}"))?;
+
+    // Reserved color in `.github/labels.json` fails closed with file and color context.
+    let labels_path = seed.join(".github/labels.json");
+    let orig_labels =
+        fs::read_to_string(&labels_path).map_err(|e| format!("read labels.json: {e}"))?;
+    let reserved_labels = orig_labels.replace("\"d73a4a\"", "\"e4e669\"");
+    assert_ne!(reserved_labels, orig_labels);
+    fs::write(&labels_path, &reserved_labels)
+        .map_err(|e| format!("write reserved labels.json: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected reserved-label-color failure".to_owned())?;
+    assert!(
+        err.starts_with("reserved-label-color: ")
+            && err.contains(".github/labels.json")
+            && err.contains("e4e669"),
+        "unexpected error: {err}"
+    );
+
+    // Control characters in `.github/labels.json` description fail closed (Rust/Python parity).
+    let ctrl_labels =
+        orig_labels.replacen("\"description\": \"", "\"description\": \"bad\\u0007", 1);
+    assert_ne!(ctrl_labels, orig_labels);
+    fs::write(&labels_path, &ctrl_labels).map_err(|e| format!("write ctrl labels.json: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected invalid-label-description failure".to_owned())?;
+    assert!(
+        err.starts_with("invalid-label-description: ") && err.contains(".github/labels.json"),
+        "unexpected error: {err}"
+    );
+    fs::write(&labels_path, &orig_labels).map_err(|e| format!("restore labels.json: {e}"))?;
+
+    // Tampering with `ci/scripts/sync-labels.py` fails closed on digest verification.
+    let sync_script_path = seed.join("ci/scripts/sync-labels.py");
+    let orig_sync_script =
+        fs::read_to_string(&sync_script_path).map_err(|e| format!("read sync-labels.py: {e}"))?;
+    fs::write(&sync_script_path, format!("{orig_sync_script}# tampered\n"))
+        .map_err(|e| format!("write tampered sync-labels.py: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected sync-labels-script-digest-mismatch failure".to_owned())?;
+    assert!(
+        err.starts_with("sync-labels-script-digest-mismatch: ")
+            && err.contains("ci/scripts/sync-labels.py"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn sync_labels_script_is_valid_dry_run_idempotent_and_never_deletes() -> Result<(), String> {
+    let Some(python) = find_python_311() else {
+        return Err("python >= 3.11 is required to test ci/scripts/sync-labels.py".to_owned());
+    };
+    let root = repo_root()?;
+    let script_path = root.join("ci/scripts/sync-labels.py");
+    let spec_path = root.join(".github/labels.json");
+    let rust_labels_path = root.join("xtask/src/policy/labels.rs");
+
+    let py_test = r#"
+import importlib.util, io, json, os, re, subprocess, sys, tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+script_path = Path(sys.argv[1])
+spec_path = Path(sys.argv[2])
+rust_labels_path = Path(sys.argv[3])
+mod_spec = importlib.util.spec_from_file_location("sync_labels", script_path)
+mod = importlib.util.module_from_spec(mod_spec)
+mod_spec.loader.exec_module(mod)
+
+# 0. Verify Rust/Python policy constant parity and script-relative default paths.
+rust_src = rust_labels_path.read_text(encoding="utf-8")
+def extract_rust_array(const_name):
+    m = re.search(rf"const {const_name}: \[&str; \d+\] =\s*\[([^\]]+)\];", rust_src, re.S)
+    assert m, f"missing Rust constant {const_name}"
+    return tuple(re.findall(r'"([^"]+)"', m.group(1)))
+
+assert mod.ALLOWED_PREFIXES == extract_rust_array("ALLOWED_LABEL_PREFIXES")
+assert mod.COMMUNITY == extract_rust_array("COMMUNITY_LABELS")
+assert mod.RESERVED == extract_rust_array("RESERVED_OR_DEFAULT_COLORS")
+m_max = re.search(r"const MAX_LABEL_DESCRIPTION_CHARS: usize = (\d+);", rust_src)
+assert m_max and mod.MAX_DESCRIPTION_CHARS == int(m_max.group(1))
+assert mod.DEFAULT_SPEC == spec_path.resolve()
+
+catalog = mod.load_json_strict(spec_path.read_text(encoding="utf-8"))
+mod.validate(catalog)
+
+# Invalid catalog checks: duplicate JSON keys, missing rename target, reserved color,
+# control character in description, and ASCII folding parity with Rust (`ß` does not fold to `ss`).
+def expect_exit(fn, needle=None):
+    try:
+        fn()
+    except SystemExit as exc:
+        msg = str(exc)
+        if needle is not None:
+            assert needle in msg, f"expected {needle!r} in SystemExit({msg!r})"
+        return
+    raise AssertionError("expected SystemExit")
+
+assert mod.fold_ascii_label_name("KIND/BUG") == "kind/bug"
+assert mod.fold_ascii_label_name("kind/ß") == "kind/ß"
+dup_ascii = json.loads(json.dumps(catalog))
+dup_ascii.append({"name": "KIND/BUG", "color": "112233", "description": "dup", "group": "kind"})
+expect_exit(lambda: mod.validate(dup_ascii), "duplicate label names")
+sharp_s = [
+    {"name": "kind/ss", "color": "d73a4a", "description": "a", "group": "kind"},
+    {"name": "kind/ß", "color": "1d76db", "description": "b", "group": "kind"},
+]
+expect_exit(lambda: mod.validate(sharp_s), "invalid label: kind/ß")
+
+expect_exit(lambda: mod.load_json_strict('[{"name":"kind/bug","name":"kind/docs"}]'))
+missing_target = [entry for entry in catalog if entry["name"] != "kind/bug"]
+expect_exit(lambda: mod.validate(missing_target))
+bad_color = json.loads(json.dumps(catalog))
+bad_color[0]["color"] = "e4e669"
+expect_exit(lambda: mod.validate(bad_color))
+bad_ctrl = json.loads(json.dumps(catalog))
+bad_ctrl[0]["description"] = "bad\x00desc"
+expect_exit(lambda: mod.validate(bad_ctrl))
+
+# 0b. Reject malformed `--repo` values and symlink/non-regular `--spec` paths BEFORE any `gh` call.
+calls = []
+def fail_if_called(*args):
+    calls.append(list(args))
+    raise AssertionError(f"gh must not be called on invalid input: {args}")
+mod.gh = fail_if_called
+
+for bad_repo in [
+    "../..",
+    "./.",
+    "-x/y",
+    "x-/y",
+    "a--b/y",
+    "a.b/c",
+    "a_b/c",
+    "owner/.",
+    "owner/..",
+    "owner/repo/extra",
+    "a" * 40 + "/repo",
+    "owner/" + "b" * 101,
+]:
+    expect_exit(lambda r=bad_repo: mod.main(["--repo", r, "--spec", str(spec_path)]))
+assert not calls, f"unexpected gh calls for invalid repo: {calls}"
+
+tmp_base_guard = os.environ.get("MUNIO_TEST_TMPDIR") or None
+with tempfile.TemporaryDirectory(dir=tmp_base_guard) as guard_dir:
+    guard_path = Path(guard_dir)
+    # Directory passed as `--spec` must fail closed before calling `gh`.
+    expect_exit(lambda: mod.main(["--repo", "anattix/munio", "--spec", str(guard_path)]))
+    # Symlink (live and dangling) passed as `--spec` must fail closed before calling `gh`.
+    if hasattr(os, "symlink"):
+        try:
+            live_link = guard_path / "live-labels.json"
+            os.symlink(spec_path, live_link)
+            expect_exit(lambda: mod.main(["--repo", "anattix/munio", "--spec", str(live_link)]))
+            dangling_link = guard_path / "dangling-labels.json"
+            os.symlink(guard_path / "missing.json", dangling_link)
+            expect_exit(lambda: mod.main(["--repo", "anattix/munio", "--spec", str(dangling_link)]))
+        except OSError:
+            pass
+    # FIFO (Unix) passed as `--spec` must fail closed before opening/blocking or calling `gh`.
+    if hasattr(os, "mkfifo"):
+        fifo_path = guard_path / "labels.fifo"
+        os.mkfifo(fifo_path)
+        expect_exit(lambda: mod.main(["--repo", "anattix/munio", "--spec", str(fifo_path)]))
+assert not calls, f"unexpected gh calls for non-regular spec: {calls}"
+
+# 0c. Initial live-label listing failures (subprocess error with stderr, missing `gh` OSError,
+# invalid JSON, non-dict items, missing/non-string fields) fail cleanly with SystemExit rather
+# than uncaught tracebacks.
+def make_failing_gh(exc_or_raw):
+    def _fn(*args):
+        if isinstance(exc_or_raw, BaseException):
+            raise exc_or_raw
+        return exc_or_raw
+    return _fn
+
+mod.gh = make_failing_gh(
+    subprocess.CalledProcessError(1, ["gh", "api"], stderr="gh auth required")
+)
+expect_exit(
+    lambda: mod.main(["--repo", "anattix/munio", "--spec", str(spec_path)]),
+    "gh auth required",
+)
+mod.gh = make_failing_gh(FileNotFoundError("gh binary not found"))
+expect_exit(
+    lambda: mod.main(["--repo", "anattix/munio", "--spec", str(spec_path)]),
+    "gh binary not found",
+)
+for bad_payload, needle in [
+    ("{not-json", "invalid GitHub labels API JSON"),
+    ("null", "unexpected GitHub labels API response"),
+    ('[["not-an-object"]]', "expected JSON object"),
+    ('[[{"color": "d73a4a"}]]', "missing non-empty string 'name'"),
+    ('[[{"name": 123, "color": "d73a4a"}]]', "missing non-empty string 'name'"),
+    ('[[{"name": "kind/bug", "color": 42}]]', "non-string 'color'"),
+    ('[[{"name": "kind/bug", "color": "d73a4a", "description": 99}]]', "non-string 'description'"),
+]:
+    mod.gh = make_failing_gh(bad_payload)
+    expect_exit(
+        lambda: mod.main(["--repo", "anattix/munio", "--spec", str(spec_path)]),
+        needle,
+    )
+
+# Simulate multi-page paginated live labels with case-variant rename source ("Bug"),
+# case-variant destination ("Kind/Docs"), and special quotes in an undeclared label.
+state = {
+    "Bug": {"name": "Bug", "color": "d73a4a", "description": "Something isn't working"},
+    "enhancement": {"name": "enhancement", "color": "a2eeef", "description": "Old desc"},
+    "Kind/Docs": {"name": "Kind/Docs", "color": "0075ca", "description": "Old docs desc"},
+    "good first issue": {"name": "good first issue", "color": "7057ff", "description": "Old"},
+    "duplicate": {"name": "duplicate", "color": "cfd3d7", "description": "Duplicate"},
+    'needs "quote"\\review': {"name": 'needs "quote"\\review', "color": "aaaaaa", "description": None},
+}
+calls = []
+fail_usage_for = set()
+fail_edit_for = set()
+fail_list_on_call = set()
+list_call_count = 0
+
+def fake_gh(*args):
+    global list_call_count
+    calls.append(list(args))
+    if args[:3] == ("api", "--paginate", "--slurp"):
+        list_call_count += 1
+        if list_call_count in fail_list_on_call:
+            raise subprocess.CalledProcessError(1, ["gh", *args], stderr="simulated refresh failure")
+        vals = list(state.values())
+        mid = max(1, len(vals) // 2)
+        return json.dumps([vals[:mid], vals[mid:]])
+    if args[:2] == ("label", "edit"):
+        old = args[2]
+        if old in fail_edit_for:
+            raise subprocess.CalledProcessError(1, ["gh", *args], stderr=f"simulated failure for {old}")
+        entry = state.pop(old)
+        new_name = args[args.index("--name") + 1] if "--name" in args else old
+        if "--color" in args:
+            entry["color"] = args[args.index("--color") + 1]
+        if "--description" in args:
+            entry["description"] = args[args.index("--description") + 1]
+        entry["name"] = new_name
+        state[new_name] = entry
+        return ""
+    if args[:2] == ("label", "create"):
+        name = args[2]
+        color = args[args.index("--color") + 1]
+        desc = args[args.index("--description") + 1]
+        state[name] = {"name": name, "color": color, "description": desc}
+        return ""
+    if args[:3] == ("api", "-X", "GET"):
+        q_arg = args[args.index("-f") + 1]
+        for bad_name in fail_usage_for:
+            if bad_name in q_arg:
+                raise subprocess.CalledProcessError(1, ["gh", *args])
+        return "3\n"
+    raise AssertionError(f"unexpected gh call: {args}")
+
+mod.gh = fake_gh
+
+# 1. Dry-run by default from an unrelated working directory: resolves DEFAULT_SPEC relative
+# to script, matches case variants ("Bug" -> "kind/bug", "Kind/Docs" -> "kind/docs"),
+# does not report case variants as undeclared, escapes Search query, never mutates live state.
+orig_cwd = os.getcwd()
+tmp_base = os.environ.get("MUNIO_TEST_TMPDIR") or None
+with tempfile.TemporaryDirectory(dir=tmp_base) as unrelated_cwd:
+    os.chdir(unrelated_cwd)
+    try:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mod.main(["--repo", "anattix/munio"])
+    finally:
+        os.chdir(orig_cwd)
+assert rc == 0
+dry_lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+assert any(line.startswith('DRY-RUN ["label", "edit", "Bug",') and '"--name", "kind/bug"' in line for line in dry_lines), dry_lines
+assert any(line.startswith('DRY-RUN ["label", "edit", "Kind/Docs",') and '"--name", "kind/docs"' in line for line in dry_lines), dry_lines
+assert not any(line.startswith("APPLY ") for line in dry_lines)
+assert "Bug" in state and "kind/bug" not in state
+dry_undeclared = [json.loads(line)["undeclared"] for line in dry_lines if line.startswith("{")]
+assert "Bug" not in dry_undeclared and "Kind/Docs" not in dry_undeclared
+search_queries = [c[c.index("-f") + 1] for c in calls if c[:3] == ["api", "-X", "GET"]]
+assert any(r'label:"needs \"quote\"\\review"' in q for q in search_queries), search_queries
+assert any(
+    line.startswith("{") and json.loads(line) == {"undeclared": "duplicate", "issues_and_prs_all_states": 3}
+    for line in dry_lines
+)
+
+# 2. Ambiguous rename conflict ("Bug" AND "Kind/Bug" both live) and case-colliding live labels
+# ("Bug" AND "bug") both fail closed BEFORE any mutation.
+saved_state = json.loads(json.dumps(state))
+state["Kind/Bug"] = {"name": "Kind/Bug", "color": "d73a4a", "description": "Conflict"}
+calls.clear()
+expect_exit(lambda: mod.main(["--repo", "anattix/munio", "--spec", str(spec_path), "--apply"]))
+assert not any(c[:2] in (["label", "edit"], ["label", "create"]) for c in calls)
+state.clear()
+state.update(json.loads(json.dumps(saved_state)))
+
+state["bug"] = {"name": "bug", "color": "d73a4a", "description": "Case collision"}
+calls.clear()
+expect_exit(lambda: mod.main(["--repo", "anattix/munio", "--spec", str(spec_path), "--apply"]))
+assert not any(c[:2] in (["label", "edit"], ["label", "create"]) for c in calls)
+state.clear()
+state.update(json.loads(json.dumps(saved_state)))
+
+# 3. Apply-time CalledProcessError is caught per operation, re-fetches live labels so still-live
+# unrenamed labels (e.g. "enhancement") appear in the undeclared inventory with usage counts,
+# prints apply_summary, and exits non-zero.
+calls.clear()
+list_call_count = 0
+fail_edit_for.add("enhancement")
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = mod.main(["--repo", "anattix/munio", "--spec", str(spec_path), "--apply"])
+assert rc == 1
+err_records = [json.loads(line) for line in buf.getvalue().splitlines() if line.startswith("{")]
+summary_rec = next(r["apply_summary"] for r in err_records if "apply_summary" in r)
+assert summary_rec["failed"] == 1
+assert summary_rec["applied"] == summary_rec["planned"] - 1
+assert "simulated failure for enhancement" in summary_rec["errors"][0]["stderr"]
+undeclared_after_fail = {
+    r["undeclared"]: r["issues_and_prs_all_states"]
+    for r in err_records
+    if "undeclared" in r
+}
+assert undeclared_after_fail.get("enhancement") == 3, undeclared_after_fail
+assert "Bug" not in undeclared_after_fail, undeclared_after_fail
+assert list_call_count == 2
+fail_edit_for.clear()
+state.clear()
+state.update(json.loads(json.dumps(saved_state)))
+
+# 3b. Post-apply live label refresh failure reports inventory as unavailable and exits non-zero.
+calls.clear()
+list_call_count = 0
+fail_list_on_call.add(2)
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = mod.main(["--repo", "anattix/munio", "--spec", str(spec_path), "--apply"])
+assert rc == 1
+refresh_records = [json.loads(line) for line in buf.getvalue().splitlines() if line.startswith("{")]
+assert any(
+    r.get("undeclared_inventory") == "unavailable" and "error" in r
+    for r in refresh_records
+), refresh_records
+refresh_summary = next(r["apply_summary"] for r in refresh_records if "apply_summary" in r)
+assert "refresh_error" in refresh_summary
+fail_list_on_call.clear()
+state.clear()
+state.update(json.loads(json.dumps(saved_state)))
+
+# 4. Clean apply mode renames case variants in place, upserts catalog, never deletes undeclared
+# labels, and reports failed usage lookups as "unknown" without crashing mid-report.
+calls.clear()
+fail_usage_for.add("duplicate")
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = mod.main(["--repo", "anattix/munio", "--spec", str(spec_path), "--apply"])
+assert rc == 0
+assert not any(c[:2] == ["label", "delete"] for c in calls)
+assert "Bug" not in state and "kind/bug" in state
+assert "Kind/Docs" not in state and "kind/docs" in state
+assert "duplicate" in state
+apply_records = [json.loads(line) for line in buf.getvalue().splitlines() if line.startswith("{")]
+dup_rec = next(r for r in apply_records if r["undeclared"] == "duplicate")
+assert dup_rec["issues_and_prs_all_states"] == "unknown"
+assert "lookup_error" in dup_rec
+quote_rec = next(r for r in apply_records if r["undeclared"] == 'needs "quote"\\review')
+assert quote_rec["issues_and_prs_all_states"] == 3
+
+# 5. Second run converges with zero mutating operations.
+calls.clear()
+fail_usage_for.clear()
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = mod.main(["--repo", "anattix/munio", "--spec", str(spec_path), "--apply"])
+assert rc == 0
+second_lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+assert not any(line.startswith("APPLY ") or line.startswith("DRY-RUN ") for line in second_lines)
+assert [json.loads(line) for line in second_lines] == [
+    {"undeclared": "duplicate", "issues_and_prs_all_states": 3},
+    {"undeclared": 'needs "quote"\\review', "issues_and_prs_all_states": 3},
+]
+
+# 6. Non-ASCII live labels use the same ASCII-only folding policy as catalog validation:
+# `Straße` and `STRASSE` do not spuriously collide, and U+212A KELVIN SIGN (`\u212aind/bug`)
+# is never matched against ASCII `kind/bug` for rename.
+state.clear()
+state["Straße"] = {"name": "Straße", "color": "111111", "description": "non-ascii a"}
+state["STRASSE"] = {"name": "STRASSE", "color": "222222", "description": "non-ascii b"}
+state["\u212aind/bug"] = {"name": "\u212aind/bug", "color": "333333", "description": "kelvin"}
+calls.clear()
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = mod.main(["--repo", "anattix/munio", "--spec", str(spec_path)])
+assert rc == 0
+non_ascii_lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+non_ascii_ops = [
+    json.loads(line[len("DRY-RUN "):])
+    for line in non_ascii_lines
+    if line.startswith("DRY-RUN ")
+]
+assert any(op[:3] == ["label", "create", "kind/bug"] for op in non_ascii_ops), non_ascii_ops
+assert not any(op[:3] == ["label", "edit", "\u212aind/bug"] for op in non_ascii_ops), non_ascii_ops
+non_ascii_undeclared = [
+    json.loads(line)["undeclared"]
+    for line in non_ascii_lines
+    if line.startswith("{")
+]
+assert non_ascii_undeclared == sorted(["STRASSE", "Straße", "\u212aind/bug"]), non_ascii_undeclared
+"#;
+
+    let out = Command::new(&python)
+        .args(["-I", "-B", "-c", py_test])
+        .arg(&script_path)
+        .arg(&spec_path)
+        .arg(&rust_labels_path)
+        .output()
+        .map_err(|e| format!("spawn {python} for sync-labels test: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sync-labels.py test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
     Ok(())
 }

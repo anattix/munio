@@ -10,6 +10,7 @@ mod cargo_config;
 mod custody_seal;
 mod dependency_firewalls;
 mod io_boundary;
+mod labels;
 mod legal;
 mod matrix;
 mod rust_lexer;
@@ -31,6 +32,7 @@ pub(crate) use dependency_firewalls::{
     validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
 };
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
+pub(crate) use labels::{validate_repo_labels_contract, validate_sync_labels_script_digest};
 pub(crate) use legal::{run_notice, validate_license_text, validate_notice};
 pub(crate) use matrix::{validate_ci_matrix_bindings, validate_provision_cargo_tool_script_digest};
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
@@ -1524,13 +1526,17 @@ fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
     )
 }
 
+fn utc_date_from_unix_secs(secs: u64) -> Result<(u32, u32, u32), String> {
+    let days = i64::try_from(secs / 86_400).map_err(|_| "system-clock-overflow".to_owned())?;
+    Ok(civil_from_unix_days(days))
+}
+
 fn current_utc_date() -> Result<(u32, u32, u32), String> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system-clock-before-unix-epoch".to_owned())?
         .as_secs();
-    let days = i64::try_from(secs / 86_400).map_err(|_| "system-clock-overflow".to_owned())?;
-    Ok(civil_from_unix_days(days))
+    utc_date_from_unix_secs(secs)
 }
 
 pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
@@ -3152,6 +3158,9 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_supply_chain_vet_imports_lock(&vet_imports_lock_toml)?;
     validate_license_text(repo_root, &root_cargo_toml, &cargo_metadata_json)?;
     validate_notice(repo_root, &cargo_metadata_all_features_json)?;
+    let hygiene_policy = crate::hygiene::load_pinned_text_hygiene_rules(repo_root)?;
+    validate_repo_labels_contract(repo_root, &hygiene_policy)?;
+    validate_sync_labels_script_digest(repo_root)?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }
@@ -3974,6 +3983,15 @@ review_by = "2026-12-20"
                 "expected malformed-governance-exception for {bad:?}"
             );
         }
+        assert_eq!(utc_date_from_unix_secs(0), Ok((1970, 1, 1)));
+        assert_eq!(utc_date_from_unix_secs(86_399), Ok((1970, 1, 1)));
+        assert_eq!(utc_date_from_unix_secs(86_400), Ok((1970, 1, 2)));
+        // Intraday timestamps where `secs % 86_400` would map to a different year.
+        assert_eq!(utc_date_from_unix_secs(1_767_225_600), Ok((2026, 1, 1)));
+        assert_eq!(
+            utc_date_from_unix_secs(1_767_225_600 + 25_000),
+            Ok((2026, 1, 1))
+        );
         let (utc_y, utc_m, utc_d) = current_utc_date().unwrap_or_default();
         assert!((2026..=2100).contains(&utc_y));
         assert!((1..=12).contains(&utc_m));
