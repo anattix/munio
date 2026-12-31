@@ -1087,6 +1087,16 @@ mod tests {
             .map_err(|_| PgStoreError::InvalidInput("invalid rfc7677 utf8".to_owned()))
     }
 
+    fn test_utf8_from_codepoints(codepoints: &[u32]) -> Result<String, PgStoreError> {
+        let mut out = String::with_capacity(codepoints.len());
+        for &cp in codepoints {
+            let ch = char::from_u32(cp)
+                .ok_or_else(|| PgStoreError::InvalidInput("invalid test codepoint".to_owned()))?;
+            out.push(ch);
+        }
+        Ok(out)
+    }
+
     #[test]
     fn rfc_7677_section_3_scram_sha_256_vector_matches_exact_bytes() -> Result<(), PgStoreError> {
         // RFC 7677 Section 3 standard interoperability test vector inputs.
@@ -1425,35 +1435,51 @@ mod tests {
 
         // SASLprep normalization equivalence (non-ASCII space, mapped-to-nothing, fullwidth,
         // combining diacritics, Hangul Jamo) and prohibited-character fallback.
+        let non_ascii_space = test_utf8_from_codepoints(&[0x61, 0x00A0, 0x62])?;
         assert_eq!(
-            saslprep_for_scram("a\u{00A0}b".as_bytes()),
+            saslprep_for_scram(non_ascii_space.as_bytes()),
             Some(b"a b".to_vec())
         );
+        let mapped_to_nothing = test_utf8_from_codepoints(&[0x61, 0x00AD, 0x62])?;
         assert_eq!(
-            saslprep_for_scram("a\u{00AD}b".as_bytes()),
+            saslprep_for_scram(mapped_to_nothing.as_bytes()),
             Some(b"ab".to_vec())
         );
+        let fullwidth = test_utf8_from_codepoints(&[0xFF21, 0xFF11])?;
         assert_eq!(
-            saslprep_for_scram("\u{FF21}\u{FF11}".as_bytes()),
+            saslprep_for_scram(fullwidth.as_bytes()),
             Some(b"A1".to_vec())
         );
+        let combining_e = test_utf8_from_codepoints(&[0x63, 0x61, 0x66, 0x65, 0x0301])?;
         assert_eq!(
-            saslprep_for_scram("cafe\u{0301}".as_bytes()),
+            saslprep_for_scram(combining_e.as_bytes()),
             Some("caf\u{00E9}".as_bytes().to_vec())
         );
+        let hangul_jamo = test_utf8_from_codepoints(&[0x1100, 0x1161, 0x11A8])?;
         assert_eq!(
-            saslprep_for_scram("\u{1100}\u{1161}\u{11A8}".as_bytes()),
+            saslprep_for_scram(hangul_jamo.as_bytes()),
             Some("\u{AC01}".as_bytes().to_vec())
         );
-        assert!(saslprep_for_scram(b"bad\x07ctrl").is_none());
-        assert!(saslprep_for_scram("priv\u{E000}use".as_bytes()).is_none());
-        assert!(saslprep_for_scram("non\u{FDD0}char".as_bytes()).is_none());
-        assert!(saslprep_for_scram("bad\u{FFFE}cp".as_bytes()).is_none());
-        assert!(saslprep_for_scram("bad\u{2FF0}c7".as_bytes()).is_none());
+        let bad_ctrl =
+            test_utf8_from_codepoints(&[0x62, 0x61, 0x64, 0x07, 0x63, 0x74, 0x72, 0x6C])?;
+        assert!(saslprep_for_scram(bad_ctrl.as_bytes()).is_none());
+        let priv_use =
+            test_utf8_from_codepoints(&[0x70, 0x72, 0x69, 0x76, 0xE000, 0x75, 0x73, 0x65])?;
+        assert!(saslprep_for_scram(priv_use.as_bytes()).is_none());
+        let non_char =
+            test_utf8_from_codepoints(&[0x6E, 0x6F, 0x6E, 0xFDD0, 0x63, 0x68, 0x61, 0x72])?;
+        assert!(saslprep_for_scram(non_char.as_bytes()).is_none());
+        let bad_fffe = test_utf8_from_codepoints(&[0x62, 0x61, 0x64, 0xFFFE, 0x63, 0x70])?;
+        assert!(saslprep_for_scram(bad_fffe.as_bytes()).is_none());
+        let bad_c7 = test_utf8_from_codepoints(&[0x62, 0x61, 0x64, 0x2FF0, 0x63, 0x37])?;
+        assert!(saslprep_for_scram(bad_c7.as_bytes()).is_none());
         assert!(is_saslprep_prohibited('\u{00A0}'));
 
         // Exhaustively exercise all NFKC compatibility decompositions and Latin combining rules.
-        let compat_in = "\u{00B2}\u{00B3}\u{00B9}\u{00AA}\u{00BA}\u{00B5}\u{2126}\u{212A}\u{212B}\u{FB00}\u{FB01}\u{FB02}\u{FB03}\u{FB04}\u{FB05}\u{FB06}";
+        let compat_in = test_utf8_from_codepoints(&[
+            0x00B2, 0x00B3, 0x00B9, 0x00AA, 0x00BA, 0x00B5, 0x2126, 0x212A, 0x212B, 0xFB00, 0xFB01,
+            0xFB02, 0xFB03, 0xFB04, 0xFB05, 0xFB06,
+        ])?;
         let compat_expected = "231ao\u{03BC}\u{03A9}K\u{00C5}fffiflffifflstst";
         assert_eq!(
             saslprep_for_scram(compat_in.as_bytes()),
@@ -1530,14 +1556,21 @@ mod tests {
         // Exact ASCII boundary checks (0x1F prohibited, 0x20/0x7E allowed, 0x7F prohibited),
         // non-BMP C.4 non-characters (U+1FFFE / U+1FFFF), and non-trivial Hangul Jamo L+V+T
         // canonical composition where all offsets exceed 1.
-        assert_eq!(saslprep_for_scram(b"\x1f"), None);
-        assert_eq!(saslprep_for_scram(b" "), Some(b" ".to_vec()));
-        assert_eq!(saslprep_for_scram(b"~"), Some(b"~".to_vec()));
-        assert_eq!(saslprep_for_scram(b"\x7f"), None);
-        assert_eq!(saslprep_for_scram("a\u{1FFFE}b".as_bytes()), None);
-        assert_eq!(saslprep_for_scram("a\u{1FFFF}b".as_bytes()), None);
+        let ascii_1f = test_utf8_from_codepoints(&[0x1F])?;
+        let ascii_20 = test_utf8_from_codepoints(&[0x20])?;
+        let ascii_7e = test_utf8_from_codepoints(&[0x7E])?;
+        let ascii_7f = test_utf8_from_codepoints(&[0x7F])?;
+        let non_bmp_1fffe = test_utf8_from_codepoints(&[0x61, 0x1FFFE, 0x62])?;
+        let non_bmp_1ffff = test_utf8_from_codepoints(&[0x61, 0x1FFFF, 0x62])?;
+        let hangul_lvt = test_utf8_from_codepoints(&[0x1102, 0x1164, 0x11AA])?;
+        assert_eq!(saslprep_for_scram(ascii_1f.as_bytes()), None);
+        assert_eq!(saslprep_for_scram(ascii_20.as_bytes()), Some(b" ".to_vec()));
+        assert_eq!(saslprep_for_scram(ascii_7e.as_bytes()), Some(b"~".to_vec()));
+        assert_eq!(saslprep_for_scram(ascii_7f.as_bytes()), None);
+        assert_eq!(saslprep_for_scram(non_bmp_1fffe.as_bytes()), None);
+        assert_eq!(saslprep_for_scram(non_bmp_1ffff.as_bytes()), None);
         assert_eq!(
-            saslprep_for_scram("\u{1102}\u{1164}\u{11AA}".as_bytes()),
+            saslprep_for_scram(hangul_lvt.as_bytes()),
             Some("\u{B0EF}".as_bytes().to_vec())
         );
 
@@ -1546,15 +1579,20 @@ mod tests {
         let fixed_nonce = runtime_test_ascii(16);
         let fixed_server_nonce = format!("{fixed_nonce}{}", runtime_test_ascii(12));
         let fixed_sf = format!("r={fixed_server_nonce},s={min_salt_b64},i=4096");
+        let pw_plain =
+            test_utf8_from_codepoints(&[0x41, 0x20, 0x62, 0x20, 0x63, 0x61, 0x66, 0x00E9])?;
+        let pw_unicode = test_utf8_from_codepoints(&[
+            0xFF21, 0x00A0, 0x62, 0x00AD, 0x20, 0x63, 0x61, 0x66, 0x65, 0x0301,
+        ])?;
         let mut c_plain = ScramClient::with_nonce(
             "user",
-            ScramSecret::new("A b caf\u{00E9}")?,
+            ScramSecret::new(&pw_plain)?,
             ScramChannelBinding::SupportedNotUsed,
             fixed_nonce.clone(),
         )?;
         let mut c_unicode = ScramClient::with_nonce(
             "user",
-            ScramSecret::new("\u{FF21}\u{00A0}b\u{00AD} cafe\u{0301}")?,
+            ScramSecret::new(&pw_unicode)?,
             ScramChannelBinding::SupportedNotUsed,
             fixed_nonce.clone(),
         )?;
@@ -1566,7 +1604,7 @@ mod tests {
 
         let mut c_raw_fallback = ScramClient::with_nonce(
             "user",
-            ScramSecret::new("priv\u{E000}use")?,
+            ScramSecret::new(&priv_use)?,
             ScramChannelBinding::None,
             fixed_nonce,
         )?;
