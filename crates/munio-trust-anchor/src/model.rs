@@ -5,10 +5,10 @@ use core::fmt;
 
 use munio_contracts::digest::{DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG, Sha512Digest};
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::FloorCheckpoint;
+use munio_contracts::ports::{FloorCheckpoint, PendingAdvance};
 use munio_crypto::digest::try_sha512_domain;
 use munio_crypto::verify::CoSignatureEnvelope;
-use munio_kernel::trust::{FloorVector, PendingAdvance};
+use munio_kernel::trust::FloorVector;
 
 use crate::codec::{
     MAX_CHECKPOINT_RECORD_BYTES, decode_hex_fixed, encode_checkpoint_record_bytes,

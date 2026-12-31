@@ -2,6 +2,7 @@
 members = [
     "crates/munio",
     "crates/munio-agent-proto",
+    "crates/munio-app",
     "crates/munio-approver",
     "crates/munio-approver-app",
     "crates/munio-approver-verify",

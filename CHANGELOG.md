@@ -91,6 +91,42 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     overflow-preserving fail-closed peer-quarantine saturation), workspace dependency firewall and
     `no_std` cross-target CI enforcement in `xtask`, structural protobuf schema drift tests,
     deterministic generative decoder invariant tests, and nine bounded Kani harnesses.
+- **Mode-neutral application orchestration crate and canonical anchor/store port contracts
+  (`munio-app`, `munio-contracts`, `munio-kernel`, `munio-trust-anchor`, `munio-store-local`,
+  `xtask`, `ci/gates.toml`):**
+  - Added the pure-Rust, zero-external-dependency `munio-app` crate providing mode-neutral
+    application use cases wired strictly through `munio-contracts` ports: deterministic plan
+    orchestration and authorization gating, portable `MNB-1` bundle export/verify/verify-before-commit
+    import and round-trip checking, anchor-first two-phase trust-floor advancement with read-back
+    verification, canonical Evidence `0.2` verification and OCSF `1.10.0` projection,
+    support-profile capability inspection, and fail-closed `MNE-3` protected-origin enforcement
+    gates.
+  - Moved `PendingAdvance`, `AnchorAckRecord`, and `AnchorAckState` from `munio-kernel::trust`
+    into `munio-contracts::ports` (preserving public fields on `PendingAdvance`, encapsulating
+    `AnchorAckRecord` fields, and making `AnchorAckState` opaque), replaced
+    `munio-kernel::trust::MAX_RECONCILABLE_FLOOR` with
+    `munio-contracts::ports::MAX_ADMITTED_FLOOR_EPOCH`, added opaque witness-gated restore and
+    reconciliation anchor observations (`AssertedRestoreAnchorRead`,
+    `AssertedReconcileAnchorRead`), and gated asserted-verified witness constructors
+    (`AssertedAnchorCheckpoint::asserted_verified`, `AnchorAckRecord::asserted_verified`,
+    `AnchorAckState::asserted_verified`, `AssertedRestoreAnchorRead::asserted_verified`,
+    `AssertedReconcileAnchorRead::asserted_verified`) behind the
+    `munio-contracts/anchor-witness-gate` feature.
+  - Updated `munio-contracts::ports` and adapters: `FreshnessAnchor::latest_anchor` now returns
+    `Result<Option<AssertedAnchorCheckpoint>, Self::Error>`, `FreshnessAnchor::acknowledge` is
+    replaced by `FreshnessAnchor::acknowledge_pending` returning `AnchorAckState` with
+    `FreshnessAnchor::Error: FreshnessAnchorError`, `DurableReceiptStore::Error` now requires
+    `ReceiptStoreError`, `AnchoredFloorStore` adds the anchor-first persistence port implemented by
+    `munio-store-local`, `munio-app::trust::{check_restore_admission, reconcile_restored_floors}`
+    now require witness-gated `AssertedRestoreAnchorRead` / `AssertedReconcileAnchorRead` inputs,
+    and `munio-trust-anchor` adapters now emit asserted-verified checkpoints, acknowledgements,
+    restore anchor reads, and reconciliation anchor reads through `anchor-witness-gate`.
+  - Registered all seven `munio-app` decision modules in `ci/gates.toml` (`>= 95%` per-file line
+    coverage and `0` surviving mutants) and enforced workspace dependency and Cargo-target-derived
+    source firewalls in `xtask` isolating `munio-app` from management stores (`munio-store-*`),
+    `munio-trust-anchor`, delivery surfaces (`munio`, `munio-cli`, `munio-api`), approver crates,
+    and third-party non-dev crates, while confining `anchor-witness-gate` and `asserted_verified`
+    production usage exclusively to `munio-contracts` and `munio-trust-anchor`.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,
@@ -1261,8 +1297,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   release-validated domain separation tags (`munio-contracts::digest::{DomainTag, DomainTagError}`)
   and centralized rotation-WAL SHA-256 domain separation constants, and streaming domain-separated
   SHA-256 / SHA-512 hashing (`munio-crypto::digest::{sha256_domain, sha512_domain}`).
-- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`, `AssertedAnchor`,
-  `MAX_ADMITTED_FLOOR_EPOCH`, `MAX_ANCHORED_EPOCH_ADVANCE`, `FloorJournalCompaction`,
+- Local floor persistence adapter (`munio-store-local`: `LocalFloorStore`,
+  `MAX_ANCHORED_EPOCH_ADVANCE`, `FloorJournalCompaction`,
   `FloorJournalRepair`, `FloorJournalStatus`, `FloorDirQuarantine`, `PendingIntentWithdrawal`) with
   write-ahead commit recovery (`commit.wal` with dedicated `MAX_COMMIT_WAL_RECORD_BYTES` /
   `MAX_COMMIT_WAL_BYTES` bounds decoupled from journal capacity), verified external-anchor witness

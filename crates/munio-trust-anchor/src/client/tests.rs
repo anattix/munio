@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use munio_contracts::ports::{FloorCheckpoint, FreshnessAnchor};
+use munio_contracts::ports::{
+    AnchorAckRecord, AnchorAckState, AssertedAnchorCheckpoint, FloorCheckpoint, FreshnessAnchor,
+    PendingAdvance,
+};
 use munio_crypto::registry::{AssuranceLabel, CryptoProfile, SignatureDomain, SignatureSuite};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{CoSignatureEnvelope, TrustedComponentKey};
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorRead, AnchoredCheckpoint, AssertedReplayChain,
-    FloorVector, PendingAdvance, RestoreAnchorRead, RestoreDecision, restore_admission,
+    AdvanceOutcome, AnchorRead, AnchoredCheckpoint, AssertedReplayChain, FloorVector,
+    RestoreAnchorRead, RestoreDecision, restore_admission,
 };
 
 use super::coordinator::{
@@ -35,6 +38,20 @@ use crate::model::{
 
 fn test_anchor_id() -> Result<AnchorId, TrustAnchorError> {
     AnchorId::from_bytes([0xa1; 32])
+}
+
+fn acknowledge_checkpoint<T: AnchorTransport, N: NonceProvider>(
+    client: &mut VerifiedFreshnessAnchorClient<'_, T, N>,
+    cp: FloorCheckpoint,
+) -> Result<AnchorAckState, TrustAnchorError> {
+    let pending = PendingAdvance {
+        tenant_id: cp.tenant_id,
+        trust_root_id: client.trust_root_id,
+        role_id: client.role_id,
+        sequence: cp.epoch,
+        checkpoint_digest: cp.state_digest,
+    };
+    client.acknowledge_pending(&pending)
 }
 
 struct SeqNonce(AtomicU64);
@@ -262,16 +279,26 @@ fn verified_freshness_anchor_client_and_coordinator_end_to_end() -> Result<(), T
         epoch: 1,
         state_digest: Sha512Digest::from_bytes([0x11; 64]),
     };
-    client.acknowledge(cp1.clone())?;
-    assert_eq!(client.latest_anchor(&t)?, Some(cp1));
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp1)
+    );
 
     let cp2 = FloorCheckpoint {
         tenant_id: t.clone(),
         epoch: 2,
         state_digest: Sha512Digest::from_bytes([0x22; 64]),
     };
-    client.acknowledge(cp2.clone())?;
-    assert_eq!(client.latest_anchor(&t)?, Some(cp2));
+    acknowledge_checkpoint(&mut client, cp2.clone())?;
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp2)
+    );
 
     // Direct coordinator advance on a fresh authority.
     let (sk2, pk2) = DeterministicAnchorCrypto::keypair_for_suite(suite, "coord");
@@ -1028,7 +1055,7 @@ fn verifier_transport_coordinator_and_client_cover_all_error_branches()
         Err(TrustAnchorError::Io(_))
     ));
     assert!(matches!(
-        client_err.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_err, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::Io(_))
     ));
 
@@ -1082,7 +1109,7 @@ fn verifier_transport_coordinator_and_client_cover_all_error_branches()
     let mut cp_t2 = cp_wrong_state;
     cp_t2.tenant_id = t2.clone();
     assert_eq!(
-        client_conflict.acknowledge(cp_t2),
+        acknowledge_checkpoint(&mut client_conflict, cp_t2),
         Err(TrustAnchorError::Conflict { sequence: 1 })
     );
     // Also cover Protocol error path on latest_anchor & append_checkpoint.
@@ -1111,7 +1138,7 @@ fn verifier_transport_coordinator_and_client_cover_all_error_branches()
         Err(TrustAnchorError::LockContention)
     );
     assert_eq!(
-        client_proto.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_proto, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::LockContention)
     );
     // Cover nonce mismatch on latest_anchor via client_mismatch.
@@ -1702,13 +1729,13 @@ fn coordinator_rejects_stale_offline_and_stale_retry_and_enforces_cas()
     assert!(store.pending.is_empty());
 
     // Direct CAS mismatch on InMemoryIntentStore is rejected.
-    let dummy_ack = AnchorAckRecord {
-        tenant_id: t.clone(),
-        trust_root_id: 1,
-        role_id: 1,
-        sequence: 3,
-        checkpoint_digest: Sha512Digest::from_bytes([0x33; 64]),
-    };
+    let dummy_ack = AnchorAckRecord::asserted_verified(
+        t.clone(),
+        1,
+        1,
+        3,
+        Sha512Digest::from_bytes([0x33; 64]),
+    );
     assert!(
         store
             .commit_anchored_advance(
@@ -1768,22 +1795,26 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         epoch: 2,
         state_digest: Sha512Digest::from_bytes([0x22; 64]),
     };
-    client.acknowledge(cp1.clone())?;
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
     // Duplicate acknowledge of head checkpoint succeeds idempotently.
-    client.acknowledge(cp1.clone())?;
-    client.acknowledge(cp2.clone())?;
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
+    acknowledge_checkpoint(&mut client, cp2.clone())?;
     // Duplicate acknowledge of head checkpoint at epoch 2 succeeds idempotently.
-    client.acknowledge(cp2.clone())?;
-    // Re-acknowledging an earlier checkpoint below the current anchor head MUST fail closed
-    // with SequenceRegression so a rolled-back local store cannot commit stale state.
+    acknowledge_checkpoint(&mut client, cp2.clone())?;
+    // Re-acknowledging an already-committed earlier checkpoint below the current anchor head MUST
+    // preserve uncertainty (`AnchorAckState::uncertain`) rather than returning a verified commit
+    // (which would let a rolled-back local store commit stale state) or a `ConfirmedRefusal`
+    // (which would cause callers to withdraw an already-committed pending intent).
     assert_eq!(
-        client.acknowledge(cp1),
-        Err(TrustAnchorError::SequenceRegression {
-            current: 2,
-            candidate: 1,
-        })
+        acknowledge_checkpoint(&mut client, cp1),
+        Ok(AnchorAckState::uncertain())
     );
-    assert_eq!(client.latest_anchor(&t)?, Some(cp2.clone()));
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp2.clone())
+    );
 
     // Conflicting state digest below head fails closed with SequenceRegression.
     let cp1_conflict = FloorCheckpoint {
@@ -1792,7 +1823,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         state_digest: Sha512Digest::from_bytes([0x99; 64]),
     };
     assert_eq!(
-        client.acknowledge(cp1_conflict),
+        acknowledge_checkpoint(&mut client, cp1_conflict),
         Err(TrustAnchorError::SequenceRegression {
             current: 2,
             candidate: 1,
@@ -1806,7 +1837,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         state_digest: Sha512Digest::from_bytes([0x99; 64]),
     };
     assert_eq!(
-        client.acknowledge(cp2_conflict),
+        acknowledge_checkpoint(&mut client, cp2_conflict),
         Err(TrustAnchorError::Conflict { sequence: 2 })
     );
 
@@ -1838,7 +1869,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_diff_tr.acknowledge(cp2_same.clone()),
+        acknowledge_checkpoint(&mut client_diff_tr, cp2_same.clone()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -1863,7 +1894,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_diff_role.acknowledge(cp2_same.clone()),
+        acknowledge_checkpoint(&mut client_diff_role, cp2_same.clone()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -1977,7 +2008,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_lie_tr.acknowledge(cp2_same.clone()),
+        acknowledge_checkpoint(&mut client_lie_tr, cp2_same.clone()),
         Err(TrustAnchorError::Conflict { sequence: 2 })
     );
     let (sk_lie_role, _) = DeterministicAnchorCrypto::keypair_for_suite(suite, "idem");
@@ -1997,7 +2028,7 @@ fn verified_freshness_anchor_client_idempotent_duplicate_and_conflict_ack()
         1,
     )?;
     assert_eq!(
-        client_lie_role.acknowledge(cp2_same),
+        acknowledge_checkpoint(&mut client_lie_role, cp2_same),
         Err(TrustAnchorError::Conflict { sequence: 2 })
     );
     Ok(())
@@ -2273,7 +2304,7 @@ fn restore_anchor_read_distinguishes_tampered_replay_from_missing_and_handles_lo
         Err(TrustAnchorError::LockContention)
     );
     assert_eq!(
-        client_contended.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_contended, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::LockContention)
     );
 
@@ -2617,7 +2648,7 @@ fn replay_prepass_nonce_replay_ahead_of_anchor_and_conflict_cleanup() -> Result<
         Err(TrustAnchorError::StaleNonce)
     );
     assert_eq!(
-        client_replay.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_replay, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::StaleNonce)
     );
     assert_eq!(
@@ -3083,17 +3114,23 @@ fn hardening_covers_os_rng_nonce_caps_conflict_proof_intent_guards_floors_and_co
         profile_epoch: 2,
         recovery_generation: 1,
     });
-    fl_client.acknowledge(FloorCheckpoint {
-        tenant_id: t1.clone(),
-        epoch: 1,
-        state_digest: Sha512Digest::from_bytes([0x31; 64]),
-    })?;
+    acknowledge_checkpoint(
+        &mut fl_client,
+        FloorCheckpoint {
+            tenant_id: t1.clone(),
+            epoch: 1,
+            state_digest: Sha512Digest::from_bytes([0x31; 64]),
+        },
+    )?;
     // Successor acknowledge carries genesis revocation/profile/recovery floors forward.
-    fl_client.acknowledge(FloorCheckpoint {
-        tenant_id: t1.clone(),
-        epoch: 2,
-        state_digest: Sha512Digest::from_bytes([0x32; 64]),
-    })?;
+    acknowledge_checkpoint(
+        &mut fl_client,
+        FloorCheckpoint {
+            tenant_id: t1.clone(),
+            epoch: 2,
+            state_digest: Sha512Digest::from_bytes([0x32; 64]),
+        },
+    )?;
     let summary_fl = crate::authority::inspect_tenant_log(&dir.path().join("anchor-fl"), &t1)?;
     let latest_fl = summary_fl
         .latest
@@ -3124,9 +3161,9 @@ fn hardening_covers_os_rng_nonce_caps_conflict_proof_intent_guards_floors_and_co
         prev_checkpoint_digest: latest_fl.checkpoint_digest,
     };
     let explicit_ack = fl_client.acknowledge_record(explicit_rec.clone())?;
-    assert_eq!(explicit_ack.sequence, 3);
+    assert_eq!(explicit_ack.sequence(), 3);
     assert_eq!(
-        explicit_ack.checkpoint_digest,
+        explicit_ack.checkpoint_digest(),
         explicit_rec.checkpoint_digest()?
     );
 
@@ -3681,9 +3718,11 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
-    // 5. Historical FreshnessAnchor::acknowledge (< head) fails closed with SequenceRegression,
-    //    and duplicate acknowledge at head (== head) fails closed with Conflict when replay
-    //    returns empty entries or a mismatched sequence.
+    // 5. Historical FreshnessAnchor::acknowledge (< head) for an already-committed candidate
+    //    preserves uncertainty (`AnchorAckState::uncertain`), while a non-committed candidate
+    //    disproven by authenticated history fails closed with SequenceRegression, and duplicate
+    //    acknowledge at head (== head) fails closed with CorruptLog when replay returns empty
+    //    entries or a mismatched sequence.
     let mut stale_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
         ScriptedLiveTransport {
             head: Ok(head_ok.clone()),
@@ -3697,17 +3736,28 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
         1,
     )?;
     assert_eq!(
-        stale_client.acknowledge(FloorCheckpoint {
-            tenant_id: t1.clone(),
-            epoch: 1,
-            state_digest: r1.state_digest,
-        }),
-        Err(TrustAnchorError::SequenceRegression {
-            current: 2,
-            candidate: 1,
-        })
+        acknowledge_checkpoint(
+            &mut stale_client,
+            FloorCheckpoint {
+                tenant_id: t1.clone(),
+                epoch: 1,
+                state_digest: r1.state_digest,
+            }
+        ),
+        Ok(AnchorAckState::uncertain())
     );
-    for bad_replay in [vec![], vec![valid_entries[0].clone()]] {
+    for (bad_replay, expected_err) in [
+        (
+            vec![],
+            TrustAnchorError::CorruptLog("replay omitted attested current head checkpoint"),
+        ),
+        (
+            vec![valid_entries[0].clone()],
+            TrustAnchorError::CorruptLog(
+                "replay head entry disagrees with attested current head checkpoint",
+            ),
+        ),
+    ] {
         let mut dup_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
             ScriptedLiveTransport {
                 head: Ok(head_ok.clone()),
@@ -3721,12 +3771,15 @@ fn evaluate_restore_admission_live_and_acknowledge_edge_branches() -> Result<(),
             1,
         )?;
         assert_eq!(
-            dup_client.acknowledge(FloorCheckpoint {
-                tenant_id: t1.clone(),
-                epoch: 2,
-                state_digest: r2.state_digest,
-            }),
-            Err(TrustAnchorError::Conflict { sequence: 2 })
+            acknowledge_checkpoint(
+                &mut dup_client,
+                FloorCheckpoint {
+                    tenant_id: t1.clone(),
+                    epoch: 2,
+                    state_digest: r2.state_digest,
+                }
+            ),
+            Err(expected_err)
         );
     }
     let _ = (r2, d2, ack2);
@@ -5126,7 +5179,7 @@ fn csprng_sliding_window_and_rotation_operate_beyond_quota_and_reject_window_dup
     for _ in 0..12 {
         match sliding_client.latest_anchor(&t1) {
             Ok(Some(cp)) => {
-                assert_eq!(cp.epoch, 1);
+                assert_eq!(cp.checkpoint().epoch, 1);
                 successes += 1;
             }
             Ok(None) => return Err(TrustAnchorError::InvalidInput("expected checkpoint")),
@@ -6739,7 +6792,7 @@ fn binding_policy_replay_coordinator_and_client_coordinate_and_epoch_boundaries(
             2,
         )?;
         assert_eq!(
-            client.acknowledge(next_cp.clone()),
+            acknowledge_checkpoint(&mut client, next_cp.clone()),
             Err(TrustAnchorError::CoordinateMismatch)
         );
     }
@@ -6783,7 +6836,7 @@ fn binding_policy_replay_coordinator_and_client_coordinate_and_epoch_boundaries(
         2,
     )?;
     assert_eq!(
-        regress_client.acknowledge(next_cp.clone()),
+        acknowledge_checkpoint(&mut regress_client, next_cp.clone()),
         Err(TrustAnchorError::SequenceRegression {
             current: 1,
             candidate: 2,
@@ -6847,7 +6900,7 @@ fn binding_policy_replay_coordinator_and_client_coordinate_and_epoch_boundaries(
         3,
         4,
     )?;
-    advance_client.acknowledge(next_cp)?;
+    acknowledge_checkpoint(&mut advance_client, next_cp)?;
 
     Ok(())
 }
@@ -8261,11 +8314,14 @@ fn strict_plus_one_sequence_contiguity_enforced_in_advance_floor_and_acknowledge
     )?;
     let t_empty = TenantId::parse("01960a1b-2000-7000-8000-000000000803")?;
     assert_eq!(
-        client.acknowledge(FloorCheckpoint {
-            tenant_id: t_empty.clone(),
-            epoch: 2,
-            state_digest: Sha512Digest::from_bytes([0x11; 64]),
-        }),
+        acknowledge_checkpoint(
+            &mut client,
+            FloorCheckpoint {
+                tenant_id: t_empty.clone(),
+                epoch: 2,
+                state_digest: Sha512Digest::from_bytes([0x11; 64]),
+            }
+        ),
         Err(TrustAnchorError::SequenceJump {
             expected: 1,
             candidate: 2,
@@ -8276,22 +8332,30 @@ fn strict_plus_one_sequence_contiguity_enforced_in_advance_floor_and_acknowledge
         epoch: 1,
         state_digest: Sha512Digest::from_bytes([0x11; 64]),
     };
-    client.acknowledge(cp1.clone())?;
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
     // Anchored head at seq 1 rejects seq == 3.
     assert_eq!(
-        client.acknowledge(FloorCheckpoint {
-            tenant_id: t_empty.clone(),
-            epoch: 3,
-            state_digest: Sha512Digest::from_bytes([0x22; 64]),
-        }),
+        acknowledge_checkpoint(
+            &mut client,
+            FloorCheckpoint {
+                tenant_id: t_empty.clone(),
+                epoch: 3,
+                state_digest: Sha512Digest::from_bytes([0x22; 64]),
+            }
+        ),
         Err(TrustAnchorError::SequenceJump {
             expected: 2,
             candidate: 3,
         })
     );
     // Idempotent retry at seq == 1 still succeeds.
-    client.acknowledge(cp1.clone())?;
-    assert_eq!(client.latest_anchor(&t_empty)?, Some(cp1));
+    acknowledge_checkpoint(&mut client, cp1.clone())?;
+    assert_eq!(
+        client
+            .latest_anchor(&t_empty)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(cp1)
+    );
     Ok(())
 }
 
@@ -9249,7 +9313,9 @@ fn head_digest_mismatch_on_idempotent_ack_and_pending_retry_fails_closed_with_co
         }
     }
 
-    // 1. VerifiedFreshnessAnchorClient::acknowledge rejects replay/head digest mismatch.
+    // 1. VerifiedFreshnessAnchorClient::acknowledge rejects replay/head digest mismatch
+    //    as an unauthenticated/inconsistent log observation (`CorruptLog` / `Uncertain`) so
+    //    callers preserve pending intents rather than silently withdrawing them.
     let mut client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
         SplitHeadReplayTransport {
             head_auth: &auth_b,
@@ -9262,8 +9328,10 @@ fn head_digest_mismatch_on_idempotent_ack_and_pending_retry_fails_closed_with_co
         1,
     )?;
     assert_eq!(
-        client.acknowledge(rec_a.to_floor_checkpoint()),
-        Err(TrustAnchorError::Conflict { sequence: 1 })
+        acknowledge_checkpoint(&mut client, rec_a.to_floor_checkpoint()),
+        Err(TrustAnchorError::CorruptLog(
+            "replay head entry disagrees with attested current head checkpoint"
+        ))
     );
 
     // 2. AnchorFirstCoordinator::retry_pending_advance rejects local-floor/head digest
@@ -9619,7 +9687,7 @@ fn checkpoint_anchor_id_binding_blocks_cross_anchor_replay_and_splicing()
         1,
     )?;
     assert_eq!(
-        cross_ack_client.acknowledge(r3.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut cross_ack_client, r3.to_floor_checkpoint()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -9954,7 +10022,7 @@ fn shared_key_cross_anchor_acks_and_unpinned_acknowledge_record_fail_closed()
         1,
     )?;
     assert_eq!(
-        client_split.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut client_split, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::CoordinateMismatch)
     );
 
@@ -11354,7 +11422,10 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
             1,
         )?;
-        assert_eq!(client.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
     {
         let client = VerifiedFreshnessAnchorClient::new(
@@ -11370,7 +11441,10 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
             1,
         )?;
-        assert_eq!(client.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
 
     // 3. Explicit bootstrap discovery constructors require the opt-in
@@ -11390,7 +11464,12 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
             1,
         )?;
-        assert_eq!(client_disc.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client_disc
+                .latest_anchor(&t1)?
+                .map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
         assert_eq!(
             client_disc.latest_anchor(&t1),
             Err(TrustAnchorError::CoordinateMismatch)
@@ -11429,7 +11508,9 @@ fn production_constructors_require_expected_anchor_id_unless_explicit_discovery_
             1,
         )?;
         assert_eq!(
-            client_disc_new.latest_anchor(&t1)?.map(|c| c.epoch),
+            client_disc_new
+                .latest_anchor(&t1)?
+                .map(|c| c.checkpoint().epoch),
             Some(1)
         );
         assert_eq!(
@@ -15303,7 +15384,10 @@ fn live_restore_admission_and_client_enforce_and_ratchet_signing_epoch_floor()
         1,
         1,
     )?;
-    assert_eq!(client.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(
         client.evaluate_restore_admission_live(&t1, &t1, 1, &d1, 1)?,
         RestoreDecision::Admit
@@ -15589,7 +15673,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
             1,
             1,
         )?;
-        assert_eq!(client1.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client1.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
 
     // Reconstructed client with the same policy (min_signing_key_set_epoch = 1) and shared floor
@@ -15716,7 +15803,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         1,
         1,
     )?;
-    assert_eq!(client_t2.latest_anchor(&t2)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_t2.latest_anchor(&t2)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     let policy_b = policy_a.with_expected_anchor_id(anchor_id_b);
     let verifier_b = AnchorVerifier::new_pinned(policy_b, &epoch_keys, &DeterministicAnchorCrypto)?;
@@ -15735,7 +15825,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         1,
         1,
     )?;
-    assert_eq!(client_b.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_b.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     let policy_tr2 = policy_a.with_checkpoint_trust_binding(2, 1);
     let verifier_tr2 =
@@ -15758,7 +15851,10 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         1,
         1,
     )?;
-    assert_eq!(client_tr2.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_tr2.latest_anchor(&t1)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     let policy_role2 = policy_a.with_checkpoint_trust_binding(1, 2);
     let verifier_role2 =
@@ -15778,7 +15874,12 @@ fn client_signing_epoch_floor_persists_across_restart_and_isolates_scopes()
         2,
         1,
     )?;
-    assert_eq!(client_role2.latest_anchor(&t1)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_role2
+            .latest_anchor(&t1)?
+            .map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     // Also test read failure propagation on client_role2.
     *store.fail_read.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -16054,11 +16155,14 @@ fn client_verification_and_transport_methods_reject_nil_tenant() -> Result<(), T
         Err(TrustAnchorError::InvalidInput(_))
     ));
     assert!(matches!(
-        client.acknowledge(FloorCheckpoint {
-            tenant_id: nil.clone(),
-            epoch: 1,
-            state_digest: d1,
-        }),
+        acknowledge_checkpoint(
+            &mut client,
+            FloorCheckpoint {
+                tenant_id: nil.clone(),
+                epoch: 1,
+                state_digest: d1,
+            }
+        ),
         Err(TrustAnchorError::InvalidInput(_))
     ));
     assert!(matches!(
@@ -16366,7 +16470,12 @@ fn first_use_anchor_pin_is_never_committed_before_signing_epoch_floor_passes()
     );
 
     client.transport.use_b.store(true, Ordering::Relaxed);
-    assert_eq!(client.latest_anchor(&t)?, Some(r1.to_floor_checkpoint()));
+    assert_eq!(
+        client
+            .latest_anchor(&t)?
+            .map(AssertedAnchorCheckpoint::into_checkpoint),
+        Some(r1.to_floor_checkpoint())
+    );
     assert_eq!(
         read_pin(&client.pinned_anchor_id)?,
         Some(auth_b.anchor_id())
@@ -16480,7 +16589,7 @@ fn first_use_anchor_pin_is_never_committed_before_signing_epoch_floor_passes()
     ack_client.signing_epoch_floor_store = ack_floor_store as Arc<dyn SigningEpochFloorStore>;
     assert_eq!(read_pin(&ack_client.pinned_anchor_id)?, None);
     assert!(matches!(
-        ack_client.acknowledge(r1.to_floor_checkpoint()),
+        acknowledge_checkpoint(&mut ack_client, r1.to_floor_checkpoint()),
         Err(TrustAnchorError::VerificationFailed(_))
     ));
     assert_eq!(
@@ -16696,7 +16805,7 @@ fn acknowledge_record_does_not_ratchet_signing_epoch_on_mismatch_or_conflict()
         1,
     )?;
     let ack = client_ok.acknowledge_record(rec_t1)?;
-    assert_eq!(ack.tenant_id, t1);
+    assert_eq!(ack.tenant_id(), &t1);
     assert_eq!(store.load_min_signing_epoch(&scope_t1)?, Some(2));
     Ok(())
 }
@@ -16886,11 +16995,14 @@ fn client_rejects_foreign_trust_coordinates_under_consistent_chain_only_policy()
             Err(TrustAnchorError::CoordinateMismatch)
         );
         assert_eq!(
-            client.acknowledge(FloorCheckpoint {
-                tenant_id: tenant.clone(),
-                epoch: 2,
-                state_digest: Sha512Digest::from_bytes([0x44; 64]),
-            }),
+            acknowledge_checkpoint(
+                &mut client,
+                FloorCheckpoint {
+                    tenant_id: tenant.clone(),
+                    epoch: 2,
+                    state_digest: Sha512Digest::from_bytes([0x44; 64]),
+                }
+            ),
             Err(TrustAnchorError::CoordinateMismatch)
         );
         assert_eq!(
@@ -16965,29 +17077,40 @@ fn client_rejects_foreign_trust_coordinates_under_consistent_chain_only_policy()
         2,
     )?;
     let ack = client_ok.acknowledge_record(matching_rec)?;
-    assert_eq!(ack.trust_root_id, 1);
-    assert_eq!(ack.role_id, 1);
+    assert_eq!(ack.trust_root_id(), 1);
+    assert_eq!(ack.role_id(), 1);
     assert_eq!(ok_append_calls.load(Ordering::Relaxed), 1);
     assert_eq!(store.load_min_signing_epoch(&scope)?, Some(2));
-    assert_eq!(client_ok.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client_ok
+            .latest_anchor(&tenant)?
+            .map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
 
     // Boundary checks on FloorCheckpoint::epoch and InMemorySigningEpochFloorStore invariants.
     assert_eq!(
-        client_ok.acknowledge(FloorCheckpoint {
-            tenant_id: tenant.clone(),
-            epoch: 0,
-            state_digest: d1,
-        }),
+        acknowledge_checkpoint(
+            &mut client_ok,
+            FloorCheckpoint {
+                tenant_id: tenant.clone(),
+                epoch: 0,
+                state_digest: d1,
+            }
+        ),
         Err(TrustAnchorError::InvalidInput(
             "checkpoint epoch must be >= 1"
         ))
     );
     assert_eq!(
-        client_ok.acknowledge(FloorCheckpoint {
-            tenant_id: tenant.clone(),
-            epoch: u64::MAX,
-            state_digest: d1,
-        }),
+        acknowledge_checkpoint(
+            &mut client_ok,
+            FloorCheckpoint {
+                tenant_id: tenant.clone(),
+                epoch: u64::MAX,
+                state_digest: d1,
+            }
+        ),
         Err(TrustAnchorError::EpochExhausted)
     );
     assert!(matches!(
@@ -17215,7 +17338,12 @@ fn first_use_discovery_anchor_pin_persists_across_restart_and_blocks_substitutio
             1,
             1,
         )?;
-        assert_eq!(client1.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+        assert_eq!(
+            client1
+                .latest_anchor(&tenant)?
+                .map(|c| c.checkpoint().epoch),
+            Some(1)
+        );
     }
     assert_eq!(store.load_pinned_anchor_id(&pin_scope)?, Some(anchor_a));
     // Re-pinning same anchor succeeds; conflicting pin fails closed with CoordinateMismatch.
@@ -17286,7 +17414,9 @@ fn first_use_discovery_anchor_pin_persists_across_restart_and_blocks_substitutio
         1,
     )?;
     assert_eq!(
-        client_a_ok.latest_anchor(&tenant)?.map(|c| c.epoch),
+        client_a_ok
+            .latest_anchor(&tenant)?
+            .map(|c| c.checkpoint().epoch),
         Some(1)
     );
 
@@ -18171,9 +18301,15 @@ fn transport_client_skips_redundant_ratchet_writes_and_maps_post_ack_store_error
 
     // 1. Every admission (first read, same-epoch read, same-epoch ack) performs an atomic
     //    compare-and-ratchet against the durable store.
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 2);
     let _ack = client.acknowledge_record(rec.clone())?;
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 3);
@@ -19225,9 +19361,15 @@ fn signing_epoch_atomic_ratchet_rejects_interleaved_floor_advance_on_all_client_
         Err(TrustAnchorError::VerificationFailed(_))
     ));
     client.transport.head_epoch = 5;
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     client.transport.head_epoch = 6;
-    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(
+        client.latest_anchor(&tenant)?.map(|c| c.checkpoint().epoch),
+        Some(1)
+    );
     assert_eq!(c_store.load_min_signing_epoch(&scope)?, Some(6));
 
     let c_ack_store = Arc::new(InterleavingFloorStore::seeded(&scope, 4)?);
@@ -19472,5 +19614,880 @@ fn signing_epoch_atomic_ratchet_rejects_interleaved_floor_advance_on_all_client_
         restore_store.inner.signing_epoch_floors.get(&scope),
         Some(&6)
     );
+    Ok(())
+}
+
+#[test]
+fn append_transport_pre_commit_rejection_vs_ambiguous_protocol_error_classification()
+-> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    use super::transport_client::map_append_transport_to_anchor_error;
+
+    // 1. Direct unit classification of `map_append_transport_to_anchor_error`:
+    //    - Positively confirmed `PreCommitRejected` carrying a ConfirmedRefusal or Conflict
+    //      preserves the underlying variant.
+    assert_eq!(
+        map_append_transport_to_anchor_error(AnchorTransportError::PreCommitRejected(
+            TrustAnchorError::SequenceJump {
+                expected: 1,
+                candidate: 3,
+            }
+        )),
+        TrustAnchorError::SequenceJump {
+            expected: 1,
+            candidate: 3,
+        }
+    );
+    assert_eq!(
+        map_append_transport_to_anchor_error(AnchorTransportError::PreCommitRejected(
+            TrustAnchorError::Conflict { sequence: 1 }
+        )),
+        TrustAnchorError::Conflict { sequence: 1 }
+    );
+    //    - Even `PreCommitRejected` wrapping an Uncertain-kind error degrades to OutcomeUncertain.
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::PreCommitRejected(
+            TrustAnchorError::SigningFailed
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    //    - Ambiguous `Protocol(...)` without pre-commit confirmation ALWAYS degrades to
+    //      `OutcomeUncertain`, even when the inner variant is `SequenceJump` or `Conflict`.
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::Protocol(
+            TrustAnchorError::SequenceJump {
+                expected: 1,
+                candidate: 3,
+            }
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::Protocol(
+            TrustAnchorError::Conflict { sequence: 1 }
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    assert_eq!(
+        map_append_transport_to_anchor_error(AnchorTransportError::LockContention(
+            "busy".to_owned()
+        )),
+        TrustAnchorError::LockContention
+    );
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::TimeoutUncertain(
+            "timed out".to_owned()
+        )),
+        TrustAnchorError::OutcomeUncertain(_)
+    ));
+    assert!(matches!(
+        map_append_transport_to_anchor_error(AnchorTransportError::Unavailable("down".to_owned())),
+        TrustAnchorError::Io(_)
+    ));
+
+    // 2. End-to-end through `VerifiedFreshnessAnchorClient::acknowledge_pending`:
+    //    - Confirmed pre-commit rejection from real `FileAnchorAuthority` (sequence jump) surfaces
+    //      `ConfirmedRefusal` (`SequenceJump`), NOT `Uncertain`.
+    let dir = TempDir::new("munio-ta-precommit-vs-ambiguous")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (_, gov) = DeterministicAnchorCrypto::keypair_for_suite(suite, "precommit-gov");
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "precommit-anc");
+    let auth = FileAnchorAuthority::open(
+        dir.path(),
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk.clone())],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+    let pk_e1 = [EpochTrustedKeys::new(1, pk.clone())];
+    let verifier =
+        AnchorVerifier::new(test_hybrid_policy(&gov), &pk_e1, &DeterministicAnchorCrypto);
+    let tenant = TenantId::parse("a5a5a5a5-a5a5-4a5a-8a5a-a5a5a5a5a5a5")
+        .map_err(|_| TrustAnchorError::InvalidInput("tenant"))?;
+    let d_jump = Sha512Digest::from_bytes([0xaa; 64]);
+
+    let mut real_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        auth,
+        verifier,
+        SeqNonce(AtomicU64::new(0)),
+        7,
+        3,
+        1,
+    )?;
+    let jump_pending = PendingAdvance {
+        tenant_id: tenant.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 5,
+        checkpoint_digest: d_jump,
+    };
+    let jump_err = match FreshnessAnchor::acknowledge_pending(&mut real_client, &jump_pending) {
+        Err(err) => err,
+        Ok(other) => {
+            return Err(TrustAnchorError::Io(format!(
+                "expected confirmed pre-commit SequenceJump, got {other:?}"
+            )));
+        }
+    };
+    assert_eq!(
+        jump_err,
+        TrustAnchorError::SequenceJump {
+            expected: 1,
+            candidate: 5,
+        }
+    );
+    assert_eq!(jump_err.kind(), FreshnessAnchorErrorKind::ConfirmedRefusal);
+
+    //    - Ambiguous post-submission `AnchorTransportError::Protocol(SequenceJump)` from a
+    //      transport without pre-commit confirmation MUST map to `AnchorAckState::Uncertain`
+    //      instead of returning a `ConfirmedRefusal` that would withdraw the pending intent.
+    struct AmbiguousProtocolAppendTransport<'a> {
+        head_source: &'a FileAnchorAuthority<DeterministicAnchorCrypto>,
+        inner_err: TrustAnchorError,
+    }
+    impl AnchorTransport for AmbiguousProtocolAppendTransport<'_> {
+        fn append_checkpoint(
+            &mut self,
+            _record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            Err(AnchorTransportError::Protocol(self.inner_err.clone()))
+        }
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            AnchorTransport::read_fresh_head(self.head_source, tenant_id, nonce)
+        }
+        fn read_rollover_marker(
+            &self,
+            _tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            Ok(None)
+        }
+        fn lookup_by_digest(
+            &self,
+            _tenant_id: &TenantId,
+            _checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(None)
+        }
+        fn replay_from(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence_inclusive: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+        fn replay_range(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence_inclusive: u64,
+            _max_entries: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    for ambiguous_inner in [
+        TrustAnchorError::SequenceJump {
+            expected: 1,
+            candidate: 5,
+        },
+        TrustAnchorError::Conflict { sequence: 1 },
+    ] {
+        let mut ambiguous_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+            AmbiguousProtocolAppendTransport {
+                head_source: &real_client.transport,
+                inner_err: ambiguous_inner,
+            },
+            verifier,
+            SeqNonce(AtomicU64::new(0)),
+            7,
+            3,
+            1,
+        )?;
+        let ack_state = FreshnessAnchor::acknowledge_pending(
+            &mut ambiguous_client,
+            &PendingAdvance {
+                tenant_id: tenant.clone(),
+                trust_root_id: 7,
+                role_id: 3,
+                sequence: 1,
+                checkpoint_digest: d_jump,
+            },
+        )?;
+        assert_eq!(ack_state, AnchorAckState::uncertain());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn file_anchor_authority_transport_append_distinguishes_pre_commit_refusal_from_uncertain_protocol()
+-> Result<(), TrustAnchorError> {
+    let dir = TempDir::new("munio-anchor-transport-classify")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let gov = distinct_gov_keys(suite, "tc-gov");
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "tc-auth");
+    let anchor_root = dir.path().join("anchor");
+    let mut auth = FileAnchorAuthority::open(
+        &anchor_root,
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov)
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk)],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+
+    let tenant = sample_tenant()?;
+
+    // 1. Pre-commit ConfirmedRefusal (`sequence == 0`) maps to `PreCommitRejected`
+    //    (proves `confirmed_pre_commit` is true when `commit_possible` stays false).
+    let invalid_seq = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 0,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: Sha512Digest::from_bytes([0x11; 64]),
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let err = AnchorTransport::append_checkpoint(&mut auth, invalid_seq)
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput("expected invalid sequence"))?;
+    assert!(
+        matches!(
+            err,
+            AnchorTransportError::PreCommitRejected(TrustAnchorError::InvalidInput(_))
+        ),
+        "expected PreCommitRejected(InvalidInput), got {err:?}"
+    );
+
+    // 2. Pre-commit Uncertain error (`CorruptLog`) must NOT be promoted to `PreCommitRejected`
+    //    even though `confirmed_pre_commit` is true (`&&` must hold on both sides).
+    let corrupt_log_path = anchor_root
+        .join("tenants")
+        .join(format!("{}.anchor.log", tenant.as_str()));
+    std::fs::write(&corrupt_log_path, b"corrupt-non-json-line\n")
+        .map_err(|e| TrustAnchorError::Io(e.to_string()))?;
+    let valid_r1 = AnchoredFloorRecord {
+        tenant_id: tenant,
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: Sha512Digest::from_bytes([0x22; 64]),
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let err = AnchorTransport::append_checkpoint(&mut auth, valid_r1)
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput("expected corrupt log error"))?;
+    assert!(
+        matches!(
+            err,
+            AnchorTransportError::Protocol(TrustAnchorError::CorruptLog(_))
+        ),
+        "expected Protocol(CorruptLog), got {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn post_append_ack_verification_maps_confirmed_refusal_and_conflict_to_uncertain()
+-> Result<(), TrustAnchorError> {
+    use super::transport_client::map_post_append_ack_verification_to_uncertain;
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+
+    // ConfirmedRefusal and Conflict errors from unverified post-append ack validation MUST be
+    // downgraded to OutcomeUncertain carrying the sequence context so callers never withdraw
+    // a durable pending intent after transport submission.
+    let cap_mapped = map_post_append_ack_verification_to_uncertain(
+        TrustAnchorError::CapacityExceeded("ack canonical subject exceeds max size"),
+        42,
+    );
+    assert!(
+        matches!(cap_mapped, TrustAnchorError::OutcomeUncertain(ref msg) if msg.contains("42") && msg.contains("ack canonical subject exceeds max size")),
+        "expected OutcomeUncertain for CapacityExceeded, got {cap_mapped:?}"
+    );
+    assert_eq!(cap_mapped.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    let invalid_mapped = map_post_append_ack_verification_to_uncertain(
+        TrustAnchorError::InvalidInput("malformed canonical subject"),
+        7,
+    );
+    assert!(
+        matches!(invalid_mapped, TrustAnchorError::OutcomeUncertain(ref msg) if msg.contains("7") && msg.contains("malformed canonical subject")),
+        "expected OutcomeUncertain for InvalidInput, got {invalid_mapped:?}"
+    );
+    assert_eq!(invalid_mapped.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    let conflict_mapped = map_post_append_ack_verification_to_uncertain(
+        TrustAnchorError::Conflict { sequence: 9 },
+        9,
+    );
+    assert!(
+        matches!(conflict_mapped, TrustAnchorError::OutcomeUncertain(ref msg) if msg.contains("9")),
+        "expected OutcomeUncertain for unverified Conflict, got {conflict_mapped:?}"
+    );
+    assert_eq!(conflict_mapped.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    // Already-Uncertain errors preserve their exact variant without double-wrapping.
+    let sig_err = TrustAnchorError::VerificationFailed("bad signature");
+    assert_eq!(
+        map_post_append_ack_verification_to_uncertain(sig_err.clone(), 3),
+        sig_err
+    );
+    let existing_uncertain = TrustAnchorError::OutcomeUncertain(String::from("already-uncertain"));
+    assert_eq!(
+        map_post_append_ack_verification_to_uncertain(existing_uncertain.clone(), 3),
+        existing_uncertain
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn post_append_ack_verification_live_transport_maps_oversized_and_malformed_subject_to_uncertain()
+-> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{FreshnessAnchorError, FreshnessAnchorErrorKind};
+    use munio_custody::sign::sign_cosignature_envelope;
+
+    // Live transport check: oversized and validly-signed malformed `canonical_subject` returned
+    // after `append_checkpoint` must produce `OutcomeUncertain` from `acknowledge_record` and
+    // `Ok(AnchorAckState::uncertain())` from `FreshnessAnchor::acknowledge_pending`.
+    let dir = TempDir::new("munio-post-append-ack-uncertain")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-key");
+    let (_, gov) = DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-gov");
+    let keys = [EpochTrustedKeys::new(1, pk.clone())];
+    let mut auth = FileAnchorAuthority::open(
+        dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk.clone())],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+    let tenant = sample_tenant()?;
+    let d1 = Sha512Digest::from_bytes([0x5a; 64]);
+    let rec = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: d1,
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let base_ack = auth.append_checkpoint(rec.clone())?;
+    let mut oversized_ack = base_ack.clone();
+    oversized_ack.envelope.canonical_subject =
+        vec![b'x'; crate::codec::MAX_CANONICAL_SUBJECT_BYTES + 1];
+
+    let (malformed_sk, _) =
+        DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-key");
+    let mut malformed_ack = base_ack;
+    malformed_ack.envelope = sign_cosignature_envelope(
+        SignatureDomain::FreshnessAnchor,
+        suite,
+        b"not-a-valid-canonical-subject",
+        &malformed_sk,
+        &DeterministicAnchorCrypto,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("failed to sign malformed subject"))?;
+
+    let head_dir = TempDir::new("munio-post-append-ack-head")?;
+    let (head_sk, _) = DeterministicAnchorCrypto::keypair_for_suite(suite, "post-append-ack-key");
+    let head_auth = FileAnchorAuthority::open(
+        head_dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, head_sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk)],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+    let head_policy = test_hybrid_policy(&gov)
+        .with_expected_anchor_id(head_auth.anchor_id())
+        .with_checkpoint_trust_binding(1, 1);
+    let head_verifier = AnchorVerifier::new_pinned(head_policy, &keys, &DeterministicAnchorCrypto)?;
+
+    struct FixedAckTransport<'a> {
+        ack: SignedAnchorAck,
+        head_auth: &'a FileAnchorAuthority<DeterministicAnchorCrypto>,
+    }
+
+    impl AnchorTransport for FixedAckTransport<'_> {
+        fn append_checkpoint(
+            &mut self,
+            _record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            Ok(self.ack.clone())
+        }
+
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            AnchorTransport::read_fresh_head(self.head_auth, tenant_id, nonce)
+        }
+
+        fn read_rollover_marker(
+            &self,
+            _tenant_id: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            Ok(None)
+        }
+
+        fn lookup_by_digest(
+            &self,
+            _tenant_id: &TenantId,
+            _checkpoint_digest: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(None)
+        }
+
+        fn replay_from(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+
+        fn replay_range(
+            &self,
+            _tenant_id: &TenantId,
+            _from_sequence: u64,
+            _max_entries: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let pending = PendingAdvance {
+        tenant_id: tenant,
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        checkpoint_digest: d1,
+    };
+
+    // Case 0: oversized `canonical_subject` triggers `CapacityExceeded` (`ConfirmedRefusal`)
+    // before signature verification and MUST be mapped to `OutcomeUncertain` / `AnchorAckState::uncertain()`.
+    let mut oversized_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        FixedAckTransport {
+            ack: oversized_ack,
+            head_auth: &head_auth,
+        },
+        head_verifier,
+        SeqNonce(AtomicU64::new(900)),
+        1,
+        1,
+        1,
+    )?;
+    let oversized_err = oversized_client
+        .acknowledge_record(rec.clone())
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput(
+            "expected uncertain ack error for oversized subject",
+        ))?;
+    assert!(
+        matches!(oversized_err, TrustAnchorError::OutcomeUncertain(_)),
+        "expected OutcomeUncertain for oversized subject, got {oversized_err:?}"
+    );
+    assert_eq!(oversized_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+    let oversized_state = FreshnessAnchor::acknowledge_pending(&mut oversized_client, &pending)?;
+    assert_eq!(oversized_state, AnchorAckState::uncertain());
+
+    // Case 1: validly-signed malformed `canonical_subject` returns `VerificationFailed`
+    // (`FreshnessAnchorErrorKind::Uncertain`), preserving its specific variant without
+    // downgrading to `ConfirmedRefusal`.
+    let mut malformed_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        FixedAckTransport {
+            ack: malformed_ack,
+            head_auth: &head_auth,
+        },
+        head_verifier,
+        SeqNonce(AtomicU64::new(910)),
+        1,
+        1,
+        1,
+    )?;
+    let malformed_err =
+        malformed_client
+            .acknowledge_record(rec)
+            .err()
+            .ok_or(TrustAnchorError::InvalidInput(
+                "expected verification failure for malformed subject",
+            ))?;
+    assert!(
+        matches!(malformed_err, TrustAnchorError::VerificationFailed(_)),
+        "expected VerificationFailed for malformed subject, got {malformed_err:?}"
+    );
+    assert_eq!(malformed_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+    let pending_err = FreshnessAnchor::acknowledge_pending(&mut malformed_client, &pending)
+        .err()
+        .ok_or(TrustAnchorError::InvalidInput(
+            "expected uncertain error from acknowledge_pending for malformed subject",
+        ))?;
+    assert_eq!(pending_err.kind(), FreshnessAnchorErrorKind::Uncertain);
+
+    Ok(())
+}
+
+#[test]
+fn asserted_anchor_read_lifts_cover_all_variants_and_fail_closed_epochs()
+-> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{
+        AnchoredFloorSnapshot, AnchoredReplayOrigin, AssertedReconcileAnchorRead,
+        AssertedRestoreAnchorRead, MAX_ADMITTED_FLOOR_EPOCH,
+    };
+    use munio_kernel::trust::{AnchoredCheckpoint, AssertedReplayChain};
+
+    use super::verify::{lift_anchor_read_to_asserted, lift_restore_anchor_read_to_asserted};
+
+    let tenant = sample_tenant()?;
+    let d1 = Sha512Digest::from_bytes([0x71; 64]);
+    let d2 = Sha512Digest::from_bytes([0x72; 64]);
+    let sample_floors = FloorVector {
+        trust_floor: 3,
+        revocation_epoch: 4,
+        profile_epoch: 2,
+        recovery_generation: 1,
+    };
+
+    // Exhaustive pure lift coverage (including out-of-range epoch fail-closed).
+    assert_eq!(
+        lift_anchor_read_to_asserted(AnchorRead::Stale),
+        AssertedReconcileAnchorRead::stale()
+    );
+    assert_eq!(
+        lift_anchor_read_to_asserted(AnchorRead::Missing),
+        AssertedReconcileAnchorRead::missing()
+    );
+    assert_eq!(
+        lift_anchor_read_to_asserted(AnchorRead::Unverifiable),
+        AssertedReconcileAnchorRead::unverifiable()
+    );
+    let lifted_reconcile = lift_anchor_read_to_asserted(AnchorRead::AssertedFreshVerified {
+        tenant_id: tenant.clone(),
+        floors: sample_floors,
+    });
+    let Some(reconcile_obs) = lifted_reconcile.asserted_observation() else {
+        return Err(TrustAnchorError::InvalidInput(
+            "expected verified reconcile observation",
+        ));
+    };
+    assert_eq!(reconcile_obs.tenant_id(), &tenant);
+    assert_eq!(
+        reconcile_obs.floors(),
+        AnchoredFloorSnapshot {
+            trust_floor: 3,
+            revocation_epoch: 4,
+            profile_epoch: 2,
+            recovery_generation: 1,
+        }
+    );
+
+    assert_eq!(
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::Stale),
+        AssertedRestoreAnchorRead::stale()
+    );
+    assert_eq!(
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::Missing),
+        AssertedRestoreAnchorRead::missing()
+    );
+    assert_eq!(
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::Unverifiable),
+        AssertedRestoreAnchorRead::unverifiable()
+    );
+    for invalid_epoch in [0u64, MAX_ADMITTED_FLOOR_EPOCH + 1] {
+        assert_eq!(
+            lift_restore_anchor_read_to_asserted(RestoreAnchorRead::AssertedFreshVerified {
+                tenant_id: tenant.clone(),
+                anchor_epoch: invalid_epoch,
+                anchor_digest: d1,
+                replay_chain: AssertedReplayChain::Incomplete,
+            }),
+            AssertedRestoreAnchorRead::unverifiable()
+        );
+    }
+    let lifted_restore_with_replay =
+        lift_restore_anchor_read_to_asserted(RestoreAnchorRead::AssertedFreshVerified {
+            tenant_id: tenant.clone(),
+            anchor_epoch: 5,
+            anchor_digest: d2,
+            replay_chain: AssertedReplayChain::AssertedComplete {
+                origin: AnchoredCheckpoint {
+                    epoch: 3,
+                    digest: d1,
+                },
+            },
+        });
+    let Some(restore_obs) = lifted_restore_with_replay.asserted_observation() else {
+        return Err(TrustAnchorError::InvalidInput(
+            "expected verified restore observation",
+        ));
+    };
+    assert_eq!(restore_obs.tenant_id(), &tenant);
+    assert_eq!(restore_obs.anchor_epoch(), 5);
+    assert_eq!(restore_obs.anchor_digest(), d2);
+    assert_eq!(
+        restore_obs.replay_origin(),
+        Some(AnchoredReplayOrigin {
+            epoch: 3,
+            digest: d1,
+        })
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn asserted_anchor_read_verifier_methods_wire_into_munio_app() -> Result<(), TrustAnchorError> {
+    use munio_contracts::ports::{FloorCheckpoint, FloorReader};
+    use munio_kernel::trust::RestoredFloorObservation;
+
+    let tenant = sample_tenant()?;
+    let d1 = Sha512Digest::from_bytes([0x71; 64]);
+    let d2 = Sha512Digest::from_bytes([0x72; 64]);
+    let sample_floors = FloorVector {
+        trust_floor: 3,
+        revocation_epoch: 4,
+        profile_epoch: 2,
+        recovery_generation: 1,
+    };
+
+    // End-to-end AnchorVerifier -> munio_app::trust wiring for both restore admission and
+    // floor reconciliation across verified, stale, missing, and unverifiable paths.
+    let dir = TempDir::new("munio-asserted-anchor-reads")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (sk, pk) = DeterministicAnchorCrypto::keypair_for_suite(suite, "asserted-read-key");
+    let (_, gov) = DeterministicAnchorCrypto::keypair_for_suite(suite, "asserted-read-gov");
+    let keys = [EpochTrustedKeys::new(1, pk.clone())];
+    let mut auth = FileAnchorAuthority::open(
+        dir.path().join("anchor"),
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_ephemeral_in_memory_high_water_store()
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                vec![EpochTrustedKeys::new(1, pk)],
+                Arc::new(DeterministicAnchorCrypto),
+            )),
+        DeterministicAnchorCrypto,
+    )?;
+
+    let rec1 = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 1,
+            profile_epoch: 1,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 1,
+        state_digest: d1,
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let ack1 = auth.append_checkpoint(rec1)?;
+    let rec2 = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 1,
+        role_id: 1,
+        sequence: 2,
+        floors: sample_floors,
+        key_set_epoch: 1,
+        state_digest: d2,
+        prev_checkpoint_digest: ack1.checkpoint_digest,
+    };
+    let ack2 = auth.append_checkpoint(rec2)?;
+    let replay_entries = auth.replay_from(&tenant, 1)?;
+
+    let policy = test_hybrid_policy(&gov)
+        .with_expected_anchor_id(auth.anchor_id())
+        .with_checkpoint_trust_binding(1, 1);
+    let verifier = AnchorVerifier::new_pinned(policy, &keys, &DeterministicAnchorCrypto)?;
+    let pin_scope = AnchorPinScope {
+        trust_root_id: 1,
+        role_id: 1,
+    };
+    let floor_store = InMemorySigningEpochFloorStore::new();
+    let mut issuer =
+        AnchorChallengeIssuer::new_with_test_nonce_provider(SeqNonce(AtomicU64::new(400)));
+
+    // Verified reconcile anchor read -> munio_app::trust::reconcile_restored_floors succeeds.
+    let c_rec = issuer.issue(tenant.clone())?;
+    let head_rec = auth.read_fresh_head(&tenant, c_rec.nonce())?;
+    let asserted_reconcile =
+        verifier.to_asserted_anchor_read(Ok(head_rec), c_rec, &pin_scope, &floor_store);
+    let reconciled = munio_app::trust::reconcile_restored_floors(
+        &tenant,
+        &RestoredFloorObservation::AssertedVerified {
+            tenant_id: tenant.clone(),
+            floors: sample_floors,
+        },
+        &asserted_reconcile,
+        &[],
+        4,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected reconcile success"))?;
+    assert_eq!(reconciled.trust_floor, sample_floors.trust_floor);
+    assert_eq!(
+        reconciled.recovery_generation,
+        sample_floors.recovery_generation + 1
+    );
+
+    // Unavailable transport -> missing asserted reconcile anchor read -> fails closed.
+    let c_miss = issuer.issue(tenant.clone())?;
+    let missing_reconcile = verifier.to_asserted_anchor_read(
+        Err(AnchorTransportError::Unavailable(String::from("offline"))),
+        c_miss,
+        &pin_scope,
+        &floor_store,
+    );
+    assert!(missing_reconcile.is_missing());
+    assert!(
+        munio_app::trust::reconcile_restored_floors(
+            &tenant,
+            &RestoredFloorObservation::AssertedVerified {
+                tenant_id: tenant.clone(),
+                floors: sample_floors,
+            },
+            &missing_reconcile,
+            &[],
+            4,
+        )
+        .is_err()
+    );
+
+    // Verified restore anchor reads (exact admit + trailing replay) -> munio_app::trust::check_restore_admission.
+    struct FixedFloorReader(FloorCheckpoint);
+    impl FloorReader for FixedFloorReader {
+        type Error = &'static str;
+        fn current_floor(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            Ok((&self.0.tenant_id == tenant_id).then(|| self.0.clone()))
+        }
+    }
+    let local_store = FixedFloorReader(FloorCheckpoint {
+        tenant_id: tenant.clone(),
+        epoch: 1,
+        state_digest: ack1.checkpoint_digest,
+    });
+
+    let c_admit = issuer.issue(tenant.clone())?;
+    let head_admit = auth.read_fresh_head(&tenant, c_admit.nonce())?;
+    let asserted_admit = verifier.to_asserted_restore_anchor_read(RestoreAdmissionInput {
+        challenge: c_admit,
+        anchor_pin_scope: pin_scope,
+        signing_epoch_floor_store: &floor_store,
+        backup_tenant: &tenant,
+        backup_epoch: 2,
+        backup_digest: &ack2.checkpoint_digest,
+        local_epoch: 1,
+        head_result: Ok(head_admit),
+        replay_evidence: RestoreReplayEvidence::NotProvided,
+    });
+    let admit_report = munio_app::trust::check_restore_admission(
+        &local_store,
+        &tenant,
+        &tenant,
+        2,
+        &ack2.checkpoint_digest,
+        &asserted_admit,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected restore check report"))?;
+    assert_eq!(admit_report.decision, RestoreDecision::Admit);
+
+    let c_replay = issuer.issue(tenant.clone())?;
+    let head_replay = auth.read_fresh_head(&tenant, c_replay.nonce())?;
+    let asserted_replay = verifier.to_asserted_restore_anchor_read(RestoreAdmissionInput {
+        challenge: c_replay,
+        anchor_pin_scope: pin_scope,
+        signing_epoch_floor_store: &floor_store,
+        backup_tenant: &tenant,
+        backup_epoch: 1,
+        backup_digest: &ack1.checkpoint_digest,
+        local_epoch: 1,
+        head_result: Ok(head_replay),
+        replay_evidence: RestoreReplayEvidence::Entries(&replay_entries),
+    });
+    let replay_report = munio_app::trust::check_restore_admission(
+        &local_store,
+        &tenant,
+        &tenant,
+        1,
+        &ack1.checkpoint_digest,
+        &asserted_replay,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected replay restore report"))?;
+    assert_eq!(replay_report.decision, RestoreDecision::ReplayRequired);
+
+    // Stale nonce -> AssertedRestoreAnchorRead::stale() -> Refused.
+    let c_stale = issuer.issue(tenant.clone())?;
+    let stale_head = auth.read_fresh_head(&tenant, AnchorNonce::from_bytes([0xee; 32])?)?;
+    let asserted_stale = verifier.to_asserted_restore_anchor_read(RestoreAdmissionInput {
+        challenge: c_stale,
+        anchor_pin_scope: pin_scope,
+        signing_epoch_floor_store: &floor_store,
+        backup_tenant: &tenant,
+        backup_epoch: 2,
+        backup_digest: &ack2.checkpoint_digest,
+        local_epoch: 1,
+        head_result: Ok(stale_head),
+        replay_evidence: RestoreReplayEvidence::NotProvided,
+    });
+    assert!(asserted_stale.is_stale());
+    let stale_report = munio_app::trust::check_restore_admission(
+        &local_store,
+        &tenant,
+        &tenant,
+        2,
+        &ack2.checkpoint_digest,
+        &asserted_stale,
+    )
+    .map_err(|_| TrustAnchorError::InvalidInput("expected stale restore report"))?;
+    assert_eq!(stale_report.decision, RestoreDecision::Refused);
+
     Ok(())
 }
