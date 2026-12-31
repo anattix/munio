@@ -25,7 +25,7 @@ use munio_execution::BoundCredential;
 
 use crate::error::WinRmError;
 use crate::transport::{TlsChannelBinding, WinRmEndpoint};
-use crate::wsman::{DEFAULT_PSRP_RESOURCE_URI, decode_base64_strict};
+use crate::wsman::{DEFAULT_PSRP_RESOURCE_URI, decode_base64_secret};
 
 /// Maximum byte length of a JEA constrained endpoint configuration name.
 pub const MAX_JEA_CONFIG_NAME_LEN: usize = 128;
@@ -618,6 +618,20 @@ fn validate_negotiate_token_bytes(token: &[u8]) -> Result<(), WinRmError> {
 /// Returns [`WinRmError::LegacyMechanismRefused`] if a `Negotiate` token embeds NTLM data or if
 /// the server offered only prohibited legacy schemes (`NTLM`, `Basic`, `Digest`, `CredSSP`), or
 /// [`WinRmError::AuthFailed`] if the header is malformed or does not offer `Negotiate`.
+/// Validate a server `WWW-Authenticate` header, scanning **every** comma-separated challenge entry
+/// before returning.
+///
+/// Co-advertised non-`Negotiate` schemes (such as `Negotiate, Basic realm="..."` commonly emitted
+/// by Windows HTTP.sys / WinRM listeners) are tracked strictly to classify legacy-only servers
+/// when `Negotiate` is absent; co-advertisement never causes a non-`Negotiate` scheme to be
+/// selected. Multiple token-bearing `Negotiate <token>` entries are rejected as ambiguous.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::LegacyMechanismRefused`] if a `Negotiate` token carries NTLM bytes or
+/// the server offered only prohibited legacy schemes (`NTLM`, `Basic`, `Digest`, `CredSSP`), or
+/// [`WinRmError::AuthFailed`] if the header is malformed, contains multiple `Negotiate` tokens,
+/// or does not offer `Negotiate`.
 pub fn validate_www_authenticate_challenge(
     www_authenticate: &str,
 ) -> Result<Option<Vec<u8>>, WinRmError> {
@@ -633,13 +647,14 @@ pub fn validate_www_authenticate_challenge(
     }
     let mut saw_legacy = false;
     let mut saw_bare_negotiate = false;
+    let mut negotiate_token: Option<SecretVec> = None;
     for raw_part in www_authenticate.split(',') {
-        let part = raw_part.trim();
+        let part = raw_part.trim_matches([' ', '\t']);
         if part.is_empty() {
             continue;
         }
         let (scheme, rest) = match part.split_once(' ') {
-            Some((s, r)) => (s, r.trim()),
+            Some((s, r)) => (s, r.trim_matches([' ', '\t'])),
             None => (part, ""),
         };
         if scheme.eq_ignore_ascii_case("negotiate") {
@@ -647,20 +662,29 @@ pub fn validate_www_authenticate_challenge(
                 saw_bare_negotiate = true;
                 continue;
             }
+            if negotiate_token.is_some() {
+                return Err(WinRmError::AuthFailed(
+                    "WWW-Authenticate header contains multiple Negotiate tokens",
+                ));
+            }
             if rest.bytes().any(|b| b.is_ascii_whitespace()) {
                 return Err(WinRmError::AuthFailed(
                     "WWW-Authenticate Negotiate token contains whitespace",
                 ));
             }
-            let decoded = decode_base64_strict(rest).map_err(|_| {
+            let decoded = decode_base64_secret(rest).map_err(|_| {
                 WinRmError::AuthFailed("WWW-Authenticate Negotiate token is not valid base64")
             })?;
-            validate_negotiate_token_bytes(&decoded)?;
-            return Ok(Some(decoded));
+            validate_negotiate_token_bytes(decoded.as_slice())?;
+            negotiate_token = Some(decoded);
+            continue;
         }
         if is_prohibited_legacy_scheme(scheme) {
             saw_legacy = true;
         }
+    }
+    if let Some(token) = negotiate_token {
+        return Ok(Some(token.as_slice().to_vec()));
     }
     if saw_bare_negotiate {
         return Ok(None);
@@ -744,9 +768,9 @@ impl AuthHeader {
                 "Negotiate Authorization header must carry a single base64 token",
             ));
         }
-        let decoded = SecretVec::new(decode_base64_strict(param).map_err(|_| {
+        let decoded = decode_base64_secret(param).map_err(|_| {
             WinRmError::AuthFailed("Negotiate Authorization token is not valid base64")
-        })?);
+        })?;
         validate_negotiate_token_bytes(decoded.as_slice())?;
         Ok(Self { value: secret })
     }
@@ -1239,6 +1263,31 @@ mod tests {
             validate_www_authenticate_challenge(&format!("Negotiate {resp_b64}"))?,
             Some(resp.clone())
         );
+        // Co-advertised Basic alongside Negotiate token is explicitly permitted (never selected);
+        // duplicate token-bearing Negotiate challenges MUST be rejected after full scan.
+        assert_eq!(
+            validate_www_authenticate_challenge(&format!(
+                "Negotiate {resp_b64}, Basic realm=\"x\""
+            ))?,
+            Some(resp.clone())
+        );
+        assert_eq!(
+            validate_www_authenticate_challenge(&format!(
+                "Negotiate {resp_b64}, Negotiate {resp_b64}"
+            )),
+            Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header contains multiple Negotiate tokens"
+            ))
+        );
+        // Partially valid base64 followed by invalid quad fails cleanly with zeroized buffer.
+        assert!(matches!(
+            AuthHeader::new(String::from("Negotiate Zm9v!!!!")),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            validate_www_authenticate_challenge("Negotiate Zm9v!!!!"),
+            Err(WinRmError::AuthFailed(_))
+        ));
         assert_eq!(
             validate_server_negotiate_token(&format!("Negotiate {resp_b64}"))?,
             resp

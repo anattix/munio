@@ -2,6 +2,8 @@
 //! `RelatesTo` correlation, `.NET` mixed-endian GUID formatting, and strict canonical RFC 4648
 //! Base64 encoding/decoding.
 
+use munio_custody::secret::SecretVec;
+
 use crate::error::WinRmError;
 use crate::xml::{XmlDocument, XmlElement, escape_xml_attr, escape_xml_text, parse_document};
 
@@ -38,6 +40,7 @@ const RSP_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell";
 const PSRP_NS: &str = "http://schemas.microsoft.com/powershell";
 const WSMAN_ID_NS: &str = "http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd";
 const WSMAN_FAULT_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
+const WST_NS: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer";
 
 const ACTION_CREATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create";
 const ACTION_DELETE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete";
@@ -130,7 +133,8 @@ const fn decode_b64_val(b: u8) -> Result<u8, Base64Error> {
     }
 }
 
-/// Decode canonical RFC 4648 standard Base64 into caller-provided `out` slice.
+/// Decode canonical RFC 4648 standard Base64 into caller-provided `out` slice, scrubbing any
+/// partially written prefix on error.
 pub(crate) fn decode_base64_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, Base64Error> {
     if !bytes.len().is_multiple_of(4) {
         return Err(Base64Error::InvalidLength);
@@ -142,6 +146,16 @@ pub(crate) fn decode_base64_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, 
     if out.len() < max_out {
         return Err(Base64Error::InvalidLength);
     }
+    match decode_base64_into_unchecked(bytes, &mut out[..max_out]) {
+        Ok(len) => Ok(len),
+        Err(err) => {
+            out[..max_out].fill(0);
+            Err(err)
+        }
+    }
+}
+
+fn decode_base64_into_unchecked(bytes: &[u8], out: &mut [u8]) -> Result<usize, Base64Error> {
     let mut pos = 0usize;
     let (quads, _) = bytes.as_chunks::<4>();
     let total = quads.len();
@@ -180,6 +194,21 @@ pub(crate) fn decode_base64_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, 
         }
     }
     Ok(pos)
+}
+
+/// Decode canonical RFC 4648 standard Base64 directly into a [`SecretVec`]-owned buffer so any
+/// partially decoded prefix is scrubbed on error and on drop.
+pub(crate) fn decode_base64_secret(input: &str) -> Result<SecretVec, Base64Error> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(Base64Error::InvalidLength);
+    }
+    let max_out = (bytes.len() / 4) * 3;
+    let mut secret = SecretVec::with_exact_capacity(max_out);
+    match secret.try_append_with(|dst| decode_base64_into(bytes, dst))? {
+        Ok(_) => Ok(secret),
+        Err(_) => Err(Base64Error::InvalidLength),
+    }
 }
 
 /// Decode canonical RFC 4648 standard Base64 with strict padding validation.
@@ -762,25 +791,52 @@ fn parse_soap_body_and_check_fault(
             "SOAP response root is not SOAP 1.2 Envelope",
         ));
     }
+    for child in &doc.root.children {
+        if !child.has_ns(SOAP_ENV_NS, "Header") && !child.has_ns(SOAP_ENV_NS, "Body") {
+            return Err(WinRmError::WsMan(
+                "SOAP Envelope contains unexpected direct child element",
+            ));
+        }
+    }
+    let headers = doc.root.children_by_ns(SOAP_ENV_NS, "Header");
+    if headers.len() != 1 {
+        return Err(WinRmError::WsMan(
+            "SOAP response must contain exactly one Header",
+        ));
+    }
+    let header = headers[0];
+    let relates_list = header.children_by_ns(WSA_NS, "RelatesTo");
     if let Some(expected) = expected_relates_to {
-        let header = doc
-            .root
-            .child_by_ns(SOAP_ENV_NS, "Header")
-            .ok_or(WinRmError::WsMan("SOAP response missing Header"))?;
-        let relates_to = header
-            .child_by_ns(WSA_NS, "RelatesTo")
-            .ok_or(WinRmError::WsMan("SOAP response missing RelatesTo"))?;
-        if relates_to.simple_text()?.trim() != expected {
+        if relates_list.len() != 1 {
+            return Err(WinRmError::WsMan(
+                "SOAP response must contain exactly one RelatesTo",
+            ));
+        }
+        if relates_list[0].simple_text()?.trim() != expected {
             return Err(WinRmError::WsMan(
                 "SOAP response RelatesTo does not match request MessageID",
             ));
         }
+    } else if relates_list.len() > 1 {
+        return Err(WinRmError::WsMan(
+            "SOAP response contains duplicate RelatesTo headers",
+        ));
     }
-    let body = doc
-        .root
-        .child_by_ns(SOAP_ENV_NS, "Body")
-        .ok_or(WinRmError::WsMan("SOAP response missing Body"))?;
-    if let Some(fault) = body.child_by_ns(SOAP_ENV_NS, "Fault") {
+    let bodies = doc.root.children_by_ns(SOAP_ENV_NS, "Body");
+    if bodies.len() != 1 {
+        return Err(WinRmError::WsMan(
+            "SOAP response must contain exactly one Body",
+        ));
+    }
+    let body = bodies[0];
+    let faults = body.children_by_ns(SOAP_ENV_NS, "Fault");
+    if !faults.is_empty() {
+        if body.children.len() != 1 {
+            return Err(WinRmError::WsMan(
+                "SOAP Body with Fault must contain only a single Fault element",
+            ));
+        }
+        let fault = faults[0];
         let code = fault
             .child_by_ns(SOAP_ENV_NS, "Code")
             .and_then(|c| {
@@ -839,6 +895,18 @@ fn find_shell_id_selector(elem: &XmlElement) -> Option<&XmlElement> {
     None
 }
 
+fn sole_body_child<'a>(
+    body: &'a XmlElement,
+    ns_uri: &str,
+    local: &str,
+    err_msg: &'static str,
+) -> Result<&'a XmlElement, WinRmError> {
+    if body.children.len() != 1 || !body.children[0].has_ns(ns_uri, local) {
+        return Err(WinRmError::WsMan(err_msg));
+    }
+    Ok(&body.children[0])
+}
+
 /// Parse a WS-Man `IdentifyResponse` SOAP 1.2 document.
 ///
 /// # Errors
@@ -850,9 +918,12 @@ pub fn parse_identify_response(xml_bytes: &[u8]) -> Result<WsManIdentifyResponse
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
         .ok_or(WinRmError::WsMan("IdentifyResponse missing Body"))?;
-    let resp = body
-        .child_by_ns(WSMAN_ID_NS, "IdentifyResponse")
-        .ok_or(WinRmError::WsMan("missing IdentifyResponse element"))?;
+    let resp = sole_body_child(
+        body,
+        WSMAN_ID_NS,
+        "IdentifyResponse",
+        "IdentifyResponse Body must contain only IdentifyResponse",
+    )?;
     let protocol_version_elem =
         resp.child_by_ns(WSMAN_ID_NS, "ProtocolVersion")
             .ok_or(WinRmError::WsMan(
@@ -935,9 +1006,12 @@ pub fn parse_command_response(
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
         .ok_or(WinRmError::WsMan("Command response missing Body"))?;
-    let resp = body
-        .child_by_ns(RSP_NS, "CommandResponse")
-        .ok_or(WinRmError::WsMan("missing CommandResponse element"))?;
+    let resp = sole_body_child(
+        body,
+        RSP_NS,
+        "CommandResponse",
+        "Command response Body must contain only CommandResponse",
+    )?;
     let command_id_elem = resp
         .child_by_ns(RSP_NS, "CommandId")
         .ok_or(WinRmError::WsMan("CommandResponse missing CommandId"))?;
@@ -947,7 +1021,7 @@ pub fn parse_command_response(
 }
 
 /// Validate a WS-Man `SendResponse` envelope (`RelatesTo` match, absence of SOAP fault, and
-/// presence of `<rsp:SendResponse>` in the SOAP body).
+/// sole `<rsp:SendResponse>` child in the SOAP body).
 ///
 /// # Errors
 ///
@@ -958,9 +1032,12 @@ pub fn parse_send_response(xml_bytes: &[u8], expected_message_id: &str) -> Resul
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
         .ok_or(WinRmError::WsMan("Send response missing Body"))?;
-    let _ = body
-        .child_by_ns(RSP_NS, "SendResponse")
-        .ok_or(WinRmError::WsMan("missing SendResponse element"))?;
+    let _ = sole_body_child(
+        body,
+        RSP_NS,
+        "SendResponse",
+        "Send response Body must contain only SendResponse",
+    )?;
     Ok(())
 }
 
@@ -979,9 +1056,12 @@ pub fn parse_receive_response(
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
         .ok_or(WinRmError::WsMan("Receive response missing Body"))?;
-    let resp = body
-        .child_by_ns(RSP_NS, "ReceiveResponse")
-        .ok_or(WinRmError::WsMan("missing ReceiveResponse element"))?;
+    let resp = sole_body_child(
+        body,
+        RSP_NS,
+        "ReceiveResponse",
+        "Receive response Body must contain only ReceiveResponse",
+    )?;
 
     let mut streams = Vec::new();
     for stream_elem in resp.children_by_ns(RSP_NS, "Stream") {
@@ -1027,7 +1107,8 @@ pub fn parse_receive_response(
     })
 }
 
-/// Validate a WS-Man `SignalResponse` envelope (`RelatesTo` match + absence of SOAP fault).
+/// Validate a WS-Man `SignalResponse` envelope (`RelatesTo` match, absence of SOAP fault, and
+/// sole `<rsp:SignalResponse>` child in the SOAP body).
 ///
 /// # Errors
 ///
@@ -1036,11 +1117,22 @@ pub fn parse_signal_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<(), WinRmError> {
-    let _ = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let body = doc
+        .root
+        .child_by_ns(SOAP_ENV_NS, "Body")
+        .ok_or(WinRmError::WsMan("Signal response missing Body"))?;
+    let _ = sole_body_child(
+        body,
+        RSP_NS,
+        "SignalResponse",
+        "Signal response Body must contain only SignalResponse",
+    )?;
     Ok(())
 }
 
-/// Validate a WS-Man `Delete` response envelope (`RelatesTo` match + absence of SOAP fault).
+/// Validate a WS-Man `Delete` response envelope (`RelatesTo` match, absence of SOAP fault, and
+/// either an empty SOAP body or a sole `<wst:DeleteResponse>` element).
 ///
 /// # Errors
 ///
@@ -1049,15 +1141,24 @@ pub fn parse_delete_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<(), WinRmError> {
-    let _ = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let body = doc
+        .root
+        .child_by_ns(SOAP_ENV_NS, "Body")
+        .ok_or(WinRmError::WsMan("Delete response missing Body"))?;
+    let allowed = body.children.is_empty()
+        || (body.children.len() == 1 && body.children[0].has_ns(WST_NS, "DeleteResponse"));
+    if !allowed {
+        return Err(WinRmError::WsMan(
+            "Delete response Body must be empty or contain only DeleteResponse",
+        ));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const WST_NS: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer";
 
     #[test]
     fn dotnet_mixed_endian_guid_known_answer_vector() {
@@ -1414,11 +1515,77 @@ mod tests {
         );
 
         // Signal & Delete responses
+        let signal_ok = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body><rsp:SignalResponse/></s:Body></s:Envelope>"
+        );
         let empty_ok = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body/></s:Envelope>"
         );
-        parse_signal_response(empty_ok.as_bytes(), &mid)?;
+        let delete_resp_ok = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body><x:DeleteResponse/></s:Body></s:Envelope>"
+        );
+        let arbitrary_body = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"urn:other\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body><x:Unexpected/></s:Body></s:Envelope>"
+        );
+        parse_signal_response(signal_ok.as_bytes(), &mid)?;
+        assert!(parse_signal_response(empty_ok.as_bytes(), &mid).is_err());
+        assert!(parse_signal_response(arbitrary_body.as_bytes(), &mid).is_err());
         parse_delete_response(empty_ok.as_bytes(), &mid)?;
+        parse_delete_response(delete_resp_ok.as_bytes(), &mid)?;
+        assert!(parse_delete_response(arbitrary_body.as_bytes(), &mid).is_err());
+
+        // Duplicate SOAP Body (hidden Fault), duplicate Header, unexpected Envelope child,
+        // duplicate RelatesTo, and Fault mixed with sibling Body elements MUST fail closed.
+        let dup_body_hidden_fault = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header>\
+             <s:Body/><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>hidden</s:Text></s:Reason></s:Fault></s:Body>\
+             </s:Envelope>"
+        );
+        assert!(parse_delete_response(dup_body_hidden_fault.as_bytes(), &mid).is_err());
+        assert!(parse_signal_response(dup_body_hidden_fault.as_bytes(), &mid).is_err());
+        let dup_header = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:other</a:RelatesTo></s:Header>\
+             <s:Body/></s:Envelope>"
+        );
+        assert!(parse_delete_response(dup_header.as_bytes(), &mid).is_err());
+        let extra_env_child = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"urn:extra\">\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><x:Smuggled/><s:Body/></s:Envelope>"
+        );
+        assert!(parse_delete_response(extra_env_child.as_bytes(), &mid).is_err());
+        let dup_relates = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:RelatesTo>uuid:wrong</a:RelatesTo></s:Header>\
+             <s:Body/></s:Envelope>"
+        );
+        assert!(parse_delete_response(dup_relates.as_bytes(), &mid).is_err());
+        let fault_with_sibling = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header>\
+             <s:Body><rsp:SignalResponse/><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>x</s:Text></s:Reason></s:Fault></s:Body>\
+             </s:Envelope>"
+        );
+        assert_eq!(
+            parse_signal_response(fault_with_sibling.as_bytes(), &mid),
+            Err(WinRmError::WsMan(
+                "SOAP Body with Fault must contain only a single Fault element"
+            ))
+        );
+
+        // Partial base64 decode failure scrubs already-decoded prefix bytes.
+        let mut partial_buf = [0xAAu8; 6];
+        assert_eq!(
+            decode_base64_into(b"Zm9v!!!!", &mut partial_buf),
+            Err(Base64Error::InvalidByte)
+        );
+        assert_eq!(partial_buf, [0u8; 6]);
+        assert_eq!(
+            decode_base64_secret("Zm9v!!!!").err(),
+            Some(Base64Error::InvalidByte)
+        );
 
         // SOAP Fault with numeric f:WSManFault/@Code for OperationTimeout (2150858793)
         let timeout_fault_xml = format!(
@@ -1456,7 +1623,9 @@ mod tests {
         );
         assert_eq!(
             parse_soap_fault(timeout_fault_missing_rel.as_bytes(), &mid),
-            Err(WinRmError::WsMan("SOAP response missing RelatesTo"))
+            Err(WinRmError::WsMan(
+                "SOAP response must contain exactly one RelatesTo"
+            ))
         );
         assert_eq!(
             parse_soap_fault(

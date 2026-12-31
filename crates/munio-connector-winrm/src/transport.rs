@@ -21,8 +21,8 @@ use munio_contracts::digest::Sha512Digest;
 use munio_crypto::digest::{try_sha256, try_sha384, try_sha512};
 use munio_custody::secret::SecretVec;
 use munio_execution::{
-    ConnectorTransport, NegotiatedTransportProperties, TlsVersion, TransportAppraisalInput,
-    VerifiedTransportAppraisal,
+    ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS, ConnectorTransport, NegotiatedTransportProperties,
+    TlsVersion, TransportAppraisalInput, VerifiedTransportAppraisal,
 };
 
 use crate::auth::{AuthHeader, ClientCertBinding};
@@ -871,7 +871,15 @@ impl WinRmTlsPolicy {
 
         match obs.tls_version {
             TlsVersion::Tls13 => {}
-            TlsVersion::Tls12 if self.allow_tls12_exception => {}
+            TlsVersion::Tls12 if self.allow_tls12_exception => {
+                if !ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS
+                    .contains(&obs.tls_named_group.as_str())
+                {
+                    return Err(WinRmError::TransportFloorRefused(
+                        "TLS 1.2 observation reported an incompatible non-classical named group",
+                    ));
+                }
+            }
             TlsVersion::Tls12 | TlsVersion::Tls11OrOlder => {
                 return Err(WinRmError::TransportFloorRefused(
                     "negotiated TLS version falls below WinRM transport floor",
@@ -1096,7 +1104,7 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
         let (name, val) = line
             .split_once(':')
             .ok_or(WinRmError::WsMan("malformed HTTP response header line"))?;
-        let val_trimmed = val.trim();
+        let val_trimmed = val.trim_matches([' ', '\t']);
         if !is_http_token(name) || !is_safe_http_header_value(val_trimmed) {
             return Err(WinRmError::WsMan(
                 "unsafe HTTP response header name or value",
@@ -1160,7 +1168,7 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
         let ct = content_type.as_deref().ok_or(WinRmError::WsMan(
             "HTTP 200 SOAP response missing Content-Type",
         ))?;
-        let media_type = ct.split(';').next().unwrap_or("").trim();
+        let media_type = ct.split(';').next().unwrap_or("").trim_matches([' ', '\t']);
         if !media_type.eq_ignore_ascii_case("application/soap+xml") {
             return Err(WinRmError::WsMan(
                 "HTTP 200 WinRM response Content-Type must be application/soap+xml",
@@ -2253,7 +2261,7 @@ pub(crate) mod tests {
         let exc_pin = try_sha512(&exc_cert_der)?;
         let exc_policy = WinRmTlsPolicy {
             endpoint: ep.clone(),
-            admitted_tls_groups: vec!["x25519"],
+            admitted_tls_groups: vec!["X25519MLKEM768", "x25519"],
             allow_tls12_exception: true,
             pinned_server_cert_sha512: Some(exc_pin),
         };
@@ -2271,6 +2279,37 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
         };
         let _ = exc_policy.verify_observation(&tls12_obs, None)?;
+        // Impossible TLS 1.2 + hybrid-PQ pairing MUST fail closed as adapter honesty failure,
+        // while TLS 1.3 + classical under exception policy remains permitted.
+        let tls12_pq_impossible = WinRmTransportObservation {
+            tls_version: TlsVersion::Tls12,
+            tls_named_group: String::from("X25519MLKEM768"),
+            server_cert_sha512: Some(exc_pin),
+            server_cert_binding: Some(ServerCertBindingMaterial::Der {
+                cert_der: exc_cert_der.clone(),
+            }),
+            server_chain_verified: false,
+            server_hostname_verified_for: None,
+            client_cert_sha512: None,
+            client_issuer_sha512: None,
+        };
+        assert!(matches!(
+            exc_policy.verify_observation(&tls12_pq_impossible, None),
+            Err(WinRmError::TransportFloorRefused(_))
+        ));
+        let tls13_classical_exc = WinRmTransportObservation {
+            tls_version: TlsVersion::Tls13,
+            tls_named_group: String::from("x25519"),
+            server_cert_sha512: Some(exc_pin),
+            server_cert_binding: Some(ServerCertBindingMaterial::Der {
+                cert_der: exc_cert_der.clone(),
+            }),
+            server_chain_verified: false,
+            server_hostname_verified_for: None,
+            client_cert_sha512: None,
+            client_issuer_sha512: None,
+        };
+        let _ = exc_policy.verify_observation(&tls13_classical_exc, None)?;
         let tls11_obs = WinRmTransportObservation {
             tls_version: TlsVersion::Tls11OrOlder,
             tls_named_group: String::from("x25519"),
@@ -2401,6 +2440,24 @@ pub(crate) mod tests {
                 "unsafe HTTP response header name or value"
             ))
         );
+        // RFC 9110 §5.6.3 OWS is SP and HTAB only: VT (0x0B) and FF (0x0C) MUST be rejected.
+        for illegal_ws in [
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length:\x0B0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length:\x0C0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Type:\x0Capplication/soap+xml\r\nContent-Length: 0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: 0\x0B\r\n\r\n"
+                .as_slice(),
+        ] {
+            assert_eq!(
+                decode_http_soap_response(illegal_ws),
+                Err(WinRmError::WsMan(
+                    "unsafe HTTP response header name or value"
+                ))
+            );
+        }
         assert_eq!(
             decode_http_soap_response(b"HTTP/1.1 500 Err\r\nContent-Length:\r\n\r\n"),
             Err(WinRmError::WsMan("invalid Content-Length header"))

@@ -1105,13 +1105,35 @@ where
         match outcome {
             Ok(pipeline) => {
                 self.best_effort_signal_terminate(session, &to_url, &cmd_resp.command_id);
-                session.poisoned = false;
+                // Keep `session.poisoned = true` armed until the caller confirms
+                // `PipelineState::Completed` and parses/validates invocation-bound output.
                 Ok((pipeline, invocation_nonce))
             }
             Err(_err) => {
                 self.best_effort_signal_terminate(session, &to_url, &cmd_resp.command_id);
                 self.retire_untrusted_session(session);
                 Err(PipelineRunError::PostDispatch)
+            }
+        }
+    }
+
+    fn finalize_typed_pipeline_result<R>(
+        &mut self,
+        session: &mut WinRmSession<T::Connection>,
+        parsed: Result<R, WinRmError>,
+    ) -> Result<R, ExecutionError> {
+        match parsed {
+            Ok(result) => {
+                if session.conn_unusable {
+                    self.retire_untrusted_session(session);
+                } else {
+                    session.poisoned = false;
+                }
+                Ok(result)
+            }
+            Err(err) => {
+                self.retire_untrusted_session(session);
+                Err(err.into())
             }
         }
     }
@@ -1719,9 +1741,12 @@ where
                 plan_digest_hex: input.plan_digest.to_hex(),
                 invocation_nonce: &invocation_nonce,
             };
-            return parse_execute_step_output(pipeline.outputs(), &expected)
-                .map_err(ExecutionError::from);
+            return self.finalize_typed_pipeline_result(
+                session,
+                parse_execute_step_output(pipeline.outputs(), &expected),
+            );
         }
+        self.retire_untrusted_session(session);
         Ok(ConnectorStepResult::ConnectionLost)
     }
 
@@ -1730,7 +1755,8 @@ where
     /// Follows the same authoritative typed-result contract as [`Self::execute_step`]: a completed
     /// pipeline with binding-verified structured output parses and returns that authoritative
     /// result (even alongside non-terminating `ERROR_RECORD`s); any post-`Command` failure or
-    /// non-`Completed`/output-less pipeline returns `Ok(PostconditionResult::ConnectionLost)`.
+    /// non-`Completed`/output-less pipeline poisons/retires the session and returns
+    /// `Ok(PostconditionResult::ConnectionLost)`.
     fn verify_postcondition(
         &mut self,
         session: &mut Self::Session,
@@ -1752,9 +1778,12 @@ where
                 plan_digest_hex: input.plan_digest.to_hex(),
                 invocation_nonce: &invocation_nonce,
             };
-            return parse_postcondition_output(pipeline.outputs(), &expected)
-                .map_err(ExecutionError::from);
+            return self.finalize_typed_pipeline_result(
+                session,
+                parse_postcondition_output(pipeline.outputs(), &expected),
+            );
         }
+        self.retire_untrusted_session(session);
         Ok(PostconditionResult::ConnectionLost)
     }
 
@@ -1782,9 +1811,12 @@ where
                 plan_digest_hex: input.plan_digest.to_hex(),
                 invocation_nonce: &invocation_nonce,
             };
-            return parse_boot_probe_output(pipeline.outputs(), &expected)
-                .map_err(ExecutionError::from);
+            return self.finalize_typed_pipeline_result(
+                session,
+                parse_boot_probe_output(pipeline.outputs(), &expected),
+            );
         }
+        self.retire_untrusted_session(session);
         Err(
             WinRmError::Psrp("boot-identity probe pipeline did not emit authoritative output")
                 .into(),

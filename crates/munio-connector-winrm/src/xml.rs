@@ -1875,19 +1875,31 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(8)]
     fn kani_xml_parser_enforces_byte_limit_utf8_and_rejects_doctype() {
-        // 1. Tight byte limit of 2 unconditionally rejects any 3-byte input.
+        let tight = XmlParseLimits {
+            max_bytes: 5,
+            max_depth: 2,
+            max_elements: 2,
+            max_attrs: 1,
+            max_name_bytes: 2,
+            max_text_bytes: 2,
+            max_ns_uri_bytes: 4,
+            max_total_ns_bytes: 4,
+            max_retained_bytes: 8,
+        };
+
+        // 1. Tight byte limit of 5 unconditionally rejects any 6-byte input via the full parser.
         let b0: u8 = kani::any();
-        let oversized = [b0, b'a', b'>'];
-        assert!(validate_xml_input_bytes(&oversized, 2).is_err());
+        let oversized = [b'<', b0, b'/', b'>', b' ', b' '];
+        assert!(parse_document_with_budget(&oversized, tight).is_err());
 
         // 2. Non-UTF-8 2-byte sequences are unconditionally rejected fail-closed.
         let tail: u8 = kani::any();
         let bad_utf8 = [0xFF, tail];
-        assert!(validate_xml_input_bytes(&bad_utf8, 3).is_err());
+        assert!(parse_document_with_budget(&bad_utf8, tight).is_err());
 
-        // 3. Illegal ASCII control characters are rejected; legal ASCII `<a` is admitted.
+        // 3. Illegal ASCII control characters are rejected; legal ASCII `<a` passes input check.
         let ctrl: u8 = kani::any();
         kani::assume(ctrl < 0x80);
         let pair = [b'<', ctrl];
@@ -1896,23 +1908,23 @@ mod kani_proofs {
         kani::cover!(input_res.is_ok());
         kani::cover!(input_res.is_err());
 
-        // 4. Root-opening guard unconditionally rejects `<!` (DOCTYPE/ENTITY/CDATA) and `<?` PI,
-        //    and admits `<a`.
+        // 4. Full `parse_document_with_budget` on a 4-byte symbolic buffer `[b'<', b1, b2, b'>']`
+        //    never panics, unconditionally rejects `<!` (DOCTYPE/ENTITY/CDATA) and `<?` PI, and
+        //    accepts minimal valid self-closing element `<a/>`.
         let b1: u8 = kani::any();
         let b2: u8 = kani::any();
         kani::assume(b1 < 0x80 && b2 < 0x80);
-        let probe = [b'<', b1, b2];
-        if let Ok(text) = std::str::from_utf8(&probe) {
-            let root_res = validate_xml_root_opening_token(text, 0);
-            if b1 == b'!' || b1 == b'?' {
-                assert!(root_res.is_err());
-            } else {
-                assert!(root_res.is_ok());
-            }
-            kani::cover!(b1 == b'!' && b2 == b'D');
-            kani::cover!(b1 == b'!' && b2 == b'[');
-            kani::cover!(b1 == b'?');
-            kani::cover!(root_res.is_ok());
+        let probe = [b'<', b1, b2, b'>'];
+        let parsed = parse_document_with_budget(&probe, tight);
+        if b1 == b'!' || b1 == b'?' {
+            assert!(parsed.is_err());
         }
+        if b1 == b'a' && b2 == b'/' {
+            assert!(parsed.is_ok());
+        }
+        kani::cover!(b1 == b'!' && b2 == b'D');
+        kani::cover!(b1 == b'!' && b2 == b'[');
+        kani::cover!(b1 == b'?');
+        kani::cover!(parsed.is_ok());
     }
 }

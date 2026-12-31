@@ -628,18 +628,21 @@ struct InflightObject {
 ///   total buffered bytes across all objects.
 /// - Replay/injection prevention: once an `object_id` completes, any further fragment with that
 ///   `object_id` is rejected.
-/// - Contiguous peer object-ID ordering contract: peers are expected to allocate contiguous
-///   positive `object_id` values without permanently skipped IDs. Out-of-order completion within
-///   [`MAX_COMPLETED_OBJECT_HISTORY`] (`4_096`) objects above the retired frontier is supported
-///   and recovers automatically when the missing ID(s) complete; permanently skipped object IDs
-///   are outside the supported contract and fail closed once the out-of-order tracking window
-///   reaches [`MAX_COMPLETED_OBJECT_HISTORY`].
+/// - Bounded out-of-order completion and sliding-fence retirement: out-of-order completion within
+///   [`MAX_COMPLETED_OBJECT_HISTORY`] (`4_096`) objects above the retired frontier is tracked
+///   explicitly. When the above-frontier window reaches capacity without any stalled in-flight
+///   object below the oldest completed entry, the monotonic retired fence slides forward to that
+///   oldest completed object (permanently retiring any skipped gap IDs below it) so long-lived
+///   sessions with sparse or skipped peer IDs stay bounded in memory while rejecting every replay.
+///   If an active in-flight object sits below that fence, the reassembler fails closed rather than
+///   corrupting or prematurely retiring the in-flight object.
 #[derive(Debug, Clone)]
 pub struct PsrpReassembler {
     max_inflight_objects: usize,
     max_fragments_per_object: u64,
     max_message_bytes: usize,
     max_total_buffer_bytes: usize,
+    max_completed_history: usize,
     total_buffered_bytes: usize,
     inflight: Vec<(u64, InflightObject)>,
     retired_through: u64,
@@ -672,11 +675,29 @@ impl PsrpReassembler {
         max_message_bytes: usize,
         max_total_buffer_bytes: usize,
     ) -> Self {
+        Self::with_limits_and_history(
+            max_inflight_objects,
+            max_fragments_per_object,
+            max_message_bytes,
+            max_total_buffer_bytes,
+            MAX_COMPLETED_OBJECT_HISTORY,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn with_limits_and_history(
+        max_inflight_objects: usize,
+        max_fragments_per_object: u64,
+        max_message_bytes: usize,
+        max_total_buffer_bytes: usize,
+        max_completed_history: usize,
+    ) -> Self {
         Self {
             max_inflight_objects,
             max_fragments_per_object,
             max_message_bytes,
             max_total_buffer_bytes,
+            max_completed_history,
             total_buffered_bytes: 0,
             inflight: Vec::with_capacity(max_inflight_objects.min(4)),
             retired_through: 0,
@@ -807,12 +828,12 @@ impl PsrpReassembler {
         }
 
         if frag.is_end() {
+            self.record_completed(frag.object_id)?;
             let (_, mut completed) = self.inflight.swap_remove(pos);
             self.total_buffered_bytes = self
                 .total_buffered_bytes
                 .saturating_sub(completed.buf.len());
             completed.buf.extend_from_slice(&frag.data);
-            self.record_completed(frag.object_id)?;
             return Ok(Some(completed.buf));
         }
 
@@ -842,10 +863,29 @@ impl PsrpReassembler {
             self.advance_retired_frontier();
             return Ok(());
         }
-        if self.completed_above_frontier.len() >= MAX_COMPLETED_OBJECT_HISTORY {
-            return Err(WinRmError::Psrp(
-                "psrp reassembler completed object history ceiling reached",
-            ));
+        if self.completed_above_frontier.len() >= self.max_completed_history {
+            let oldest = self
+                .completed_above_frontier
+                .first()
+                .copied()
+                .map_or(object_id, |first| first.min(object_id));
+            if self.inflight.iter().any(|(id, _)| *id < oldest) {
+                return Err(WinRmError::Psrp(
+                    "psrp reassembler completed object history ceiling reached with stalled in-flight object",
+                ));
+            }
+            self.retired_through = oldest;
+            if self.completed_above_frontier.first().copied() == Some(oldest) {
+                self.completed_above_frontier.remove(0);
+            }
+            if object_id > oldest {
+                let insert_idx = match self.completed_above_frontier.binary_search(&object_id) {
+                    Ok(idx) | Err(idx) => idx,
+                };
+                self.completed_above_frontier.insert(insert_idx, object_id);
+            }
+            self.advance_retired_frontier();
+            return Ok(());
         }
         let insert_idx = match self.completed_above_frontier.binary_search(&object_id) {
             Ok(idx) | Err(idx) => idx,
@@ -1528,6 +1568,11 @@ impl PipelineFsm {
                         Ok(())
                     }
                     4 => {
+                        if self.state != PipelineState::Running {
+                            return Err(WinRmError::Psrp(
+                                "invalid PIPELINE_STATE transition to Completed",
+                            ));
+                        }
                         self.state = PipelineState::Completed;
                         Ok(())
                     }
@@ -2337,6 +2382,19 @@ mod tests {
         assert_eq!(pipe_stopping.outputs().len(), 1);
         assert!(pipe_stopping.apply_server_message(&running_state).is_err());
         assert!(pipe_stopping.apply_server_message(&stopping_state).is_err());
+        let completed_from_stopping = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_STATE,
+            RPID,
+            PID,
+            String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+        )?;
+        assert!(
+            pipe_stopping
+                .apply_server_message(&completed_from_stopping)
+                .is_err()
+        );
+        assert_eq!(pipe_stopping.state(), PipelineState::Stopping);
         let stopped_state = PsrpMessage::new(
             PSRP_DESTINATION_CLIENT,
             PSRP_MSG_PIPELINE_STATE,
@@ -3078,6 +3136,209 @@ mod tests {
             data: vec![b'd'],
         })?;
 
+        // Persistent skipped object IDs without a stalled in-flight object below the fence slide
+        // the monotonic retired frontier forward instead of wedging long-lived sessions.
+        let mut sparse = PsrpReassembler::new();
+        for id in 2..=(max_gap + 64) {
+            let out = sparse.push(PsrpFragment {
+                object_id: id,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b's'],
+            })?;
+            assert_eq!(out, Some(vec![b's']));
+        }
+        // Permanently skipped ID 1 and already-completed IDs are retired and fail closed on replay.
+        for replayed in [1u64, 2, max_gap + 1, max_gap + 64] {
+            assert!(
+                sparse
+                    .push(PsrpFragment {
+                        object_id: replayed,
+                        fragment_id: 0,
+                        flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                        data: vec![b'r'],
+                    })
+                    .is_err()
+            );
+        }
+
+        // Focused sliding-fence matrix with small history window:
+        // 1) In-flight object strictly above oldest completed ID does NOT block fence advancement.
+        // 2) Multi-fragment object completing below completed_above_frontier[0] at capacity slides
+        //    the fence cleanly without rejecting itself.
+        let mut small = PsrpReassembler::with_limits_and_history(4, 4, 64, 256, 2);
+        // Leave ID 1 permanently skipped; start in-flight object 10 above the window.
+        assert_eq!(
+            small.push(PsrpFragment {
+                object_id: 10,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: vec![b'a'],
+            })?,
+            None
+        );
+        // Complete IDs 4 and 6 (fills max_completed_history = 2 with gap at 1..=3 and 5).
+        assert_eq!(
+            small.push(PsrpFragment {
+                object_id: 4,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'4'],
+            })?,
+            Some(vec![b'4'])
+        );
+        assert_eq!(
+            small.push(PsrpFragment {
+                object_id: 6,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'6'],
+            })?,
+            Some(vec![b'6'])
+        );
+        // Completing ID 8 advances retired_through to 4 (in-flight 10 > 4 is unaffected).
+        assert_eq!(
+            small.push(PsrpFragment {
+                object_id: 8,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'8'],
+            })?,
+            Some(vec![b'8'])
+        );
+        assert!(
+            small
+                .push(PsrpFragment {
+                    object_id: 1,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![b'x'],
+                })
+                .is_err()
+        );
+        assert!(
+            small
+                .push(PsrpFragment {
+                    object_id: 4,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![b'x'],
+                })
+                .is_err()
+        );
+        // Complete in-flight object 10; succeeds cleanly.
+        assert_eq!(
+            small.push(PsrpFragment {
+                object_id: 10,
+                fragment_id: 1,
+                flags: PSRP_FLAG_END,
+                data: vec![b'b'],
+            })?,
+            Some(vec![b'a', b'b'])
+        );
+        // Now test multi-fragment completion where completing object_id < completed_above_frontier[0]
+        // at capacity (self is still in-flight while record_completed runs).
+        let mut self_lowest = PsrpReassembler::with_limits_and_history(4, 4, 64, 256, 2);
+        assert_eq!(
+            self_lowest.push(PsrpFragment {
+                object_id: 3,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: vec![b'3'],
+            })?,
+            None
+        );
+        assert_eq!(
+            self_lowest.push(PsrpFragment {
+                object_id: 4,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'4'],
+            })?,
+            Some(vec![b'4'])
+        );
+        assert_eq!(
+            self_lowest.push(PsrpFragment {
+                object_id: 6,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'6'],
+            })?,
+            Some(vec![b'6'])
+        );
+        // Completing multi-fragment object 3 sets oldest = min(4, 3) = 3, retires 1..=4, retains 6.
+        assert_eq!(
+            self_lowest.push(PsrpFragment {
+                object_id: 3,
+                fragment_id: 1,
+                flags: PSRP_FLAG_END,
+                data: vec![b'!'],
+            })?,
+            Some(vec![b'3', b'!'])
+        );
+        assert!(
+            self_lowest
+                .push(PsrpFragment {
+                    object_id: 2,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![b'x'],
+                })
+                .is_err()
+        );
+        assert!(
+            self_lowest
+                .push(PsrpFragment {
+                    object_id: 6,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![b'x'],
+                })
+                .is_err()
+        );
+        // Multi-fragment completion failing because of a lower stalled in-flight object leaves
+        // the completing object intact in inflight without losing its buffered bytes.
+        let mut atomic = PsrpReassembler::with_limits_and_history(4, 4, 64, 256, 1);
+        assert_eq!(
+            atomic.push(PsrpFragment {
+                object_id: 1,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: vec![b'1'],
+            })?,
+            None
+        );
+        assert_eq!(
+            atomic.push(PsrpFragment {
+                object_id: 2,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![b'2'],
+            })?,
+            Some(vec![b'2'])
+        );
+        assert_eq!(
+            atomic.push(PsrpFragment {
+                object_id: 3,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: vec![b'3'],
+            })?,
+            None
+        );
+        assert!(
+            atomic
+                .push(PsrpFragment {
+                    object_id: 3,
+                    fragment_id: 1,
+                    flags: PSRP_FLAG_END,
+                    data: vec![b'!'],
+                })
+                .is_err()
+        );
+        assert_eq!(atomic.inflight_count(), 2);
+        assert_eq!(atomic.buffered_bytes(), 2);
+
         // Message destination and UTF-8 validation.
         assert!(
             PsrpMessage::new(
@@ -3444,7 +3705,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(8)]
     fn kani_psrp_reassembler_enforces_sequential_order_and_replay_fence() {
         let mut r = PsrpReassembler::with_limits(2, 4, 8, 8);
         let obj: u64 = kani::any();
@@ -3494,10 +3755,107 @@ mod kani_proofs {
             assert_eq!(r.buffered_bytes(), 1);
             kani::cover!(res.is_err());
         }
+
+        // Bounded 3-object out-of-order + sliding-fence proof:
+        // With skipped object 1 and history ceiling 2, completing three strictly increasing
+        // IDs (in either order) slides retired_through >= id1, bounds completed_above_frontier,
+        // and rejects replays of both the skipped ID 1 and completed id1.
+        let id1: u64 = kani::any();
+        let id2: u64 = kani::any();
+        let id3: u64 = kani::any();
+        kani::assume(id1 >= 2 && id1 <= 4);
+        kani::assume(id2 > id1 && id2 <= 6);
+        kani::assume(id3 > id2 && id3 <= 8);
+        let lowest_last: bool = kani::any();
+        let mut sliding = PsrpReassembler::with_limits_and_history(2, 4, 8, 8, 2);
+        let order = if lowest_last {
+            [id2, id3, id1]
+        } else {
+            [id1, id2, id3]
+        };
+        for oid in order {
+            let mut payload = Vec::with_capacity(1);
+            payload.push(b0);
+            assert!(matches!(
+                sliding.push(PsrpFragment {
+                    object_id: oid,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: payload,
+                }),
+                Ok(Some(_))
+            ));
+        }
+        assert!(sliding.retired_through >= id1);
+        assert!(sliding.completed_above_frontier.len() <= 2);
+        let mut r1 = Vec::with_capacity(1);
+        r1.push(b0);
+        assert!(
+            sliding
+                .push(PsrpFragment {
+                    object_id: 1,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: r1,
+                })
+                .is_err()
+        );
+        let mut r_id1 = Vec::with_capacity(1);
+        r_id1.push(b0);
+        assert!(
+            sliding
+                .push(PsrpFragment {
+                    object_id: id1,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: r_id1,
+                })
+                .is_err()
+        );
+        kani::cover!(lowest_last);
+        kani::cover!(!lowest_last);
+
+        // Stalled in-flight object 1 prevents sliding-fence eviction past 1.
+        let mut stalled = PsrpReassembler::with_limits_and_history(2, 4, 8, 8, 1);
+        let mut s1 = Vec::with_capacity(1);
+        s1.push(b0);
+        assert!(matches!(
+            stalled.push(PsrpFragment {
+                object_id: 1,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: s1,
+            }),
+            Ok(None)
+        ));
+        let mut s2 = Vec::with_capacity(1);
+        s2.push(b0);
+        assert!(matches!(
+            stalled.push(PsrpFragment {
+                object_id: id1,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: s2,
+            }),
+            Ok(Some(_))
+        ));
+        let mut s3 = Vec::with_capacity(1);
+        s3.push(b0);
+        assert!(
+            stalled
+                .push(PsrpFragment {
+                    object_id: id2,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: s3,
+                })
+                .is_err()
+        );
+        assert_eq!(stalled.inflight_count(), 1);
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(10)]
     fn kani_psrp_string_escape_roundtrip_and_surrogate_rejection() {
         let ch: char = kani::any();
         let encoded = encode_psrp_char(ch);
@@ -3521,6 +3879,28 @@ mod kani_proofs {
                     kani::cover!(true);
                 }
             }
+        }
+
+        // Bounded full-string encode_psrp_string -> decode_psrp_string roundtrip over the
+        // escape-triggering alphabet (`_`, `x`, `X`, hex digits, NUL, and normal ASCII).
+        const ALPHABET: [char; 8] = ['_', 'x', 'X', '0', '5', 'F', '\0', 'a'];
+        let i0: usize = kani::any();
+        let i1: usize = kani::any();
+        let i2: usize = kani::any();
+        kani::assume(i0 < ALPHABET.len());
+        kani::assume(i1 < ALPHABET.len());
+        kani::assume(i2 < ALPHABET.len());
+        let mut raw = String::with_capacity(3);
+        raw.push(ALPHABET[i0]);
+        raw.push(ALPHABET[i1]);
+        raw.push(ALPHABET[i2]);
+        let enc_str = encode_psrp_string(&raw);
+        assert!(enc_str.is_ok());
+        if let Ok(encoded_s) = enc_str {
+            let dec_str = decode_psrp_string(&encoded_s);
+            assert_eq!(dec_str.as_deref(), Ok(raw.as_str()));
+            kani::cover!(encoded_s != raw);
+            kani::cover!(encoded_s == raw);
         }
 
         // Unpaired high or low surrogate code units always fail closed.

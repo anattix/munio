@@ -1814,46 +1814,167 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
     assert!(sess.is_poisoned());
     c_pid.release(sess);
 
-    // 6b. Tampered invocation_nonce in structured JSON output -> fails closed (IntegrityMismatch).
-    let mut c_tamper = make_connector(
-        ScriptedReply::TamperedOutputBinding,
-        Some(ACTION_COMMAND),
-        4,
-    )?;
-    let mut sess = c_tamper.acquire(&appraisal, &credential)?;
-    assert!(matches!(
-        c_tamper.execute_step(&mut sess, &input),
-        Err(ExecutionError::IntegrityMismatch(_))
-    ));
-    c_tamper.release(sess);
+    // 6b. Tampered invocation_nonce in structured JSON output -> fails closed (IntegrityMismatch),
+    //     poisons/retires session (1 close), and retries dispatch zero further Command envelopes
+    //     across all three typed operations.
+    {
+        let mut c_t = make_connector(
+            ScriptedReply::TamperedOutputBinding,
+            Some(ACTION_COMMAND),
+            4,
+        )?;
+        let mut sess = c_t.acquire(&appraisal, &credential)?;
+        assert!(matches!(
+            c_t.execute_step(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(sess.is_poisoned());
+        assert_eq!(c_t.transport_adapter().close_calls, 1);
+        assert_eq!(c_t.transport_adapter().command_calls, 1);
+        assert!(c_t.execute_step(&mut sess, &input).is_err());
+        assert_eq!(c_t.transport_adapter().command_calls, 1);
+        c_t.release(sess);
+        assert_eq!(c_t.transport_adapter().close_calls, 1);
 
-    // 7. PSRP ERROR_RECORD with no authoritative output -> uncertain effect (ConnectionLost) &
-    //    boot probe Err.
-    let mut c_err = make_connector(
-        ScriptedReply::ErrorRecordOnlyNoOutput,
-        Some(ACTION_COMMAND),
-        4,
-    )?;
-    let mut sess = c_err.acquire(&appraisal, &credential)?;
-    assert_eq!(
-        c_err.execute_step(&mut sess, &input)?,
-        ConnectorStepResult::ConnectionLost
-    );
-    assert_eq!(
-        c_err.verify_postcondition(&mut sess, &input)?,
-        PostconditionResult::ConnectionLost
-    );
-    assert!(c_err.probe_boot_identity(&mut sess, &input).is_err());
-    c_err.release(sess);
+        let mut c_tv = make_connector(
+            ScriptedReply::TamperedOutputBinding,
+            Some(ACTION_COMMAND),
+            4,
+        )?;
+        let mut sess = c_tv.acquire(&appraisal, &credential)?;
+        assert!(matches!(
+            c_tv.verify_postcondition(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(sess.is_poisoned());
+        assert_eq!(c_tv.transport_adapter().close_calls, 1);
+        assert_eq!(c_tv.transport_adapter().command_calls, 1);
+        assert!(c_tv.verify_postcondition(&mut sess, &input).is_err());
+        assert_eq!(c_tv.transport_adapter().command_calls, 1);
+        c_tv.release(sess);
+        assert_eq!(c_tv.transport_adapter().close_calls, 1);
 
-    // 8. PIPELINE_STATE = Failed (no authoritative output) -> uncertain effect (ConnectionLost).
-    let mut c_pfail = make_connector(ScriptedReply::PipelineFailedState, Some(ACTION_COMMAND), 4)?;
-    let mut sess = c_pfail.acquire(&appraisal, &credential)?;
-    assert_eq!(
-        c_pfail.execute_step(&mut sess, &input)?,
-        ConnectorStepResult::ConnectionLost
-    );
-    c_pfail.release(sess);
+        let mut c_tb = make_connector(
+            ScriptedReply::TamperedOutputBinding,
+            Some(ACTION_COMMAND),
+            4,
+        )?;
+        let mut sess = c_tb.acquire(&appraisal, &credential)?;
+        assert!(matches!(
+            c_tb.probe_boot_identity(&mut sess, &input),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(sess.is_poisoned());
+        assert_eq!(c_tb.transport_adapter().close_calls, 1);
+        assert_eq!(c_tb.transport_adapter().command_calls, 1);
+        assert!(c_tb.probe_boot_identity(&mut sess, &input).is_err());
+        assert_eq!(c_tb.transport_adapter().command_calls, 1);
+        c_tb.release(sess);
+        assert_eq!(c_tb.transport_adapter().close_calls, 1);
+    }
+
+    // 7. PSRP ERROR_RECORD with no authoritative output -> uncertain effect (ConnectionLost /
+    //    boot probe Err), poisons/retires session (1 close), and retries dispatch zero further
+    //    Command envelopes across all three typed operations.
+    {
+        let mut c_err = make_connector(
+            ScriptedReply::ErrorRecordOnlyNoOutput,
+            Some(ACTION_COMMAND),
+            4,
+        )?;
+        let mut sess = c_err.acquire(&appraisal, &credential)?;
+        assert_eq!(
+            c_err.execute_step(&mut sess, &input)?,
+            ConnectorStepResult::ConnectionLost
+        );
+        assert!(sess.is_poisoned());
+        assert_eq!(c_err.transport_adapter().close_calls, 1);
+        assert_eq!(c_err.transport_adapter().command_calls, 1);
+        assert!(c_err.execute_step(&mut sess, &input).is_err());
+        assert_eq!(c_err.transport_adapter().command_calls, 1);
+        c_err.release(sess);
+        assert_eq!(c_err.transport_adapter().close_calls, 1);
+
+        let mut c_err_v = make_connector(
+            ScriptedReply::ErrorRecordOnlyNoOutput,
+            Some(ACTION_COMMAND),
+            4,
+        )?;
+        let mut sess = c_err_v.acquire(&appraisal, &credential)?;
+        assert_eq!(
+            c_err_v.verify_postcondition(&mut sess, &input)?,
+            PostconditionResult::ConnectionLost
+        );
+        assert!(sess.is_poisoned());
+        assert_eq!(c_err_v.transport_adapter().close_calls, 1);
+        assert_eq!(c_err_v.transport_adapter().command_calls, 1);
+        assert!(c_err_v.verify_postcondition(&mut sess, &input).is_err());
+        assert_eq!(c_err_v.transport_adapter().command_calls, 1);
+        c_err_v.release(sess);
+        assert_eq!(c_err_v.transport_adapter().close_calls, 1);
+
+        let mut c_err_b = make_connector(
+            ScriptedReply::ErrorRecordOnlyNoOutput,
+            Some(ACTION_COMMAND),
+            4,
+        )?;
+        let mut sess = c_err_b.acquire(&appraisal, &credential)?;
+        assert!(c_err_b.probe_boot_identity(&mut sess, &input).is_err());
+        assert!(sess.is_poisoned());
+        assert_eq!(c_err_b.transport_adapter().close_calls, 1);
+        assert_eq!(c_err_b.transport_adapter().command_calls, 1);
+        assert!(c_err_b.probe_boot_identity(&mut sess, &input).is_err());
+        assert_eq!(c_err_b.transport_adapter().command_calls, 1);
+        c_err_b.release(sess);
+        assert_eq!(c_err_b.transport_adapter().close_calls, 1);
+    }
+
+    // 8. PIPELINE_STATE = Failed (no authoritative output) -> uncertain effect (ConnectionLost /
+    //    boot probe Err), poisons/retires session (1 close), and retries dispatch zero further
+    //    Command envelopes across all three typed operations.
+    {
+        let mut c_pfail =
+            make_connector(ScriptedReply::PipelineFailedState, Some(ACTION_COMMAND), 4)?;
+        let mut sess = c_pfail.acquire(&appraisal, &credential)?;
+        assert_eq!(
+            c_pfail.execute_step(&mut sess, &input)?,
+            ConnectorStepResult::ConnectionLost
+        );
+        assert!(sess.is_poisoned());
+        assert_eq!(c_pfail.transport_adapter().close_calls, 1);
+        assert_eq!(c_pfail.transport_adapter().command_calls, 1);
+        assert!(c_pfail.execute_step(&mut sess, &input).is_err());
+        assert_eq!(c_pfail.transport_adapter().command_calls, 1);
+        c_pfail.release(sess);
+        assert_eq!(c_pfail.transport_adapter().close_calls, 1);
+
+        let mut c_pfail_v =
+            make_connector(ScriptedReply::PipelineFailedState, Some(ACTION_COMMAND), 4)?;
+        let mut sess = c_pfail_v.acquire(&appraisal, &credential)?;
+        assert_eq!(
+            c_pfail_v.verify_postcondition(&mut sess, &input)?,
+            PostconditionResult::ConnectionLost
+        );
+        assert!(sess.is_poisoned());
+        assert_eq!(c_pfail_v.transport_adapter().close_calls, 1);
+        assert_eq!(c_pfail_v.transport_adapter().command_calls, 1);
+        assert!(c_pfail_v.verify_postcondition(&mut sess, &input).is_err());
+        assert_eq!(c_pfail_v.transport_adapter().command_calls, 1);
+        c_pfail_v.release(sess);
+        assert_eq!(c_pfail_v.transport_adapter().close_calls, 1);
+
+        let mut c_pfail_b =
+            make_connector(ScriptedReply::PipelineFailedState, Some(ACTION_COMMAND), 4)?;
+        let mut sess = c_pfail_b.acquire(&appraisal, &credential)?;
+        assert!(c_pfail_b.probe_boot_identity(&mut sess, &input).is_err());
+        assert!(sess.is_poisoned());
+        assert_eq!(c_pfail_b.transport_adapter().close_calls, 1);
+        assert_eq!(c_pfail_b.transport_adapter().command_calls, 1);
+        assert!(c_pfail_b.probe_boot_identity(&mut sess, &input).is_err());
+        assert_eq!(c_pfail_b.transport_adapter().command_calls, 1);
+        c_pfail_b.release(sess);
+        assert_eq!(c_pfail_b.transport_adapter().close_calls, 1);
+    }
 
     // 9. WS-Man CommandState Done before terminal PIPELINE_STATE -> returns ConnectionLost + poisons.
     let mut c_done = make_connector(ScriptedReply::PrematureCommandDone, Some(ACTION_COMMAND), 4)?;
