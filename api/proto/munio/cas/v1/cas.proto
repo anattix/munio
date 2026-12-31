@@ -7,6 +7,10 @@ syntax = "proto3";
 package munio.cas.v1;
 
 // Canonical MCJ-1 payload carrier with domain-separated metadata-bound digest.
+//
+// Strict-schema wire policy: decoders reject any unrecognized field tags
+// fail-closed rather than preserving or relaying opaque fields outside the
+// metadata-bound digest preimage.
 message CanonicalCarrier {
   string schema_id = 1;
   bytes canonical_bytes = 2;
@@ -19,16 +23,18 @@ message CanonicalCarrier {
 // Structured application error carrier wrapping canonical MCJ-1 ErrorDetail bytes.
 //
 // Tags 1..=6 are reserved at the schema level to prevent accidental reuse of
-// `CanonicalCarrier` field numbers. Per Proto3 unknown-field semantics, decoders
-// preserve any unrecognized tags (including 1..=6) losslessly as inert unknown
-// fields within bounded unknown-field budgets rather than rejecting them on the
-// wire.
+// `CanonicalCarrier` field numbers. Strict-schema wire policy: decoders reject
+// any tag other than 7 (including reserved tags 1..=6) fail-closed rather than
+// preserving or relaying unvalidated opaque fields.
 message ErrorCarrier {
   reserved 1 to 6;
   bytes error_detail_bytes = 7;
 }
 
 // Exclusive response outcome for canonical MCJ-1 CAS RPCs (`GetManifest`, `HasObjects`).
+//
+// Strict-schema wire policy: decoders reject any tag outside `outcome` (1, 2)
+// fail-closed.
 message ResponseCarrier {
   oneof outcome {
     CanonicalCarrier success = 1;
@@ -38,12 +44,19 @@ message ResponseCarrier {
 
 // Binary-capable CAS chunk carrier pairing canonical MCJ-1 chunk metadata
 // (`schema_id = "CasChunk"`) with raw chunk payload bytes up to `CAS_CHUNK_BYTES` (1 MiB).
+//
+// Strict-schema wire policy: decoders reject any tag other than 1 or 2
+// fail-closed rather than preserving or relaying opaque fields outside the
+// verified chunk/metadata boundary.
 message CasChunkCarrier {
   CanonicalCarrier metadata = 1;
   bytes chunk_data = 2;
 }
 
 // Exclusive response outcome for `CasService.GetChunk`.
+//
+// Strict-schema wire policy: decoders reject any tag outside `outcome` (1, 2)
+// fail-closed.
 message CasChunkResponseCarrier {
   oneof outcome {
     CasChunkCarrier success = 1;

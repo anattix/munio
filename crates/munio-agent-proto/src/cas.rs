@@ -17,8 +17,7 @@ use crate::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
 use crate::session::AuthenticatedPeerIdentity;
 use crate::wire::{
     CanonicalCarrier, DigestAlgorithm, ErrorCarrier, ErrorDetail, ProtoFieldCursor,
-    RawResponseOutcome, UnknownField, WireType, ct_eq_bytes, decode_response_outcome_fields,
-    encode_bytes_field, push_unknown_field,
+    RawResponseOutcome, WireType, ct_eq_bytes, decode_response_outcome_fields, encode_bytes_field,
 };
 
 /// Canonical `CanonicalCarrier.schema_id` for [`CasChunkCarrier::metadata_carrier`].
@@ -1220,18 +1219,11 @@ impl CasChunkMetadata {
     }
 }
 
-fn encode_chunk_carrier_fields(
-    metadata_carrier: &CanonicalCarrier,
-    chunk_data: &[u8],
-    unknown_fields: &[UnknownField],
-) -> Vec<u8> {
+fn encode_chunk_carrier_fields(metadata_carrier: &CanonicalCarrier, chunk_data: &[u8]) -> Vec<u8> {
     let inner = metadata_carrier.encode();
     let mut out = Vec::with_capacity(inner.len() + chunk_data.len() + 32);
     encode_bytes_field(1, &inner, &mut out);
     encode_bytes_field(2, chunk_data, &mut out);
-    for unknown in unknown_fields {
-        unknown.encode_into(&mut out);
-    }
     out
 }
 
@@ -1256,19 +1248,13 @@ pub struct UnboundCasChunkCarrier {
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
     computed_chunk_digest: Sha256Digest,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl UnboundCasChunkCarrier {
-    /// Encode this unbound carrier back into Proto3 wire bytes (`1=metadata`, `2=chunk_data`, plus
-    /// preserved unknown fields).
+    /// Encode this unbound carrier back into Proto3 wire bytes (`1=metadata`, `2=chunk_data`).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        encode_chunk_carrier_fields(
-            &self.metadata_carrier,
-            &self.chunk_data,
-            &self.unknown_fields,
-        )
+        encode_chunk_carrier_fields(&self.metadata_carrier, &self.chunk_data)
     }
 
     /// Borrow the verified [`CanonicalCarrier`] carrying peer-declared [`CasChunkMetadata`].
@@ -1281,15 +1267,6 @@ impl UnboundCasChunkCarrier {
     #[must_use]
     pub const fn metadata(&self) -> &CasChunkMetadata {
         &self.metadata
-    }
-
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// Preserved unknown fields are outside the chunk and carrier integrity digests and must
-    /// never drive authorization or trusted behavior.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
     }
 
     /// Convert this unbound carrier into an [`UnboundCasChunkPayload`] without copying chunk bytes
@@ -1388,14 +1365,15 @@ impl CasChunkCarrier {
     /// Encode this `CasChunkCarrier` into Proto3 wire bytes (`1=metadata`, `2=chunk_data`).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        encode_chunk_carrier_fields(&self.metadata_carrier, &self.chunk_data, &[])
+        encode_chunk_carrier_fields(&self.metadata_carrier, &self.chunk_data)
     }
 
     /// Decode and self-consistency-check a Proto3 `CasChunkCarrier` into an
-    /// [`UnboundCasChunkCarrier`], enforcing `max_bytes`, unique required fields `1` (`metadata`)
-    /// and `2` (`chunk_data`), canonical [`CasChunkMetadata`] under schema
-    /// [`CAS_CHUNK_SCHEMA_ID`], exact `chunk_data.len() == metadata.chunk_length`, and
-    /// constant-time [`digest_cas_chunk`] equality against `metadata.chunk_digest`.
+    /// [`UnboundCasChunkCarrier`], enforcing `max_bytes`, strict-schema rejection of any
+    /// unrecognized field tag, unique required fields `1` (`metadata`) and `2` (`chunk_data`),
+    /// canonical [`CasChunkMetadata`] under schema [`CAS_CHUNK_SCHEMA_ID`], exact
+    /// `chunk_data.len() == metadata.chunk_length`, and constant-time [`digest_cas_chunk`]
+    /// equality against `metadata.chunk_digest`.
     ///
     /// Because wire bytes originate from an untrusted peer, callers MUST call
     /// [`UnboundCasChunkCarrier::bind_to_manifest`] against an authenticated
@@ -1403,8 +1381,8 @@ impl CasChunkCarrier {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, duplicate or missing
-    /// fields, metadata/carrier verification failure, or chunk length/digest mismatch.
+    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, unknown, duplicate, or
+    /// missing fields, metadata/carrier verification failure, or chunk length/digest mismatch.
     pub fn decode_unbound(
         bytes: &[u8],
         max_bytes: u32,
@@ -1419,8 +1397,6 @@ impl CasChunkCarrier {
 
         let mut metadata_raw: Option<&[u8]> = None;
         let mut chunk_raw: Option<&[u8]> = None;
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
-        let mut unknown_bytes: usize = 0;
 
         let mut cursor = ProtoFieldCursor::new(bytes);
         while let Some((tag, wire_type, raw)) = cursor.next_field()? {
@@ -1448,13 +1424,7 @@ impl CasChunkCarrier {
                     chunk_raw = Some(raw);
                 }
                 _ => {
-                    push_unknown_field(
-                        &mut unknown_fields,
-                        &mut unknown_bytes,
-                        tag,
-                        wire_type,
-                        raw,
-                    )?;
+                    return Err(ProtoError::UnknownCarrierField { tag });
                 }
             }
         }
@@ -1494,7 +1464,6 @@ impl CasChunkCarrier {
             metadata,
             chunk_data: chunk_raw.to_vec(),
             computed_chunk_digest: computed,
-            unknown_fields,
         })
     }
 
@@ -1519,7 +1488,6 @@ impl CasChunkCarrier {
             metadata: self.metadata,
             chunk_data: self.chunk_data,
             computed_chunk_digest: self.computed_chunk_digest,
-            unknown_fields: Vec::new(),
         }
     }
 
@@ -1556,11 +1524,13 @@ pub enum CasChunkResponseOutcome {
 }
 
 /// Decoded `munio.cas.v1.CasChunkResponseCarrier` carrying an exclusive
-/// [`CasChunkResponseOutcome`] plus preserved unknown fields.
+/// [`CasChunkResponseOutcome`].
+///
+/// Strict-schema wire policy: decoding rejects any unrecognized field tag outside `outcome`
+/// (`1`, `2`) fail-closed rather than preserving or relaying opaque fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasChunkResponseCarrier {
     outcome: CasChunkResponseOutcome,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl CasChunkResponseCarrier {
@@ -1569,7 +1539,6 @@ impl CasChunkResponseCarrier {
     pub fn success(carrier: CasChunkCarrier) -> Self {
         Self {
             outcome: CasChunkResponseOutcome::Success(carrier.into_unbound()),
-            unknown_fields: Vec::new(),
         }
     }
 
@@ -1582,7 +1551,6 @@ impl CasChunkResponseCarrier {
         let carrier = ErrorCarrier::from_detail(&detail)?;
         Ok(Self {
             outcome: CasChunkResponseOutcome::Error { carrier, detail },
-            unknown_fields: Vec::new(),
         })
     }
 
@@ -1600,29 +1568,26 @@ impl CasChunkResponseCarrier {
                 encode_bytes_field(2, &inner, &mut out);
             }
         }
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
-        }
         out
     }
 
     /// Decode and self-consistency-check a Proto3 `CasChunkResponseCarrier`, rejecting empty
-    /// outcomes, ambiguous outcomes carrying both `success` and `error`, duplicate oneof tags,
-    /// and invalid inner chunk/error carriers.
+    /// outcomes, ambiguous outcomes carrying both `success` and `error`, duplicate or unknown
+    /// tags, and invalid inner chunk/error carriers.
     ///
     /// A [`CasChunkResponseOutcome::Success`] variant wraps an [`UnboundCasChunkCarrier`] whose
     /// raw bytes cannot be accessed until bound against an authenticated [`VerifiedCasManifest`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, empty/ambiguous oneof,
-    /// or inner carrier verification failure.
+    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, unknown tags,
+    /// empty/ambiguous oneof, or inner carrier verification failure.
     pub fn decode_unbound(
         bytes: &[u8],
         max_bytes: u32,
         supported_critical_extensions: &[&str],
     ) -> Result<Self, ProtoError> {
-        let (raw_outcome, unknown_fields) = decode_response_outcome_fields(bytes, max_bytes)?;
+        let raw_outcome = decode_response_outcome_fields(bytes, max_bytes)?;
         let outcome = match raw_outcome {
             RawResponseOutcome::Success(raw) => {
                 let carrier =
@@ -1635,10 +1600,7 @@ impl CasChunkResponseCarrier {
             }
         };
 
-        Ok(Self {
-            outcome,
-            unknown_fields,
-        })
+        Ok(Self { outcome })
     }
 
     /// Borrow the verified [`CasChunkResponseOutcome`].
@@ -1651,15 +1613,6 @@ impl CasChunkResponseCarrier {
     #[must_use]
     pub fn into_outcome(self) -> CasChunkResponseOutcome {
         self.outcome
-    }
-
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// Preserved unknown fields are unauthenticated and must never drive authorization or trusted
-    /// behavior.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
     }
 }
 
@@ -4715,7 +4668,6 @@ mod tests {
             &["cas.v1.chunk"],
         )?;
         assert_eq!(decoded_resp, response);
-        assert!(decoded_resp.unknown_fields().is_empty());
         assert!(matches!(
             decoded_resp.outcome(),
             CasChunkResponseOutcome::Success(_)
@@ -4976,25 +4928,25 @@ mod tests {
             ))
         );
 
-        // Unknown field preservation on CasChunkCarrier and CasChunkResponseCarrier.
+        // Unknown field tags are rejected fail-closed on CasChunkCarrier and
+        // CasChunkResponseCarrier (strict-schema wire policy).
         let mut with_unknown = small_carrier.encode();
         encode_bytes_field(99, b"opaque-ext", &mut with_unknown);
-        let decoded_unk =
-            CasChunkCarrier::decode_unbound(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
-        assert_eq!(decoded_unk.unknown_fields().len(), 1);
-        assert_eq!(decoded_unk.unknown_fields()[0].tag, 99);
-        assert_eq!(decoded_unk.encode(), with_unknown);
+        assert_eq!(
+            CasChunkCarrier::decode_unbound(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            Err(ProtoError::UnknownCarrierField { tag: 99 })
+        );
 
         let mut resp_with_unknown = err_wire.clone();
         encode_bytes_field(42, b"resp-ext", &mut resp_with_unknown);
-        let decoded_resp_unk = CasChunkResponseCarrier::decode_unbound(
-            &resp_with_unknown,
-            DEFAULT_MAX_MESSAGE_BYTES,
-            &[],
-        )?;
-        assert_eq!(decoded_resp_unk.unknown_fields().len(), 1);
-        assert_eq!(decoded_resp_unk.unknown_fields()[0].tag, 42);
-        assert_eq!(decoded_resp_unk.encode(), resp_with_unknown);
+        assert_eq!(
+            CasChunkResponseCarrier::decode_unbound(
+                &resp_with_unknown,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+            ),
+            Err(ProtoError::UnknownCarrierField { tag: 42 })
+        );
 
         // CasChunkResponseCarrier structural rejections: empty, ambiguous, duplicate, bad wire type.
         assert_eq!(

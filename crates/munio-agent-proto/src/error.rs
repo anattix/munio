@@ -113,6 +113,11 @@ pub enum ProtoError {
         /// Protobuf field tag that was duplicated.
         tag: u32,
     },
+    /// A Munio wire carrier contained an unrecognized or schema-reserved Protobuf field tag.
+    UnknownCarrierField {
+        /// Unrecognized Protobuf field tag.
+        tag: u32,
+    },
     /// A required field was absent or empty.
     MissingRequiredField {
         /// Field name.
@@ -212,6 +217,7 @@ impl ProtoError {
             Self::MalformedProtobuf { .. } => "malformed_protobuf",
             Self::InvalidUtf8 => "invalid_utf8",
             Self::DuplicateCarrierField { .. } => "duplicate_carrier_field",
+            Self::UnknownCarrierField { .. } => "unknown_carrier_field",
             Self::MissingRequiredField { .. } => "missing_required_field",
             Self::UnsupportedDigestAlgorithm(_) => "unsupported_digest_algorithm",
             Self::DigestMismatch => "digest_mismatch",
@@ -258,6 +264,9 @@ impl fmt::Display for ProtoError {
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in wire string field"),
             Self::DuplicateCarrierField { tag } => {
                 write!(f, "duplicate singular carrier protobuf field tag {tag}")
+            }
+            Self::UnknownCarrierField { tag } => {
+                write!(f, "unknown carrier protobuf field tag {tag}")
             }
             Self::MissingRequiredField { field } => {
                 write!(f, "missing required wire field `{field}`")
@@ -381,6 +390,10 @@ mod tests {
             (
                 ProtoError::DuplicateCarrierField { tag: 1 },
                 "duplicate_carrier_field",
+            ),
+            (
+                ProtoError::UnknownCarrierField { tag: 99 },
+                "unknown_carrier_field",
             ),
             (
                 ProtoError::MissingRequiredField { field: "schema_id" },

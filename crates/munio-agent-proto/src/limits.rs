@@ -35,10 +35,13 @@ pub const DEFAULT_MAX_RELAY_HOPS: u8 = 4;
 /// Hard upper ceiling on relay forwarding hops (`8`).
 pub const HARD_MAX_RELAY_HOPS: u8 = 8;
 
-/// Maximum preserved unknown Protobuf fields per message.
+/// Maximum tolerated (and stripped) unknown Protobuf fields on standard gRPC interoperability
+/// messages (`google.protobuf.Any` and `google.rpc.Status`, aggregated across outer status and
+/// nested details). Munio-owned carriers reject unknown tags fail-closed.
 pub const MAX_UNKNOWN_FIELDS: usize = 64;
 
-/// Maximum cumulative preserved unknown Protobuf field bytes per message (`64 KiB`).
+/// Maximum cumulative tolerated (and stripped) unknown Protobuf field bytes on standard gRPC
+/// interoperability messages (`google.protobuf.Any` and `google.rpc.Status`, `64 KiB`).
 pub const MAX_UNKNOWN_FIELD_BYTES: usize = 64 * 1024;
 
 /// Maximum [`crate::wire::ProtobufAny`] detail entries permitted in a single

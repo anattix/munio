@@ -42,18 +42,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   - Added `no_std + alloc` crate `munio-agent-proto` (`#![forbid(unsafe_code)]`) implementing
     transport-independent gRPC 5-byte length-prefixed framing with strict identity-only compression,
     linear partition-invariant bounded streaming decode, and transport binding selection
-    (`H3MunioGrpcV1` / `H2GrpcV1`), canonical Proto3 varint and wire encoding with lossless
-    unknown-field preservation, domain-separated metadata-bound `CanonicalCarrier` / `ErrorCarrier`
-    / `ResponseCarrier` / `GoogleRpcStatus` carriers (with shared aggregate unknown-field budgets
-    across outer status and nested `ProtobufAny` details), strict `WireCounter` and authenticated
-    `AgentHello` / `AgentNegotiation` structural crypto assurance derivation with caller-verified
-    exception/profile-selection digest references, bounded work-stream and monotonic
-    receipt-window trackers, relay hop-envelope verification, centralized domain-separated CAS
-    chunk/file/Merkle digests (`VerifiedCasManifest`, `VerifiedCasMerkleNode` level-checked tree
-    composition, unbound-versus-manifest-bound CAS chunk verification, trust-boundary tenant-scoped
-    holder- and audience-bound, issuer-checked capability scopes, and overflow-preserving fail-closed peer-quarantine saturation),
-    workspace dependency firewall and `no_std` cross-target CI enforcement in `xtask`, structural
-    protobuf schema drift tests, and six bounded Kani harnesses.
+    (`H3MunioGrpcV1` / `H2GrpcV1`), canonical Proto3 varint and wire encoding with strict-schema
+    unknown-tag rejection on Munio carriers (`CanonicalCarrier` / `ErrorCarrier` /
+    `ResponseCarrier` / `CasChunkCarrier` / `CasChunkResponseCarrier`) and bounded
+    accept-and-strip interoperability handling on standard `ProtobufAny` / `GoogleRpcStatus`
+    trailers, domain-separated metadata-bound carrier digests through a shared preimage hasher,
+    strict `WireCounter` and authenticated `AgentHello` / `AgentNegotiation` structural crypto
+    assurance derivation with canonical `negotiated_critical_extensions` acknowledgment and
+    caller-verified exception/profile-selection digest references, bounded work-stream and
+    monotonic receipt-window trackers, relay hop-envelope verification, centralized
+    domain-separated CAS chunk/file/Merkle digests (`VerifiedCasManifest`, `VerifiedCasMerkleNode`
+    level-checked tree composition, unbound-versus-manifest-bound CAS chunk verification,
+    trust-boundary tenant-scoped holder- and audience-bound, issuer-checked capability scopes, and
+    overflow-preserving fail-closed peer-quarantine saturation), workspace dependency firewall and
+    `no_std` cross-target CI enforcement in `xtask`, structural protobuf schema drift tests, and
+    seven bounded Kani harnesses.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,

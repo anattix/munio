@@ -397,6 +397,7 @@ harnesses = [
     "munio_agent_proto::framing::kani_proofs::kani_grpc_frame_rejects_compression_and_truncation",
     "munio_agent_proto::framing::kani_proofs::kani_grpc_stream_decoder_poison_and_split_invariance",
     "munio_agent_proto::session::kani_proofs::kani_receipt_window_monotonic_and_bounded",
+    "munio_agent_proto::session::kani_proofs::kani_wire_counter_overflow_rejection",
     "munio_agent_proto::session::kani_proofs::kani_wire_counter_strict_decimal_roundtrip",
     "munio_agent_proto::wire::kani_proofs::kani_varint_roundtrip_and_canonical_bounds",
     "munio_bundle::limits::kani_proofs::kani_bundle_limits_validate_enforces_invariants",

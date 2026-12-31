@@ -64,35 +64,6 @@ impl WireType {
     }
 }
 
-/// Losslessly preserved unknown Proto3 field bounded by [`MAX_UNKNOWN_FIELDS`] and
-/// [`MAX_UNKNOWN_FIELD_BYTES`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnknownField {
-    /// Proto3 field tag number.
-    pub tag: u32,
-    /// Proto3 wire type.
-    pub wire_type: WireType,
-    /// Raw payload bytes (for [`WireType::Varint`] the varint bytes; for fixed types the 4 or 8
-    /// raw bytes; for [`WireType::LengthDelimited`] the inner payload without the length prefix).
-    pub raw_value: Vec<u8>,
-}
-
-impl UnknownField {
-    /// Re-encode this unknown field into `out` in canonical tag+wire-type format.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
-        encode_tag(self.tag, self.wire_type, out);
-        match self.wire_type {
-            WireType::Varint | WireType::Fixed64 | WireType::Fixed32 => {
-                out.extend_from_slice(&self.raw_value);
-            }
-            WireType::LengthDelimited => {
-                encode_varint_u64(self.raw_value.len() as u64, out);
-                out.extend_from_slice(&self.raw_value);
-            }
-        }
-    }
-}
-
 /// Constant-time byte-slice equality comparison without early exit on content mismatch.
 #[must_use]
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -242,20 +213,17 @@ pub(crate) fn read_wire_value(
     }
 }
 
-fn push_unknown_field_bounded(
-    unknown_fields: &mut Vec<UnknownField>,
+fn account_unknown_field_budget(
     unknown_count: &mut usize,
     unknown_bytes: &mut usize,
-    tag: u32,
-    wire_type: WireType,
-    raw: &[u8],
+    raw_len: usize,
 ) -> Result<(), ProtoError> {
     if *unknown_count >= MAX_UNKNOWN_FIELDS {
         return Err(ProtoError::LimitExceeded {
             limit: "max_unknown_fields",
         });
     }
-    let next_bytes = unknown_bytes.saturating_add(raw.len());
+    let next_bytes = unknown_bytes.saturating_add(raw_len);
     if next_bytes > MAX_UNKNOWN_FIELD_BYTES {
         return Err(ProtoError::LimitExceeded {
             limit: "max_unknown_field_bytes",
@@ -263,30 +231,7 @@ fn push_unknown_field_bounded(
     }
     *unknown_count += 1;
     *unknown_bytes = next_bytes;
-    unknown_fields.push(UnknownField {
-        tag,
-        wire_type,
-        raw_value: raw.to_vec(),
-    });
     Ok(())
-}
-
-pub(crate) fn push_unknown_field(
-    unknown_fields: &mut Vec<UnknownField>,
-    unknown_bytes: &mut usize,
-    tag: u32,
-    wire_type: WireType,
-    raw: &[u8],
-) -> Result<(), ProtoError> {
-    let mut unknown_count = unknown_fields.len();
-    push_unknown_field_bounded(
-        unknown_fields,
-        &mut unknown_count,
-        unknown_bytes,
-        tag,
-        wire_type,
-        raw,
-    )
 }
 
 /// Decoded `(field_tag, wire_type, raw_value_slice)` tuple yielded by [`ProtoFieldCursor`].
@@ -324,12 +269,12 @@ pub(crate) enum RawResponseOutcome<'a> {
 }
 
 /// Decode the outer oneof envelope shared by [`ResponseCarrier`] and
-/// [`crate::cas::CasChunkResponseCarrier`], enforcing `max_bytes`, duplicate-tag rejection,
-/// unknown-field budgets, and exclusive non-empty `success` vs `error` presence.
+/// [`crate::cas::CasChunkResponseCarrier`], enforcing `max_bytes`, strict-schema unknown-tag
+/// rejection, duplicate-tag rejection, and exclusive non-empty `success` vs `error` presence.
 pub(crate) fn decode_response_outcome_fields(
     bytes: &[u8],
     max_bytes: u32,
-) -> Result<(RawResponseOutcome<'_>, Vec<UnknownField>), ProtoError> {
+) -> Result<RawResponseOutcome<'_>, ProtoError> {
     if bytes.len() > max_bytes as usize {
         return Err(ProtoError::MessageTooLarge {
             actual: bytes.len(),
@@ -339,8 +284,6 @@ pub(crate) fn decode_response_outcome_fields(
 
     let mut success_raw: Option<&[u8]> = None;
     let mut error_raw: Option<&[u8]> = None;
-    let mut unknown_fields: Vec<UnknownField> = Vec::new();
-    let mut unknown_bytes: usize = 0;
 
     let mut cursor = ProtoFieldCursor::new(bytes);
     while let Some((tag, wire_type, raw)) = cursor.next_field()? {
@@ -368,19 +311,17 @@ pub(crate) fn decode_response_outcome_fields(
                 error_raw = Some(raw);
             }
             _ => {
-                push_unknown_field(&mut unknown_fields, &mut unknown_bytes, tag, wire_type, raw)?;
+                return Err(ProtoError::UnknownCarrierField { tag });
             }
         }
     }
 
-    let raw_outcome = match (success_raw, error_raw) {
-        (None, None) => return Err(ProtoError::EmptyResponseOutcome),
-        (Some(_), Some(_)) => return Err(ProtoError::AmbiguousResponseOutcome),
-        (Some(raw), None) => RawResponseOutcome::Success(raw),
-        (None, Some(raw)) => RawResponseOutcome::Error(raw),
-    };
-
-    Ok((raw_outcome, unknown_fields))
+    match (success_raw, error_raw) {
+        (None, None) => Err(ProtoError::EmptyResponseOutcome),
+        (Some(_), Some(_)) => Err(ProtoError::AmbiguousResponseOutcome),
+        (Some(raw), None) => Ok(RawResponseOutcome::Success(raw)),
+        (None, Some(raw)) => Ok(RawResponseOutcome::Error(raw)),
+    }
 }
 
 fn parse_utf8_bounded(bytes: &[u8], field: &'static str) -> Result<String, ProtoError> {
@@ -459,70 +400,105 @@ impl DigestAlgorithm {
         critical_extensions: &[&str],
         canonical_bytes: &[u8],
     ) -> Result<Vec<u8>, ProtoError> {
-        let schema_len = u32::try_from(schema_id.len()).map_err(|_| ProtoError::LimitExceeded {
-            limit: "digest_input_bytes",
-        })?;
-        let req_len = u32::try_from(request_id.len()).map_err(|_| ProtoError::LimitExceeded {
-            limit: "digest_input_bytes",
-        })?;
-        let ext_count =
-            u32::try_from(critical_extensions.len()).map_err(|_| ProtoError::LimitExceeded {
-                limit: "digest_input_bytes",
-            })?;
-        let payload_len =
-            u64::try_from(canonical_bytes.len()).map_err(|_| ProtoError::LimitExceeded {
-                limit: "digest_input_bytes",
-            })?;
+        let mut hasher = CarrierDigestHasher::try_new(self)?;
+        feed_carrier_preimage(
+            &mut hasher,
+            schema_id,
+            request_id,
+            critical_extensions,
+            canonical_bytes,
+        )?;
+        hasher.finalize()
+    }
+}
+
+enum CarrierDigestHasher {
+    Sha256(Sha256DomainHasher),
+    Sha512(Sha512StreamHasher),
+}
+
+impl CarrierDigestHasher {
+    fn try_new(algorithm: DigestAlgorithm) -> Result<Self, ProtoError> {
         let map_err = |_| ProtoError::LimitExceeded {
             limit: "digest_input_bytes",
         };
-
-        match self {
-            Self::Sha256 => {
-                let mut h = Sha256DomainHasher::try_new(DOMAIN_AGENT_CARRIER_SHA256_TAG)
+        match algorithm {
+            DigestAlgorithm::Sha256 => Ok(Self::Sha256(
+                Sha256DomainHasher::try_new(DOMAIN_AGENT_CARRIER_SHA256_TAG).map_err(map_err)?,
+            )),
+            DigestAlgorithm::Sha512 => {
+                let mut hasher = Sha512StreamHasher::new();
+                hasher
+                    .try_update(DOMAIN_AGENT_CARRIER_SHA512_TAG.as_bytes())
                     .map_err(map_err)?;
-                h.try_update(&schema_len.to_be_bytes()).map_err(map_err)?;
-                h.try_update(schema_id.as_bytes()).map_err(map_err)?;
-                h.try_update(&req_len.to_be_bytes()).map_err(map_err)?;
-                h.try_update(request_id.as_bytes()).map_err(map_err)?;
-                h.try_update(&ext_count.to_be_bytes()).map_err(map_err)?;
-                for &ext in critical_extensions {
-                    let ext_len =
-                        u32::try_from(ext.len()).map_err(|_| ProtoError::LimitExceeded {
-                            limit: "digest_input_bytes",
-                        })?;
-                    h.try_update(&ext_len.to_be_bytes()).map_err(map_err)?;
-                    h.try_update(ext.as_bytes()).map_err(map_err)?;
-                }
-                h.try_update(&payload_len.to_be_bytes()).map_err(map_err)?;
-                h.try_update(canonical_bytes).map_err(map_err)?;
-                let d = h.try_finalize().map_err(map_err)?;
-                Ok(d.as_bytes().to_vec())
-            }
-            Self::Sha512 => {
-                let mut h = Sha512StreamHasher::new();
-                h.try_update(DOMAIN_AGENT_CARRIER_SHA512_TAG.as_bytes())
-                    .map_err(map_err)?;
-                h.try_update(&schema_len.to_be_bytes()).map_err(map_err)?;
-                h.try_update(schema_id.as_bytes()).map_err(map_err)?;
-                h.try_update(&req_len.to_be_bytes()).map_err(map_err)?;
-                h.try_update(request_id.as_bytes()).map_err(map_err)?;
-                h.try_update(&ext_count.to_be_bytes()).map_err(map_err)?;
-                for &ext in critical_extensions {
-                    let ext_len =
-                        u32::try_from(ext.len()).map_err(|_| ProtoError::LimitExceeded {
-                            limit: "digest_input_bytes",
-                        })?;
-                    h.try_update(&ext_len.to_be_bytes()).map_err(map_err)?;
-                    h.try_update(ext.as_bytes()).map_err(map_err)?;
-                }
-                h.try_update(&payload_len.to_be_bytes()).map_err(map_err)?;
-                h.try_update(canonical_bytes).map_err(map_err)?;
-                let d = h.try_finalize().map_err(map_err)?;
-                Ok(d.as_bytes().to_vec())
+                Ok(Self::Sha512(hasher))
             }
         }
     }
+
+    fn update(&mut self, bytes: &[u8]) -> Result<(), ProtoError> {
+        let map_err = |_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        };
+        match self {
+            Self::Sha256(hasher) => hasher.try_update(bytes).map_err(map_err),
+            Self::Sha512(hasher) => hasher.try_update(bytes).map_err(map_err),
+        }
+    }
+
+    fn finalize(self) -> Result<Vec<u8>, ProtoError> {
+        let map_err = |_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        };
+        match self {
+            Self::Sha256(hasher) => hasher
+                .try_finalize()
+                .map(|digest| digest.as_bytes().to_vec())
+                .map_err(map_err),
+            Self::Sha512(hasher) => hasher
+                .try_finalize()
+                .map(|digest| digest.as_bytes().to_vec())
+                .map_err(map_err),
+        }
+    }
+}
+
+fn feed_carrier_preimage(
+    hasher: &mut CarrierDigestHasher,
+    schema_id: &str,
+    request_id: &str,
+    critical_extensions: &[&str],
+    canonical_bytes: &[u8],
+) -> Result<(), ProtoError> {
+    let schema_len = u32::try_from(schema_id.len()).map_err(|_| ProtoError::LimitExceeded {
+        limit: "digest_input_bytes",
+    })?;
+    let req_len = u32::try_from(request_id.len()).map_err(|_| ProtoError::LimitExceeded {
+        limit: "digest_input_bytes",
+    })?;
+    let ext_count =
+        u32::try_from(critical_extensions.len()).map_err(|_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        })?;
+    let payload_len =
+        u64::try_from(canonical_bytes.len()).map_err(|_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        })?;
+
+    hasher.update(&schema_len.to_be_bytes())?;
+    hasher.update(schema_id.as_bytes())?;
+    hasher.update(&req_len.to_be_bytes())?;
+    hasher.update(request_id.as_bytes())?;
+    hasher.update(&ext_count.to_be_bytes())?;
+    for &ext in critical_extensions {
+        let ext_len = u32::try_from(ext.len()).map_err(|_| ProtoError::LimitExceeded {
+            limit: "digest_input_bytes",
+        })?;
+        hasher.update(&ext_len.to_be_bytes())?;
+        hasher.update(ext.as_bytes())?;
+    }
+    hasher.update(&payload_len.to_be_bytes())?;
+    hasher.update(canonical_bytes)
 }
 
 impl fmt::Display for DigestAlgorithm {
@@ -535,7 +511,15 @@ impl fmt::Display for DigestAlgorithm {
 ///
 /// Carries canonical MCJ-1 JSON bytes (`canonical_bytes`) paired with an unkeyed structural
 /// integrity digest (`digest_bytes`) verified under `digest_algorithm` and bound to `schema_id`,
-/// `request_id`, and `critical_extensions`, while preserving unknown Proto3 fields losslessly.
+/// `request_id`, and `critical_extensions`.
+///
+/// # Unknown-Field Policy
+///
+/// `CanonicalCarrier` enforces a strict-schema wire policy: any unrecognized Protobuf tag outside
+/// fields `1..=6` is rejected fail-closed with [`ProtoError::UnknownCarrierField`] so opaque
+/// unauthenticated data outside the metadata-bound digest preimage is never retained or relayed.
+/// Forward extensibility travels through versioned MCJ-1 `canonical_bytes` payloads and
+/// digest-covered `critical_extensions`.
 ///
 /// # Security Boundary
 ///
@@ -551,7 +535,6 @@ pub struct CanonicalCarrier {
     digest_bytes: Vec<u8>,
     request_id: String,
     critical_extensions: Vec<String>,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl CanonicalCarrier {
@@ -646,11 +629,10 @@ impl CanonicalCarrier {
             digest_bytes,
             request_id: request_id.to_string(),
             critical_extensions: ext_owned,
-            unknown_fields: Vec::new(),
         })
     }
 
-    /// Encode this carrier into Proto3 wire bytes, preserving any retained unknown fields.
+    /// Encode this carrier into Proto3 wire bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
@@ -667,9 +649,6 @@ impl CanonicalCarrier {
         encode_string_field(5, &self.request_id, &mut out);
         for ext in &self.critical_extensions {
             encode_string_field(6, ext, &mut out);
-        }
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
         }
         out
     }
@@ -731,8 +710,6 @@ impl CanonicalCarrier {
         let mut digest_bytes: Option<Vec<u8>> = None;
         let mut request_id: Option<String> = None;
         let mut critical_extensions: Vec<String> = Vec::new();
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
-        let mut unknown_bytes: usize = 0;
 
         let mut cursor = ProtoFieldCursor::new(bytes);
         while let Some((tag, wire_type, raw)) = cursor.next_field()? {
@@ -827,13 +804,7 @@ impl CanonicalCarrier {
                     critical_extensions.push(ext);
                 }
                 _ => {
-                    push_unknown_field(
-                        &mut unknown_fields,
-                        &mut unknown_bytes,
-                        tag,
-                        wire_type,
-                        raw,
-                    )?;
+                    return Err(ProtoError::UnknownCarrierField { tag });
                 }
             }
         }
@@ -908,7 +879,6 @@ impl CanonicalCarrier {
             digest_bytes,
             request_id,
             critical_extensions,
-            unknown_fields,
         })
     }
 
@@ -969,19 +939,6 @@ impl CanonicalCarrier {
     #[must_use]
     pub fn critical_extensions(&self) -> &[String] {
         &self.critical_extensions
-    }
-
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// # Integrity Boundary
-    ///
-    /// Preserved unknown fields are **outside** the [`DigestAlgorithm::compute_carrier_digest`]
-    /// preimage and receive no cryptographic or structural integrity guarantee from
-    /// [`CanonicalCarrier`]. Callers must never use unknown fields to drive authorization,
-    /// policy, or other security-sensitive decisions.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
     }
 }
 
@@ -1235,14 +1192,15 @@ fn take_required_string(
 
 /// Verified `ErrorCarrier` Protobuf message (`tag 7 = error_detail_bytes`).
 ///
-/// Tags `1..=6` are `reserved` in `api/proto/munio/{agent,cas}/v1/*.proto` solely to prevent
-/// accidental schema reuse with `CanonicalCarrier` fields. Wire decoding intentionally retains
-/// Proto3 unknown-field preservation for tags other than `7` (including `1..=6`) as inert,
-/// unauthenticated round-trip data that must never drive trust or authorization decisions.
+/// # Unknown-Field Policy
+///
+/// Tags `1..=6` are `reserved` in `api/proto/munio/{agent,cas}/v1/*.proto` to prevent reuse of
+/// `CanonicalCarrier` field numbers. Wire decoding enforces a strict-schema policy and rejects
+/// any tag other than `7` (including reserved tags `1..=6`) fail-closed with
+/// [`ProtoError::UnknownCarrierField`] so unvalidated opaque data is never retained or relayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorCarrier {
     error_detail_bytes: Vec<u8>,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl ErrorCarrier {
@@ -1253,34 +1211,27 @@ impl ErrorCarrier {
     /// Returns [`ProtoError`] when `detail` fails validation or canonical MCJ-1 encoding.
     pub fn from_detail(detail: &ErrorDetail) -> Result<Self, ProtoError> {
         let error_detail_bytes = detail.to_canonical_json_bytes()?;
-        Ok(Self {
-            error_detail_bytes,
-            unknown_fields: Vec::new(),
-        })
+        Ok(Self { error_detail_bytes })
     }
 
-    /// Encode this `ErrorCarrier` into Proto3 wire bytes (`field 7` + preserved unknown fields).
+    /// Encode this `ErrorCarrier` into Proto3 wire bytes (`field 7`).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.error_detail_bytes.len() + 16);
         encode_bytes_field(7, &self.error_detail_bytes, &mut out);
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
-        }
         out
     }
 
     /// Decode and verify a Proto3 `ErrorCarrier`, returning both the carrier and parsed
     /// [`ErrorDetail`].
     ///
-    /// Tags other than `7` (including schema-reserved tags `1..=6`, which are reserved in `.proto`
-    /// definitions to prevent schema reuse rather than wire-rejected) are preserved as inert,
-    /// unvalidated [`UnknownField`] entries under the standard unknown-field limits.
+    /// Any tag other than `7` (including schema-reserved tags `1..=6`) is rejected fail-closed
+    /// with [`ProtoError::UnknownCarrierField`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] when size limits, Proto3 structure, duplicate tag `7`, missing
-    /// `error_detail_bytes`, or canonical MCJ-1 `ErrorDetail` validation fail.
+    /// Returns [`ProtoError`] when size limits, Proto3 structure, unknown or duplicate tags,
+    /// missing `error_detail_bytes`, or canonical MCJ-1 `ErrorDetail` validation fail.
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: u32,
@@ -1293,8 +1244,6 @@ impl ErrorCarrier {
         }
 
         let mut error_detail_bytes: Option<Vec<u8>> = None;
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
-        let mut unknown_bytes: usize = 0;
 
         let mut cursor = ProtoFieldCursor::new(bytes);
         while let Some((tag, wire_type, raw)) = cursor.next_field()? {
@@ -1309,7 +1258,7 @@ impl ErrorCarrier {
                 }
                 error_detail_bytes = Some(raw.to_vec());
             } else {
-                push_unknown_field(&mut unknown_fields, &mut unknown_bytes, tag, wire_type, raw)?;
+                return Err(ProtoError::UnknownCarrierField { tag });
             }
         }
 
@@ -1319,31 +1268,13 @@ impl ErrorCarrier {
             },
         )?;
         let detail = ErrorDetail::from_canonical_json_bytes(&error_detail_bytes)?;
-        Ok((
-            Self {
-                error_detail_bytes,
-                unknown_fields,
-            },
-            detail,
-        ))
+        Ok((Self { error_detail_bytes }, detail))
     }
 
     /// Raw canonical MCJ-1 `ErrorDetail` UTF-8 bytes carried in field `7`.
     #[must_use]
     pub fn error_detail_bytes(&self) -> &[u8] {
         &self.error_detail_bytes
-    }
-
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// # Integrity Boundary
-    ///
-    /// `ErrorCarrier::decode_and_verify` validates only the canonical MCJ-1 `ErrorDetail` in
-    /// field `7`; preserved unknown fields are unauthenticated and unvalidated by this type and
-    /// must never drive authorization or trusted behavior.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
     }
 }
 
@@ -1361,12 +1292,13 @@ pub enum ResponseOutcome {
     },
 }
 
-/// Decoded `ResponseCarrier` carrying an exclusive [`ResponseOutcome`] plus preserved unknown
-/// fields.
+/// Decoded `ResponseCarrier` carrying an exclusive [`ResponseOutcome`].
+///
+/// Strict-schema wire policy: decoding rejects any unrecognized tag outside `outcome` (`1`, `2`)
+/// fail-closed rather than preserving or relaying opaque fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseCarrier {
     outcome: ResponseOutcome,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl ResponseCarrier {
@@ -1375,7 +1307,6 @@ impl ResponseCarrier {
     pub const fn success(carrier: CanonicalCarrier) -> Self {
         Self {
             outcome: ResponseOutcome::Success(carrier),
-            unknown_fields: Vec::new(),
         }
     }
 
@@ -1388,7 +1319,6 @@ impl ResponseCarrier {
         let carrier = ErrorCarrier::from_detail(&detail)?;
         Ok(Self {
             outcome: ResponseOutcome::Error { carrier, detail },
-            unknown_fields: Vec::new(),
         })
     }
 
@@ -1406,26 +1336,23 @@ impl ResponseCarrier {
                 encode_bytes_field(2, &inner, &mut out);
             }
         }
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
-        }
         out
     }
 
     /// Decode and verify a Proto3 `ResponseCarrier`, rejecting empty outcomes, ambiguous outcomes
-    /// carrying both `success` and `error`, duplicate oneof tags, and invalid inner carriers.
+    /// carrying both `success` and `error`, duplicate or unknown tags, and invalid inner carriers.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, empty/ambiguous oneof,
-    /// or inner carrier verification failure.
+    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, unknown tags,
+    /// empty/ambiguous oneof, or inner carrier verification failure.
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: u32,
         expected_schema: &'static str,
         supported_critical_extensions: &[&str],
     ) -> Result<Self, ProtoError> {
-        let (raw_outcome, unknown_fields) = decode_response_outcome_fields(bytes, max_bytes)?;
+        let raw_outcome = decode_response_outcome_fields(bytes, max_bytes)?;
         let outcome = match raw_outcome {
             RawResponseOutcome::Success(raw) => {
                 let carrier = CanonicalCarrier::decode_and_verify(
@@ -1442,10 +1369,7 @@ impl ResponseCarrier {
             }
         };
 
-        Ok(Self {
-            outcome,
-            unknown_fields,
-        })
+        Ok(Self { outcome })
     }
 
     /// Borrow the verified exclusive [`ResponseOutcome`].
@@ -1453,28 +1377,22 @@ impl ResponseCarrier {
     pub const fn outcome(&self) -> &ResponseOutcome {
         &self.outcome
     }
-
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// # Integrity Boundary
-    ///
-    /// Outer unknown fields on `ResponseCarrier` are outside the inner carrier digest preimage
-    /// and receive no integrity guarantee from [`ResponseCarrier::decode_and_verify`]; they must
-    /// never drive authorization or trusted behavior.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
-    }
 }
 
-/// Minimal Proto3 `google.protobuf.Any` message (`tag 1 = type_url`, `tag 2 = value`), preserving
-/// unknown Proto3 fields losslessly and rejecting duplicate singular tags or oversized fields
-/// fail-closed.
+/// Minimal Proto3 `google.protobuf.Any` message (`tag 1 = type_url`, `tag 2 = value`).
+///
+/// # Interoperability & Unknown-Field Policy
+///
+/// `google.protobuf.Any` is an external standard gRPC/Protobuf type. To remain interoperable with
+/// standard third-party gRPC stacks while preventing opaque-field smuggling across relays,
+/// [`Self::decode`] validates wire framing of unrecognized tags, enforces the bounded
+/// [`MAX_UNKNOWN_FIELDS`] and [`MAX_UNKNOWN_FIELD_BYTES`] limits, and **drops** unknown fields
+/// without retaining or re-emitting them. Duplicate singular tags and oversized fields fail
+/// closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtobufAny {
     type_url: String,
     value: Vec<u8>,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl ProtobufAny {
@@ -1490,11 +1408,7 @@ impl ProtobufAny {
         if type_url.len() > MAX_FIELD_STRING_BYTES {
             return Err(ProtoError::LimitExceeded { limit: "type_url" });
         }
-        Ok(Self {
-            type_url,
-            value,
-            unknown_fields: Vec::new(),
-        })
+        Ok(Self { type_url, value })
     }
 
     /// Type URL (e.g. `"type.googleapis.com/munio.agent.v1.ErrorCarrier"`).
@@ -1509,15 +1423,6 @@ impl ProtobufAny {
         &self.value
     }
 
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// Preserved unknown fields receive no cryptographic integrity guarantee from [`ProtobufAny`]
-    /// and must never drive authorization or trusted behavior.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
-    }
-
     fn encode_raw(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.type_url.len() + self.value.len() + 16);
         if !self.type_url.is_empty() {
@@ -1526,14 +1431,10 @@ impl ProtobufAny {
         if !self.value.is_empty() {
             encode_bytes_field(2, &self.value, &mut out);
         }
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
-        }
         out
     }
 
-    /// Encode this `google.protobuf.Any` message into Proto3 wire bytes within `max_bytes`,
-    /// preserving any retained unknown fields.
+    /// Encode this `google.protobuf.Any` message into Proto3 wire bytes within `max_bytes`.
     ///
     /// # Errors
     ///
@@ -1549,7 +1450,8 @@ impl ProtobufAny {
         Ok(out)
     }
 
-    /// Decode a `google.protobuf.Any` message from Proto3 wire bytes.
+    /// Decode a `google.protobuf.Any` message from Proto3 wire bytes, tolerating and stripping
+    /// well-formed unknown fields within [`MAX_UNKNOWN_FIELDS`] and [`MAX_UNKNOWN_FIELD_BYTES`].
     ///
     /// # Errors
     ///
@@ -1575,7 +1477,6 @@ impl ProtobufAny {
         }
         let mut type_url: Option<String> = None;
         let mut value: Option<Vec<u8>> = None;
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
         let mut cursor = ProtoFieldCursor::new(bytes);
         while let Some((tag, wire_type, raw)) = cursor.next_field()? {
             match tag {
@@ -1602,47 +1503,42 @@ impl ProtobufAny {
                     value = Some(raw.to_vec());
                 }
                 _ => {
-                    push_unknown_field_bounded(
-                        &mut unknown_fields,
-                        unknown_count,
-                        unknown_bytes,
-                        tag,
-                        wire_type,
-                        raw,
-                    )?;
+                    account_unknown_field_budget(unknown_count, unknown_bytes, raw.len())?;
                 }
             }
         }
         Ok(Self {
             type_url: type_url.unwrap_or_default(),
             value: value.unwrap_or_default(),
-            unknown_fields,
         })
     }
 }
 
 /// Minimal Proto3 `google.rpc.Status` message encoded inside the `grpc-status-details-bin`
-/// trailer (`tag 1 = code`, `tag 2 = message`, `tag 3 = repeated google.protobuf.Any details`),
-/// preserving unknown Proto3 fields losslessly and rejecting duplicate singular tags or budget
-/// violations fail-closed.
+/// trailer (`tag 1 = code`, `tag 2 = message`, `tag 3 = repeated google.protobuf.Any details`).
+///
+/// # Interoperability & Unknown-Field Policy
+///
+/// `google.rpc.Status` is an external standard gRPC trailer type. To remain interoperable with
+/// third-party gRPC intermediaries while preventing opaque-field smuggling, [`Self::decode`]
+/// validates wire framing of unrecognized tags across the outer status and nested
+/// [`ProtobufAny`] details under a single shared aggregate [`MAX_UNKNOWN_FIELDS`] and
+/// [`MAX_UNKNOWN_FIELD_BYTES`] budget, and **drops** unknown fields without retaining or
+/// re-emitting them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoogleRpcStatus {
     code: GrpcStatusCode,
     message: String,
     details: Vec<ProtobufAny>,
-    unknown_fields: Vec<UnknownField>,
 }
 
 impl GoogleRpcStatus {
     /// Construct a validated `google.rpc.Status` message after enforcing
-    /// [`MAX_FIELD_STRING_BYTES`] on `message`, [`MAX_STATUS_DETAILS`] on `details`, and the
-    /// shared aggregate unknown-field count ([`MAX_UNKNOWN_FIELDS`]) and byte
-    /// ([`MAX_UNKNOWN_FIELD_BYTES`]) budgets across all nested [`ProtobufAny`] details.
+    /// [`MAX_FIELD_STRING_BYTES`] on `message` and [`MAX_STATUS_DETAILS`] on `details`.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::LimitExceeded`] when `message`, `details`, or aggregate nested
-    /// unknown-field budgets exceed their limits.
+    /// Returns [`ProtoError::LimitExceeded`] when `message` or `details` exceeds its limit.
     pub fn new(
         code: GrpcStatusCode,
         message: impl Into<String>,
@@ -1657,29 +1553,10 @@ impl GoogleRpcStatus {
                 limit: "status_details",
             });
         }
-        let mut total_unknown_count: usize = 0;
-        let mut total_unknown_bytes: usize = 0;
-        for any in &details {
-            total_unknown_count = total_unknown_count.saturating_add(any.unknown_fields.len());
-            if total_unknown_count > MAX_UNKNOWN_FIELDS {
-                return Err(ProtoError::LimitExceeded {
-                    limit: "max_unknown_fields",
-                });
-            }
-            for unknown in &any.unknown_fields {
-                total_unknown_bytes = total_unknown_bytes.saturating_add(unknown.raw_value.len());
-                if total_unknown_bytes > MAX_UNKNOWN_FIELD_BYTES {
-                    return Err(ProtoError::LimitExceeded {
-                        limit: "max_unknown_field_bytes",
-                    });
-                }
-            }
-        }
         Ok(Self {
             code,
             message,
             details,
-            unknown_fields: Vec::new(),
         })
     }
 
@@ -1723,20 +1600,8 @@ impl GoogleRpcStatus {
         &self.details
     }
 
-    /// Unknown Proto3 fields preserved losslessly across decode/encode.
-    ///
-    /// # Integrity Boundary
-    ///
-    /// Unknown fields are preserved solely for Proto3 wire-format round-trip fidelity and are NOT
-    /// authenticated or integrity-covered by any signature on embedded payloads. Security-sensitive
-    /// consumers MUST ignore unknown fields when making authorization or trust decisions.
-    #[must_use]
-    pub fn unknown_fields(&self) -> &[UnknownField] {
-        &self.unknown_fields
-    }
-
     /// Encode this `google.rpc.Status` into Proto3 wire bytes suitable for
-    /// `grpc-status-details-bin` within `max_bytes`, preserving any retained unknown fields.
+    /// `grpc-status-details-bin` within `max_bytes`.
     ///
     /// # Errors
     ///
@@ -1755,9 +1620,6 @@ impl GoogleRpcStatus {
             let encoded_any = any.encode_raw();
             encode_bytes_field(3, &encoded_any, &mut out);
         }
-        for unknown in &self.unknown_fields {
-            unknown.encode_into(&mut out);
-        }
         if out.len() > max_bytes as usize {
             return Err(ProtoError::MessageTooLarge {
                 actual: out.len(),
@@ -1771,7 +1633,8 @@ impl GoogleRpcStatus {
     ///
     /// Enforces [`MAX_STATUS_DETAILS`] on `details` and shares a single aggregate unknown-field
     /// count ([`MAX_UNKNOWN_FIELDS`]) and byte ([`MAX_UNKNOWN_FIELD_BYTES`]) budget across the
-    /// outer `GoogleRpcStatus` and all nested [`ProtobufAny`] details.
+    /// outer `GoogleRpcStatus` and all nested [`ProtobufAny`] details, stripping tolerated
+    /// unknown fields without retaining or re-emitting them.
     ///
     /// # Errors
     ///
@@ -1788,7 +1651,6 @@ impl GoogleRpcStatus {
         let mut raw_code: Option<i32> = None;
         let mut message: Option<String> = None;
         let mut details = Vec::new();
-        let mut unknown_fields: Vec<UnknownField> = Vec::new();
         let mut total_unknown_count: usize = 0;
         let mut total_unknown_bytes: usize = 0;
         let mut cursor = ProtoFieldCursor::new(bytes);
@@ -1837,13 +1699,10 @@ impl GoogleRpcStatus {
                     )?);
                 }
                 _ => {
-                    push_unknown_field_bounded(
-                        &mut unknown_fields,
+                    account_unknown_field_budget(
                         &mut total_unknown_count,
                         &mut total_unknown_bytes,
-                        tag,
-                        wire_type,
-                        raw,
+                        raw.len(),
                     )?;
                 }
             }
@@ -1853,7 +1712,6 @@ impl GoogleRpcStatus {
             code,
             message: message.unwrap_or_default(),
             details,
-            unknown_fields,
         })
     }
 
@@ -1999,7 +1857,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_carrier_roundtrip_unknown_preservation_and_fail_closed_checks() {
+    fn canonical_carrier_roundtrip_unknown_rejection_and_fail_closed_checks() {
         for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha512] {
             let carrier = CanonicalCarrier::build_verified(
                 "AgentHello",
@@ -2019,44 +1877,41 @@ mod tests {
                 assert_eq!(c.critical_extensions(), &["ext.a".to_string()]);
                 assert!(c.parse_json().is_ok());
 
-                let mut wire = c.encode();
-                // Append unknown varint (tag 90), fixed64 (tag 91), fixed32 (tag 92), bytes (tag 93).
-                let unknowns = [
-                    UnknownField {
-                        tag: 90,
-                        wire_type: WireType::Varint,
-                        raw_value: alloc::vec![0x07],
-                    },
-                    UnknownField {
-                        tag: 91,
-                        wire_type: WireType::Fixed64,
-                        raw_value: alloc::vec![1, 2, 3, 4, 5, 6, 7, 8],
-                    },
-                    UnknownField {
-                        tag: 92,
-                        wire_type: WireType::Fixed32,
-                        raw_value: alloc::vec![9, 10, 11, 12],
-                    },
-                    UnknownField {
-                        tag: 93,
-                        wire_type: WireType::LengthDelimited,
-                        raw_value: b"opaque".to_vec(),
-                    },
-                ];
-                for u in &unknowns {
-                    u.encode_into(&mut wire);
-                }
-
+                let wire = c.encode();
                 let decoded = CanonicalCarrier::decode_and_verify(
                     &wire,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "AgentHello",
                     &["ext.a"],
                 );
-                assert!(decoded.is_ok());
+                assert_eq!(decoded, Ok(c.clone()));
                 if let Ok(d) = decoded {
-                    assert_eq!(d.unknown_fields(), &unknowns);
                     assert_eq!(d.encode(), wire);
+                }
+
+                // Unknown carrier tags fail closed across every Proto3 wire type.
+                let unknown_cases: [(u32, WireType, &[u8]); 4] = [
+                    (90, WireType::Varint, &[0x07]),
+                    (91, WireType::Fixed64, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                    (92, WireType::Fixed32, &[9, 10, 11, 12]),
+                    (93, WireType::LengthDelimited, b"opaque"),
+                ];
+                for (tag, wire_type, payload) in unknown_cases {
+                    let mut with_unknown = wire.clone();
+                    encode_tag(tag, wire_type, &mut with_unknown);
+                    if wire_type == WireType::LengthDelimited {
+                        encode_varint_u64(payload.len() as u64, &mut with_unknown);
+                    }
+                    with_unknown.extend_from_slice(payload);
+                    assert_eq!(
+                        CanonicalCarrier::decode_and_verify(
+                            &with_unknown,
+                            DEFAULT_MAX_MESSAGE_BYTES,
+                            "AgentHello",
+                            &["ext.a"],
+                        ),
+                        Err(ProtoError::UnknownCarrierField { tag })
+                    );
                 }
 
                 // Unknown critical extension rejected.
@@ -2206,7 +2061,6 @@ mod tests {
                 digest_bytes: matching_digest,
                 request_id: "req-1".to_string(),
                 critical_extensions: Vec::new(),
-                unknown_fields: Vec::new(),
             };
             assert_eq!(
                 CanonicalCarrier::decode_and_verify(
@@ -2364,8 +2218,6 @@ mod tests {
                 RpcPackage::MunioAgentV1.error_carrier_type_url()
             );
             assert!(!st.details()[0].value().is_empty());
-            assert!(st.details()[0].unknown_fields().is_empty());
-            assert!(st.unknown_fields().is_empty());
             assert_eq!(
                 st.extract_verified_error_detail(
                     RpcPackage::MunioAgentV1,
@@ -2489,7 +2341,8 @@ mod tests {
                 reason: "invalid_field_number"
             })
         );
-        // Exceeding MAX_UNKNOWN_FIELDS rejected.
+        // Exceeding MAX_UNKNOWN_FIELDS rejected on interop decoders, and rejected immediately as
+        // an unknown carrier tag on strict Munio carriers.
         let mut too_many = Vec::new();
         for i in 0..=MAX_UNKNOWN_FIELDS {
             let tag = 100u32 + (i as u32);
@@ -2498,6 +2351,16 @@ mod tests {
         }
         assert_eq!(
             ErrorCarrier::decode_and_verify(&too_many, DEFAULT_MAX_MESSAGE_BYTES),
+            Err(ProtoError::UnknownCarrierField { tag: 100 })
+        );
+        assert_eq!(
+            ProtobufAny::decode(&too_many, DEFAULT_MAX_MESSAGE_BYTES),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_unknown_fields"
+            })
+        );
+        assert_eq!(
+            GoogleRpcStatus::decode(&too_many, DEFAULT_MAX_MESSAGE_BYTES),
             Err(ProtoError::LimitExceeded {
                 limit: "max_unknown_fields"
             })
@@ -2568,7 +2431,8 @@ mod tests {
             })
         );
 
-        // Exceeding MAX_UNKNOWN_FIELD_BYTES rejected.
+        // Exceeding MAX_UNKNOWN_FIELD_BYTES rejected on interop decoders, and rejected as unknown
+        // tag on strict Munio carriers.
         let mut big_unknown = Vec::new();
         encode_bytes_field(
             100,
@@ -2577,6 +2441,16 @@ mod tests {
         );
         assert_eq!(
             ErrorCarrier::decode_and_verify(&big_unknown, DEFAULT_MAX_MESSAGE_BYTES),
+            Err(ProtoError::UnknownCarrierField { tag: 100 })
+        );
+        assert_eq!(
+            ProtobufAny::decode(&big_unknown, DEFAULT_MAX_MESSAGE_BYTES),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_unknown_field_bytes"
+            })
+        );
+        assert_eq!(
+            GoogleRpcStatus::decode(&big_unknown, DEFAULT_MAX_MESSAGE_BYTES),
             Err(ProtoError::LimitExceeded {
                 limit: "max_unknown_field_bytes"
             })
@@ -2821,7 +2695,6 @@ mod tests {
                 digest_bytes: raw_bad_digest,
                 request_id: "r".to_string(),
                 critical_extensions: Vec::new(),
-                unknown_fields: Vec::new(),
             };
             assert_eq!(
                 CanonicalCarrier::decode_any_schema_and_verify(
@@ -2844,7 +2717,6 @@ mod tests {
                 digest_bytes: raw_bad_json_digest,
                 request_id: "r".to_string(),
                 critical_extensions: Vec::new(),
-                unknown_fields: Vec::new(),
             };
             assert_eq!(
                 CanonicalCarrier::decode_any_schema_and_verify(
@@ -2984,11 +2856,10 @@ mod tests {
             })
         );
 
-        // ErrorCarrier size limit, wire type, duplicate tag 7, missing tag 7, unknown fields.
+        // ErrorCarrier size limit, wire type, duplicate tag 7, missing tag 7, reserved & unknown tags.
         if let Ok(ec) = ErrorCarrier::from_detail(&base) {
             assert!(!ec.error_detail_bytes().is_empty());
-            assert!(ec.unknown_fields().is_empty());
-            let mut wire = ec.encode();
+            let wire = ec.encode();
             assert_eq!(
                 ErrorCarrier::decode_and_verify(&wire, 4),
                 Err(ProtoError::MessageTooLarge {
@@ -2996,19 +2867,22 @@ mod tests {
                     limit: 4
                 })
             );
-            // Unknown field preserved & re-encoded.
-            let unk = UnknownField {
-                tag: 77,
-                wire_type: WireType::Varint,
-                raw_value: alloc::vec![5],
-            };
-            unk.encode_into(&mut wire);
-            let decoded_unk = ErrorCarrier::decode_and_verify(&wire, DEFAULT_MAX_MESSAGE_BYTES);
-            assert!(decoded_unk.is_ok());
-            if let Ok((dec_ec, _)) = decoded_unk {
-                assert_eq!(dec_ec.unknown_fields(), &[unk]);
-                assert_eq!(dec_ec.encode(), wire);
+            // Schema-reserved tags 1..=6 and arbitrary unknown tag 77 fail closed.
+            for reserved_tag in 1u32..=6 {
+                let mut with_reserved = wire.clone();
+                encode_bytes_field(reserved_tag, b"smuggled", &mut with_reserved);
+                assert_eq!(
+                    ErrorCarrier::decode_and_verify(&with_reserved, DEFAULT_MAX_MESSAGE_BYTES),
+                    Err(ProtoError::UnknownCarrierField { tag: reserved_tag })
+                );
             }
+            let mut with_unknown = wire.clone();
+            encode_tag(77, WireType::Varint, &mut with_unknown);
+            with_unknown.push(5);
+            assert_eq!(
+                ErrorCarrier::decode_and_verify(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES),
+                Err(ProtoError::UnknownCarrierField { tag: 77 })
+            );
             // Duplicate tag 7.
             let mut dup7 = ec.encode();
             encode_bytes_field(7, ec.error_detail_bytes(), &mut dup7);
@@ -3033,7 +2907,7 @@ mod tests {
             })
         );
 
-        // ResponseCarrier size limit, wire types, duplicates, unknown fields & accessors.
+        // ResponseCarrier size limit, wire types, duplicates, unknown-tag rejection & accessors.
         if let Ok(carrier) = CanonicalCarrier::build_verified(
             "DurableAck",
             r#"{"ack":1}"#,
@@ -3042,9 +2916,8 @@ mod tests {
             &[],
         ) {
             let resp = ResponseCarrier::success(carrier);
-            let mut wire = resp.encode();
+            let wire = resp.encode();
             assert!(matches!(resp.outcome(), ResponseOutcome::Success(_)));
-            assert!(resp.unknown_fields().is_empty());
             assert_eq!(
                 ResponseCarrier::decode_and_verify(&wire, 4, "DurableAck", &[]),
                 Err(ProtoError::MessageTooLarge {
@@ -3052,21 +2925,18 @@ mod tests {
                     limit: 4
                 })
             );
-            let unk = UnknownField {
-                tag: 88,
-                wire_type: WireType::Fixed32,
-                raw_value: alloc::vec![1, 2, 3, 4],
-            };
-            unk.encode_into(&mut wire);
-            if let Ok(dec) = ResponseCarrier::decode_and_verify(
-                &wire,
-                DEFAULT_MAX_MESSAGE_BYTES,
-                "DurableAck",
-                &[],
-            ) {
-                assert_eq!(dec.unknown_fields(), &[unk]);
-                assert_eq!(dec.encode(), wire);
-            }
+            let mut with_unknown = wire;
+            encode_tag(88, WireType::Fixed32, &mut with_unknown);
+            with_unknown.extend_from_slice(&[1, 2, 3, 4]);
+            assert_eq!(
+                ResponseCarrier::decode_and_verify(
+                    &with_unknown,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    "DurableAck",
+                    &[],
+                ),
+                Err(ProtoError::UnknownCarrierField { tag: 88 })
+            );
             let mut dup1 = resp.encode();
             dup1.extend_from_slice(&resp.encode());
             assert_eq!(
@@ -3110,7 +2980,7 @@ mod tests {
         }
 
         // ProtobufAny edge cases: empty encode/decode, size limit, wrong wire type, duplicate
-        // singular tags, and unknown-field preservation.
+        // singular tags, and bounded accept-and-strip unknown-field handling.
         let empty_any = match ProtobufAny::new("", Vec::new()) {
             Ok(a) => a,
             Err(_) => return,
@@ -3142,30 +3012,21 @@ mod tests {
                 Err(ProtoError::DuplicateCarrierField { tag })
             );
         }
-        let any_unk = UnknownField {
-            tag: 9,
-            wire_type: WireType::Varint,
-            raw_value: alloc::vec![1],
-        };
-        let mut any_with_unk = match ProtobufAny::new("t", b"v".to_vec()) {
-            Ok(a) => match a.encode(64) {
-                Ok(b) => b,
-                Err(_) => return,
-            },
+        let clean_any = match ProtobufAny::new("t", b"v".to_vec()) {
+            Ok(a) => a,
             Err(_) => return,
         };
-        any_unk.encode_into(&mut any_with_unk);
+        let clean_any_wire = match clean_any.encode(64) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut any_with_unk = clean_any_wire.clone();
+        encode_tag(9, WireType::Varint, &mut any_with_unk);
+        any_with_unk.push(1);
         let decoded_any = ProtobufAny::decode(&any_with_unk, 64);
-        assert_eq!(
-            decoded_any,
-            Ok(ProtobufAny {
-                type_url: "t".to_string(),
-                value: b"v".to_vec(),
-                unknown_fields: alloc::vec![any_unk],
-            })
-        );
+        assert_eq!(decoded_any, Ok(clean_any));
         if let Ok(a) = decoded_any {
-            assert_eq!(a.encode(64), Ok(any_with_unk));
+            assert_eq!(a.encode(64), Ok(clean_any_wire));
         }
 
         // GoogleRpcStatus edge cases: Ok/empty encode, size limit, wire types, duplicate singular
@@ -3276,10 +3137,21 @@ mod tests {
             GoogleRpcStatus::decode(&st_exact_shared_count, DEFAULT_MAX_MESSAGE_BYTES);
         assert!(decoded_shared_ok.is_ok());
         if let Ok(s) = decoded_shared_ok {
-            assert_eq!(s.unknown_fields.len(), 32);
             assert_eq!(s.details.len(), 2);
-            assert_eq!(s.details[0].unknown_fields.len(), 16);
-            assert_eq!(s.details[1].unknown_fields.len(), 16);
+            assert_eq!(
+                s.details[0],
+                ProtobufAny {
+                    type_url: String::new(),
+                    value: Vec::new(),
+                }
+            );
+            assert_eq!(
+                s.details[1],
+                ProtobufAny {
+                    type_url: String::new(),
+                    value: Vec::new(),
+                }
+            );
         }
 
         // One extra outer unknown pushes outer+inner to MAX_UNKNOWN_FIELDS + 1.
@@ -3341,13 +3213,9 @@ mod tests {
                 limit: "max_unknown_field_bytes"
             })
         );
-        let st_unk_field = UnknownField {
-            tag: 99,
-            wire_type: WireType::Varint,
-            raw_value: alloc::vec![1],
-        };
         let mut st_unk = Vec::new();
-        st_unk_field.encode_into(&mut st_unk);
+        encode_tag(99, WireType::Varint, &mut st_unk);
+        st_unk.push(1);
         let decoded_st_unk = GoogleRpcStatus::decode(&st_unk, 64);
         assert_eq!(
             decoded_st_unk,
@@ -3355,11 +3223,10 @@ mod tests {
                 code: GrpcStatusCode::Ok,
                 message: String::new(),
                 details: Vec::new(),
-                unknown_fields: alloc::vec![st_unk_field],
             })
         );
         if let Ok(s) = decoded_st_unk {
-            assert_eq!(s.encode(64), Ok(st_unk));
+            assert_eq!(s.encode(64), Ok(Vec::new()));
         }
     }
 
@@ -3383,21 +3250,35 @@ mod tests {
             Ok((&[9u8, 10, 11, 12][..], 4))
         );
 
-        // push_unknown_field at exact MAX_UNKNOWN_FIELD_BYTES.
-        let mut unk_fields = Vec::new();
+        // account_unknown_field_budget at exact MAX_UNKNOWN_FIELD_BYTES and MAX_UNKNOWN_FIELDS.
+        let mut unk_count = 0usize;
         let mut unk_bytes = 0usize;
-        let max_unk_payload = alloc::vec![0xABu8; MAX_UNKNOWN_FIELD_BYTES];
         assert_eq!(
-            push_unknown_field(
-                &mut unk_fields,
-                &mut unk_bytes,
-                99,
-                WireType::LengthDelimited,
-                &max_unk_payload,
-            ),
+            account_unknown_field_budget(&mut unk_count, &mut unk_bytes, MAX_UNKNOWN_FIELD_BYTES),
             Ok(())
         );
+        assert_eq!(unk_count, 1);
         assert_eq!(unk_bytes, MAX_UNKNOWN_FIELD_BYTES);
+        assert_eq!(
+            account_unknown_field_budget(&mut unk_count, &mut unk_bytes, 1),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_unknown_field_bytes"
+            })
+        );
+        let mut count_only = 0usize;
+        let mut bytes_zero = 0usize;
+        for _ in 0..MAX_UNKNOWN_FIELDS {
+            assert_eq!(
+                account_unknown_field_budget(&mut count_only, &mut bytes_zero, 0),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            account_unknown_field_budget(&mut count_only, &mut bytes_zero, 0),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_unknown_fields"
+            })
+        );
 
         // parse_utf8_bounded at exact MAX_FIELD_STRING_BYTES.
         let max_str = "a".repeat(MAX_FIELD_STRING_BYTES);
@@ -3607,8 +3488,7 @@ mod tests {
             Err(ProtoError::LimitExceeded { limit: "type_url" })
         );
 
-        // GoogleRpcStatus::new enforces MAX_STATUS_DETAILS and aggregate nested unknown-field
-        // count and byte budgets across decoded ProtobufAny details.
+        // GoogleRpcStatus::new enforces MAX_STATUS_DETAILS.
         let empty_detail = match ProtobufAny::new("", Vec::new()) {
             Ok(a) => a,
             Err(_) => return,
@@ -3632,47 +3512,8 @@ mod tests {
             })
         );
 
-        let build_decoded_any_with_unknowns =
-            |count: usize, payload_len: usize| -> Option<ProtobufAny> {
-                let mut buf = Vec::new();
-                let val = alloc::vec![0xCDu8; payload_len];
-                for i in 0..count {
-                    let tag = 10u32 + (i as u32);
-                    if payload_len == 0 {
-                        encode_tag(tag, WireType::Varint, &mut buf);
-                        buf.push(1);
-                    } else {
-                        encode_bytes_field(tag, &val, &mut buf);
-                    }
-                }
-                ProtobufAny::decode(&buf, DEFAULT_MAX_MESSAGE_BYTES).ok()
-            };
-        if let (Some(any32), Some(any33)) = (
-            build_decoded_any_with_unknowns(32, 0),
-            build_decoded_any_with_unknowns(33, 0),
-        ) {
-            assert_eq!(any32.unknown_fields().len(), 32);
-            assert!(
-                GoogleRpcStatus::new(
-                    GrpcStatusCode::Internal,
-                    "exact count",
-                    alloc::vec![any32.clone(), any32.clone()],
-                )
-                .is_ok()
-            );
-            assert_eq!(
-                GoogleRpcStatus::new(
-                    GrpcStatusCode::Internal,
-                    "over count",
-                    alloc::vec![any33, any32],
-                ),
-                Err(ProtoError::LimitExceeded {
-                    limit: "max_unknown_fields"
-                })
-            );
-        }
-
-        // GoogleRpcStatus::unknown_fields exposes preserved unknown wire fields.
+        // GoogleRpcStatus::decode tolerates and strips bounded unknown wire fields without
+        // retaining or re-emitting them.
         let mut status_with_unknown = Vec::new();
         encode_tag(1, WireType::Varint, &mut status_with_unknown);
         encode_varint_u64(
@@ -3684,35 +3525,15 @@ mod tests {
         encode_varint_u64(7, &mut status_with_unknown);
         let decoded_status_res =
             GoogleRpcStatus::decode(&status_with_unknown, DEFAULT_MAX_MESSAGE_BYTES);
-        assert!(decoded_status_res.is_ok());
+        let expected_clean =
+            GoogleRpcStatus::new(GrpcStatusCode::Internal, "with-unknown", Vec::new());
+        assert_eq!(decoded_status_res, expected_clean);
         if let Ok(decoded_status) = decoded_status_res {
-            assert_eq!(decoded_status.unknown_fields().len(), 1);
-            assert_eq!(decoded_status.unknown_fields()[0].tag, 9);
-        }
-        let half_unk = MAX_UNKNOWN_FIELD_BYTES / 2;
-        if let (Some(any_half_a), Some(any_half_b), Some(any_half_plus_one)) = (
-            build_decoded_any_with_unknowns(1, half_unk),
-            build_decoded_any_with_unknowns(1, MAX_UNKNOWN_FIELD_BYTES - half_unk),
-            build_decoded_any_with_unknowns(1, (MAX_UNKNOWN_FIELD_BYTES - half_unk) + 1),
-        ) {
-            assert!(
-                GoogleRpcStatus::new(
-                    GrpcStatusCode::Internal,
-                    "exact bytes",
-                    alloc::vec![any_half_a.clone(), any_half_b],
-                )
-                .is_ok()
-            );
-            assert_eq!(
-                GoogleRpcStatus::new(
-                    GrpcStatusCode::Internal,
-                    "over bytes",
-                    alloc::vec![any_half_a, any_half_plus_one],
-                ),
-                Err(ProtoError::LimitExceeded {
-                    limit: "max_unknown_field_bytes"
-                })
-            );
+            let clean_wire = decoded_status.encode(DEFAULT_MAX_MESSAGE_BYTES);
+            assert!(clean_wire.is_ok());
+            if let Ok(clean_wire) = clean_wire {
+                assert!(clean_wire.len() < status_with_unknown.len());
+            }
         }
 
         // Oversized multibyte diagnostic values are bounded at construction across wire errors

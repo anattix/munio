@@ -4,6 +4,7 @@
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::fmt;
 
 use munio_contracts::digest::Sha512Digest;
@@ -48,7 +49,11 @@ impl WireCounter {
     ///
     /// Returns [`ProtoError::InvalidCounter`] for any non-canonical or overflowing input.
     pub fn parse(raw: &str) -> Result<Self, ProtoError> {
-        let bytes = raw.as_bytes();
+        Self::parse_bytes(raw.as_bytes())
+    }
+
+    /// Parse a strict ASCII decimal wire counter from raw bytes.
+    fn parse_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
         if bytes.is_empty() {
             return Err(ProtoError::InvalidCounter);
         }
@@ -69,24 +74,30 @@ impl WireCounter {
         Ok(Self(acc))
     }
 
-    /// Format this counter as a canonical decimal wire string matching `^(0|[1-9][0-9]*)$`.
-    #[must_use]
-    pub fn to_decimal_string(self) -> String {
+    /// Format this counter as canonical ASCII decimal bytes in the tail `&buf[start..]`.
+    fn format_decimal_bytes(self, buf: &mut [u8; 20]) -> usize {
         let mut n = self.0;
-        let mut digits = [0u8; 20];
-        let mut len = 0usize;
+        let mut pos = buf.len();
         loop {
+            pos -= 1;
             let q = n / 10;
             let r = (n - q * 10) as u8;
-            digits[len] = b'0' + r;
-            len += 1;
+            buf[pos] = b'0' + r;
             n = q;
             if n == 0 {
                 break;
             }
         }
-        let mut out = String::with_capacity(len);
-        for &digit in digits[..len].iter().rev() {
+        pos
+    }
+
+    /// Format this counter as a canonical decimal wire string matching `^(0|[1-9][0-9]*)$`.
+    #[must_use]
+    pub fn to_decimal_string(self) -> String {
+        let mut buf = [0u8; 20];
+        let start = self.format_decimal_bytes(&mut buf);
+        let mut out = String::with_capacity(buf.len() - start);
+        for &digit in &buf[start..] {
             out.push(char::from(digit));
         }
         out
@@ -387,6 +398,13 @@ pub struct AgentNegotiation {
     pub negotiated_schema_versions: Vec<String>,
     /// Intersected capabilities.
     pub negotiated_capabilities: Vec<String>,
+    /// Canonically sorted (strict ascending byte-lexicographic order), unique critical extensions
+    /// acknowledged by the authority from the originating [`AgentHello`].
+    ///
+    /// Acknowledgment establishes response consistency against `hello.critical_extensions` during
+    /// [`Self::verify_against_hello`]; it cannot by itself prove that a remote implementation
+    /// correctly executes every extension's runtime semantics.
+    pub negotiated_critical_extensions: Vec<String>,
     /// Negotiated cryptographic profile.
     pub crypto_profile: CryptoProfile,
     /// Negotiated application envelope suite.
@@ -469,6 +487,13 @@ impl AgentNegotiation {
             "negotiated_capabilities",
             "duplicate_negotiated_capability",
         )?;
+        validate_sorted_unique_strings(
+            &self.negotiated_critical_extensions,
+            MAX_CRITICAL_EXTENSIONS,
+            "negotiated_critical_extensions",
+            "duplicate_negotiated_critical_extension",
+            "unsorted_negotiated_critical_extensions",
+        )?;
         self.effective_limits.validate()?;
         let expected_label = derive_and_validate_crypto_assurance(
             self.crypto_profile,
@@ -493,7 +518,9 @@ impl AgentNegotiation {
     /// - `protocol_train` and `key_set_epoch` match `hello`,
     /// - `transport_binding`, `crypto_profile`, `envelope_suite`, and `signature_suite` were all
     ///   offered by `hello`,
-    /// - `negotiated_schema_versions` and `negotiated_capabilities` are subsets of `hello`, and
+    /// - `negotiated_schema_versions` and `negotiated_capabilities` are subsets of `hello`,
+    /// - `negotiated_critical_extensions` equals the canonical sorted set of
+    ///   `hello.critical_extensions`, and
     /// - `effective_limits` do not exceed `hello.requested_limits`.
     ///
     /// # Errors
@@ -562,6 +589,13 @@ impl AgentNegotiation {
                     reason: "negotiated_capability_not_offered",
                 });
             }
+        }
+        let mut expected_critical_extensions = hello.critical_extensions.clone();
+        expected_critical_extensions.sort_unstable();
+        if self.negotiated_critical_extensions != expected_critical_extensions {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "negotiated_critical_extensions_mismatch",
+            });
         }
         self.effective_limits
             .enforce_within_quota(&hello.requested_limits)?;
@@ -786,6 +820,9 @@ pub fn negotiate_agent_session(
     };
     effective_limits.enforce_within_quota(&policy.tenant_quota)?;
 
+    let mut negotiated_critical_extensions = hello.critical_extensions.clone();
+    negotiated_critical_extensions.sort_unstable();
+
     let negotiation = AgentNegotiation {
         session_id: policy.session_id.clone(),
         tenant_id: authenticated_peer.tenant_id.clone(),
@@ -794,6 +831,7 @@ pub fn negotiate_agent_session(
         transport_binding,
         negotiated_schema_versions,
         negotiated_capabilities,
+        negotiated_critical_extensions,
         crypto_profile: policy.active_profile,
         envelope_suite: policy.selected_envelope_suite,
         signature_suite: policy.selected_signature_suite,
@@ -851,6 +889,38 @@ fn validate_unique_strings(
         if !seen.insert(item.as_str()) {
             return Err(ProtoError::ProtocolIncompatible { reason: dup_reason });
         }
+    }
+    Ok(())
+}
+
+fn validate_sorted_unique_strings(
+    items: &[String],
+    max_len: usize,
+    field: &'static str,
+    dup_reason: &'static str,
+    unsorted_reason: &'static str,
+) -> Result<(), ProtoError> {
+    if items.len() > max_len {
+        return Err(ProtoError::LimitExceeded { limit: field });
+    }
+    let mut prev: Option<&[u8]> = None;
+    for item in items {
+        validate_non_empty_id(item, field)?;
+        let bytes = item.as_bytes();
+        if let Some(prev_bytes) = prev {
+            match prev_bytes.cmp(bytes) {
+                Ordering::Equal => {
+                    return Err(ProtoError::ProtocolIncompatible { reason: dup_reason });
+                }
+                Ordering::Greater => {
+                    return Err(ProtoError::ProtocolIncompatible {
+                        reason: unsorted_reason,
+                    });
+                }
+                Ordering::Less => {}
+            }
+        }
+        prev = Some(bytes);
     }
     Ok(())
 }
@@ -1092,26 +1162,101 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(24)]
     fn kani_wire_counter_strict_decimal_roundtrip() {
-        let raw_val = u64::from(kani::any::<u8>());
-        kani::assume(raw_val <= 99);
-        let c = WireCounter::new(raw_val);
-        let text = c.to_decimal_string();
-        assert_eq!(WireCounter::parse(&text), Ok(c));
-        assert!(!text.is_empty());
-        if text.len() > 1 {
-            assert_ne!(text.as_bytes()[0], b'0');
+        // 1. Inductive division/accumulation inverse holds across the entire u64 domain (0..=u64::MAX).
+        let any_u64: u64 = kani::any();
+        let q = any_u64 / 10;
+        let r = any_u64 - q * 10;
+        assert!(r < 10);
+        assert_eq!(
+            q.checked_mul(10).and_then(|v| v.checked_add(r)),
+            Some(any_u64)
+        );
+
+        // 2. End-to-end decimal format/parse roundtrip over all 1..=5 digit values (0..=65_535).
+        let low_val = u64::from(kani::any::<u16>());
+        let low_counter = WireCounter::new(low_val);
+        let mut low_buf = [0u8; 20];
+        let low_start = low_counter.format_decimal_bytes(&mut low_buf);
+        let low_bytes = &low_buf[low_start..];
+        assert_eq!(WireCounter::parse_bytes(low_bytes), Ok(low_counter));
+        assert!(!low_bytes.is_empty() && low_bytes.len() <= 5);
+        if low_bytes.len() > 1 {
+            assert_ne!(low_bytes[0], b'0');
         }
 
-        // Any two-char string starting with '0' must be rejected.
+        // 3. End-to-end 20-digit ceiling neighborhood roundtrip (u64::MAX - 65_535..=u64::MAX).
+        let high_delta = u64::from(kani::any::<u16>());
+        let high_counter = WireCounter::new(u64::MAX - high_delta);
+        let mut high_buf = [0u8; 20];
+        let high_start = high_counter.format_decimal_bytes(&mut high_buf);
+        let high_bytes = &high_buf[high_start..];
+        assert_eq!(WireCounter::parse_bytes(high_bytes), Ok(high_counter));
+        assert_eq!(high_bytes.len(), 20);
+        assert_ne!(high_bytes[0], b'0');
+
+        // 4. Public `to_decimal_string` / `parse` String surface on low symbolic boundary.
+        assert_eq!(
+            WireCounter::parse(&WireCounter::new(0).to_decimal_string()),
+            Ok(WireCounter::new(0))
+        );
+        assert_eq!(
+            WireCounter::parse(&WireCounter::new(99).to_decimal_string()),
+            Ok(WireCounter::new(99))
+        );
+
+        // 5. Any two-byte sequence starting with '0' must be rejected.
         let second: u8 = kani::any();
-        let buf = [b'0', second];
-        if let Ok(s) = core::str::from_utf8(&buf) {
-            assert_eq!(WireCounter::parse(s), Err(ProtoError::InvalidCounter));
+        assert_eq!(
+            WireCounter::parse_bytes(&[b'0', second]),
+            Err(ProtoError::InvalidCounter)
+        );
+        kani::cover!(low_val == 0, "zero counter roundtrip");
+        kani::cover!(high_delta == 0, "u64::MAX counter roundtrip");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_wire_counter_overflow_rejection() {
+        // Exact u64::MAX ("18446744073709551615") and immediate successor ("18446744073709551616")
+        // plus symbolic 20-digit boundary tail.
+        let last_digit: u8 = kani::any();
+        kani::assume(last_digit.is_ascii_digit());
+        let mut boundary = *b"18446744073709551610";
+        boundary[19] = last_digit;
+        if last_digit <= b'5' {
+            let expected = 18_446_744_073_709_551_610u64 + u64::from(last_digit - b'0');
+            assert_eq!(
+                WireCounter::parse_bytes(&boundary),
+                Ok(WireCounter::new(expected))
+            );
+        } else {
+            assert_eq!(
+                WireCounter::parse_bytes(&boundary),
+                Err(ProtoError::InvalidCounter)
+            );
         }
-        kani::cover!(raw_val == 0, "zero counter roundtrip");
-        kani::cover!(raw_val == 99, "multi-digit counter roundtrip");
+        kani::cover!(last_digit == b'5', "exact u64::MAX accepted");
+        kani::cover!(last_digit == b'6', "exact u64::MAX + 1 rejected");
+
+        // Any 21-digit canonical decimal integer (leading digit '1'..='9') strictly overflows u64.
+        let mut buf21 = [b'0'; 21];
+        let mut idx = 0usize;
+        while idx < 21 {
+            let d: u8 = kani::any();
+            if idx == 0 {
+                kani::assume((b'1'..=b'9').contains(&d));
+            } else {
+                kani::assume(d.is_ascii_digit());
+            }
+            buf21[idx] = d;
+            idx += 1;
+        }
+        assert_eq!(
+            WireCounter::parse_bytes(&buf21),
+            Err(ProtoError::InvalidCounter)
+        );
     }
 
     #[kani::proof]
@@ -1287,6 +1432,7 @@ mod tests {
             assert_eq!(n.assurance_label, AssuranceLabel::FullDiversity);
             assert_eq!(n.negotiated_schema_versions, vec!["1.1", "1.0"]);
             assert_eq!(n.negotiated_capabilities, vec!["work.watch"]);
+            assert_eq!(n.negotiated_critical_extensions, vec!["ext.core"]);
             assert_eq!(n.profile_exception_ref, None);
             assert_eq!(
                 n.validate(policy.min_key_set_epoch, policy.current_key_set_epoch),
@@ -2035,6 +2181,18 @@ mod tests {
                 MAX_HELLO_SCHEMA_VERSIONS
             );
             assert_eq!(n.negotiated_capabilities.len(), MAX_HELLO_CAPABILITIES);
+            assert_eq!(
+                n.negotiated_critical_extensions.len(),
+                MAX_CRITICAL_EXTENSIONS
+            );
+            assert_eq!(
+                n.verify_against_hello(
+                    &hello,
+                    policy.min_key_set_epoch,
+                    policy.current_key_set_epoch
+                ),
+                Ok(())
+            );
         }
 
         // Exact max_len succeeds in validate_unique_bounded; max_len + 1 fails with LimitExceeded.
@@ -2135,7 +2293,7 @@ mod tests {
             })
         );
 
-        let mut too_many_caps = base_neg;
+        let mut too_many_caps = base_neg.clone();
         too_many_caps.negotiated_capabilities = (0..=MAX_HELLO_CAPABILITIES)
             .map(|i| alloc::format!("cap.{i}"))
             .collect();
@@ -2143,6 +2301,60 @@ mod tests {
             too_many_caps.validate(floor, current),
             Err(ProtoError::LimitExceeded {
                 limit: "negotiated_capabilities"
+            })
+        );
+
+        // Critical extensions collection: empty vec valid; empty entry, duplicate, unsorted,
+        // overlong, and > MAX_CRITICAL_EXTENSIONS rejected.
+        let mut empty_exts = base_neg.clone();
+        empty_exts.negotiated_critical_extensions.clear();
+        assert_eq!(empty_exts.validate(floor, current), Ok(()));
+
+        let mut empty_ext_entry = base_neg.clone();
+        empty_ext_entry.negotiated_critical_extensions = vec![String::new()];
+        assert_eq!(
+            empty_ext_entry.validate(floor, current),
+            Err(ProtoError::MissingRequiredField {
+                field: "negotiated_critical_extensions"
+            })
+        );
+
+        let mut dup_ext = base_neg.clone();
+        dup_ext.negotiated_critical_extensions = vec!["ext.a".to_string(), "ext.a".to_string()];
+        assert_eq!(
+            dup_ext.validate(floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_negotiated_critical_extension"
+            })
+        );
+
+        let mut unsorted_ext = base_neg.clone();
+        unsorted_ext.negotiated_critical_extensions =
+            vec!["ext.b".to_string(), "ext.a".to_string()];
+        assert_eq!(
+            unsorted_ext.validate(floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "unsorted_negotiated_critical_extensions"
+            })
+        );
+
+        let mut long_ext = base_neg.clone();
+        long_ext.negotiated_critical_extensions = vec!["z".repeat(MAX_FIELD_STRING_BYTES + 1)];
+        assert_eq!(
+            long_ext.validate(floor, current),
+            Err(ProtoError::LimitExceeded {
+                limit: "negotiated_critical_extensions"
+            })
+        );
+
+        let mut too_many_exts = base_neg;
+        too_many_exts.negotiated_critical_extensions = (0..=MAX_CRITICAL_EXTENSIONS)
+            .map(|i| alloc::format!("ext.{i:02}"))
+            .collect();
+        assert_eq!(
+            too_many_exts.validate(floor, current),
+            Err(ProtoError::LimitExceeded {
+                limit: "negotiated_critical_extensions"
             })
         );
     }
@@ -2304,6 +2516,62 @@ mod tests {
                 reason: "negotiated_capability_not_offered"
             })
         );
+
+        // Critical extensions acknowledgment: omitted, subset, extra, substituted, and
+        // multi-extension unsorted hello canonicalized to sorted acknowledgment.
+        let mut omitted_ext = base_neg.clone();
+        omitted_ext.negotiated_critical_extensions.clear();
+        assert_eq!(
+            omitted_ext.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "negotiated_critical_extensions_mismatch"
+            })
+        );
+
+        let mut extra_ext = base_neg.clone();
+        extra_ext.negotiated_critical_extensions =
+            vec!["ext.core".to_string(), "ext.extra".to_string()];
+        assert_eq!(
+            extra_ext.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "negotiated_critical_extensions_mismatch"
+            })
+        );
+
+        let mut wrong_ext = base_neg.clone();
+        wrong_ext.negotiated_critical_extensions = vec!["ext.other".to_string()];
+        assert_eq!(
+            wrong_ext.verify_against_hello(&hello, floor, current),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "negotiated_critical_extensions_mismatch"
+            })
+        );
+
+        let mut multi_hello = hello.clone();
+        multi_hello.critical_extensions = vec!["ext.zeta".to_string(), "ext.alpha".to_string()];
+        let mut multi_policy = policy.clone();
+        multi_policy.supported_critical_extensions =
+            vec!["ext.alpha".to_string(), "ext.zeta".to_string()];
+        let multi_neg = negotiate_agent_session(&multi_hello, &peer, &multi_policy);
+        assert!(multi_neg.is_ok());
+        if let Ok(mut mn) = multi_neg {
+            assert_eq!(
+                mn.negotiated_critical_extensions,
+                vec!["ext.alpha", "ext.zeta"]
+            );
+            assert_eq!(
+                mn.verify_against_hello(&multi_hello, floor, current),
+                Ok(())
+            );
+            // Dropping one required extension fails verification.
+            mn.negotiated_critical_extensions = vec!["ext.alpha".to_string()];
+            assert_eq!(
+                mn.verify_against_hello(&multi_hello, floor, current),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "negotiated_critical_extensions_mismatch"
+                })
+            );
+        }
 
         // effective_limits exceeding hello.requested_limits.
         let mut widened_limits = base_neg;
