@@ -12719,8 +12719,9 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
     );
     fs::remove_file(&legacy_md).map_err(|e| format!("remove legacy.md: {e}"))?;
 
-    // Undeclared label in `.github/dependabot.yml` fails closed, and sequence-entry block-scalar
-    // siblings or flow mappings in optional `.github/dependabot.yaml` fail closed.
+    // Undeclared label in `.github/dependabot.yml` fails closed, cooldown bypass keys in
+    // `.github/dependabot.yml` fail closed, and any alternate `.github/dependabot.yaml` fails
+    // closed as a forbidden Dependabot config path.
     let dependabot_path = seed.join(".github/dependabot.yml");
     let orig_dependabot =
         fs::read_to_string(&dependabot_path).map_err(|e| format!("read dependabot: {e}"))?;
@@ -12738,40 +12739,35 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
             && err.contains("kind/missing"),
         "unexpected error: {err}"
     );
+    for bypass in [
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 7\n      exclude:\n        - \"actions/*\"\n    open-pull-requests-limit: 1\n",
+        "version: 2\nupdates:\n  - package-ecosystem: \"github-actions\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 7\n      semver-major-days: 0\n    open-pull-requests-limit: 1\n",
+    ] {
+        fs::write(&dependabot_path, bypass)
+            .map_err(|e| format!("write cooldown-bypass dependabot: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str)
+            .err()
+            .ok_or_else(|| "expected dependabot-cooldown-mismatch".to_owned())?;
+        assert_eq!(err, "dependabot-cooldown-mismatch");
+    }
     fs::write(&dependabot_path, &orig_dependabot)
         .map_err(|e| format!("restore dependabot: {e}"))?;
 
     let dependabot_yaml_path = seed.join(".github/dependabot.yaml");
-    fs::write(
-        &dependabot_yaml_path,
-        "version: 2\nupdates:\n  - description: |\n      text\n    labels: [\"kind/after-block\"]\n",
-    )
-    .map_err(|e| format!("write block-scalar sibling dependabot.yaml: {e}"))?;
+    fs::write(&dependabot_yaml_path, &orig_dependabot)
+        .map_err(|e| format!("write alternate dependabot.yaml: {e}"))?;
     let err = run_policy_check_clean_env(seed_str)
         .err()
-        .ok_or_else(|| "expected undeclared-yaml-label after seq block scalar".to_owned())?;
+        .ok_or_else(|| "expected forbidden-dependabot-config-path on dependabot.yaml".to_owned())?;
     assert!(
-        err.starts_with("undeclared-yaml-label: ")
-            && err.contains(".github/dependabot.yaml")
-            && err.contains("kind/after-block"),
-        "unexpected error: {err}"
-    );
-    fs::write(
-        &dependabot_yaml_path,
-        "version: 2\nupdates:\n  - { package-ecosystem: cargo, labels: [\"kind/nope\"] }\n",
-    )
-    .map_err(|e| format!("write flow-mapping dependabot.yaml: {e}"))?;
-    let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
-        "expected invalid-yaml-labels failure on flow-mapping dependabot.yaml".to_owned()
-    })?;
-    assert!(
-        err.starts_with("invalid-yaml-labels: ") && err.contains(".github/dependabot.yaml"),
+        err.starts_with("forbidden-dependabot-config-path: ")
+            && err.contains(".github/dependabot.yaml"),
         "unexpected error: {err}"
     );
     fs::remove_file(&dependabot_yaml_path).map_err(|e| format!("remove dependabot.yaml: {e}"))?;
 
     // Optional `.github/release.{yml,yaml}` validates declared labels (admitting `*` wildcard),
-    // while failing closed on undeclared labels and non-regular paths.
+    // including sequence-entry block-scalar siblings and flow-mapping rejection.
     for rel in [".github/release.yml", ".github/release.yaml"] {
         let release_path = seed.join(rel);
         fs::write(
@@ -12798,7 +12794,37 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
         fs::remove_file(&release_path).map_err(|e| format!("remove {rel}: {e}"))?;
     }
 
-    // Dangling optional-file symlink fails closed with path context instead of being skipped.
+    let release_yaml_path = seed.join(".github/release.yaml");
+    fs::write(
+        &release_yaml_path,
+        "changelog:\n  categories:\n    - title: |\n        text\n      labels: [\"kind/after-block\"]\n",
+    )
+    .map_err(|e| format!("write block-scalar sibling release.yaml: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected undeclared-yaml-label after seq block scalar".to_owned())?;
+    assert!(
+        err.starts_with("undeclared-yaml-label: ")
+            && err.contains(".github/release.yaml")
+            && err.contains("kind/after-block"),
+        "unexpected error: {err}"
+    );
+    fs::write(
+        &release_yaml_path,
+        "changelog:\n  categories:\n    - { title: Bad, labels: [\"kind/nope\"] }\n",
+    )
+    .map_err(|e| format!("write flow-mapping release.yaml: {e}"))?;
+    let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+        "expected invalid-yaml-labels failure on flow-mapping release.yaml".to_owned()
+    })?;
+    assert!(
+        err.starts_with("invalid-yaml-labels: ") && err.contains(".github/release.yaml"),
+        "unexpected error: {err}"
+    );
+    fs::remove_file(&release_yaml_path).map_err(|e| format!("remove release.yaml: {e}"))?;
+
+    // Dangling optional-file symlink fails closed with path context instead of being skipped,
+    // and dangling `.github/dependabot.yaml` symlink fails closed as a forbidden Dependabot path.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -12807,15 +12833,29 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
         symlink(seed.join("does-not-exist.yml"), &dangling_dep)
             .map_err(|e| format!("symlink dangling dependabot.yaml: {e}"))?;
         let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
-            "expected unsupported-label-config-path on dangling symlink".to_owned()
+            "expected forbidden-dependabot-config-path on dangling dependabot.yaml".to_owned()
         })?;
         assert!(
-            err.starts_with("unsupported-label-config-path: ")
+            err.starts_with("forbidden-dependabot-config-path: ")
                 && err.contains(".github/dependabot.yaml"),
             "unexpected error: {err}"
         );
         fs::remove_file(&dangling_dep)
             .map_err(|e| format!("remove dangling dependabot.yaml symlink: {e}"))?;
+
+        let dangling_rel = seed.join(".github/release.yaml");
+        symlink(seed.join("does-not-exist.yml"), &dangling_rel)
+            .map_err(|e| format!("symlink dangling release.yaml: {e}"))?;
+        let err = run_policy_check_clean_env(seed_str).err().ok_or_else(|| {
+            "expected unsupported-label-config-path on dangling release.yaml".to_owned()
+        })?;
+        assert!(
+            err.starts_with("unsupported-label-config-path: ")
+                && err.contains(".github/release.yaml"),
+            "unexpected error: {err}"
+        );
+        fs::remove_file(&dangling_rel)
+            .map_err(|e| format!("remove dangling release.yaml symlink: {e}"))?;
     }
 
     // Standalone CR and Unicode line separators fail closed across YAML and Markdown issue
@@ -13480,8 +13520,15 @@ fn deps_age_cli_subcommand_checks_live_repo_head_and_rejects_bad_args() -> Resul
             .mode(0o755)
             .open(&fake_git)
             .map_err(|e| format!("create fake git: {e}"))?;
-        writeln!(f, "#!/bin/sh\ncat \"{}\"", base_lock_path.display())
-            .map_err(|e| format!("write fake git: {e}"))?;
+        writeln!(
+            f,
+            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *:Cargo.lock) cat \"{}\" ;;\n  *:ci/gates.toml) cat \"{}\" ;;\n  *:governance/exceptions.toml) cat \"{}\" ;;\n  *:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac",
+            base_lock_path.display(),
+            seed.join("ci/gates.toml").display(),
+            seed.join("governance/exceptions.toml").display(),
+            seed.join("governance/identities.toml").display(),
+        )
+        .map_err(|e| format!("write fake git: {e}"))?;
         drop(f);
 
         let path_env = match std::env::var_os("PATH") {

@@ -1119,7 +1119,6 @@ pub(crate) fn validate_repo_labels_contract(
 
     for (rel, allow_wildcard) in [
         (".github/dependabot.yml", false),
-        (".github/dependabot.yaml", false),
         (".github/release.yml", true),
         (".github/release.yaml", true),
     ] {
@@ -1857,27 +1856,26 @@ updates:
         )
         .map_err(|e| format!("restore bug.yml: {e}"))?;
 
-        // Optional dependabot.{yml,yaml} pass when valid, fail when referencing undeclared label
-        for dep_rel in [".github/dependabot.yml", ".github/dependabot.yaml"] {
-            fs::write(
-                root.join(dep_rel),
-                "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels:\n      - \"kind/bug\"\n",
-            )
-            .map_err(|e| format!("write {dep_rel}: {e}"))?;
-            validate_repo_labels_contract(root, &policy)?;
+        // Canonical dependabot.yml passes when valid, fails when referencing undeclared label
+        let dep_rel = ".github/dependabot.yml";
+        fs::write(
+            root.join(dep_rel),
+            "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels:\n      - \"kind/bug\"\n",
+        )
+        .map_err(|e| format!("write {dep_rel}: {e}"))?;
+        validate_repo_labels_contract(root, &policy)?;
 
-            fs::write(
-                root.join(dep_rel),
-                "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels:\n      - \"kind/unknown\"\n",
-            )
-            .map_err(|e| format!("write bad {dep_rel}: {e}"))?;
-            assert_err_code(
-                validate_repo_labels_contract(root, &policy),
-                "undeclared-yaml-label",
-                &format!("{dep_rel}: kind/unknown"),
-            );
-            fs::remove_file(root.join(dep_rel)).map_err(|e| format!("rm {dep_rel}: {e}"))?;
-        }
+        fs::write(
+            root.join(dep_rel),
+            "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels:\n      - \"kind/unknown\"\n",
+        )
+        .map_err(|e| format!("write bad {dep_rel}: {e}"))?;
+        assert_err_code(
+            validate_repo_labels_contract(root, &policy),
+            "undeclared-yaml-label",
+            &format!("{dep_rel}: kind/unknown"),
+        );
+        fs::remove_file(root.join(dep_rel)).map_err(|e| format!("rm {dep_rel}: {e}"))?;
 
         // Undeclared label in .yaml issue template fails closed with file context
         fs::write(
@@ -2391,20 +2389,19 @@ labels: [kind/bug]
         fs::remove_file(&wildcard_template)
             .map_err(|e| format!("remove wildcard template: {e}"))?;
 
-        for rel in [".github/dependabot.yml", ".github/dependabot.yaml"] {
-            let dep_path = root.join(rel);
-            fs::write(
-                &dep_path,
-                "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels: [\"*\"]\n",
-            )
-            .map_err(|e| format!("write wildcard {rel}: {e}"))?;
-            assert_err_code(
-                validate_repo_labels_contract(root, &policy),
-                "undeclared-yaml-label",
-                &format!("{rel}: *"),
-            );
-            fs::remove_file(&dep_path).map_err(|e| format!("remove wildcard {rel}: {e}"))?;
-        }
+        let dep_rel = ".github/dependabot.yml";
+        let dep_path = root.join(dep_rel);
+        fs::write(
+            &dep_path,
+            "version: 2\nupdates:\n  - package-ecosystem: cargo\n    labels: [\"*\"]\n",
+        )
+        .map_err(|e| format!("write wildcard {dep_rel}: {e}"))?;
+        assert_err_code(
+            validate_repo_labels_contract(root, &policy),
+            "undeclared-yaml-label",
+            &format!("{dep_rel}: *"),
+        );
+        fs::remove_file(&dep_path).map_err(|e| format!("remove wildcard {dep_rel}: {e}"))?;
 
         // Dangling optional-file symlinks and live symlinks are never silently skipped.
         #[cfg(unix)]
@@ -2413,7 +2410,6 @@ labels: [kind/bug]
 
             for rel in [
                 ".github/dependabot.yml",
-                ".github/dependabot.yaml",
                 ".github/release.yml",
                 ".github/release.yaml",
             ] {

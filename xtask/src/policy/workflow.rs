@@ -3581,10 +3581,6 @@ fn validate_workflow_job_permissions_for_file(file_name: &str, yaml: &str) -> Re
     Ok(())
 }
 
-fn validate_workflow_job_permissions(yaml: &str) -> Result<(), String> {
-    validate_workflow_job_permissions_for_file("", yaml)
-}
-
 /// Reject empty, blank, whitespace-padded, control-character, non-single-space, or dynamic
 /// expression (`${{ ... }}`) job/check context names so ownership and uniqueness comparisons
 /// operate exclusively on statically literal context identities.
@@ -4300,8 +4296,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     validate_workflow_jobs_env(pr_metadata_yml)?;
     validate_workflow_cache_contract("ci.yml", &ci_top, ci_yml)?;
     validate_workflow_cache_contract("pr-metadata.yml", &meta_top, pr_metadata_yml)?;
-    validate_workflow_job_permissions(ci_yml)?;
-    validate_workflow_job_permissions(pr_metadata_yml)?;
+    validate_workflow_job_permissions_for_file("ci.yml", ci_yml)?;
+    validate_workflow_job_permissions_for_file("pr-metadata.yml", pr_metadata_yml)?;
     Ok(())
 }
 
@@ -4373,7 +4369,7 @@ pub(crate) fn validate_scheduled_workflow_bindings(
         return Err("missing-scheduled-governance-job".to_owned());
     }
     validate_workflow_cache_contract("scheduled.yml", &sched_top, scheduled_yml)?;
-    validate_workflow_job_permissions(scheduled_yml)?;
+    validate_workflow_job_permissions_for_file("scheduled.yml", scheduled_yml)?;
     Ok(())
 }
 
@@ -10389,13 +10385,20 @@ jobs:
         }
 
         // Inherited permissions, explicit read/none mappings, `read-all`, and `{}` are accepted
-        // identically by both `job_has_read_only_permissions` and `validate_workflow_job_permissions`.
+        // identically by `job_has_read_only_permissions` and
+        // `validate_workflow_job_permissions_for_file` across read-only workflows.
+        let readonly_workflows = ["ci.yml", "pr-metadata.yml", "scheduled.yml"];
         for valid_job_doc in [
             "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
             "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      actions: none\n    steps:\n      - run: echo ok\n",
             "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions:\n  contents: read\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions: read-all\n    steps:\n      - run: echo ok\n",
         ] {
-            assert_eq!(validate_workflow_job_permissions(valid_job_doc), Ok(()));
+            for wf in readonly_workflows {
+                assert_eq!(
+                    validate_workflow_job_permissions_for_file(wf, valid_job_doc),
+                    Ok(())
+                );
+            }
             let parsed_jobs = parse_workflow_jobs_raw(valid_job_doc, JobParseMode::AllJobsEnvAudit);
             assert!(
                 parsed_jobs
@@ -10407,7 +10410,9 @@ jobs:
             let doc = format!(
                 "name: S\non:\n  schedule:\n    - cron: '0 4 * * 1'\npermissions: {{}}\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    {empty_job_perm}\n    steps:\n      - run: echo ok\n"
             );
-            assert_eq!(validate_workflow_job_permissions(&doc), Ok(()));
+            for wf in readonly_workflows {
+                assert_eq!(validate_workflow_job_permissions_for_file(wf, &doc), Ok(()));
+            }
             let parsed_jobs = parse_workflow_jobs_raw(&doc, JobParseMode::AllJobsEnvAudit);
             assert!(parsed_jobs.as_ref().is_ok_and(|jobs| jobs.len() == 1
                 && jobs[0].1.permissions_empty_map
@@ -10423,10 +10428,12 @@ jobs:
             "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: write\n    steps:\n      - run: echo ok\n",
             "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: unknown\n    steps:\n      - run: echo ok\n",
         ] {
-            assert_eq!(
-                validate_workflow_job_permissions(bad_job_perm),
-                Err("forbidden-job-permission".to_owned())
-            );
+            for wf in readonly_workflows {
+                assert_eq!(
+                    validate_workflow_job_permissions_for_file(wf, bad_job_perm),
+                    Err("forbidden-job-permission".to_owned())
+                );
+            }
             let parsed_jobs = parse_workflow_jobs_raw(bad_job_perm, JobParseMode::AllJobsEnvAudit);
             assert!(
                 parsed_jobs
@@ -10435,13 +10442,15 @@ jobs:
             );
         }
         assert_eq!(
-            validate_workflow_job_permissions(
+            validate_workflow_job_permissions_for_file(
+                "ci.yml",
                 "name: S\njobs:\n  scan:\n    runs-on: ubuntu-24.04\n    permissions: { contents: read }\n    steps:\n      - run: echo ok\n"
             ),
             Err("unsupported-workflow-yaml".to_owned())
         );
         assert!(
-            validate_workflow_job_permissions(
+            validate_workflow_job_permissions_for_file(
+                "ci.yml",
                 "name: S\njobs:\n  scan:\n    bad-prop: 1\n    steps:\n      - run: echo ok\n"
             )
             .is_err()

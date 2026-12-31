@@ -1978,38 +1978,145 @@ fn unquote_dependabot_scalar(raw: &str) -> Result<&str, String> {
     if let Some(rest) = trimmed.strip_prefix('"') {
         return rest
             .strip_suffix('"')
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.contains('"'))
             .ok_or_else(|| "invalid-dependabot-config".to_owned());
     }
     if let Some(rest) = trimmed.strip_prefix('\'') {
         return rest
             .strip_suffix('\'')
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.contains('\''))
             .ok_or_else(|| "invalid-dependabot-config".to_owned());
+    }
+    if trimmed.starts_with(['{', '[', '|', '>', '&', '*', '!'])
+        || trimmed.contains(['{', '}', '[', ']'])
+    {
+        return Err("invalid-dependabot-config".to_owned());
     }
     Ok(trimmed)
 }
 
-/// Validate `.github/dependabot.yml` against `ci/gates.toml`:
+/// Reject `.github/dependabot.yaml` (any entry type including symlinks) so only the
+/// canonical `.github/dependabot.yml` configuration can exist in the repository.
+pub(crate) fn validate_no_alternate_dependabot_path(repo_root: &Path) -> Result<(), String> {
+    let alt = repo_root.join(".github/dependabot.yaml");
+    match fs::symlink_metadata(&alt) {
+        Ok(_) => Err("forbidden-dependabot-config-path: .github/dependabot.yaml".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("read {}: {err}", alt.display())),
+    }
+}
+
+/// Validate `.github/dependabot.yml` against `ci/gates.toml` using a strict closed schema:
 /// - requires `version: 2` and at least one `updates` entry;
+/// - admits only allowlisted entry keys (`package-ecosystem`, `directory`, `schedule`,
+///   `cooldown`, `open-pull-requests-limit`, `labels`, `groups`);
 /// - forbids any `package-ecosystem` other than `"github-actions"` (for example `"cargo"`);
-/// - requires `directory: "/"`, `open-pull-requests-limit >= 1`, and `cooldown.default-days`
-///   matching `[dependency_updates].minimum_publish_age_days`.
+/// - requires `directory: "/"`, `open-pull-requests-limit >= 1`, and a closed `cooldown`
+///   mapping containing exclusively `default-days` matching
+///   `[dependency_updates].minimum_publish_age_days` (rejecting `include`, `exclude`,
+///   SemVer overrides, or unknown keys).
 pub(crate) fn validate_dependabot_policy(
     dependabot_yml: &str,
     gates_toml: &str,
 ) -> Result<(), String> {
     let expected_cooldown = crate::deps_age::parse_minimum_publish_age_days(gates_toml)?;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SubSection {
+        None,
+        Cooldown,
+        Schedule,
+        Labels,
+        Groups,
+    }
+
     #[derive(Default)]
     struct UpdateEntry {
+        seen_keys: BTreeSet<String>,
         ecosystem: Option<String>,
         directory: Option<String>,
         cooldown_days: Option<u64>,
         pr_limit: Option<u64>,
+        saw_schedule: bool,
+        schedule_keys: BTreeSet<String>,
+        schedule_interval: Option<String>,
+        saw_labels: bool,
+        label_count: usize,
+        saw_groups: bool,
+        seen_groups: BTreeSet<String>,
+        active_group: Option<String>,
+        active_group_in_patterns: bool,
+        active_group_pattern_count: usize,
     }
 
-    let finalize_entry = |entry: UpdateEntry| -> Result<(), String> {
+    let finish_active_group = |entry: &mut UpdateEntry| -> Result<(), String> {
+        if entry.active_group.take().is_some() {
+            if !entry.active_group_in_patterns || entry.active_group_pattern_count == 0 {
+                return Err("invalid-dependabot-config".to_owned());
+            }
+            entry.active_group_in_patterns = false;
+            entry.active_group_pattern_count = 0;
+        }
+        Ok(())
+    };
+
+    let apply_entry_field = |entry: &mut UpdateEntry,
+                             key: &str,
+                             val: &str,
+                             sub_section: &mut SubSection|
+     -> Result<(), String> {
+        let key = key.trim();
+        if !entry.seen_keys.insert(key.to_owned()) {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        *sub_section = SubSection::None;
+        match key {
+            "package-ecosystem" => {
+                entry.ecosystem = Some(unquote_dependabot_scalar(val)?.to_owned());
+            }
+            "directory" => {
+                entry.directory = Some(unquote_dependabot_scalar(val)?.to_owned());
+            }
+            "open-pull-requests-limit" => {
+                let parsed = unquote_dependabot_scalar(val)?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid-dependabot-config".to_owned())?;
+                entry.pr_limit = Some(parsed);
+            }
+            "cooldown" => {
+                if !val.trim().is_empty() {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                *sub_section = SubSection::Cooldown;
+            }
+            "schedule" => {
+                if !val.trim().is_empty() {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                entry.saw_schedule = true;
+                *sub_section = SubSection::Schedule;
+            }
+            "labels" => {
+                if !val.trim().is_empty() {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                entry.saw_labels = true;
+                *sub_section = SubSection::Labels;
+            }
+            "groups" => {
+                if !val.trim().is_empty() {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                entry.saw_groups = true;
+                *sub_section = SubSection::Groups;
+            }
+            _ => return Err("invalid-dependabot-config".to_owned()),
+        }
+        Ok(())
+    };
+
+    let finalize_entry = |mut entry: UpdateEntry| -> Result<(), String> {
+        finish_active_group(&mut entry)?;
         let eco = entry
             .ecosystem
             .ok_or_else(|| "invalid-dependabot-config".to_owned())?;
@@ -2022,6 +2129,15 @@ pub(crate) fn validate_dependabot_policy(
         if !entry.pr_limit.is_some_and(|n| n >= 1) {
             return Err("invalid-dependabot-config".to_owned());
         }
+        if entry.saw_schedule && entry.schedule_interval.is_none() {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        if entry.saw_labels && entry.label_count == 0 {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        if entry.saw_groups && entry.seen_groups.is_empty() {
+            return Err("invalid-dependabot-config".to_owned());
+        }
         if entry.cooldown_days != Some(expected_cooldown) {
             return Err("dependabot-cooldown-mismatch".to_owned());
         }
@@ -2029,12 +2145,17 @@ pub(crate) fn validate_dependabot_policy(
     };
 
     let mut saw_version_2 = false;
+    let mut saw_updates = false;
     let mut in_updates = false;
-    let mut in_cooldown = false;
+    let mut sub_section = SubSection::None;
     let mut current: Option<UpdateEntry> = None;
     let mut entry_count = 0usize;
 
     for raw_line in dependabot_yml.lines() {
+        if raw_line.contains('\r') || raw_line.contains('\u{2028}') || raw_line.contains('\u{2029}')
+        {
+            return Err("invalid-dependabot-config".to_owned());
+        }
         let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
         if raw_line[indent..].starts_with('\t') {
             return Err("invalid-dependabot-config".to_owned());
@@ -2048,7 +2169,7 @@ pub(crate) fn validate_dependabot_policy(
             return Err("invalid-dependabot-config".to_owned());
         }
         if indent == 0 {
-            in_cooldown = false;
+            sub_section = SubSection::None;
             if let Some(prev) = current.take() {
                 finalize_entry(prev)?;
                 entry_count = entry_count.saturating_add(1);
@@ -2065,9 +2186,10 @@ pub(crate) fn validate_dependabot_policy(
                     saw_version_2 = true;
                 }
                 "updates" => {
-                    if !val.trim().is_empty() {
+                    if saw_updates || !val.trim().is_empty() {
                         return Err("invalid-dependabot-config".to_owned());
                     }
+                    saw_updates = true;
                     in_updates = true;
                 }
                 _ => return Err("invalid-dependabot-config".to_owned()),
@@ -2077,10 +2199,11 @@ pub(crate) fn validate_dependabot_policy(
         if !in_updates {
             return Err("invalid-dependabot-config".to_owned());
         }
-        if indent == 2
-            && let Some(rest) = trimmed.strip_prefix("- ")
-        {
-            in_cooldown = false;
+        if indent == 2 {
+            let Some(rest) = trimmed.strip_prefix("- ") else {
+                return Err("invalid-dependabot-config".to_owned());
+            };
+            sub_section = SubSection::None;
             if let Some(prev) = current.take() {
                 finalize_entry(prev)?;
                 entry_count = entry_count.saturating_add(1);
@@ -2089,24 +2212,7 @@ pub(crate) fn validate_dependabot_policy(
             let Some((key, val)) = rest.trim().split_once(':') else {
                 return Err("invalid-dependabot-config".to_owned());
             };
-            match key.trim() {
-                "package-ecosystem" => {
-                    entry.ecosystem = Some(unquote_dependabot_scalar(val)?.to_owned());
-                }
-                "directory" => {
-                    entry.directory = Some(unquote_dependabot_scalar(val)?.to_owned());
-                }
-                "open-pull-requests-limit" => {
-                    let parsed = unquote_dependabot_scalar(val)?
-                        .parse::<u64>()
-                        .map_err(|_| "invalid-dependabot-config".to_owned())?;
-                    entry.pr_limit = Some(parsed);
-                }
-                "cooldown" if val.trim().is_empty() => {
-                    in_cooldown = true;
-                }
-                _ => {}
-            }
+            apply_entry_field(&mut entry, key, val, &mut sub_section)?;
             current = Some(entry);
             continue;
         }
@@ -2114,45 +2220,25 @@ pub(crate) fn validate_dependabot_policy(
             return Err("invalid-dependabot-config".to_owned());
         };
         if indent == 4 {
-            in_cooldown = false;
+            finish_active_group(entry)?;
             let Some((key, val)) = trimmed.split_once(':') else {
                 return Err("invalid-dependabot-config".to_owned());
             };
-            match key.trim() {
-                "package-ecosystem" => {
-                    if entry.ecosystem.is_some() {
-                        return Err("invalid-dependabot-config".to_owned());
-                    }
-                    entry.ecosystem = Some(unquote_dependabot_scalar(val)?.to_owned());
+            apply_entry_field(entry, key, val, &mut sub_section)?;
+            continue;
+        }
+        match sub_section {
+            SubSection::None => return Err("invalid-dependabot-config".to_owned()),
+            SubSection::Cooldown => {
+                if indent != 6 {
+                    return Err("dependabot-cooldown-mismatch".to_owned());
                 }
-                "directory" => {
-                    if entry.directory.is_some() {
-                        return Err("invalid-dependabot-config".to_owned());
-                    }
-                    entry.directory = Some(unquote_dependabot_scalar(val)?.to_owned());
+                let Some((key, val)) = trimmed.split_once(':') else {
+                    return Err("dependabot-cooldown-mismatch".to_owned());
+                };
+                if key.trim() != "default-days" {
+                    return Err("dependabot-cooldown-mismatch".to_owned());
                 }
-                "open-pull-requests-limit" => {
-                    if entry.pr_limit.is_some() {
-                        return Err("invalid-dependabot-config".to_owned());
-                    }
-                    let parsed = unquote_dependabot_scalar(val)?
-                        .parse::<u64>()
-                        .map_err(|_| "invalid-dependabot-config".to_owned())?;
-                    entry.pr_limit = Some(parsed);
-                }
-                "cooldown" => {
-                    if !val.trim().is_empty() || entry.cooldown_days.is_some() {
-                        return Err("invalid-dependabot-config".to_owned());
-                    }
-                    in_cooldown = true;
-                }
-                _ => {}
-            }
-        } else if indent == 6 && in_cooldown {
-            let Some((key, val)) = trimmed.split_once(':') else {
-                return Err("invalid-dependabot-config".to_owned());
-            };
-            if key.trim() == "default-days" {
                 if entry.cooldown_days.is_some() {
                     return Err("invalid-dependabot-config".to_owned());
                 }
@@ -2161,6 +2247,84 @@ pub(crate) fn validate_dependabot_policy(
                     .map_err(|_| "dependabot-cooldown-mismatch".to_owned())?;
                 entry.cooldown_days = Some(parsed);
             }
+            SubSection::Schedule => {
+                if indent != 6 {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                let Some((key, val)) = trimmed.split_once(':') else {
+                    return Err("invalid-dependabot-config".to_owned());
+                };
+                let key = key.trim();
+                if !entry.schedule_keys.insert(key.to_owned()) {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                match key {
+                    "interval" => {
+                        let interval = unquote_dependabot_scalar(val)?;
+                        if !matches!(interval, "daily" | "weekly" | "monthly") {
+                            return Err("invalid-dependabot-config".to_owned());
+                        }
+                        entry.schedule_interval = Some(interval.to_owned());
+                    }
+                    "day" | "time" | "timezone" => {
+                        let _ = unquote_dependabot_scalar(val)?;
+                    }
+                    _ => return Err("invalid-dependabot-config".to_owned()),
+                }
+            }
+            SubSection::Labels => {
+                if indent != 6 {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                let Some(item) = trimmed.strip_prefix("- ") else {
+                    return Err("invalid-dependabot-config".to_owned());
+                };
+                let _ = unquote_dependabot_scalar(item)?;
+                entry.label_count = entry.label_count.saturating_add(1);
+            }
+            SubSection::Groups => match indent {
+                6 => {
+                    finish_active_group(entry)?;
+                    let Some((group_name, val)) = trimmed.split_once(':') else {
+                        return Err("invalid-dependabot-config".to_owned());
+                    };
+                    let group_name = group_name.trim();
+                    if !val.trim().is_empty()
+                        || group_name.is_empty()
+                        || !group_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        || !entry.seen_groups.insert(group_name.to_owned())
+                    {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    entry.active_group = Some(group_name.to_owned());
+                }
+                8 => {
+                    if entry.active_group.is_none() || entry.active_group_in_patterns {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    let Some((key, val)) = trimmed.split_once(':') else {
+                        return Err("invalid-dependabot-config".to_owned());
+                    };
+                    if key.trim() != "patterns" || !val.trim().is_empty() {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    entry.active_group_in_patterns = true;
+                }
+                10 => {
+                    if !entry.active_group_in_patterns {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    let Some(item) = trimmed.strip_prefix("- ") else {
+                        return Err("invalid-dependabot-config".to_owned());
+                    };
+                    let _ = unquote_dependabot_scalar(item)?;
+                    entry.active_group_pattern_count =
+                        entry.active_group_pattern_count.saturating_add(1);
+                }
+                _ => return Err("invalid-dependabot-config".to_owned()),
+            },
         }
     }
     if let Some(last) = current.take() {
@@ -3414,6 +3578,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let ci_yml = read_text(repo_root, ".github/workflows/ci.yml")?;
     let pr_metadata_yml = read_text(repo_root, ".github/workflows/pr-metadata.yml")?;
     let scheduled_yml = read_text(repo_root, ".github/workflows/scheduled.yml")?;
+    validate_no_alternate_dependabot_path(repo_root)?;
     let dependabot_yml = read_text(repo_root, ".github/dependabot.yml")?;
 
     validate_deny_bans(&deny_toml)?;
@@ -7405,6 +7570,63 @@ notes = "Delta review completed."
     }
 
     #[test]
+    fn unquote_dependabot_scalar_and_alternate_path_enforce_closed_rules() -> Result<(), String> {
+        assert_eq!(unquote_dependabot_scalar("plain"), Ok("plain"));
+        assert_eq!(unquote_dependabot_scalar("\"quoted\""), Ok("quoted"));
+        assert_eq!(unquote_dependabot_scalar("'single'"), Ok("single"));
+        for bad in [
+            "",
+            "   ",
+            "\"\"",
+            "\"a\"b\"",
+            "''",
+            "'a'b'",
+            "|block",
+            ">fold",
+            "&anchor",
+            "*alias",
+            "!tag",
+            "{inline: 1}",
+            "[item]",
+            "foo[0]",
+            "foo{bar}",
+        ] {
+            assert_eq!(
+                unquote_dependabot_scalar(bad),
+                Err("invalid-dependabot-config".to_owned()),
+                "expected invalid-dependabot-config for {bad:?}"
+            );
+        }
+
+        let dir = create_private_temp_dir("munio-alt-dependabot")?;
+        assert_eq!(validate_no_alternate_dependabot_path(dir.path()), Ok(()));
+
+        let gh_dir = dir.path().join(".github");
+        fs::create_dir_all(&gh_dir).map_err(|err| format!("mkdir: {err}"))?;
+        let alt_file = gh_dir.join("dependabot.yaml");
+        fs::write(&alt_file, "version: 2\n").map_err(|err| format!("write: {err}"))?;
+        assert_eq!(
+            validate_no_alternate_dependabot_path(dir.path()),
+            Err("forbidden-dependabot-config-path: .github/dependabot.yaml".to_owned())
+        );
+
+        #[cfg(unix)]
+        {
+            let not_dir_root = create_private_temp_dir("munio-alt-dependabot-notdir")?;
+            fs::write(not_dir_root.path().join(".github"), "not-a-dir\n")
+                .map_err(|err| format!("write: {err}"))?;
+            let non_not_found = validate_no_alternate_dependabot_path(not_dir_root.path());
+            assert!(
+                non_not_found
+                    .as_ref()
+                    .is_err_and(|msg| msg.starts_with("read ")),
+                "expected non-NotFound I/O error, got {non_not_found:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn validate_dependabot_policy_enforces_actions_only_and_cooldown_parity() {
         let gates = "[dependency_updates]\nminimum_publish_age_days = 7\n";
         let valid = "\
@@ -7419,6 +7641,10 @@ updates:
     open-pull-requests-limit: 1
     labels:
       - \"kind/dependency\"
+    groups:
+      gh-actions_1:
+        patterns:
+          - \"*\"
 ";
         assert_eq!(validate_dependabot_policy(valid, gates), Ok(()));
         // Single-quoted scalars and alternative first keys in `- ` list items remain valid.
@@ -7427,6 +7653,11 @@ version: 2
 updates:
   - directory: '/'
     package-ecosystem: 'github-actions'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+      time: '04:00'
+      timezone: 'UTC'
     open-pull-requests-limit: 1
     cooldown:
       default-days: 7
@@ -7457,38 +7688,121 @@ updates:
                 &cooldown_first.replace("  - cooldown:\n", "  - cooldown: inline\n"),
                 gates
             ),
-            Err("dependabot-cooldown-mismatch".to_owned())
+            Err("invalid-dependabot-config".to_owned())
         );
         assert_eq!(
             validate_dependabot_policy(&valid.replace("\"github-actions\"", "\"cargo\""), gates),
             Err("forbidden-dependabot-ecosystem".to_owned())
         );
-        assert_eq!(
-            validate_dependabot_policy(&valid.replace("default-days: 7", "default-days: 3"), gates),
-            Err("dependabot-cooldown-mismatch".to_owned())
-        );
-        assert_eq!(
-            validate_dependabot_policy(
-                &valid.replace("default-days: 7", "default-days: abc"),
-                gates
+        for cooldown_bypass in [
+            valid.replace("default-days: 7", "default-days: 3"),
+            valid.replace("default-days: 7", "default-days: abc"),
+            valid.replace("    cooldown:\n      default-days: 7\n", ""),
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      exclude:\n        - \"actions/*\"\n",
             ),
-            Err("dependabot-cooldown-mismatch".to_owned())
-        );
-        assert_eq!(
-            validate_dependabot_policy(
-                &valid.replace("    cooldown:\n      default-days: 7\n", ""),
-                gates
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      include:\n        - \"actions/*\"\n",
             ),
-            Err("dependabot-cooldown-mismatch".to_owned())
-        );
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      semver-major-days: 0\n",
+            ),
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      semver-minor-days: 0\n",
+            ),
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      semver-patch-days: 0\n",
+            ),
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      extra-cooldown-key: 1\n",
+            ),
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n        nested: 1\n",
+            ),
+            valid.replace("      default-days: 7\n", "      - 7\n"),
+        ] {
+            assert_eq!(
+                validate_dependabot_policy(&cooldown_bypass, gates),
+                Err("dependabot-cooldown-mismatch".to_owned()),
+                "expected dependabot-cooldown-mismatch for:\n{cooldown_bypass}"
+            );
+        }
         for bad in [
             valid.replace("version: 2", "version: 1"),
+            valid.replace("version: 2", "version: \r2"),
+            valid.replace("version: 2", &format!("version: {}2", '\u{2028}')),
+            valid.replace("version: 2", &format!("version: {}2", '\u{2029}')),
+            valid.replace("updates:\n", "updates: inline\n"),
+            format!("{valid}updates:\n"),
             valid.replace("directory: \"/\"", "directory: \"/sub\""),
             valid.replace("directory: \"/\"", "directory: ''"),
             valid.replace("open-pull-requests-limit: 1", "open-pull-requests-limit: 0"),
             valid.replace("open-pull-requests-limit: 1", "open-pull-requests-limit: x"),
             valid.replace("    cooldown:\n", "    cooldown: inline\n"),
+            valid.replace(
+                "      default-days: 7\n",
+                "      default-days: 7\n      default-days: 7\n",
+            ),
+            valid.replace(
+                "    open-pull-requests-limit: 1\n",
+                "    open-pull-requests-limit: 1\n    ignore:\n      - dependency-name: \"*\"\n",
+            ),
+            valid.replace(
+                "    open-pull-requests-limit: 1\n",
+                "    open-pull-requests-limit: 1\n    unknown-entry-key: \"x\"\n",
+            ),
+            valid.replace("interval: \"monthly\"", "interval: \"hourly\""),
+            valid.replace(
+                "    schedule:\n      interval: \"monthly\"\n",
+                "    schedule:\n",
+            ),
+            valid.replace(
+                "      interval: \"monthly\"\n",
+                "      interval: \"monthly\"\n      unknown-sched: 1\n",
+            ),
+            valid.replace(
+                "    labels:\n      - \"kind/dependency\"\n",
+                "    labels:\n",
+            ),
+            valid.replace("      - \"kind/dependency\"\n", "      key: value\n"),
+            valid.replace(
+                "    groups:\n      gh-actions_1:\n        patterns:\n          - \"*\"\n",
+                "    groups:\n",
+            ),
+            valid.replace(
+                "        patterns:\n          - \"*\"\n",
+                "        patterns:\n",
+            ),
+            valid.replace(
+                "        patterns:\n          - \"*\"\n",
+                "        other:\n          - \"*\"\n",
+            ),
+            valid.replace(
+                "          - \"*\"\n",
+                "          - \"*\"\n            deeper: 1\n",
+            ),
+            valid.replace("      gh-actions_1:\n", "      gh-actions_1: inline\n"),
+            valid.replace("      gh-actions_1:\n", "      :\n"),
+            valid.replace("      gh-actions_1:\n", "      bad.group:\n"),
+            format!("{valid}      gh-actions_1:\n        patterns:\n          - \"*\"\n"),
+            valid.replace("      gh-actions_1:\n", ""),
+            valid.replace(
+                "          - \"*\"\n",
+                "          - \"*\"\n        patterns:\n          - \"actions/*\"\n",
+            ),
+            valid.replace(
+                "    labels:\n      - \"kind/dependency\"\n",
+                "    labels: [\"kind/dependency\"]\n",
+            ),
             "version: 2\nupdates:\n".to_owned(),
+            "version: 2\nupdates:\nupdates:\n".to_owned(),
             "---\nversion: 2\nupdates:\n".to_owned(),
             format!("{valid}...\n"),
             format!("{valid}      ---\n"),
@@ -7499,6 +7813,8 @@ updates:
             format!("{valid}    open-pull-requests-limit: 2\n"),
             format!("{valid}    cooldown:\n      default-days: 7\n"),
             "version: 2\nunknown: 1\n".to_owned(),
+            "version: 2\nupdates:\n  unexpected: 1\n".to_owned(),
+            "version: 2\nupdates:\n  - unknown-first: 1\n".to_owned(),
         ] {
             assert_eq!(
                 validate_dependabot_policy(&bad, gates),

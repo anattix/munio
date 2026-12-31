@@ -423,12 +423,14 @@ fn fetch_crates_io_pubtime_with_bin(
     parse_crates_io_version_created_at(&body)
 }
 
-fn read_cargo_lock_at_rev_with_bin(
+fn read_git_file_at_rev_with_bin(
     git_bin: &Path,
     repo_root: &Path,
     diff_base: &str,
+    rel_path: &str,
+    err_code: &'static str,
 ) -> Result<String, String> {
-    let spec = format!("{diff_base}:Cargo.lock");
+    let spec = format!("{diff_base}:{rel_path}");
     let output = Command::new(git_bin)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -447,11 +449,11 @@ fn read_cargo_lock_at_rev_with_bin(
         .arg("show")
         .arg(&spec)
         .output()
-        .map_err(|_| "git-diff-base-cargo-lock-unavailable".to_owned())?;
+        .map_err(|_| err_code.to_owned())?;
     if !output.status.success() {
-        return Err("git-diff-base-cargo-lock-unavailable".to_owned());
+        return Err(err_code.to_owned());
     }
-    String::from_utf8(output.stdout).map_err(|_| "git-diff-base-cargo-lock-unavailable".to_owned())
+    String::from_utf8(output.stdout).map_err(|_| err_code.to_owned())
 }
 
 /// Evaluate the minimum publish-age rule over `added_or_changed` registry packages.
@@ -553,14 +555,32 @@ fn run_deps_age_check_with_bins(
         .map_err(|_| "system-clock-overflow".to_owned())?;
     let as_of_date = civil_from_unix_days(as_of_days);
 
-    let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
-        .map_err(|e| format!("io-error: {e}"))?;
+    // Read policy thresholds and approved `dependency-age` exceptions strictly from `diff_base`
+    // so a candidate PR cannot self-approve a bypass or weaken `minimum_publish_age_days` in the
+    // same change that introduces a freshly published crate.
+    let gates_toml = read_git_file_at_rev_with_bin(
+        git_bin,
+        repo_root,
+        diff_base,
+        "ci/gates.toml",
+        "git-diff-base-governance-unavailable",
+    )?;
     let min_age_days = parse_minimum_publish_age_days(&gates_toml)?;
 
-    let exceptions_toml = fs::read_to_string(repo_root.join("governance/exceptions.toml"))
-        .map_err(|e| format!("io-error: {e}"))?;
-    let identities_toml = fs::read_to_string(repo_root.join("governance/identities.toml"))
-        .map_err(|e| format!("io-error: {e}"))?;
+    let exceptions_toml = read_git_file_at_rev_with_bin(
+        git_bin,
+        repo_root,
+        diff_base,
+        "governance/exceptions.toml",
+        "git-diff-base-governance-unavailable",
+    )?;
+    let identities_toml = read_git_file_at_rev_with_bin(
+        git_bin,
+        repo_root,
+        diff_base,
+        "governance/identities.toml",
+        "git-diff-base-governance-unavailable",
+    )?;
     let validated_exceptions =
         validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, as_of_date)?;
     let active_dep_exceptions: Vec<ValidatedDependencyAgeException> = validated_exceptions
@@ -570,7 +590,13 @@ fn run_deps_age_check_with_bins(
 
     let head_lock_toml =
         fs::read_to_string(repo_root.join("Cargo.lock")).map_err(|e| format!("io-error: {e}"))?;
-    let base_lock_toml = read_cargo_lock_at_rev_with_bin(git_bin, repo_root, diff_base)?;
+    let base_lock_toml = read_git_file_at_rev_with_bin(
+        git_bin,
+        repo_root,
+        diff_base,
+        "Cargo.lock",
+        "git-diff-base-cargo-lock-unavailable",
+    )?;
     let base_pkgs = parse_cargo_lock_registry_packages(&base_lock_toml)?;
     let head_pkgs = parse_cargo_lock_registry_packages(&head_lock_toml)?;
     let changed = added_or_changed_registry_packages(&base_pkgs, &head_pkgs);
@@ -1055,14 +1081,26 @@ source = "git+https://example.com/repo.git"
         let ok_git = dir.path().join("fake-git-ok.sh");
         write_executable_script(&ok_git, b"#!/bin/sh\nprintf 'version = 4\\n'\n")?;
         assert_eq!(
-            read_cargo_lock_at_rev_with_bin(&ok_git, dir.path(), "HEAD"),
+            read_git_file_at_rev_with_bin(
+                &ok_git,
+                dir.path(),
+                "HEAD",
+                "Cargo.lock",
+                "git-diff-base-cargo-lock-unavailable",
+            ),
             Ok("version = 4\n".to_owned())
         );
 
         let fail_git = dir.path().join("fake-git-fail.sh");
         write_executable_script(&fail_git, b"#!/bin/sh\nexit 128\n")?;
         assert_eq!(
-            read_cargo_lock_at_rev_with_bin(&fail_git, dir.path(), "HEAD"),
+            read_git_file_at_rev_with_bin(
+                &fail_git,
+                dir.path(),
+                "HEAD",
+                "Cargo.lock",
+                "git-diff-base-cargo-lock-unavailable",
+            ),
             Err("git-diff-base-cargo-lock-unavailable".to_owned())
         );
         Ok(())
@@ -1162,10 +1200,30 @@ ignored = \"value\"
         fs::write(repo.join("Cargo.lock"), head_lock).map_err(|e| e.to_string())?;
 
         let base_lock_file = dir.path().join("base.lock");
+        let base_gates_file = dir.path().join("base-gates.toml");
+        let base_exc_file = dir.path().join("base-exceptions.toml");
+        let base_id_file = dir.path().join("base-identities.toml");
         fs::write(&base_lock_file, base_lock).map_err(|e| e.to_string())?;
+        fs::write(
+            &base_gates_file,
+            "[dependency_updates]\nminimum_publish_age_days = 7\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(&base_exc_file, "schema_version = 1\n").map_err(|e| e.to_string())?;
+        fs::write(
+            &base_id_file,
+            "schema_version = 1\n\n[roles]\nregistered = [\"lead\", \"security\"]\n",
+        )
+        .map_err(|e| e.to_string())?;
 
         let fake_git = dir.path().join("fake-git.sh");
-        let fake_git_body = format!("#!/bin/sh\ncat \"{}\"\n", base_lock_file.display());
+        let fake_git_body = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *:Cargo.lock) cat \"{}\" ;;\n  *:ci/gates.toml) cat \"{}\" ;;\n  *:governance/exceptions.toml) cat \"{}\" ;;\n  *:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac\n",
+            base_lock_file.display(),
+            base_gates_file.display(),
+            base_exc_file.display(),
+            base_id_file.display(),
+        );
         write_executable_script(&fake_git, fake_git_body.as_bytes())?;
 
         let fake_curl = dir.path().join("fake-curl.sh");
@@ -1218,10 +1276,8 @@ ignored = \"value\"
             Err("dependency-publish-age-unknown".to_owned())
         );
 
-        // 2. Active `kind = "dependency-age"` security exception exempts fresh crate.
-        fs::write(
-            repo.join("governance/exceptions.toml"),
-            "\
+        // 2a. PR-local (HEAD-only) self-added exception or lowered threshold cannot bypass base policy.
+        let dep_age_exc = "\
 schema_version = 1
 
 [[exceptions]]
@@ -1231,9 +1287,30 @@ version = \"2.0.0\"
 advisory = \"RUSTSEC-2026-0001\"
 approved_by_role = \"security\"
 expires = \"2026-09-20\"
-",
+";
+        fs::write(repo.join("governance/exceptions.toml"), dep_age_exc)
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            repo.join("ci/gates.toml"),
+            "[dependency_updates]\nminimum_publish_age_days = 0\n",
         )
         .map_err(|e| e.to_string())?;
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo,
+                "HEAD~1",
+                Some("2026-09-05T00:00:00Z"),
+                Some(&fixture_path),
+                true,
+                None,
+                &fake_git,
+                &fake_curl,
+            ),
+            Err("dependency-publish-age: fresh 2.0.0".to_owned())
+        );
+
+        // 2b. Active `kind = "dependency-age"` security exception present at `diff_base` exempts fresh crate.
+        fs::write(&base_exc_file, dep_age_exc).map_err(|e| e.to_string())?;
         run_deps_age_check_with_bins(
             &repo,
             "HEAD~1",
@@ -1244,9 +1321,15 @@ expires = \"2026-09-20\"
             &fake_git,
             &fake_curl,
         )?;
+        fs::write(&base_exc_file, "schema_version = 1\n").map_err(|e| e.to_string())?;
         fs::write(
             repo.join("governance/exceptions.toml"),
             "schema_version = 1\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            repo.join("ci/gates.toml"),
+            "[dependency_updates]\nminimum_publish_age_days = 7\n",
         )
         .map_err(|e| e.to_string())?;
 
