@@ -2165,9 +2165,6 @@ pub(crate) fn validate_dependabot_policy(
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "---" || trimmed == "..." {
-            return Err("invalid-dependabot-config".to_owned());
-        }
         if indent == 0 {
             sub_section = SubSection::None;
             if let Some(prev) = current.take() {
