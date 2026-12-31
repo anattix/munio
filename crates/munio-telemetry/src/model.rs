@@ -1424,11 +1424,41 @@ fn estimate_json_value_heap_bytes(value: &JsonValue) -> usize {
     }
 }
 
+/// Reject Unicode control (`Cc`), format (`Cf`), and line/paragraph separator (`Zl`/`Zp`)
+/// characters in printable telemetry fields.
+///
+/// The explicit code-point table enumerates all 170 Unicode `18.0.0` General Category `Cf`
+/// format characters (including `U+180E` Mongolian Vowel Separator, bidirectional controls,
+/// zero-width joiners/spaces, Arabic/Syriac/Kaithi/Egyptian/Shorthand/Musical format controls,
+/// and supplementary-plane Tag characters `U+E0001` and `U+E0020..=U+E007F`) alongside `Zl`/`Zp`
+/// (`U+2028..=U+2029`), while `char::is_control` covers all `Cc` characters. Non-`Cf`
+/// default-ignorable code points such as variation selectors (`Mn`) and printable international
+/// scripts remain permitted.
 fn is_disallowed_printable_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch as u32,
-            0x00AD | 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0001
+                | 0xE0020..=0xE007F
         )
 }
 
@@ -1484,9 +1514,9 @@ fn validate_nonzero_lower_hex(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BODY_OTLP_DEPTH, MAX_BODY_OTLP_NODES, MAX_BODY_OTLP_STRING_BYTES, RecordClass,
-        TelemetryRecord, account_body_nodes, account_body_strings, decimal_i64_len,
-        measure_otlp_any_value_recursive,
+        AttributeValue, MAX_BODY_OTLP_DEPTH, MAX_BODY_OTLP_NODES, MAX_BODY_OTLP_STRING_BYTES,
+        RecordClass, TelemetryError, TelemetryRecord, account_body_nodes, account_body_strings,
+        decimal_i64_len, measure_otlp_any_value_recursive,
     };
     use munio_contracts::mcj1::JsonValue;
     use std::collections::BTreeMap;
@@ -1913,6 +1943,214 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn printable_field_validation_enforces_complete_unicode_18_format_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Pin the toolchain Unicode version so any future upgrade forces review of the Cf table.
+        assert_eq!(char::UNICODE_VERSION, (18, 0, 0));
+
+        // Exhaustively verify all 21 Unicode 18.0.0 General Category Cf ranges plus Zl/Zp
+        // boundaries and Cc controls, alongside immediate non-Cf neighbors.
+        let disallowed_ranges: &[(u32, u32)] = &[
+            (0x00AD, 0x00AD),
+            (0x0600, 0x0605),
+            (0x061C, 0x061C),
+            (0x06DD, 0x06DD),
+            (0x070F, 0x070F),
+            (0x0890, 0x0891),
+            (0x08E2, 0x08E2),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x2028, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0001, 0xE0001),
+            (0xE0020, 0xE007F),
+        ];
+        for &(start, end) in disallowed_ranges {
+            for cp in start..=end {
+                let ch = char::from_u32(cp).ok_or("expected valid scalar in Cf/Zl/Zp table")?;
+                assert!(
+                    super::is_disallowed_printable_char(ch),
+                    "expected U+{cp:04X} to be disallowed"
+                );
+            }
+            if let Some(before) = start.checked_sub(1).and_then(char::from_u32)
+                && !before.is_control()
+                && !disallowed_ranges
+                    .iter()
+                    .any(|&(s, e)| (s..=e).contains(&(start - 1)))
+            {
+                assert!(
+                    !super::is_disallowed_printable_char(before),
+                    "expected neighbor U+{:04X} to remain allowed",
+                    start - 1
+                );
+            }
+            if let Some(after) = end.checked_add(1).and_then(char::from_u32)
+                && !after.is_control()
+                && !disallowed_ranges
+                    .iter()
+                    .any(|&(s, e)| (s..=e).contains(&(end + 1)))
+            {
+                assert!(
+                    !super::is_disallowed_printable_char(after),
+                    "expected neighbor U+{:04X} to remain allowed",
+                    end + 1
+                );
+            }
+        }
+        // Cc controls remain rejected.
+        for cp in [0x0000u32, 0x0009, 0x000A, 0x001F, 0x007F, 0x0085, 0x009F] {
+            let ch = char::from_u32(cp).ok_or("expected valid Cc scalar")?;
+            assert!(super::is_disallowed_printable_char(ch));
+        }
+
+        // End-to-end rejection across attribute values, actor fields, and process fields for
+        // U+180E (Mongolian Vowel Separator) and supplementary-plane Tag U+E0041.
+        for cp in [0x180Eu32, 0xE0041u32] {
+            let ch = char::from_u32(cp).ok_or("expected valid Cf scalar")?;
+            let poisoned = format!("ok{ch}tail");
+
+            assert!(matches!(
+                TelemetryRecord::new(
+                    "cf-attr",
+                    RecordClass::Audit,
+                    1_700_000_000_000_000_000,
+                    9,
+                    "INFO",
+                    JsonValue::Null,
+                    BTreeMap::from([("note".to_owned(), AttributeValue::String(poisoned.clone()))]),
+                    None,
+                    None,
+                    None,
+                ),
+                Err(TelemetryError::InvalidField {
+                    field: "attributes",
+                    ..
+                })
+            ));
+
+            assert!(matches!(
+                super::ProcessActor::new(Some(poisoned.clone()), None, None, None),
+                Err(TelemetryError::InvalidField {
+                    field: "actor.user_name",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                super::ProcessActor::new(None, Some(poisoned.clone()), None, None),
+                Err(TelemetryError::InvalidField {
+                    field: "actor.user_uid",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                super::ProcessActor::new(None, None, None, Some(poisoned.clone())),
+                Err(TelemetryError::InvalidField {
+                    field: "actor.process_name",
+                    ..
+                })
+            ));
+
+            let valid_actor =
+                super::ProcessActor::new(Some("ops".to_owned()), None, Some(42), None)?;
+            assert!(matches!(
+                super::ProcessObservationRecord::new(
+                    "proc-cf-name",
+                    1_700_000_000_000,
+                    super::ProcessAction::Start,
+                    100,
+                    Some(1),
+                    poisoned.clone(),
+                    "/usr/bin/muniod",
+                    "dev-1",
+                    valid_actor.clone(),
+                    None,
+                ),
+                Err(TelemetryError::InvalidField {
+                    field: "process_name",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                super::ProcessObservationRecord::new(
+                    "proc-cf-path",
+                    1_700_000_000_000,
+                    super::ProcessAction::Start,
+                    100,
+                    Some(1),
+                    "muniod",
+                    poisoned,
+                    "dev-1",
+                    valid_actor,
+                    None,
+                ),
+                Err(TelemetryError::InvalidField {
+                    field: "executable_path",
+                    ..
+                })
+            ));
+        }
+
+        // Legitimate international printable text and non-Cf variation selectors remain accepted.
+        let vs16 = char::from_u32(0xFE0F).ok_or("expected valid variation selector")?;
+        let international = [
+            "Événement sécurisé — Hôpital",
+            "監査ログエントリ",
+            "سجل التدقيق",
+            "יומן ביקורת",
+            "журнал аудита",
+            "लेखा परीक्षा",
+        ];
+        for sample in international {
+            let with_vs = format!("{sample} #{vs16}");
+            let rec = TelemetryRecord::new(
+                "intl-ok",
+                RecordClass::Audit,
+                1_700_000_000_000_000_000,
+                9,
+                "INFO",
+                JsonValue::String(with_vs.clone()),
+                BTreeMap::from([("label".to_owned(), AttributeValue::String(with_vs.clone()))]),
+                None,
+                None,
+                None,
+            )?;
+            assert_eq!(
+                rec.attributes().get("label"),
+                Some(&AttributeValue::String(with_vs.clone()))
+            );
+            let actor = super::ProcessActor::new(
+                Some(with_vs.clone()),
+                Some("uid-1000".to_owned()),
+                Some(7),
+                Some(sample.to_owned()),
+            )?;
+            let proc_obs = super::ProcessObservationRecord::new(
+                "proc-intl-ok",
+                1_700_000_000_000,
+                super::ProcessAction::Start,
+                100,
+                Some(1),
+                sample,
+                format!("/opt/{sample}/bin"),
+                "dev-1",
+                actor,
+                None,
+            )?;
+            assert_eq!(proc_obs.process_name(), sample);
+        }
         Ok(())
     }
 }

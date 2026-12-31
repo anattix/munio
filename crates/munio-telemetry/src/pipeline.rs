@@ -70,6 +70,11 @@ pub const MAX_COLLECTOR_WARNING_BYTES: usize = 256;
 /// a non-empty warning message whose content contains no printable ASCII characters.
 pub const UNPRINTABLE_COLLECTOR_WARNING_MARKER: &str = "[collector-warning-unprintable]";
 
+/// Fixed value-free warning emitted in [`FlushReport::collector_warning`] when a transport
+/// returns a malformed or protocol-mismatched [`TransportAck`] whose remote delivery outcome is
+/// uncertain.
+pub const INVALID_ACK_COLLECTOR_WARNING: &str = "[collector-invalid-ack-delivery-uncertain]";
+
 /// Cooperative cancellation signal passed to [`ExportTransport::send`] via [`SendContext`].
 ///
 /// When a destination hits its configured [`DestinationConfig::send_timeout`], the pipeline
@@ -555,6 +560,10 @@ pub enum EnqueueOutcome {
     DroppedQueueFull,
     /// Metric sample was rejected because the destination reached its per-metric cardinality cap.
     DroppedCardinalityCap,
+    /// Record exceeded a destination's configured single-request wire ceiling (for example,
+    /// Splunk HEC [`DestinationConfig::splunk_hec_max_request_bytes`]) and was rejected before
+    /// enqueueing.
+    DroppedExceedsDestinationRequestLimit,
 }
 
 impl EnqueueOutcome {
@@ -580,12 +589,14 @@ pub struct FlushReport {
     /// Number of items dropped after exhausting retries, hitting a permanent transport error,
     /// OTLP partial rejection, or encoding isolation.
     pub dropped_count: usize,
-    /// Number of items currently held in an ambiguous timed-out transport dispatch awaiting
-    /// supervised worker completion (neither dropped nor double-dispatched).
+    /// Number of items with an ambiguous remote delivery outcome — either currently held in a
+    /// timed-out transport dispatch awaiting supervised worker completion, or dispatched on an
+    /// attempt that returned a malformed/protocol-mismatched acknowledgement.
     pub in_doubt_count: usize,
     /// Number of items partially rejected by the collector in this flush.
     pub partial_rejected_count: usize,
-    /// Sanitized bounded collector warning message from [`TransportAck::OtlpPartialSuccess`], if
+    /// Sanitized bounded collector warning message from [`TransportAck::OtlpPartialSuccess`] or
+    /// [`INVALID_ACK_COLLECTOR_WARNING`] on malformed/protocol-mismatched acknowledgements, if
     /// any.
     pub collector_warning: Option<String>,
     /// Always `false`: OTLP/HEC transport acknowledgement never proves durable compliance retention.
@@ -957,7 +968,7 @@ fn poll_worker_slot<F: FnOnce()>(slot: &WorkerOutcomeSlot, join_fn: F) -> Worker
 #[derive(Debug)]
 struct PendingWorker {
     handle: Option<std::thread::JoinHandle<()>>,
-    batch: Vec<QueuedItem>,
+    batch: Box<[QueuedItem]>,
     cancel: CancellationToken,
     outcome: Arc<WorkerOutcomeSlot>,
 }
@@ -1534,6 +1545,22 @@ impl TelemetryPipeline {
                 outcomes.insert(id.clone(), EnqueueOutcome::DroppedBySampling);
                 continue;
             }
+            if signal == SignalKind::Logs
+                && state.config.protocol().is_splunk_hec()
+                && estimate_splunk_hec_record_bytes(&state.config, record)
+                    > state.config.splunk_hec_max_request_bytes()
+            {
+                state.drops_total = state.drops_total.saturating_add(1);
+                if record.record_class().is_protected() {
+                    state.protected_drops_total = state.protected_drops_total.saturating_add(1);
+                }
+                state.latch_loss();
+                outcomes.insert(
+                    id.clone(),
+                    EnqueueOutcome::DroppedExceedsDestinationRequestLimit,
+                );
+                continue;
+            }
             let payload = match signal {
                 SignalKind::Logs => QueuedPayload::Log(record.clone()),
                 SignalKind::Traces => QueuedPayload::Trace(record.clone()),
@@ -1797,7 +1824,7 @@ impl Drop for WakeOnDrop {
 struct ActiveDispatch {
     dest_id: DestinationId,
     handle: Option<std::thread::JoinHandle<()>>,
-    batch: Vec<QueuedItem>,
+    batch: Box<[QueuedItem]>,
     quarantined_during_encode: usize,
     deadline: Instant,
     cancel: CancellationToken,
@@ -1811,7 +1838,7 @@ enum BatchPrep {
         quarantined: usize,
     },
     Ready {
-        batch: Vec<QueuedItem>,
+        batch: Box<[QueuedItem]>,
         payload: EncodedPayload,
         quarantined: usize,
     },
@@ -1820,7 +1847,7 @@ enum BatchPrep {
 struct PreparedDestinationDispatch {
     dest_id: DestinationId,
     config: DestinationConfig,
-    batch: Vec<QueuedItem>,
+    batch: Box<[QueuedItem]>,
     payload: EncodedPayload,
     quarantined: usize,
 }
@@ -1874,7 +1901,7 @@ fn reap_pending_worker(state: &mut DestinationState, clock: FlushClock) -> Optio
 
 fn apply_worker_panic_recovery(
     state: &mut DestinationState,
-    batch: Vec<QueuedItem>,
+    batch: Box<[QueuedItem]>,
     quarantined_during_encode: usize,
     reaped_from_pending: bool,
     now: Instant,
@@ -2124,7 +2151,7 @@ fn prepare_destination_batch(state: &mut DestinationState, now: Instant) -> Batc
     // releasing their in-flight reservations while preserving every valid sibling in FIFO order.
     let mut valid_items = Vec::with_capacity(batch.len());
     let mut quarantined = 0usize;
-    for item in batch {
+    for item in batch.into_vec() {
         if encode_batch_for_destination(&state.config, first_signal, std::slice::from_ref(&item))
             .is_ok()
         {
@@ -2169,7 +2196,7 @@ where
             let overflow = valid_items.split_off(send_len);
             let _ = state.return_in_flight_items_to_front_fifo(overflow);
             return BatchPrep::Ready {
-                batch: valid_items,
+                batch: valid_items.into_boxed_slice(),
                 payload,
                 quarantined,
             };
@@ -2187,7 +2214,7 @@ fn pack_homogeneous_budget_batch(
     state: &mut DestinationState,
     first_signal: SignalKind,
     now: Instant,
-) -> Vec<QueuedItem> {
+) -> Box<[QueuedItem]> {
     let max_hec_bytes = state.config.splunk_hec_max_request_bytes();
     pack_homogeneous_budget_batch_with_limits(
         state,
@@ -2208,23 +2235,72 @@ fn pack_homogeneous_budget_batch_with_limits(
     max_string_bytes: usize,
     max_grpc_bytes: usize,
     max_hec_bytes: usize,
-) -> Vec<QueuedItem> {
+) -> Box<[QueuedItem]> {
     let max_batch = state.config.max_batch_size();
     let enforce_otlp_json_budget =
         state.config.protocol().is_otlp() && state.config.protocol() != ExportProtocol::OtlpGrpc;
     let enforce_otlp_grpc_budget = state.config.protocol() == ExportProtocol::OtlpGrpc;
     let enforce_splunk_hec_budget = state.config.protocol().is_splunk_hec();
 
-    let mut batch = Vec::with_capacity(max_batch.min(state.queue.len()));
+    // Pass 1: count the exact homogeneous prefix that fits all wire budgets with zero allocation
+    // so the extracted batch buffer never retains over-allocated spare element slots.
+    let mut selected_count = 0usize;
     let mut used_nodes = OTLP_JSON_ENVELOPE_OVERHEAD_NODES;
     let mut used_string_bytes = OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES;
     let mut used_grpc_bytes = OTLP_GRPC_ENVELOPE_OVERHEAD_BYTES;
     let mut used_hec_bytes = 0usize;
-    let initial_len = state.queue.len();
-    let mut idx = 0usize;
 
+    for candidate in &state.queue {
+        if selected_count >= max_batch {
+            break;
+        }
+        if candidate
+            .next_retry_at
+            .is_some_and(|retry_at| now < retry_at)
+        {
+            continue;
+        }
+        if candidate.payload.signal_kind() != first_signal {
+            break;
+        }
+        if enforce_otlp_json_budget {
+            let (item_nodes, item_str_bytes) =
+                estimate_queued_item_otlp_mcj1_cost(&candidate.payload);
+            let next_nodes = used_nodes.saturating_add(item_nodes);
+            let next_str_bytes = used_string_bytes.saturating_add(item_str_bytes);
+            if selected_count > 0 && (next_nodes > max_nodes || next_str_bytes > max_string_bytes) {
+                break;
+            }
+            used_nodes = next_nodes;
+            used_string_bytes = next_str_bytes;
+        } else if enforce_otlp_grpc_budget {
+            let item_grpc_bytes = estimate_queued_item_grpc_bytes(&candidate.payload);
+            let next_grpc_bytes = used_grpc_bytes.saturating_add(item_grpc_bytes);
+            if selected_count > 0 && next_grpc_bytes > max_grpc_bytes {
+                break;
+            }
+            used_grpc_bytes = next_grpc_bytes;
+        } else if enforce_splunk_hec_budget {
+            let item_hec_bytes =
+                estimate_queued_item_splunk_hec_bytes(&state.config, &candidate.payload);
+            let sep = usize::from(selected_count > 0);
+            let next_hec_bytes = used_hec_bytes
+                .saturating_add(sep)
+                .saturating_add(item_hec_bytes);
+            if selected_count > 0 && next_hec_bytes > max_hec_bytes {
+                break;
+            }
+            used_hec_bytes = next_hec_bytes;
+        }
+        selected_count += 1;
+    }
+
+    // Pass 2: extract the exact counted items into an exact-capacity boxed slice.
+    let mut batch = Vec::with_capacity(selected_count);
+    let mut idx = 0usize;
+    let initial_len = state.queue.len();
     for _ in 0..initial_len {
-        if batch.len() >= max_batch {
+        if batch.len() == selected_count {
             break;
         }
         let Some(candidate) = state.queue.get(idx) else {
@@ -2237,45 +2313,13 @@ fn pack_homogeneous_budget_batch_with_limits(
             idx += 1;
             continue;
         }
-        if candidate.payload.signal_kind() != first_signal {
-            break;
-        }
-        if enforce_otlp_json_budget {
-            let (item_nodes, item_str_bytes) =
-                estimate_queued_item_otlp_mcj1_cost(&candidate.payload);
-            let next_nodes = used_nodes.saturating_add(item_nodes);
-            let next_str_bytes = used_string_bytes.saturating_add(item_str_bytes);
-            if !batch.is_empty() && (next_nodes > max_nodes || next_str_bytes > max_string_bytes) {
-                break;
-            }
-            used_nodes = next_nodes;
-            used_string_bytes = next_str_bytes;
-        } else if enforce_otlp_grpc_budget {
-            let item_grpc_bytes = estimate_queued_item_grpc_bytes(&candidate.payload);
-            let next_grpc_bytes = used_grpc_bytes.saturating_add(item_grpc_bytes);
-            if !batch.is_empty() && next_grpc_bytes > max_grpc_bytes {
-                break;
-            }
-            used_grpc_bytes = next_grpc_bytes;
-        } else if enforce_splunk_hec_budget {
-            let item_hec_bytes =
-                estimate_queued_item_splunk_hec_bytes(&state.config, &candidate.payload);
-            let sep = usize::from(!batch.is_empty());
-            let next_hec_bytes = used_hec_bytes
-                .saturating_add(sep)
-                .saturating_add(item_hec_bytes);
-            if !batch.is_empty() && next_hec_bytes > max_hec_bytes {
-                break;
-            }
-            used_hec_bytes = next_hec_bytes;
-        }
         let Some(item) = state.take_index_to_in_flight(idx) else {
             break;
         };
         batch.push(item);
     }
 
-    batch
+    batch.into_boxed_slice()
 }
 
 fn estimate_queued_item_otlp_mcj1_cost(payload: &QueuedPayload) -> (usize, usize) {
@@ -2306,7 +2350,7 @@ fn estimate_queued_item_splunk_hec_bytes(
 
 fn apply_transport_outcome(
     state: &mut DestinationState,
-    batch: Vec<QueuedItem>,
+    batch: Box<[QueuedItem]>,
     quarantined_during_encode: usize,
     reaped_from_pending: bool,
     outcome: Result<TransportAck, TransportError>,
@@ -2324,7 +2368,7 @@ fn apply_transport_outcome(
 
 fn apply_transport_outcome_with<P, W, C, M, Q, F>(
     state: &mut DestinationState<P, W, C, M, Q>,
-    batch: Vec<QueuedItem<P>>,
+    batch: Box<[QueuedItem<P>]>,
     quarantined_during_encode: usize,
     reaped_from_pending: bool,
     outcome: Result<TransportAck, TransportError>,
@@ -2446,7 +2490,7 @@ where
                         let mut dropped_count = 0usize;
                         let mut protected_dropped_count = 0usize;
                         let mut rejected_cursor = 0usize;
-                        for (idx, mut item) in batch.into_iter().enumerate() {
+                        for (idx, mut item) in batch.into_vec().into_iter().enumerate() {
                             if rejected_cursor < rejected_indices.len()
                                 && rejected_indices[rejected_cursor] == idx
                             {
@@ -2494,8 +2538,9 @@ where
                 },
                 Err(_) => {
                     // Fail closed on malformed or protocol-mismatched transport acknowledgements:
-                    // treat as degraded transient failure and retry within bounded retry limits.
-                    requeue_all_transient_with(state, batch, schedule_retry)
+                    // enforce uniform bounded retries while surfacing ambiguous delivery via
+                    // `in_doubt_count` and `INVALID_ACK_COLLECTOR_WARNING`.
+                    apply_invalid_acknowledgement_with(state, batch, schedule_retry)
                 }
             }
         }
@@ -2575,15 +2620,33 @@ where
 
 fn requeue_all_transient(
     state: &mut DestinationState,
-    batch: Vec<QueuedItem>,
+    batch: Box<[QueuedItem]>,
     now: Instant,
 ) -> FlushReport {
     requeue_all_transient_with(state, batch, |delay| now.checked_add(delay))
 }
 
+fn apply_invalid_acknowledgement_with<P, W, C, M, Q, F>(
+    state: &mut DestinationState<P, W, C, M, Q>,
+    batch: Box<[QueuedItem<P>]>,
+    schedule_retry: F,
+) -> FlushReport
+where
+    P: QueuePayload,
+    C: QueueConfig,
+    Q: QueueStorage<QueuedItem<P>>,
+    F: FnMut(Duration) -> Option<Instant>,
+{
+    let dispatched_count = batch.len();
+    let mut report = requeue_all_transient_with(state, batch, schedule_retry);
+    report.in_doubt_count = dispatched_count;
+    report.collector_warning = Some(INVALID_ACK_COLLECTOR_WARNING.to_owned());
+    report
+}
+
 fn requeue_all_transient_with<P, W, C, M, Q, F>(
     state: &mut DestinationState<P, W, C, M, Q>,
-    batch: Vec<QueuedItem<P>>,
+    batch: Box<[QueuedItem<P>]>,
     mut schedule_retry: F,
 ) -> FlushReport
 where
@@ -2600,18 +2663,17 @@ where
     let max_retries = state.config.max_retries_limit();
     let mut to_retry = Vec::with_capacity(batch.len());
     let mut dropped_count = 0usize;
-    for mut item in batch {
-        if item.payload.is_protected() {
-            item.attempts = item.attempts.saturating_add(1);
-            let delay = compute_retry_backoff(backoff_base, item.attempts);
-            item.next_retry_at = schedule_retry(delay);
-            to_retry.push(item);
-        } else if item.attempts < max_retries {
+    let mut protected_dropped_count = 0usize;
+    for mut item in batch.into_vec() {
+        if item.attempts < max_retries {
             item.attempts += 1;
             let delay = compute_retry_backoff(backoff_base, item.attempts);
             item.next_retry_at = schedule_retry(delay);
             to_retry.push(item);
         } else {
+            if item.payload.is_protected() {
+                protected_dropped_count += 1;
+            }
             state.release_in_flight_item(&item);
             dropped_count += 1;
         }
@@ -2619,6 +2681,9 @@ where
     let retried_count = state.return_in_flight_items_to_front_fifo(to_retry);
     state.retries_total = state.retries_total.saturating_add(retried_count as u64);
     state.drops_total = state.drops_total.saturating_add(dropped_count as u64);
+    state.protected_drops_total = state
+        .protected_drops_total
+        .saturating_add(protected_dropped_count as u64);
     if dropped_count > 0 {
         state.latch_loss();
     }
@@ -2921,6 +2986,7 @@ mod kani_proofs {
         let mut saw_refill_then_late_recovery = false;
         let mut saw_blocked_by_in_flight = false;
         let mut saw_hol_bypass = false;
+        let mut saw_protected_transient_drop = false;
         let mut saw_protected_partial_drop = false;
         let mut saw_eviction_preserving_in_flight = false;
         let mut refilled_while_in_flight = false;
@@ -3065,15 +3131,16 @@ mod kani_proofs {
                     }
                 }
                 2 => {
-                    // Late Transient recovery returns in-flight item to queue front within
-                    // reserved capacity without dropping or exceeding cap/max_bytes.
+                    // Late Transient recovery enforces bounded max_retries for ALL classes
+                    // (including protected items) and returns retried items to queue front within
+                    // reserved capacity without exceeding cap/max_bytes.
                     if in_flight_count == 1 {
                         let mut item = in_flight;
                         in_flight = Slot::EMPTY;
                         in_flight_count = 0;
                         in_flight_bytes = 0;
-                        if item.protected || item.attempts < max_retries {
-                            item.attempts = item.attempts.saturating_add(1);
+                        if item.attempts < max_retries {
+                            item.attempts += 1;
                             item.in_backoff = true;
                             let mut j = q_len;
                             let mut shift = 0usize;
@@ -3091,6 +3158,8 @@ mod kani_proofs {
                             if refilled_while_in_flight {
                                 saw_refill_then_late_recovery = true;
                             }
+                        } else if item.protected {
+                            saw_protected_transient_drop = true;
                         }
                         refilled_while_in_flight = false;
                     }
@@ -3144,6 +3213,7 @@ mod kani_proofs {
         kani::cover!(saw_refill_then_late_recovery);
         kani::cover!(saw_blocked_by_in_flight);
         kani::cover!(saw_hol_bypass);
+        kani::cover!(saw_protected_transient_drop);
         kani::cover!(saw_protected_partial_drop);
         kani::cover!(saw_eviction_preserving_in_flight);
     }
@@ -3469,17 +3539,23 @@ mod kani_proofs {
         let mut saw_late_transient_requeue = false;
         let mut saw_late_transient_drop = false;
         let mut saw_full_ack_release = false;
+        let protected_drops_before_recovery = state.protected_drops_total;
 
         if let Some(item) = in_flight {
             if is_transient {
-                let rep = requeue_all_transient_with(&mut state, vec![item], |_| None);
+                let rep = requeue_all_transient_with(&mut state, Box::from([item]), |_| None);
                 assert_eq!(rep.dispatched_count, 1);
                 assert!(state.degraded);
                 if rep.retried_count > 0 {
                     saw_late_transient_requeue = true;
+                    assert_eq!(state.protected_drops_total, protected_drops_before_recovery);
                 } else {
                     saw_late_transient_drop = true;
                     assert!(state.loss_latch);
+                    assert_eq!(
+                        state.protected_drops_total,
+                        protected_drops_before_recovery + u64::from(p0)
+                    );
                 }
             } else {
                 let batch = [item];
@@ -3505,6 +3581,7 @@ mod kani_proofs {
         kani::cover!(saw_late_transient_requeue);
         kani::cover!(refilled && saw_late_transient_requeue);
         kani::cover!(saw_late_transient_drop);
+        kani::cover!(saw_late_transient_drop && p0);
         kani::cover!(saw_full_ack_release);
         kani::cover!(state.loss_latch && !state.can_clear_degraded());
     }
@@ -3515,8 +3592,8 @@ mod tests {
     use super::{
         BatchPrep, DestinationState, EnqueueOutcome, ExportTransport, FlushClock,
         MAX_COLLECTOR_WARNING_BYTES, OTLP_JSON_ENVELOPE_OVERHEAD_NODES,
-        OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES, QueuedItem, QueuedPayload, SendContext,
-        SignalKind, TransportAck, TransportError, WorkerCheck, WorkerOutcomeSlot,
+        OTLP_JSON_ENVELOPE_OVERHEAD_STRING_BYTES, QueueStorage, QueuedItem, QueuedPayload,
+        SendContext, SignalKind, TransportAck, TransportError, WorkerCheck, WorkerOutcomeSlot,
         compute_retry_backoff, dispatch_selected_destinations, estimate_queued_item_grpc_bytes,
         estimate_queued_item_otlp_mcj1_cost, pack_homogeneous_budget_batch_with_limits,
         poll_worker_after_miss, prepare_destination_batch, sanitize_collector_warning,
@@ -3631,6 +3708,7 @@ mod tests {
         assert!(!EnqueueOutcome::DroppedBySampling.is_enqueued());
         assert!(!EnqueueOutcome::DroppedQueueFull.is_enqueued());
         assert!(!EnqueueOutcome::DroppedCardinalityCap.is_enqueued());
+        assert!(!EnqueueOutcome::DroppedExceedsDestinationRequestLimit.is_enqueued());
 
         let base = Duration::from_millis(100);
         assert_eq!(compute_retry_backoff(base, 0), Duration::from_millis(100));
@@ -4019,10 +4097,11 @@ mod tests {
         assert_eq!(str_batch.len(), 2);
         assert_eq!(s_str.queue.len(), 1);
 
-        // Exact gRPC protobuf byte boundary: 2 items fit at == max_grpc_bytes, 3rd splits
+        // Exact gRPC protobuf byte boundary: 2 items fit at == max_grpc_bytes, 3rd splits;
+        // single oversized item still packs 1 item for downstream isolation.
         let grpc_cfg = sample_config("grpc-bound", ExportProtocol::OtlpGrpc, 8)?;
         let item_grpc = estimate_queued_item_grpc_bytes(&QueuedPayload::Log(log.clone()));
-        let mut s_grpc = DestinationState::new(grpc_cfg, 64, TEST_STARTED_AT_NANOS)?;
+        let mut s_grpc = DestinationState::new(grpc_cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
         for _ in 0..3 {
             let _ = s_grpc.enqueue_payload(QueuedPayload::Log(log.clone()), 1);
         }
@@ -4038,6 +4117,21 @@ mod tests {
         );
         assert_eq!(grpc_batch.len(), 2);
         assert_eq!(s_grpc.queue.len(), 1);
+
+        let mut s_grpc_solo = DestinationState::new(grpc_cfg, 64, TEST_STARTED_AT_NANOS)?;
+        let _ = s_grpc_solo.enqueue_payload(QueuedPayload::Log(log.clone()), 1);
+        let _ = s_grpc_solo.enqueue_payload(QueuedPayload::Log(log.clone()), 2);
+        let grpc_solo_batch = pack_homogeneous_budget_batch_with_limits(
+            &mut s_grpc_solo,
+            SignalKind::Logs,
+            now,
+            usize::MAX,
+            usize::MAX,
+            0,
+            usize::MAX,
+        );
+        assert_eq!(grpc_solo_batch.len(), 1);
+        assert_eq!(s_grpc_solo.queue.len(), 1);
 
         // Exact Splunk HEC byte boundary: 2 items + 1 newline fit at == max_hec_bytes, 3rd splits;
         // single oversized item still packs 1 item for downstream isolation.
@@ -4310,7 +4404,7 @@ mod tests {
             None,
             None,
         )?;
-        let batch = vec![
+        let batch = Box::from([
             QueuedItem {
                 estimated_bytes: audit_item.estimated_queue_bytes(),
                 payload: QueuedPayload::Log(audit_item),
@@ -4325,7 +4419,7 @@ mod tests {
                 attempts: 10,
                 next_retry_at: None,
             },
-        ];
+        ]);
         pr_state.reserve_in_flight_for_test(&batch);
         let pr_report = super::apply_transport_outcome(
             &mut pr_state,
@@ -4363,7 +4457,7 @@ mod tests {
             next_retry_at: None,
         };
         for expected_attempts in 1..=audit_max {
-            let b = vec![audit_item_loop];
+            let b = Box::from([audit_item_loop]);
             audit_state.reserve_in_flight_for_test(&b);
             let rep = super::apply_transport_outcome(
                 &mut audit_state,
@@ -4387,7 +4481,7 @@ mod tests {
             assert_eq!(audit_item_loop.attempts, expected_attempts);
             assert!(audit_item_loop.next_retry_at.is_some());
         }
-        let final_b = vec![audit_item_loop];
+        let final_b = Box::from([audit_item_loop]);
         audit_state.reserve_in_flight_for_test(&final_b);
         let audit_drop_rep = super::apply_transport_outcome(
             &mut audit_state,
@@ -4441,7 +4535,7 @@ mod tests {
                 attempts: 0,
                 next_retry_at: None,
             };
-            let pair = vec![accepted_item, item];
+            let pair = Box::from([accepted_item, item]);
             op_state.reserve_in_flight_for_test(&pair);
             let rep = super::apply_transport_outcome(
                 &mut op_state,
@@ -4473,7 +4567,7 @@ mod tests {
             attempts: 0,
             next_retry_at: None,
         };
-        let final_pair = vec![accepted_item, item];
+        let final_pair = Box::from([accepted_item, item]);
         op_state.reserve_in_flight_for_test(&final_pair);
         let exhausted_rep = super::apply_transport_outcome(
             &mut op_state,
@@ -4511,7 +4605,7 @@ mod tests {
         assert!(handle.is_finished());
         let mut pending = super::PendingWorker {
             handle: Some(handle),
-            batch: Vec::new(),
+            batch: Box::default(),
             cancel: super::CancellationToken::new(),
             outcome: Arc::new(super::WorkerOutcomeSlot::new()),
         };
@@ -4664,6 +4758,10 @@ mod tests {
                 batch, quarantined, ..
             } => {
                 assert_eq!(batch.len(), 2);
+                assert_eq!(
+                    std::mem::size_of_val(&*batch),
+                    2 * std::mem::size_of::<QueuedItem>()
+                );
                 assert_eq!(quarantined, 1);
                 assert_eq!(shrink_state.in_flight_count, 2);
                 assert_eq!(
@@ -4789,11 +4887,9 @@ mod tests {
                 assert_eq!(state.partial_rejects_total, 0);
 
                 // Once the last retrying item (`hol-0`) delivers cleanly, `degraded` clears.
-                let hol0_batch = vec![
-                    state
-                        .take_index_to_in_flight(0)
-                        .ok_or("expected hol-0 in queue")?,
-                ];
+                let hol0_batch = Box::from([state
+                    .take_index_to_in_flight(0)
+                    .ok_or("expected hol-0 in queue")?]);
                 let rep_clear = super::apply_transport_outcome(
                     &mut state,
                     hol0_batch,
@@ -4984,7 +5080,7 @@ mod tests {
 
         clear_state.pending_worker = Some(super::PendingWorker {
             handle: None,
-            batch: Vec::new(),
+            batch: Box::default(),
             cancel: super::CancellationToken::new(),
             outcome: Arc::new(WorkerOutcomeSlot::new()),
         });
@@ -5265,6 +5361,349 @@ mod tests {
         assert!(st_gt.take_index_to_in_flight(0).is_some());
         assert!(st_gt.queue.capacity() < cap_gt);
 
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_signal_pending_worker_batch_retains_zero_spare_slots_within_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::metrics::{DashboardMetric, MetricSample};
+        use crate::pipeline::TelemetryPipeline;
+
+        struct StallTransport {
+            gate: Mutex<bool>,
+            cvar: Condvar,
+        }
+
+        struct ReleaseOnDrop(Arc<StallTransport>);
+
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Ok(mut released) = self.0.gate.lock() {
+                    *released = true;
+                    self.0.cvar.notify_all();
+                }
+            }
+        }
+
+        impl ExportTransport for StallTransport {
+            fn send(
+                &self,
+                _destination: &DestinationConfig,
+                payload: &crate::encode::EncodedPayload,
+                _context: &SendContext,
+            ) -> Result<TransportAck, TransportError> {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                if let Ok(mut released) = self.gate.lock() {
+                    while !*released && Instant::now() < deadline {
+                        match self.cvar.wait_timeout(released, Duration::from_millis(5)) {
+                            Ok((g, _)) => released = g,
+                            Err(p) => released = p.into_inner().0,
+                        }
+                    }
+                }
+                Ok(TransportAck::FullAck {
+                    accepted_count: payload.item_count(),
+                })
+            }
+        }
+
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+        let log_rec = sample_log("mix-budget-log")?;
+        let metric_sample = MetricSample::new(
+            DashboardMetric::ExportBacklogItems,
+            1_700_000_000_000_000_000,
+            1,
+            BTreeMap::new(),
+        )?;
+        let item_bytes_sum =
+            log_rec.estimated_queue_bytes() + 10 * metric_sample.estimated_queue_bytes();
+        let tight_budget = 4_096usize.max(item_bytes_sum + 2 * std::mem::size_of::<QueuedItem>());
+        let cfg = DestinationConfig::new(
+            DestinationId::parse("mix-budget")?,
+            tenant.clone(),
+            ExportProtocol::OtlpHttp,
+            "https://collector.example.net/v1/logs",
+            None,
+            64,
+            64,
+            1,
+            0,
+            ProtocolOptions::default(),
+        )?
+        .with_queue_max_bytes(tight_budget)?
+        .with_send_timeout_millis(20)?;
+        let dest_id = cfg.id().clone();
+
+        let mut pipeline =
+            TelemetryPipeline::with_default_cardinality_cap(vec![cfg], TEST_STARTED_AT_NANOS)?;
+        assert_eq!(
+            pipeline.enqueue_record(&tenant, &log_rec, 1)?.get(&dest_id),
+            Some(&EnqueueOutcome::Enqueued)
+        );
+        for idx in 0..10 {
+            let m = MetricSample::new(
+                DashboardMetric::ExportBacklogItems,
+                1_700_000_000_000_000_000 + idx,
+                i64::try_from(idx)?,
+                BTreeMap::new(),
+            )?;
+            assert_eq!(
+                pipeline.enqueue_metric(&tenant, &m, 2 + idx).get(&dest_id),
+                Some(&EnqueueOutcome::Enqueued)
+            );
+        }
+
+        let stall = Arc::new(StallTransport {
+            gate: Mutex::new(false),
+            cvar: Condvar::new(),
+        });
+        let _release_guard = ReleaseOnDrop(Arc::clone(&stall));
+        let transport: Arc<dyn ExportTransport> = stall.clone();
+        let rep = pipeline.flush_destination(&dest_id, &transport)?;
+        assert_eq!(rep.in_doubt_count, 1);
+
+        let state = pipeline
+            .destinations
+            .get(&dest_id)
+            .ok_or("missing destination state")?;
+        let pending = state
+            .pending_worker
+            .as_ref()
+            .ok_or("expected retained PendingWorker")?;
+        assert_eq!(pending.batch.len(), 1);
+        assert_eq!(
+            std::mem::size_of_val(&*pending.batch),
+            std::mem::size_of::<QueuedItem>()
+        );
+        assert!(state.reserved_bytes() <= tight_budget);
+        assert!(
+            state
+                .queued_bytes
+                .saturating_add(state.in_flight_bytes)
+                .saturating_add(state.queue.spare_capacity_bytes())
+                <= tight_budget
+        );
+
+        if let Ok(mut released) = stall.gate.lock() {
+            *released = true;
+            stall.cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reaped = pipeline.flush_destination(&dest_id, &transport)?;
+        while reaped.in_doubt_count == 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+            reaped = pipeline.flush_destination(&dest_id, &transport)?;
+        }
+        assert_eq!(reaped.in_doubt_count, 0);
+        assert_eq!(reaped.accepted_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_destination_batch_defensively_quarantines_oversized_queued_hec_items()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::MIN_SPLUNK_HEC_MAX_REQUEST_BYTES;
+
+        let now = Instant::now();
+        let cfg = DestinationConfig::new(
+            DestinationId::parse("hec-defensive-q")?,
+            TenantId::parse("11111111-2222-4333-8444-555555555555")?,
+            ExportProtocol::SplunkHec,
+            "https://splunk.example.net:8088/services/collector/event",
+            Some(TokenSecretRef::parse("openbao://munio/splunk/token")?),
+            8,
+            2,
+            1,
+            0,
+            ProtocolOptions {
+                splunk_hec_max_request_bytes: Some(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES),
+                ..ProtocolOptions::default()
+            },
+        )?;
+        let mut state = DestinationState::new(cfg, 64, TEST_STARTED_AT_NANOS)?;
+        let oversized = TelemetryRecord::new(
+            "hec-solo-oversized",
+            RecordClass::Audit,
+            1_700_000_000_000_000_000,
+            9,
+            "INFO",
+            JsonValue::String("q".repeat(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES)),
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )?;
+        let valid = sample_log("hec-solo-valid")?;
+
+        // Inject directly into DestinationState queue to exercise the defensive solo quarantine
+        // branch inside prepare_destination_batch.
+        let oversized_item = QueuedItem {
+            estimated_bytes: oversized.estimated_queue_bytes(),
+            payload: QueuedPayload::Log(oversized),
+            enqueued_at_unix_nanos: 1,
+            attempts: 0,
+            next_retry_at: None,
+        };
+        state.queued_bytes = state
+            .queued_bytes
+            .saturating_add(oversized_item.estimated_bytes);
+        state.queue.push_back(oversized_item);
+        let valid_item = QueuedItem {
+            estimated_bytes: valid.estimated_queue_bytes(),
+            payload: QueuedPayload::Log(valid),
+            enqueued_at_unix_nanos: 2,
+            attempts: 0,
+            next_retry_at: None,
+        };
+        state.queued_bytes = state
+            .queued_bytes
+            .saturating_add(valid_item.estimated_bytes);
+        state.queue.push_back(valid_item);
+
+        // First call picks only the oversized item (next item exceeds max_hec_bytes) and returns
+        // OnlyQuarantined with protected drop + projection error + loss latch.
+        let prep1 = prepare_destination_batch(&mut state, now);
+        assert!(matches!(
+            prep1,
+            BatchPrep::OnlyQuarantined { quarantined: 1 }
+        ));
+        assert_eq!(state.in_flight_count, 0);
+        assert_eq!(state.in_flight_bytes, 0);
+        assert_eq!(state.projection_errors_total, 1);
+        assert_eq!(state.drops_total, 1);
+        assert_eq!(state.protected_drops_total, 1);
+        assert!(state.loss_latch);
+
+        // Second call delivers the valid sibling cleanly.
+        let prep2 = prepare_destination_batch(&mut state, now);
+        assert!(matches!(
+            prep2,
+            BatchPrep::Ready {
+                ref batch,
+                quarantined: 0,
+                ..
+            } if batch.len() == 1
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn transient_and_invalid_ack_enforce_uniform_bounded_protected_retries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = Instant::now();
+        let cfg = DestinationConfig::new(
+            DestinationId::parse("prot-bounded")?,
+            TenantId::parse("11111111-2222-4333-8444-555555555555")?,
+            ExportProtocol::OtlpHttp,
+            "https://collector.example.net/v1/logs",
+            None,
+            4,
+            1,
+            1,
+            0,
+            ProtocolOptions::default(),
+        )?;
+
+        // 1. Transient failure drops protected Audit item after max_retries == 1 and latches loss.
+        let mut tr_state = DestinationState::new(cfg.clone(), 64, TEST_STARTED_AT_NANOS)?;
+        let audit_tr = sample_log("audit-tr-bounded")?;
+        let _ = tr_state.enqueue_payload(QueuedPayload::Log(audit_tr), 1);
+        let BatchPrep::Ready { batch: b1, .. } = prepare_destination_batch(&mut tr_state, now)
+        else {
+            return Err("expected Ready batch".into());
+        };
+        let r1 = super::apply_transport_outcome(
+            &mut tr_state,
+            b1,
+            0,
+            false,
+            Err(TransportError::Transient {
+                code: "down".to_owned(),
+            }),
+            now,
+        );
+        assert_eq!(r1.retried_count, 1);
+        assert_eq!(r1.dropped_count, 0);
+        assert_eq!(r1.in_doubt_count, 0);
+        assert_eq!(r1.collector_warning, None);
+        assert_eq!(tr_state.protected_drops_total, 0);
+
+        let after_backoff = now + Duration::from_secs(10);
+        let BatchPrep::Ready { batch: b2, .. } =
+            prepare_destination_batch(&mut tr_state, after_backoff)
+        else {
+            return Err("expected second Ready batch".into());
+        };
+        let r2 = super::apply_transport_outcome(
+            &mut tr_state,
+            b2,
+            0,
+            false,
+            Err(TransportError::Transient {
+                code: "down".to_owned(),
+            }),
+            after_backoff,
+        );
+        assert_eq!(r2.retried_count, 0);
+        assert_eq!(r2.dropped_count, 1);
+        assert_eq!(r2.in_doubt_count, 0);
+        assert_eq!(r2.collector_warning, None);
+        assert_eq!(tr_state.drops_total, 1);
+        assert_eq!(tr_state.protected_drops_total, 1);
+        assert!(tr_state.loss_latch);
+        assert!(tr_state.queue.is_empty());
+
+        // 2. Invalid ack enforces identical bounded retries AND exposes uncertain delivery via
+        //    in_doubt_count and INVALID_ACK_COLLECTOR_WARNING.
+        let mut ia_state = DestinationState::new(cfg, 64, TEST_STARTED_AT_NANOS)?;
+        let audit_ia = sample_log("audit-ia-bounded")?;
+        let _ = ia_state.enqueue_payload(QueuedPayload::Log(audit_ia), 1);
+        let BatchPrep::Ready { batch: ib1, .. } = prepare_destination_batch(&mut ia_state, now)
+        else {
+            return Err("expected Ready batch for invalid ack".into());
+        };
+        let ir1 = super::apply_transport_outcome(
+            &mut ia_state,
+            ib1,
+            0,
+            false,
+            Ok(TransportAck::FullAck { accepted_count: 2 }),
+            now,
+        );
+        assert_eq!(ir1.retried_count, 1);
+        assert_eq!(ir1.dropped_count, 0);
+        assert_eq!(ir1.in_doubt_count, 1);
+        assert_eq!(
+            ir1.collector_warning.as_deref(),
+            Some(super::INVALID_ACK_COLLECTOR_WARNING)
+        );
+        assert_eq!(ia_state.protected_drops_total, 0);
+
+        let BatchPrep::Ready { batch: ib2, .. } =
+            prepare_destination_batch(&mut ia_state, after_backoff)
+        else {
+            return Err("expected second Ready batch for invalid ack".into());
+        };
+        let ir2 = super::apply_transport_outcome(
+            &mut ia_state,
+            ib2,
+            0,
+            false,
+            Ok(TransportAck::FullAck { accepted_count: 2 }),
+            after_backoff,
+        );
+        assert_eq!(ir2.retried_count, 0);
+        assert_eq!(ir2.dropped_count, 1);
+        assert_eq!(ir2.in_doubt_count, 1);
+        assert_eq!(
+            ir2.collector_warning.as_deref(),
+            Some(super::INVALID_ACK_COLLECTOR_WARNING)
+        );
+        assert_eq!(ia_state.drops_total, 1);
+        assert_eq!(ia_state.protected_drops_total, 1);
+        assert!(ia_state.loss_latch);
+        assert!(ia_state.queue.is_empty());
         Ok(())
     }
 }

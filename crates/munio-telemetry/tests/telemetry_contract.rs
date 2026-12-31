@@ -51,9 +51,10 @@ use munio_telemetry::model::{
 };
 use munio_telemetry::pipeline::{
     CancellationToken, DestinationHealth, EnqueueOutcome, ExportTransport,
-    LocalEvidenceStorageQuota, LocalEvidenceWorkGate, MAX_COLLECTOR_WARNING_BYTES, SendContext,
-    TelemetryPipeline, TransportAck, TransportError, UNPRINTABLE_COLLECTOR_WARNING_MARKER,
-    ValidatedAck, validate_otlp_partial_success_accounting, validate_partial_reject_accounting,
+    INVALID_ACK_COLLECTOR_WARNING, LocalEvidenceStorageQuota, LocalEvidenceWorkGate,
+    MAX_COLLECTOR_WARNING_BYTES, SendContext, TelemetryPipeline, TransportAck, TransportError,
+    UNPRINTABLE_COLLECTOR_WARNING_MARKER, ValidatedAck, validate_otlp_partial_success_accounting,
+    validate_partial_reject_accounting,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3784,12 +3785,18 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
     let pos2 = body2.find("fifo-2").ok_or("missing fifo-2")?;
     assert!(pos1 < pos2, "FIFO order violated on transient retry");
 
-    // Third flush dispatches the operational trace and hits malformed FullAck -> retries,
-    // then hits protocol-mismatched PartialReject on OTLP -> drops after exhausting max_retries = 1
+    // Third flush dispatches the operational trace and hits malformed FullAck -> retries with
+    // explicit in_doubt_count + collector_warning, then hits protocol-mismatched PartialReject on
+    // OTLP -> drops after exhausting max_retries = 1 while still surfacing delivery uncertainty.
     scripted.push("otlp-mix", Ok(TransportAck::FullAck { accepted_count: 99 }));
     let r3 = pipeline.flush_destination_at(&dest_id, &transport, t1)?;
     assert_eq!(r3.retried_count, 1);
     assert_eq!(r3.dropped_count, 0);
+    assert_eq!(r3.in_doubt_count, 1);
+    assert_eq!(
+        r3.collector_warning.as_deref(),
+        Some(INVALID_ACK_COLLECTOR_WARNING)
+    );
     assert!(r3.degraded);
 
     let t2 = t1 + Duration::from_millis(150);
@@ -3804,6 +3811,11 @@ fn pipeline_transient_fifo_retry_malformed_ack_mixed_signals_and_encode_error() 
     let r4 = pipeline.flush_destination_at(&dest_id, &transport, t2)?;
     assert_eq!(r4.retried_count, 0);
     assert_eq!(r4.dropped_count, 1);
+    assert_eq!(r4.in_doubt_count, 1);
+    assert_eq!(
+        r4.collector_warning.as_deref(),
+        Some(INVALID_ACK_COLLECTOR_WARNING)
+    );
     assert!(r4.degraded);
 
     // Deeply nested body is now rejected upfront at TelemetryRecord::new (fail-closed before queue)
@@ -5356,8 +5368,9 @@ fn splunk_hec_request_ceiling_hol_bypass_and_timeout_reservation_work_end_to_end
     assert_eq!(sep_r2.accepted_count, 1);
     assert!(!sep_r1.degraded && !sep_r2.degraded);
 
-    // Solo record exceeding splunk_hec_max_request_bytes fails encode_splunk_hec_batch and is
-    // isolated/quarantined by the pipeline without dropping its valid sibling.
+    // Solo protected record exceeding splunk_hec_max_request_bytes fails encode_splunk_hec_batch
+    // AND is rejected upfront at enqueue_record (never admitted into the queue) with
+    // ProtectedRecordNotAdmitted, while valid siblings continue to enqueue and deliver cleanly.
     let oversized_hec = TelemetryRecord::new(
         "hec-oversized",
         RecordClass::Audit,
@@ -5375,12 +5388,24 @@ fn splunk_hec_request_ceiling_hol_bypass_and_timeout_reservation_work_end_to_end
         Err(TelemetryError::PayloadEncodingFailed { .. })
     ));
     let valid_sibling = make_log("hec-sibling", RecordClass::Audit)?;
-    hec_pipeline.enqueue_record(&t_a, &oversized_hec, 1_700_000_000_000_000_010)?;
+    assert!(matches!(
+        hec_pipeline.enqueue_record(&t_a, &oversized_hec, 1_700_000_000_000_000_010),
+        Err(TelemetryError::ProtectedRecordNotAdmitted {
+            record_class: "audit",
+            rejected_destinations: 1,
+        })
+    ));
+    let h_after_oversized = hec_pipeline
+        .snapshot_health(1_700_000_000_000_000_010)
+        .into_iter()
+        .find(|h| h.destination_id == hec_id)
+        .ok_or("missing hec health")?;
+    assert_eq!(h_after_oversized.backlog_len, 0);
+    assert_eq!(h_after_oversized.drops_total, 1);
+    assert_eq!(h_after_oversized.protected_drops_total, 1);
+    assert!(h_after_oversized.degraded);
+
     hec_pipeline.enqueue_record(&t_a, &valid_sibling, 1_700_000_000_000_000_011)?;
-    let r_iso_1 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
-    assert_eq!(r_iso_1.dropped_count, 1);
-    assert_eq!(r_iso_1.accepted_count, 0);
-    assert!(r_iso_1.degraded);
     let r_iso_2 = hec_pipeline.flush_destination_at(&hec_id, &transport, t0)?;
     assert_eq!(r_iso_2.accepted_count, 1);
     assert!(r_iso_2.degraded);
@@ -5993,9 +6018,8 @@ fn quarantine_timeout_and_late_reap_conserve_dispatched_and_dropped_counts() -> 
         let mut pipeline =
             TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
 
-        // Enqueue 1 unencodable oversized record + 1 valid record in the same batch (max_batch_size = 2)
-        // so encode quarantines `oversized` (`quarantined_during_encode == 1`) and dispatches `valid`
-        // in the same flush, which then times out (`in_doubt_count == 1`).
+        // Oversized record fails upfront at admission (drops_total == 1) without entering the
+        // queue, while `valid` enters, dispatches, and times out (`in_doubt_count == 1`).
         let oversized = TelemetryRecord::new(
             "quarantine-rec",
             RecordClass::Audit,
@@ -6009,7 +6033,13 @@ fn quarantine_timeout_and_late_reap_conserve_dispatched_and_dropped_counts() -> 
             None,
         )?;
         let valid = make_log("valid-rec", RecordClass::Audit)?;
-        pipeline.enqueue_record(&t_a, &oversized, 1)?;
+        assert!(matches!(
+            pipeline.enqueue_record(&t_a, &oversized, 1),
+            Err(TelemetryError::ProtectedRecordNotAdmitted {
+                record_class: "audit",
+                rejected_destinations: 1,
+            })
+        ));
         pipeline.enqueue_record(&t_a, &valid, 2)?;
 
         let holder = Arc::new(ReleaseAckTransport {
@@ -6019,13 +6049,7 @@ fn quarantine_timeout_and_late_reap_conserve_dispatched_and_dropped_counts() -> 
         });
         let transport: Arc<dyn ExportTransport> = holder.clone();
 
-        // First flush quarantines `oversized` (dispatched_count == 1, dropped_count == 1).
-        let q_rep = pipeline.flush_destination(&dest_id, &transport)?;
-        assert_eq!(q_rep.dispatched_count, 1);
-        assert_eq!(q_rep.dropped_count, 1);
-        assert_eq!(q_rep.in_doubt_count, 0);
-
-        // Second flush dispatches `valid` and times out (dispatched_count == 1, in_doubt_count == 1).
+        // Flush dispatches `valid` and times out (dispatched_count == 1, in_doubt_count == 1).
         let to_rep = pipeline.flush_destination(&dest_id, &transport)?;
         assert_eq!(to_rep.dispatched_count, 1);
         assert_eq!(to_rep.dropped_count, 0);
@@ -6043,17 +6067,17 @@ fn quarantine_timeout_and_late_reap_conserve_dispatched_and_dropped_counts() -> 
             reaped = pipeline.flush_destination(&dest_id, &transport)?;
         }
         assert_eq!(reaped.in_doubt_count, 0);
-        // Reaping a timed-out dispatch must never double-count dispatched or prior quarantined drops.
+        // Reaping a timed-out dispatch must never double-count dispatched or prior drops.
         assert_eq!(reaped.dispatched_count, 0);
         assert_eq!(reaped.dropped_count, 0);
-        assert_eq!(
-            q_rep.dispatched_count + to_rep.dispatched_count + reaped.dispatched_count,
-            2
-        );
-        assert_eq!(
-            q_rep.dropped_count + to_rep.dropped_count + reaped.dropped_count,
-            1
-        );
+        assert_eq!(to_rep.dispatched_count + reaped.dispatched_count, 1);
+        let h_after = pipeline
+            .snapshot_health(3)
+            .into_iter()
+            .find(|h| h.destination_id == dest_id)
+            .ok_or("missing reap destination health")?;
+        assert_eq!(h_after.drops_total, 1);
+        assert_eq!(h_after.protected_drops_total, 1);
         if late_outcome.is_ok() {
             assert_eq!(reaped.accepted_count, 1);
             assert_eq!(reaped.retried_count, 0);
@@ -7049,6 +7073,310 @@ fn protected_record_partial_admission_returns_ok_while_total_rejection_returns_t
         health
             .iter()
             .all(|h| h.degraded && h.protected_drops_total >= 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn splunk_hec_request_ceiling_enforced_at_admission_with_multi_destination_outcomes() -> TestResult
+{
+    let t_a = tenant_a()?;
+    let hec_small = make_dest(
+        "hec-1024",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk-small.example.net:8088/services/collector/event",
+        Some("openbao://munio/splunk/small"),
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions {
+            splunk_hec_max_request_bytes: Some(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES),
+            ..ProtocolOptions::default()
+        },
+    )?;
+    let hec_large = make_dest(
+        "hec-4096",
+        &t_a,
+        ExportProtocol::SplunkHec,
+        "https://splunk-large.example.net:8088/services/collector/event",
+        Some("openbao://munio/splunk/large"),
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions {
+            splunk_hec_max_request_bytes: Some(4_096),
+            ..ProtocolOptions::default()
+        },
+    )?;
+    let otlp = make_dest(
+        "otlp-peer",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        8,
+        4,
+        1,
+        0,
+        ProtocolOptions::default(),
+    )?;
+    let id_small = hec_small.id().clone();
+    let id_large = hec_large.id().clone();
+    let id_otlp = otlp.id().clone();
+
+    // 1. Exact boundary check (`encoded_len == 1024` admitted vs `encoded_len == 1025` rejected)
+    //    on a standalone 1024-byte Splunk HEC destination.
+    let probe = TelemetryRecord::new(
+        "hec-exact",
+        RecordClass::Audit,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::String(String::new()),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    let base_len = encode_splunk_hec_batch(&hec_small, std::slice::from_ref(&probe))?
+        .body_bytes()
+        .len();
+    assert!(base_len < MIN_SPLUNK_HEC_MAX_REQUEST_BYTES);
+    let exact_pad = MIN_SPLUNK_HEC_MAX_REQUEST_BYTES - base_len;
+    let exact_rec = TelemetryRecord::new(
+        "hec-exact",
+        RecordClass::Audit,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::String("a".repeat(exact_pad)),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(
+        encode_splunk_hec_batch(&hec_small, std::slice::from_ref(&exact_rec))?
+            .body_bytes()
+            .len(),
+        MIN_SPLUNK_HEC_MAX_REQUEST_BYTES
+    );
+    let one_over_rec = TelemetryRecord::new(
+        "hec-exact",
+        RecordClass::Audit,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::String("a".repeat(exact_pad + 1)),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+
+    let mut solo_hec =
+        TelemetryPipeline::with_default_cardinality_cap(vec![hec_small.clone()], 1_000_000_000)?;
+    let exact_outcomes = solo_hec.enqueue_record(&t_a, &exact_rec, 1)?;
+    assert_eq!(
+        exact_outcomes.get(&id_small),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert!(matches!(
+        solo_hec.enqueue_record(&t_a, &one_over_rec, 2),
+        Err(TelemetryError::ProtectedRecordNotAdmitted {
+            record_class: "audit",
+            rejected_destinations: 1,
+        })
+    ));
+
+    // Operational oversized record on solo 1024-byte HEC returns Ok with
+    // DroppedExceedsDestinationRequestLimit and increments drops_total without
+    // incrementing protected_drops_total.
+    let op_over_rec = TelemetryRecord::new(
+        "hec-op-over",
+        RecordClass::OperationalLog,
+        1_700_000_000_000_000_000,
+        9,
+        "INFO",
+        JsonValue::String("b".repeat(MIN_SPLUNK_HEC_MAX_REQUEST_BYTES)),
+        BTreeMap::new(),
+        None,
+        None,
+        None,
+    )?;
+    let op_outcomes = solo_hec.enqueue_record(&t_a, &op_over_rec, 3)?;
+    assert_eq!(
+        op_outcomes.get(&id_small),
+        Some(&EnqueueOutcome::DroppedExceedsDestinationRequestLimit)
+    );
+    let solo_health = solo_hec
+        .snapshot_health(4)
+        .into_iter()
+        .find(|h| h.destination_id == id_small)
+        .ok_or("missing solo hec health")?;
+    assert_eq!(solo_health.backlog_len, 1);
+    assert_eq!(solo_health.drops_total, 2);
+    assert_eq!(solo_health.protected_drops_total, 1);
+    assert!(solo_health.degraded);
+
+    // 2. Multi-destination routing: protected record exceeding 1024-byte HEC ceiling still
+    //    returns Ok(outcomes) preserving per-destination outcomes when sibling destinations admit.
+    let mut multi = TelemetryPipeline::with_default_cardinality_cap(
+        vec![hec_small, hec_large, otlp],
+        1_000_000_000,
+    )?;
+    let multi_outcomes = multi.enqueue_record(&t_a, &one_over_rec, 10)?;
+    assert_eq!(
+        multi_outcomes.get(&id_small),
+        Some(&EnqueueOutcome::DroppedExceedsDestinationRequestLimit)
+    );
+    assert_eq!(
+        multi_outcomes.get(&id_large),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert_eq!(
+        multi_outcomes.get(&id_otlp),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    let health_map: BTreeMap<_, _> = multi
+        .snapshot_health(11)
+        .into_iter()
+        .map(|h| (h.destination_id.clone(), h))
+        .collect();
+    let h_small = health_map.get(&id_small).ok_or("missing hec-1024 health")?;
+    assert_eq!(h_small.backlog_len, 0);
+    assert_eq!(h_small.drops_total, 1);
+    assert_eq!(h_small.protected_drops_total, 1);
+    assert!(h_small.degraded);
+    let h_large = health_map.get(&id_large).ok_or("missing hec-4096 health")?;
+    assert_eq!(h_large.backlog_len, 1);
+    assert_eq!(h_large.drops_total, 0);
+    assert!(!h_large.degraded);
+    let h_otlp = health_map.get(&id_otlp).ok_or("missing otlp-peer health")?;
+    assert_eq!(h_otlp.backlog_len, 1);
+    assert_eq!(h_otlp.drops_total, 0);
+    assert!(!h_otlp.degraded);
+    Ok(())
+}
+
+#[test]
+fn invalid_acknowledgements_enforce_bounded_protected_retries_and_unblock_saturated_queue()
+-> TestResult {
+    struct AlwaysInvalidAckTransport;
+    impl ExportTransport for AlwaysInvalidAckTransport {
+        fn send(
+            &self,
+            _destination: &DestinationConfig,
+            payload: &munio_telemetry::EncodedPayload,
+            _context: &SendContext,
+        ) -> Result<TransportAck, TransportError> {
+            Ok(TransportAck::FullAck {
+                accepted_count: payload.item_count() + 1,
+            })
+        }
+    }
+
+    let t_a = tenant_a()?;
+    let dest = make_dest(
+        "invalid-ack-sat",
+        &t_a,
+        ExportProtocol::OtlpHttp,
+        "https://otel.example.net/v1/logs",
+        None,
+        1,
+        1,
+        2,
+        0,
+        ProtocolOptions::default(),
+    )?
+    .with_retry_backoff_base_millis(100)?;
+    let dest_id = dest.id().clone();
+    let mut pipeline = TelemetryPipeline::with_default_cardinality_cap(vec![dest], 1_000_000_000)?;
+    let transport: Arc<dyn ExportTransport> = Arc::new(AlwaysInvalidAckTransport);
+
+    // Saturate the single-slot queue with protected record P1.
+    let p1 = make_log("prot-ia-1", RecordClass::Audit)?;
+    let p2 = make_log("prot-ia-2", RecordClass::Audit)?;
+    let p3 = make_log("prot-ia-3", RecordClass::Audit)?;
+    assert_eq!(
+        pipeline.enqueue_record(&t_a, &p1, 1)?.get(&dest_id),
+        Some(&EnqueueOutcome::Enqueued)
+    );
+    assert!(matches!(
+        pipeline.enqueue_record(&t_a, &p2, 2),
+        Err(TelemetryError::ProtectedRecordNotAdmitted {
+            record_class: "audit",
+            rejected_destinations: 1,
+        })
+    ));
+
+    let t0 = std::time::Instant::now();
+    // Attempt 1 (retry #1): invalid ack retries P1, exposes in_doubt_count == 1 and warning.
+    let r1 = pipeline.flush_destination_at(&dest_id, &transport, t0)?;
+    assert_eq!(r1.dispatched_count, 1);
+    assert_eq!(r1.accepted_count, 0);
+    assert_eq!(r1.retried_count, 1);
+    assert_eq!(r1.dropped_count, 0);
+    assert_eq!(r1.in_doubt_count, 1);
+    assert_eq!(
+        r1.collector_warning.as_deref(),
+        Some(INVALID_ACK_COLLECTOR_WARNING)
+    );
+    assert!(r1.degraded);
+    // Queue remains saturated while P1 is in retry backoff.
+    assert!(matches!(
+        pipeline.enqueue_record(&t_a, &p2, 3),
+        Err(TelemetryError::ProtectedRecordNotAdmitted {
+            record_class: "audit",
+            rejected_destinations: 1,
+        })
+    ));
+
+    // Attempt 2 (retry #2): after 100ms backoff, retries P1 a second time.
+    let t1 = t0 + Duration::from_millis(150);
+    let r2 = pipeline.flush_destination_at(&dest_id, &transport, t1)?;
+    assert_eq!(r2.retried_count, 1);
+    assert_eq!(r2.dropped_count, 0);
+    assert_eq!(r2.in_doubt_count, 1);
+    assert_eq!(
+        r2.collector_warning.as_deref(),
+        Some(INVALID_ACK_COLLECTOR_WARNING)
+    );
+
+    // Attempt 3 (max_retries == 2 exhausted): after 200ms backoff, drops P1 with uncertain
+    // delivery markers, increments protected_drops_total, and frees the queue slot!
+    let t2 = t1 + Duration::from_millis(250);
+    let r3 = pipeline.flush_destination_at(&dest_id, &transport, t2)?;
+    assert_eq!(r3.dispatched_count, 1);
+    assert_eq!(r3.accepted_count, 0);
+    assert_eq!(r3.retried_count, 0);
+    assert_eq!(r3.dropped_count, 1);
+    assert_eq!(r3.in_doubt_count, 1);
+    assert_eq!(
+        r3.collector_warning.as_deref(),
+        Some(INVALID_ACK_COLLECTOR_WARNING)
+    );
+    assert!(r3.degraded);
+
+    let health = pipeline
+        .snapshot_health(4)
+        .into_iter()
+        .find(|h| h.destination_id == dest_id)
+        .ok_or("missing invalid-ack destination health")?;
+    assert_eq!(health.backlog_len, 0);
+    assert_eq!(health.retries_total, 2);
+    // 2 rejected P2 admissions + 1 dropped P1 after retry exhaustion = 3.
+    assert_eq!(health.drops_total, 3);
+    assert_eq!(health.protected_drops_total, 3);
+    assert!(health.degraded);
+
+    // Protected admission recovers immediately now that P1's bounded retries are exhausted.
+    assert_eq!(
+        pipeline.enqueue_record(&t_a, &p3, 5)?.get(&dest_id),
+        Some(&EnqueueOutcome::Enqueued)
     );
     Ok(())
 }
