@@ -15,5 +15,8 @@ munio-crypto = { path = "../munio-crypto", version = "=0.1.0" }
 munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }
 munio-tenancy = { path = "../munio-tenancy", version = "=0.1.0" }
 
+[dev-dependencies]
+munio-contracts = { path = "../munio-contracts", version = "=0.1.0", features = ["anchor-witness-gate"] }
+
 [lints]
 workspace = true

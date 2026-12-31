@@ -1,9 +1,9 @@
 //! PostgreSQL persistence stores built exclusively on [`TenantTx`] and posture-verified
 //! [`VerifiedRoleConnection`] instances:
-//! - [`PgMonotonicFloorStore`] implementing [`MonotonicFloorStore`] with fail-closed direct
-//!   advance, anchor-first two-phase verification via [`munio_kernel::trust::commit_advance`],
-//!   bounded `SERIALIZABLE` retry, idempotent anchored reconciliation, and persistent
-//!   restore-admission execution fencing in `munio.trust_floor_restore_fences`.
+//! - [`PgMonotonicFloorStore`] implementing [`FloorReader`] with anchor-first two-phase
+//!   verification via [`munio_kernel::trust::commit_advance`], bounded `SERIALIZABLE` retry,
+//!   idempotent anchored reconciliation, and persistent restore-admission execution fencing in
+//!   `munio.trust_floor_restore_fences`.
 //! - [`PgDurableReceiptStore`] implementing [`DurableReceiptStore`] with tenant-scoped idempotent
 //!   replay, conflicting-duplicate rejection, and keyset pagination.
 //! - [`PgOutboxStore`] with atomic `FOR UPDATE OF o SKIP LOCKED` lease claiming, expiry reclaim,
@@ -15,11 +15,12 @@ use std::sync::Mutex;
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{
-    DurableReceiptStore, FloorCheckpoint, MonotonicFloorStore, ReceiptId, ReceiptRecord,
+    AnchorAckState, DurableReceiptStore, FloorCheckpoint, FloorReader, PendingAdvance, ReceiptId,
+    ReceiptRecord,
 };
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckState, PendingAdvance, RestoreAnchorRead, RestoreDecision,
-    commit_advance, evaluate_trust_floor, restore_admission,
+    AdvanceOutcome, RestoreAnchorRead, RestoreDecision, commit_advance, evaluate_trust_floor,
+    restore_admission,
 };
 use munio_tenancy::hierarchy::OrgUnitId;
 use munio_tenancy::identity::{ActionScope, ResolvedTenantContext};
@@ -638,7 +639,7 @@ fn upsert_restore_fence_in_tx<C: PgConnection>(
     Ok(())
 }
 
-impl<C: PgConnection> MonotonicFloorStore for PgMonotonicFloorStore<C> {
+impl<C: PgConnection> FloorReader for PgMonotonicFloorStore<C> {
     type Error = PgStoreError;
 
     fn current_floor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
@@ -654,10 +655,6 @@ impl<C: PgConnection> MonotonicFloorStore for PgMonotonicFloorStore<C> {
         let result = read_latest_floor_in_tx(&mut tx, tenant_id)?;
         let _ = tx.commit()?;
         Ok(result)
-    }
-
-    fn compare_and_advance(&mut self, _next: FloorCheckpoint) -> Result<(), Self::Error> {
-        Err(PgStoreError::AnchorAcknowledgementRequired)
     }
 }
 
@@ -1617,16 +1614,18 @@ mod tests {
             checkpoint_digest: Sha512Digest::from_bytes([3u8; 64]),
         };
         assert!(matches!(
-            fenced.commit_anchored_advance(&pending_same, &AnchorAckState::Absent),
+            fenced.commit_anchored_advance(&pending_same, &AnchorAckState::absent()),
             Err(PgStoreError::ExecutionFenced(_))
         ));
-        let ack_low = AnchorAckState::AssertedVerified(munio_kernel::trust::AnchorAckRecord {
-            tenant_id: ctx.tenant_id().clone(),
-            trust_root_id: 1,
-            role_id: 1,
-            sequence: 3,
-            checkpoint_digest: Sha512Digest::from_bytes([3u8; 64]),
-        });
+        let ack_low = AnchorAckState::asserted_verified(
+            munio_contracts::ports::AnchorAckRecord::asserted_verified(
+                ctx.tenant_id().clone(),
+                1,
+                1,
+                3,
+                Sha512Digest::from_bytes([3u8; 64]),
+            ),
+        );
         assert!(matches!(
             fenced.complete_anchored_replay(&pending_same, &ack_low),
             Err(PgStoreError::TrustFloorRejected(_))
@@ -1813,20 +1812,11 @@ mod tests {
         assert!(!idem.audit_sink().snapshot()?.is_empty());
         assert!(!idem.drain_journal()?.is_empty());
 
-        // Direct compare_and_advance refuses unanchored writes; non-committed ack leaves DB clean.
+        // Non-committed ack leaves DB clean and tenant mismatch fails closed.
         let mut floor2 = PgMonotonicFloorStore::try_new(
             MiniPgConn::with_results(RuntimeRole::App, vec![])?,
             ctx.clone(),
         )?;
-        let cp1 = FloorCheckpoint {
-            tenant_id: ctx.tenant_id().clone(),
-            epoch: 1,
-            state_digest: Sha512Digest::from_bytes([9u8; 64]),
-        };
-        assert!(matches!(
-            MonotonicFloorStore::compare_and_advance(&mut floor2, cp1),
-            Err(PgStoreError::AnchorAcknowledgementRequired)
-        ));
         let p_other = PendingAdvance {
             tenant_id: TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789cc")?,
             trust_root_id: 1,
@@ -1835,11 +1825,11 @@ mod tests {
             checkpoint_digest: Sha512Digest::from_bytes([9u8; 64]),
         };
         assert!(matches!(
-            floor2.commit_anchored_advance(&p_other, &AnchorAckState::Absent),
+            floor2.commit_anchored_advance(&p_other, &AnchorAckState::absent()),
             Err(PgStoreError::TrustFloorRejected(_))
         ));
         assert!(matches!(
-            floor2.complete_anchored_replay(&p_other, &AnchorAckState::Absent),
+            floor2.complete_anchored_replay(&p_other, &AnchorAckState::absent()),
             Err(PgStoreError::TrustFloorRejected(_))
         ));
         let p_same = PendingAdvance {
@@ -1850,11 +1840,11 @@ mod tests {
             checkpoint_digest: Sha512Digest::from_bytes([9u8; 64]),
         };
         assert_eq!(
-            floor2.commit_anchored_advance(&p_same, &AnchorAckState::Absent)?,
+            floor2.commit_anchored_advance(&p_same, &AnchorAckState::absent())?,
             AdvanceOutcome::Pending
         );
         assert!(matches!(
-            floor2.complete_anchored_replay(&p_same, &AnchorAckState::Absent),
+            floor2.complete_anchored_replay(&p_same, &AnchorAckState::absent()),
             Err(PgStoreError::TrustFloorRejected(_))
         ));
 

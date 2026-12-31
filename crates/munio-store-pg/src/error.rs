@@ -3,6 +3,7 @@
 use core::fmt;
 
 use munio_contracts::ids::TenantIdError;
+use munio_contracts::ports::{ReceiptStoreError, ReceiptStoreErrorKind};
 use munio_contracts::tenancy::RlsDdlError;
 use munio_crypto::digest::DigestError;
 use munio_tenancy::error::TenancyError;
@@ -117,8 +118,6 @@ pub enum PgStoreError {
     RlsDdl(RlsDdlError),
     /// Transaction encountered a serialization conflict (`40001`) and must be retried by caller.
     SerializationConflict,
-    /// Direct floor advance refused because anchor-first two-phase verification is mandatory.
-    AnchorAcknowledgementRequired,
     /// Trust-floor advance was rejected as non-monotonic, conflicting, mismatched, or uncertain.
     TrustFloorRejected(String),
     /// Store is execution-fenced after restore admission refusal and requires anchored replay.
@@ -173,7 +172,6 @@ impl PgStoreError {
                 | Self::InBandGuardMismatch { .. }
                 | Self::SchemaAdmissionFailed(_)
                 | Self::CatalogVerificationFailed(_)
-                | Self::AnchorAcknowledgementRequired
                 | Self::ExecutionFenced(_)
         )
     }
@@ -266,9 +264,6 @@ impl fmt::Display for PgStoreError {
             ),
             Self::RlsDdl(err) => write!(f, "RLS DDL validation error: {err}"),
             Self::SerializationConflict => f.write_str("postgresql serialization conflict (40001)"),
-            Self::AnchorAcknowledgementRequired => {
-                f.write_str("direct trust-floor advance requires verified anchor acknowledgement")
-            }
             Self::TrustFloorRejected(msg) => write!(f, "trust-floor advance rejected: {msg}"),
             Self::ExecutionFenced(msg) => write!(f, "store is execution-fenced: {msg}"),
             Self::ConflictingDuplicate { kind, key } => {
@@ -302,6 +297,45 @@ impl From<DigestError> for PgStoreError {
 impl From<RlsDdlError> for PgStoreError {
     fn from(value: RlsDdlError) -> Self {
         Self::RlsDdl(value)
+    }
+}
+
+impl ReceiptStoreError for PgStoreError {
+    fn kind(&self) -> ReceiptStoreErrorKind {
+        match self {
+            Self::ConflictingDuplicate {
+                kind: "receipt", ..
+            } => ReceiptStoreErrorKind::Conflict,
+            Self::WireProtocol(_)
+            | Self::TransportIo(_)
+            | Self::ServerError { .. }
+            | Self::UnsupportedServerVersion { .. }
+            | Self::AuthenticationFailed(_)
+            | Self::TlsRequired(_)
+            | Self::StatementPoolingRefused
+            | Self::ConnectionPoisoned
+            | Self::NonEmptySessionBaseline { .. }
+            | Self::InvalidTenantId(_)
+            | Self::TenancyScope(_)
+            | Self::InvalidGuardSalt
+            | Self::IncompleteContextBindings
+            | Self::Digest(_)
+            | Self::RolePostureViolation { .. }
+            | Self::RoleOperationDenied { .. }
+            | Self::ForbiddenSessionCarrier(_)
+            | Self::InvalidSavepoint(_)
+            | Self::PreBindingSavepointRollback
+            | Self::GucRebindDetected(_)
+            | Self::InBandGuardMismatch { .. }
+            | Self::SchemaAdmissionFailed(_)
+            | Self::CatalogVerificationFailed(_)
+            | Self::RlsDdl(_)
+            | Self::SerializationConflict
+            | Self::TrustFloorRejected(_)
+            | Self::ExecutionFenced(_)
+            | Self::ConflictingDuplicate { .. }
+            | Self::InvalidInput(_) => ReceiptStoreErrorKind::Storage,
+        }
     }
 }
 
@@ -484,12 +518,6 @@ mod tests {
             ),
             (PgStoreError::SerializationConflict, false, false, "40001"),
             (
-                PgStoreError::AnchorAcknowledgementRequired,
-                false,
-                true,
-                "anchor acknowledgement",
-            ),
-            (
                 PgStoreError::TrustFloorRejected("rollback".to_owned()),
                 false,
                 false,
@@ -511,6 +539,15 @@ mod tests {
                 "r-1",
             ),
             (
+                PgStoreError::ConflictingDuplicate {
+                    kind: "idempotency",
+                    key: "k-1".to_owned(),
+                },
+                false,
+                false,
+                "k-1",
+            ),
+            (
                 PgStoreError::InvalidInput("empty".to_owned()),
                 false,
                 false,
@@ -521,6 +558,18 @@ mod tests {
         for (err, expected_poison, expected_sec, needle) in cases {
             assert_eq!(err.is_connection_poisoning(), expected_poison, "{err}");
             assert_eq!(err.is_security_violation(), expected_sec, "{err}");
+            let expected_receipt_kind = if matches!(
+                err,
+                PgStoreError::ConflictingDuplicate {
+                    kind: "receipt",
+                    ..
+                }
+            ) {
+                ReceiptStoreErrorKind::Conflict
+            } else {
+                ReceiptStoreErrorKind::Storage
+            };
+            assert_eq!(err.kind(), expected_receipt_kind, "{err}");
             assert!(
                 err.to_string().contains(needle),
                 "expected `{needle}` in `{err}`"

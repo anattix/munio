@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::ports::{
-    DurableReceiptStore, FloorCheckpoint, MonotonicFloorStore, ReceiptId, ReceiptRecord,
+    AnchorAckRecord, AnchorAckState, DurableReceiptStore, FloorCheckpoint, FloorReader,
+    PendingAdvance, ReceiptId, ReceiptRecord,
 };
 use munio_contracts::tenancy::ContextGucStatement;
 use munio_crypto::digest::try_sha256;
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorAckState, AnchoredCheckpoint, AssertedReplayChain,
-    PendingAdvance, RestoreAnchorRead, RestoreDecision,
+    AdvanceOutcome, AnchoredCheckpoint, AssertedReplayChain, RestoreAnchorRead, RestoreDecision,
 };
 use munio_store_pg::error::{
     PgStoreError, SQLSTATE_GUC_GUARD_MISMATCH, SQLSTATE_SERIALIZATION_FAILURE,
@@ -1300,37 +1300,30 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_persistent_fencing()
     assert_eq!(store.current_floor(&ta)?, None);
     assert!(!store.is_execution_fenced()?);
 
-    // Direct compare_and_advance fails closed without anchor acknowledgement.
+    // Anchor-first: non-Committed anchor outcomes NEVER mutate PostgreSQL.
     let cp1 = FloorCheckpoint {
         tenant_id: ta.clone(),
         epoch: 1,
         state_digest: sha512(0x01),
     };
-    assert!(matches!(
-        store.compare_and_advance(cp1.clone()),
-        Err(PgStoreError::AnchorAcknowledgementRequired)
-    ));
-    assert_eq!(store.current_floor(&ta)?, None);
-
-    // Anchor-first: non-Committed anchor outcomes NEVER mutate PostgreSQL.
     let pending1 = store.prepare_advance(&cp1, 7, 1)?;
-    let conflict_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: sha512(0xFF),
-    });
-    let mismatch_ack = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 99,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: sha512(0x01),
-    });
+    let conflict_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        1,
+        sha512(0xFF),
+    ));
+    let mismatch_ack = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        99,
+        1,
+        1,
+        sha512(0x01),
+    ));
     for (ack, expected) in [
-        (AnchorAckState::Absent, AdvanceOutcome::Pending),
-        (AnchorAckState::Uncertain, AdvanceOutcome::Unknown),
+        (AnchorAckState::absent(), AdvanceOutcome::Pending),
+        (AnchorAckState::uncertain(), AdvanceOutcome::Unknown),
         (conflict_ack, AdvanceOutcome::Conflict),
         (mismatch_ack, AdvanceOutcome::Mismatch),
     ] {
@@ -1340,13 +1333,13 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_persistent_fencing()
     }
 
     // Committed anchor acknowledgement persists epoch 1 in SERIALIZABLE TenantTx.
-    let ack1 = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: sha512(0x01),
-    });
+    let ack1 = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        1,
+        sha512(0x01),
+    ));
     assert_eq!(
         store.commit_anchored_advance(&pending1, &ack1)?,
         AdvanceOutcome::Committed
@@ -1366,13 +1359,13 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_persistent_fencing()
         sequence: 1,
         checkpoint_digest: sha512(0xEE),
     };
-    let ack1_bad = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: sha512(0xEE),
-    });
+    let ack1_bad = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        1,
+        sha512(0xEE),
+    ));
     assert!(matches!(
         store.commit_anchored_advance(&pending1_bad, &ack1_bad),
         Err(PgStoreError::ConflictingDuplicate {
@@ -1389,13 +1382,13 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_persistent_fencing()
         state_digest: sha512(0x02),
     };
     let pending2 = store.prepare_advance(&cp2, 7, 1)?;
-    let ack2 = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 2,
-        checkpoint_digest: sha512(0x02),
-    });
+    let ack2 = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        2,
+        sha512(0x02),
+    ));
 
     let exhaust_conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
     exhaust_conn
@@ -1493,13 +1486,13 @@ fn monotonic_floor_store_anchor_first_crash_replay_and_persistent_fencing()
         sequence: 3,
         checkpoint_digest: sha512(0x03),
     };
-    let ack3 = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 3,
-        checkpoint_digest: sha512(0x03),
-    });
+    let ack3 = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        3,
+        sha512(0x03),
+    ));
     restarted_store.complete_anchored_replay(&pending3, &ack3)?;
     assert!(!restarted_store.is_execution_fenced()?);
     assert_eq!(restarted_store.current_floor(&ta)?, Some(cp3));
@@ -1852,13 +1845,13 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         state_digest: sha512(0x11),
     };
     let pending1 = floor_store.prepare_advance(&cp1, 7, 1)?;
-    let ack1 = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 1,
-        checkpoint_digest: sha512(0x11),
-    });
+    let ack1 = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        1,
+        sha512(0x11),
+    ));
     assert_eq!(
         floor_store.commit_anchored_advance(&pending1, &ack1)?,
         AdvanceOutcome::Committed
@@ -1892,13 +1885,13 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         sequence: 2,
         checkpoint_digest: sha512(0x22),
     };
-    let ack2 = AnchorAckState::AssertedVerified(AnchorAckRecord {
-        tenant_id: ta.clone(),
-        trust_root_id: 7,
-        role_id: 1,
-        sequence: 2,
-        checkpoint_digest: sha512(0x22),
-    });
+    let ack2 = AnchorAckState::asserted_verified(AnchorAckRecord::asserted_verified(
+        ta.clone(),
+        7,
+        1,
+        2,
+        sha512(0x22),
+    ));
     floor_store.complete_anchored_replay(&pending2, &ack2)?;
     assert!(!floor_store.is_execution_fenced()?);
     clean_journal.extend(floor_store.drain_journal()?);
