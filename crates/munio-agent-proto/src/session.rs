@@ -17,7 +17,7 @@ use crate::limits::{
     MAX_HELLO_CRYPTO_PROFILES, MAX_HELLO_ENVELOPE_SUITES, MAX_HELLO_SCHEMA_VERSIONS,
     MAX_HELLO_SIGNATURE_SUITES, MAX_HELLO_TRANSPORT_BINDINGS,
 };
-use crate::wire::ct_eq_bytes;
+use crate::wire::{DigestAlgorithm, ct_eq_bytes};
 
 /// Strict unsigned 64-bit wire counter serialized as a canonical decimal string matching
 /// `^(0|[1-9][0-9]*)$`.
@@ -508,6 +508,24 @@ impl AgentNegotiation {
             });
         }
         Ok(())
+    }
+
+    /// Return the digest algorithms admitted under this negotiated [`CryptoProfile`].
+    #[must_use]
+    pub const fn admitted_digest_algorithms(&self) -> &'static [DigestAlgorithm] {
+        DigestAlgorithm::admitted_for(self.crypto_profile)
+    }
+
+    /// Return whether `algorithm` is admitted under this negotiated [`CryptoProfile`].
+    #[must_use]
+    pub const fn admits_digest_algorithm(&self, algorithm: DigestAlgorithm) -> bool {
+        algorithm.is_admitted_for(self.crypto_profile)
+    }
+
+    /// Return the preferred default digest algorithm for this negotiated [`CryptoProfile`].
+    #[must_use]
+    pub const fn default_digest_algorithm(&self) -> DigestAlgorithm {
+        DigestAlgorithm::default_for(self.crypto_profile)
     }
 
     /// Verify that an [`AgentNegotiation`] received over the wire is both internally valid
@@ -1162,8 +1180,8 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(24)]
-    fn kani_wire_counter_strict_decimal_roundtrip() {
+    #[kani::unwind(8)]
+    fn kani_wire_counter_low_decimal_roundtrip() {
         // 1. Inductive division/accumulation inverse holds across the entire u64 domain (0..=u64::MAX).
         let any_u64: u64 = kani::any();
         let q = any_u64 / 10;
@@ -1186,17 +1204,7 @@ mod kani_proofs {
             assert_ne!(low_bytes[0], b'0');
         }
 
-        // 3. End-to-end 20-digit ceiling neighborhood roundtrip (u64::MAX - 65_535..=u64::MAX).
-        let high_delta = u64::from(kani::any::<u16>());
-        let high_counter = WireCounter::new(u64::MAX - high_delta);
-        let mut high_buf = [0u8; 20];
-        let high_start = high_counter.format_decimal_bytes(&mut high_buf);
-        let high_bytes = &high_buf[high_start..];
-        assert_eq!(WireCounter::parse_bytes(high_bytes), Ok(high_counter));
-        assert_eq!(high_bytes.len(), 20);
-        assert_ne!(high_bytes[0], b'0');
-
-        // 4. Public `to_decimal_string` / `parse` String surface on low symbolic boundary.
+        // 3. Public `to_decimal_string` / `parse` String surface on low boundaries.
         assert_eq!(
             WireCounter::parse(&WireCounter::new(0).to_decimal_string()),
             Ok(WireCounter::new(0))
@@ -1206,13 +1214,27 @@ mod kani_proofs {
             Ok(WireCounter::new(99))
         );
 
-        // 5. Any two-byte sequence starting with '0' must be rejected.
+        // 4. Any two-byte sequence starting with '0' must be rejected.
         let second: u8 = kani::any();
         assert_eq!(
             WireCounter::parse_bytes(&[b'0', second]),
             Err(ProtoError::InvalidCounter)
         );
         kani::cover!(low_val == 0, "zero counter roundtrip");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_wire_counter_high_decimal_roundtrip() {
+        // End-to-end 20-digit ceiling neighborhood roundtrip (u64::MAX - 65_535..=u64::MAX).
+        let high_delta = u64::from(kani::any::<u16>());
+        let high_counter = WireCounter::new(u64::MAX - high_delta);
+        let mut high_buf = [0u8; 20];
+        let high_start = high_counter.format_decimal_bytes(&mut high_buf);
+        let high_bytes = &high_buf[high_start..];
+        assert_eq!(WireCounter::parse_bytes(high_bytes), Ok(high_counter));
+        assert_eq!(high_bytes.len(), 20);
+        assert_ne!(high_bytes[0], b'0');
         kani::cover!(high_delta == 0, "u64::MAX counter roundtrip");
     }
 
@@ -2590,6 +2612,39 @@ mod tests {
             widened_limits.verify_against_hello(&tighter_hello, floor, current),
             Ok(())
         );
+    }
+
+    #[test]
+    fn negotiation_exposes_profile_bound_digest_admission_policy() {
+        let hello = base_hello();
+        let peer = base_peer();
+        let mut hybrid_policy = base_policy();
+        hybrid_policy.active_profile = CryptoProfile::HybridDefenseInDepth;
+        let hybrid = negotiate_agent_session(&hello, &peer, &hybrid_policy);
+        assert!(hybrid.is_ok());
+        if let Ok(neg) = hybrid {
+            assert_eq!(
+                neg.admitted_digest_algorithms(),
+                &[DigestAlgorithm::Sha256, DigestAlgorithm::Sha512]
+            );
+            assert!(neg.admits_digest_algorithm(DigestAlgorithm::Sha256));
+            assert!(neg.admits_digest_algorithm(DigestAlgorithm::Sha512));
+            assert_eq!(neg.default_digest_algorithm(), DigestAlgorithm::Sha256);
+        }
+
+        let mut cnsa_policy = base_policy();
+        cnsa_policy.active_profile = CryptoProfile::Cnsa2_0;
+        cnsa_policy.selected_envelope_suite = EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm;
+        cnsa_policy.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87;
+        cnsa_policy.profile_selection_ref = Some(sample_digest(7));
+        let cnsa = negotiate_agent_session(&hello, &peer, &cnsa_policy);
+        assert!(cnsa.is_ok());
+        if let Ok(neg) = cnsa {
+            assert_eq!(neg.admitted_digest_algorithms(), &[DigestAlgorithm::Sha512]);
+            assert!(!neg.admits_digest_algorithm(DigestAlgorithm::Sha256));
+            assert!(neg.admits_digest_algorithm(DigestAlgorithm::Sha512));
+            assert_eq!(neg.default_digest_algorithm(), DigestAlgorithm::Sha512);
+        }
     }
 
     #[test]

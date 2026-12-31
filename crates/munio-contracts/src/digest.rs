@@ -500,6 +500,27 @@ pub const CAS_NODE_DIGEST_PROFILE: &str = "munio:cas:node:sha256:v1";
 
 /// Domain-separation prefix for chunked CAS protocol Merkle interior-node SHA-256 digests.
 pub const DOMAIN_CAS_NODE_SHA256: &[u8] = b"munio:cas:node:sha256:v1\0";
+
+/// Canonical profile identifier for chunked CAS protocol chunk SHA-512 digests (domain tag
+/// without trailing NUL).
+pub const CAS_CHUNK_SHA512_DIGEST_PROFILE: &str = "munio:cas:chunk:sha512:v1";
+
+/// Domain-separation prefix for chunked CAS protocol chunk SHA-512 digests.
+pub const DOMAIN_CAS_CHUNK_SHA512: &[u8] = b"munio:cas:chunk:sha512:v1\0";
+
+/// Canonical profile identifier for chunked CAS protocol file-manifest SHA-512 digests (domain
+/// tag without trailing NUL).
+pub const CAS_FILE_SHA512_DIGEST_PROFILE: &str = "munio:cas:file:sha512:v1";
+
+/// Domain-separation prefix for chunked CAS protocol file-manifest SHA-512 digests.
+pub const DOMAIN_CAS_FILE_SHA512: &[u8] = b"munio:cas:file:sha512:v1\0";
+
+/// Canonical profile identifier for chunked CAS protocol Merkle interior-node SHA-512 digests
+/// (domain tag without trailing NUL).
+pub const CAS_NODE_SHA512_DIGEST_PROFILE: &str = "munio:cas:node:sha512:v1";
+
+/// Domain-separation prefix for chunked CAS protocol Merkle interior-node SHA-512 digests.
+pub const DOMAIN_CAS_NODE_SHA512: &[u8] = b"munio:cas:node:sha512:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -801,6 +822,15 @@ pub const DOMAIN_CAS_FILE_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_
 
 /// Validated [`DomainTag`] for chunked CAS protocol Merkle interior-node SHA-256 digests.
 pub const DOMAIN_CAS_NODE_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_NODE_SHA256);
+
+/// Validated [`DomainTag`] for chunked CAS protocol chunk SHA-512 digests.
+pub const DOMAIN_CAS_CHUNK_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_CHUNK_SHA512);
+
+/// Validated [`DomainTag`] for chunked CAS protocol file-manifest SHA-512 digests.
+pub const DOMAIN_CAS_FILE_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_FILE_SHA512);
+
+/// Validated [`DomainTag`] for chunked CAS protocol Merkle interior-node SHA-512 digests.
+pub const DOMAIN_CAS_NODE_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_NODE_SHA512);
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
@@ -858,6 +888,9 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_CAS_CHUNK_SHA256_TAG,
     DOMAIN_CAS_FILE_SHA256_TAG,
     DOMAIN_CAS_NODE_SHA256_TAG,
+    DOMAIN_CAS_CHUNK_SHA512_TAG,
+    DOMAIN_CAS_FILE_SHA512_TAG,
+    DOMAIN_CAS_NODE_SHA512_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1690,6 +1723,30 @@ mod tests {
                 profile: CAS_NODE_DIGEST_PROFILE,
                 prefix: DOMAIN_CAS_NODE_SHA256,
                 tag: DOMAIN_CAS_NODE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "CAS_CHUNK_SHA512_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_CAS_CHUNK_SHA512",
+                tag_name: "DOMAIN_CAS_CHUNK_SHA512_TAG",
+                profile: CAS_CHUNK_SHA512_DIGEST_PROFILE,
+                prefix: DOMAIN_CAS_CHUNK_SHA512,
+                tag: DOMAIN_CAS_CHUNK_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "CAS_FILE_SHA512_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_CAS_FILE_SHA512",
+                tag_name: "DOMAIN_CAS_FILE_SHA512_TAG",
+                profile: CAS_FILE_SHA512_DIGEST_PROFILE,
+                prefix: DOMAIN_CAS_FILE_SHA512,
+                tag: DOMAIN_CAS_FILE_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "CAS_NODE_SHA512_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_CAS_NODE_SHA512",
+                tag_name: "DOMAIN_CAS_NODE_SHA512_TAG",
+                profile: CAS_NODE_SHA512_DIGEST_PROFILE,
+                prefix: DOMAIN_CAS_NODE_SHA512,
+                tag: DOMAIN_CAS_NODE_SHA512_TAG,
             },
         ];
 

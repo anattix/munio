@@ -12,6 +12,7 @@
 //! use munio_agent_proto::framing::{decode_grpc_frame, encode_grpc_frame};
 //! use munio_agent_proto::limits::DEFAULT_MAX_MESSAGE_BYTES;
 //! use munio_agent_proto::wire::{CanonicalCarrier, DigestAlgorithm};
+//! use munio_crypto::registry::CryptoProfile;
 //!
 //! let carrier = CanonicalCarrier::build_verified(
 //!     "AgentHello",
@@ -29,6 +30,7 @@
 //!     DEFAULT_MAX_MESSAGE_BYTES,
 //!     "AgentHello",
 //!     &[],
+//!     CryptoProfile::HybridDefenseInDepth,
 //! )
 //! .expect("carrier verifies");
 //! assert_eq!(decoded.canonical_bytes(), br#"{"a":1,"b":2}"#);

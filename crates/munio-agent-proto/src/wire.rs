@@ -11,6 +11,7 @@ use core::hint::black_box;
 use munio_contracts::digest::{DOMAIN_AGENT_CARRIER_SHA256_TAG, DOMAIN_AGENT_CARRIER_SHA512_TAG};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, canonicalize, parse};
 use munio_crypto::digest::{Sha256DomainHasher, Sha512StreamHasher};
+use munio_crypto::registry::CryptoProfile;
 
 use crate::error::ProtoError;
 use crate::framing::{GrpcStatusCode, OutcomeAmbiguity, validate_error_precedence};
@@ -375,6 +376,53 @@ impl DigestAlgorithm {
         }
     }
 
+    /// Return whether this digest algorithm is admitted under the negotiated [`CryptoProfile`].
+    ///
+    /// - [`CryptoProfile::HybridDefenseInDepth`]: admits SHA-256 and SHA-512.
+    /// - [`CryptoProfile::Cnsa2_0`]: admits SHA-512 only (CNSA 2.0 requires `>= SHA-384`;
+    ///   SHA-256 is rejected fail-closed).
+    #[must_use]
+    pub const fn is_admitted_for(self, profile: CryptoProfile) -> bool {
+        match profile {
+            CryptoProfile::HybridDefenseInDepth => true,
+            CryptoProfile::Cnsa2_0 => matches!(self, Self::Sha512),
+        }
+    }
+
+    /// Return the closed slice of digest algorithms admitted under `profile`.
+    #[must_use]
+    pub const fn admitted_for(profile: CryptoProfile) -> &'static [Self] {
+        match profile {
+            CryptoProfile::HybridDefenseInDepth => &[Self::Sha256, Self::Sha512],
+            CryptoProfile::Cnsa2_0 => &[Self::Sha512],
+        }
+    }
+
+    /// Return the preferred default digest algorithm for `profile`.
+    #[must_use]
+    pub const fn default_for(profile: CryptoProfile) -> Self {
+        match profile {
+            CryptoProfile::HybridDefenseInDepth => Self::Sha256,
+            CryptoProfile::Cnsa2_0 => Self::Sha512,
+        }
+    }
+
+    /// Enforce that this digest algorithm is admitted under `profile`, returning
+    /// [`ProtoError::CryptoPolicyViolation`] fail-closed otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CryptoPolicyViolation`] when `self` is disallowed under `profile`.
+    pub const fn enforce_profile(self, profile: CryptoProfile) -> Result<(), ProtoError> {
+        if self.is_admitted_for(profile) {
+            Ok(())
+        } else {
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile",
+            })
+        }
+    }
+
     /// Compute the domain-separated, metadata-bound unkeyed structural integrity digest over
     /// `(schema_id, request_id, critical_extensions, canonical_bytes)` using streaming hashing
     /// without allocating a combined preimage buffer.
@@ -653,7 +701,8 @@ impl CanonicalCarrier {
         out
     }
 
-    /// Decode a Proto3 `CanonicalCarrier` and verify its unkeyed structural integrity digest,
+    /// Decode a Proto3 `CanonicalCarrier` and verify its canonical ascending wire field order,
+    /// negotiated [`CryptoProfile`] digest admission, unkeyed structural integrity digest,
     /// canonical MCJ-1 payload, exact `schema_id == expected_schema`, and admitted
     /// `critical_extensions`.
     ///
@@ -662,16 +711,22 @@ impl CanonicalCarrier {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] when size bounds, Proto3 structure, required fields, schema binding,
-    /// critical extension support, canonical MCJ-1 bytes, or digest verification fail.
+    /// Returns [`ProtoError`] when size bounds, Proto3 structure, canonical field ordering,
+    /// required fields, schema binding, critical extension support, cryptographic profile digest
+    /// policy, canonical MCJ-1 bytes, or digest verification fail.
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: u32,
         expected_schema: &'static str,
         supported_critical_extensions: &[&str],
+        profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
-        let carrier =
-            Self::decode_any_schema_and_verify(bytes, max_bytes, supported_critical_extensions)?;
+        let carrier = Self::decode_any_schema_and_verify(
+            bytes,
+            max_bytes,
+            supported_critical_extensions,
+            profile,
+        )?;
         if carrier.schema_id != expected_schema {
             return Err(ProtoError::SchemaMismatch {
                 expected: expected_schema,
@@ -681,7 +736,8 @@ impl CanonicalCarrier {
         Ok(carrier)
     }
 
-    /// Decode a Proto3 `CanonicalCarrier` and verify its unkeyed structural integrity digest,
+    /// Decode a Proto3 `CanonicalCarrier` and verify its canonical ascending wire field order,
+    /// negotiated [`CryptoProfile`] digest admission, unkeyed structural integrity digest,
     /// canonical MCJ-1 payload, and admitted `critical_extensions` without constraining
     /// `schema_id` to a single expected schema name.
     ///
@@ -690,12 +746,14 @@ impl CanonicalCarrier {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] when size bounds, Proto3 structure, required fields, critical
-    /// extension support, canonical MCJ-1 bytes, or digest verification fail.
+    /// Returns [`ProtoError`] when size bounds, Proto3 structure, canonical field ordering,
+    /// critical extension support, cryptographic profile digest policy, canonical MCJ-1 bytes,
+    /// or digest verification fail.
     pub fn decode_any_schema_and_verify(
         bytes: &[u8],
         max_bytes: u32,
         supported_critical_extensions: &[&str],
+        profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
         if bytes.len() > max_bytes as usize {
             return Err(ProtoError::MessageTooLarge {
@@ -710,9 +768,15 @@ impl CanonicalCarrier {
         let mut digest_bytes: Option<Vec<u8>> = None;
         let mut request_id: Option<String> = None;
         let mut critical_extensions: Vec<String> = Vec::new();
+        let mut last_tag: u32 = 0;
 
         let mut cursor = ProtoFieldCursor::new(bytes);
         while let Some((tag, wire_type, raw)) = cursor.next_field()? {
+            if tag < last_tag {
+                return Err(ProtoError::MalformedProtobuf {
+                    reason: "non_canonical_field_order",
+                });
+            }
             match tag {
                 1 => {
                     if wire_type != WireType::LengthDelimited {
@@ -724,6 +788,7 @@ impl CanonicalCarrier {
                         return Err(ProtoError::DuplicateCarrierField { tag: 1 });
                     }
                     schema_id = Some(parse_utf8_bounded(raw, "schema_id")?);
+                    last_tag = 1;
                 }
                 2 => {
                     if wire_type != WireType::LengthDelimited {
@@ -735,6 +800,7 @@ impl CanonicalCarrier {
                         return Err(ProtoError::DuplicateCarrierField { tag: 2 });
                     }
                     canonical_bytes = Some(raw.to_vec());
+                    last_tag = 2;
                 }
                 3 => {
                     if wire_type != WireType::LengthDelimited {
@@ -746,6 +812,7 @@ impl CanonicalCarrier {
                         return Err(ProtoError::DuplicateCarrierField { tag: 3 });
                     }
                     digest_algorithm_raw = Some(parse_utf8_bounded(raw, "digest_algorithm")?);
+                    last_tag = 3;
                 }
                 4 => {
                     if wire_type != WireType::LengthDelimited {
@@ -757,6 +824,7 @@ impl CanonicalCarrier {
                         return Err(ProtoError::DuplicateCarrierField { tag: 4 });
                     }
                     digest_bytes = Some(raw.to_vec());
+                    last_tag = 4;
                 }
                 5 => {
                     if wire_type != WireType::LengthDelimited {
@@ -768,6 +836,7 @@ impl CanonicalCarrier {
                         return Err(ProtoError::DuplicateCarrierField { tag: 5 });
                     }
                     request_id = Some(parse_utf8_bounded(raw, "request_id")?);
+                    last_tag = 5;
                 }
                 6 => {
                     if wire_type != WireType::LengthDelimited {
@@ -802,6 +871,7 @@ impl CanonicalCarrier {
                         }
                     }
                     critical_extensions.push(ext);
+                    last_tag = 6;
                 }
                 _ => {
                     return Err(ProtoError::UnknownCarrierField { tag });
@@ -845,6 +915,7 @@ impl CanonicalCarrier {
         }
 
         let digest_algorithm = DigestAlgorithm::parse(&digest_algorithm_raw)?;
+        digest_algorithm.enforce_profile(profile)?;
         if digest_bytes.len() != digest_algorithm.digest_len() {
             return Err(ProtoError::DigestMismatch);
         }
@@ -1340,17 +1411,20 @@ impl ResponseCarrier {
     }
 
     /// Decode and verify a Proto3 `ResponseCarrier`, rejecting empty outcomes, ambiguous outcomes
-    /// carrying both `success` and `error`, duplicate or unknown tags, and invalid inner carriers.
+    /// carrying both `success` and `error`, duplicate or unknown tags, digest algorithms
+    /// disallowed under `profile`, and invalid inner carriers.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, unknown tags,
-    /// empty/ambiguous oneof, or inner carrier verification failure.
+    /// empty/ambiguous oneof, cryptographic profile violation, or inner carrier verification
+    /// failure.
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: u32,
         expected_schema: &'static str,
         supported_critical_extensions: &[&str],
+        profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
         let raw_outcome = decode_response_outcome_fields(bytes, max_bytes)?;
         let outcome = match raw_outcome {
@@ -1360,6 +1434,7 @@ impl ResponseCarrier {
                     max_bytes,
                     expected_schema,
                     supported_critical_extensions,
+                    profile,
                 )?;
                 ResponseOutcome::Success(carrier)
             }
@@ -1883,6 +1958,7 @@ mod tests {
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "AgentHello",
                     &["ext.a"],
+                    CryptoProfile::HybridDefenseInDepth,
                 );
                 assert_eq!(decoded, Ok(c.clone()));
                 if let Ok(d) = decoded {
@@ -1909,6 +1985,7 @@ mod tests {
                             DEFAULT_MAX_MESSAGE_BYTES,
                             "AgentHello",
                             &["ext.a"],
+                            CryptoProfile::HybridDefenseInDepth,
                         ),
                         Err(ProtoError::UnknownCarrierField { tag })
                     );
@@ -1921,6 +1998,7 @@ mod tests {
                         DEFAULT_MAX_MESSAGE_BYTES,
                         "AgentHello",
                         &[],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::UnknownCriticalExtension("ext.a".to_string()))
                 );
@@ -1932,6 +2010,7 @@ mod tests {
                         DEFAULT_MAX_MESSAGE_BYTES,
                         "WorkItem",
                         &["ext.a"],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::SchemaMismatch {
                         expected: "WorkItem",
@@ -1941,7 +2020,13 @@ mod tests {
 
                 // Size cap rejected.
                 assert_eq!(
-                    CanonicalCarrier::decode_and_verify(&wire, 8, "AgentHello", &["ext.a"]),
+                    CanonicalCarrier::decode_and_verify(
+                        &wire,
+                        8,
+                        "AgentHello",
+                        &["ext.a"],
+                        CryptoProfile::HybridDefenseInDepth,
+                    ),
                     Err(ProtoError::MessageTooLarge {
                         actual: wire.len(),
                         limit: 8
@@ -1966,6 +2051,7 @@ mod tests {
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "AgentHello",
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::DigestMismatch)
             );
@@ -1986,6 +2072,7 @@ mod tests {
                         &swapped_schema.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &["ext.a", "ext.b"],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::DigestMismatch)
                 );
@@ -1997,6 +2084,7 @@ mod tests {
                         &swapped_req.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &["ext.a", "ext.b"],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::DigestMismatch)
                 );
@@ -2018,6 +2106,7 @@ mod tests {
                         &reordered_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &["ext.a", "ext.b"],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::MalformedProtobuf {
                         reason: "unsorted_critical_extensions",
@@ -2033,6 +2122,7 @@ mod tests {
                         &swapped_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &["ext.a", "ext.b", "ext.c"],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::DigestMismatch)
                 );
@@ -2044,6 +2134,7 @@ mod tests {
                         &stripped_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &["ext.a", "ext.b"],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::DigestMismatch)
                 );
@@ -2068,14 +2159,16 @@ mod tests {
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "AgentHello",
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::InvalidCanonicalJson {
                     reason: "not_canonical_mcj1"
                 })
             );
 
-            // Duplicate singular tag rejected.
-            let mut dup = c.encode();
+            // Adjacent duplicate singular tag 1 rejected with DuplicateCarrierField.
+            let mut dup = Vec::new();
+            encode_string_field(1, "AgentHello", &mut dup);
             encode_string_field(1, "AgentHello", &mut dup);
             assert_eq!(
                 CanonicalCarrier::decode_and_verify(
@@ -2083,8 +2176,25 @@ mod tests {
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "AgentHello",
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::DuplicateCarrierField { tag: 1 })
+            );
+
+            // Non-ascending trailing tag 1 after tag 5 rejected as non_canonical_field_order.
+            let mut out_of_order = c.encode();
+            encode_string_field(1, "AgentHello", &mut out_of_order);
+            assert_eq!(
+                CanonicalCarrier::decode_and_verify(
+                    &out_of_order,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    "AgentHello",
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
+                ),
+                Err(ProtoError::MalformedProtobuf {
+                    reason: "non_canonical_field_order"
+                })
             );
         }
 
@@ -2161,6 +2271,7 @@ mod tests {
                 DEFAULT_MAX_MESSAGE_BYTES,
                 "DurableAck",
                 &[],
+                CryptoProfile::HybridDefenseInDepth,
             );
             assert_eq!(decoded, Ok(resp));
 
@@ -2171,6 +2282,7 @@ mod tests {
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "DurableAck",
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 );
                 assert_eq!(decoded_err, Ok(err_resp));
 
@@ -2183,6 +2295,7 @@ mod tests {
                         DEFAULT_MAX_MESSAGE_BYTES,
                         "DurableAck",
                         &[],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::AmbiguousResponseOutcome)
                 );
@@ -2190,7 +2303,13 @@ mod tests {
         }
 
         assert_eq!(
-            ResponseCarrier::decode_and_verify(&[], DEFAULT_MAX_MESSAGE_BYTES, "DurableAck", &[]),
+            ResponseCarrier::decode_and_verify(
+                &[],
+                DEFAULT_MAX_MESSAGE_BYTES,
+                "DurableAck",
+                &[],
+                CryptoProfile::HybridDefenseInDepth,
+            ),
             Err(ProtoError::EmptyResponseOutcome)
         );
 
@@ -2551,6 +2670,7 @@ mod tests {
                     &bad_wt,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::MalformedProtobuf {
                     reason: "unexpected_wire_type"
@@ -2566,6 +2686,7 @@ mod tests {
                 &bad_utf8,
                 DEFAULT_MAX_MESSAGE_BYTES,
                 &[],
+                CryptoProfile::HybridDefenseInDepth,
             ),
             Err(ProtoError::InvalidUtf8)
         );
@@ -2576,22 +2697,25 @@ mod tests {
                 &big_str,
                 DEFAULT_MAX_MESSAGE_BYTES,
                 &[],
+                CryptoProfile::HybridDefenseInDepth,
             ),
             Err(ProtoError::LimitExceeded { limit: "schema_id" })
         );
 
-        // Duplicate singular tags 2, 3, 4, 5.
+        // Adjacent duplicate singular tags 2, 3, 4, 5 rejected with DuplicateCarrierField.
         if let Ok(base) =
             CanonicalCarrier::build_verified("S", "{}", DigestAlgorithm::Sha256, "r", &[])
         {
             for tag in [2u32, 3, 4, 5] {
-                let mut dup = base.encode();
+                let mut dup = Vec::new();
+                encode_bytes_field(tag, b"x", &mut dup);
                 encode_bytes_field(tag, b"x", &mut dup);
                 assert_eq!(
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &dup,
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &[],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::DuplicateCarrierField { tag })
                 );
@@ -2605,6 +2729,7 @@ mod tests {
                     &empty_ext,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::MissingRequiredField {
                     field: "critical_extensions"
@@ -2618,6 +2743,7 @@ mod tests {
                     &dup_ext,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &["ext.1"],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::MalformedProtobuf {
                     reason: "duplicate_critical_extension"
@@ -2632,6 +2758,7 @@ mod tests {
                     &too_many_ext_wire,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::LimitExceeded {
                     limit: "critical_extensions"
@@ -2664,6 +2791,7 @@ mod tests {
                         &buf,
                         DEFAULT_MAX_MESSAGE_BYTES,
                         &[],
+                        CryptoProfile::HybridDefenseInDepth,
                     ),
                     Err(ProtoError::MissingRequiredField {
                         field: expected_field
@@ -2679,6 +2807,7 @@ mod tests {
                     &wrong_len.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::DigestMismatch)
             );
@@ -2701,6 +2830,7 @@ mod tests {
                     &bad_utf8_carrier.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::InvalidUtf8)
             );
@@ -2723,6 +2853,7 @@ mod tests {
                     &bad_json_carrier.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::InvalidCanonicalJson {
                     reason: "mcj1_parse_failed"
@@ -2919,7 +3050,13 @@ mod tests {
             let wire = resp.encode();
             assert!(matches!(resp.outcome(), ResponseOutcome::Success(_)));
             assert_eq!(
-                ResponseCarrier::decode_and_verify(&wire, 4, "DurableAck", &[]),
+                ResponseCarrier::decode_and_verify(
+                    &wire,
+                    4,
+                    "DurableAck",
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
+                ),
                 Err(ProtoError::MessageTooLarge {
                     actual: wire.len(),
                     limit: 4
@@ -2934,6 +3071,7 @@ mod tests {
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "DurableAck",
                     &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::UnknownCarrierField { tag: 88 })
             );
@@ -2944,7 +3082,8 @@ mod tests {
                     &dup1,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "DurableAck",
-                    &[]
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::DuplicateCarrierField { tag: 1 })
             );
@@ -2957,7 +3096,8 @@ mod tests {
                     &dup2,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "DurableAck",
-                    &[]
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::DuplicateCarrierField { tag: 2 })
             );
@@ -2971,7 +3111,8 @@ mod tests {
                     &bad,
                     DEFAULT_MAX_MESSAGE_BYTES,
                     "DurableAck",
-                    &[]
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
                 ),
                 Err(ProtoError::MalformedProtobuf {
                     reason: "unexpected_wire_type"
@@ -3311,8 +3452,13 @@ mod tests {
             let enc_len = u32::try_from(enc.len()).unwrap_or(u32::MAX);
             // Exact max_bytes boundary on decode_any_schema_and_verify.
             assert!(
-                CanonicalCarrier::decode_any_schema_and_verify(&enc, enc_len, &max_ext_refs)
-                    .is_ok()
+                CanonicalCarrier::decode_any_schema_and_verify(
+                    &enc,
+                    enc_len,
+                    &max_ext_refs,
+                    CryptoProfile::HybridDefenseInDepth,
+                )
+                .is_ok()
             );
         }
 
@@ -3353,7 +3499,16 @@ mod tests {
         if let Ok(resp) = ResponseCarrier::error(detail) {
             let resp_bytes = resp.encode();
             let resp_len = u32::try_from(resp_bytes.len()).unwrap_or(u32::MAX);
-            assert!(ResponseCarrier::decode_and_verify(&resp_bytes, resp_len, "s", &[]).is_ok());
+            assert!(
+                ResponseCarrier::decode_and_verify(
+                    &resp_bytes,
+                    resp_len,
+                    "s",
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
+                )
+                .is_ok()
+            );
         }
         let any = match ProtobufAny::new(
             "type.googleapis.com/munio.agent.v1.ErrorCarrier",
@@ -3575,6 +3730,7 @@ mod tests {
                 DEFAULT_MAX_MESSAGE_BYTES,
                 "ExpectedSchema",
                 &[],
+                CryptoProfile::HybridDefenseInDepth,
             );
             assert!(
                 matches!(schema_err, Err(ProtoError::SchemaMismatch { .. })),
@@ -3600,6 +3756,7 @@ mod tests {
                 &long_ext_carrier.encode(),
                 DEFAULT_MAX_MESSAGE_BYTES,
                 &[],
+                CryptoProfile::HybridDefenseInDepth,
             );
             assert!(
                 matches!(ext_err, Err(ProtoError::UnknownCriticalExtension(_))),
@@ -3650,6 +3807,208 @@ mod tests {
                 to_hex(&bytes),
                 "3b83a4c5da2b62c1c9edcfb2dc7be8ada9938982b32138b45d2607b1efabecf4657da12afe2bea53dcd1c7b0b9abd7c5f930aba0ff29c8066795a2f741419098"
             );
+        }
+    }
+
+    #[test]
+    fn digest_algorithm_profile_admission_and_canonical_ascending_tag_order() {
+        // Direct DigestAlgorithm profile policy checks.
+        assert!(DigestAlgorithm::Sha256.is_admitted_for(CryptoProfile::HybridDefenseInDepth));
+        assert!(DigestAlgorithm::Sha512.is_admitted_for(CryptoProfile::HybridDefenseInDepth));
+        assert!(!DigestAlgorithm::Sha256.is_admitted_for(CryptoProfile::Cnsa2_0));
+        assert!(DigestAlgorithm::Sha512.is_admitted_for(CryptoProfile::Cnsa2_0));
+        assert_eq!(
+            DigestAlgorithm::admitted_for(CryptoProfile::HybridDefenseInDepth),
+            &[DigestAlgorithm::Sha256, DigestAlgorithm::Sha512]
+        );
+        assert_eq!(
+            DigestAlgorithm::admitted_for(CryptoProfile::Cnsa2_0),
+            &[DigestAlgorithm::Sha512]
+        );
+        assert_eq!(
+            DigestAlgorithm::default_for(CryptoProfile::HybridDefenseInDepth),
+            DigestAlgorithm::Sha256
+        );
+        assert_eq!(
+            DigestAlgorithm::default_for(CryptoProfile::Cnsa2_0),
+            DigestAlgorithm::Sha512
+        );
+        assert_eq!(
+            DigestAlgorithm::Sha256.enforce_profile(CryptoProfile::HybridDefenseInDepth),
+            Ok(())
+        );
+        assert_eq!(
+            DigestAlgorithm::Sha512.enforce_profile(CryptoProfile::HybridDefenseInDepth),
+            Ok(())
+        );
+        assert_eq!(
+            DigestAlgorithm::Sha512.enforce_profile(CryptoProfile::Cnsa2_0),
+            Ok(())
+        );
+        assert_eq!(
+            DigestAlgorithm::Sha256.enforce_profile(CryptoProfile::Cnsa2_0),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+
+        // CNSA 2.0 rejects SHA-256 carriers fail-closed and admits SHA-512 carriers.
+        let sha256_carrier = CanonicalCarrier::build_verified(
+            "AgentHello",
+            r#"{"k":1}"#,
+            DigestAlgorithm::Sha256,
+            "req-cnsa-256",
+            &["ext.a"],
+        );
+        let sha512_carrier = CanonicalCarrier::build_verified(
+            "AgentHello",
+            r#"{"k":1}"#,
+            DigestAlgorithm::Sha512,
+            "req-cnsa-512",
+            &["ext.a"],
+        );
+        assert!(sha256_carrier.is_ok() && sha512_carrier.is_ok());
+        if let (Ok(c256), Ok(c512)) = (sha256_carrier, sha512_carrier) {
+            assert_eq!(
+                CanonicalCarrier::decode_and_verify(
+                    &c256.encode(),
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    "AgentHello",
+                    &["ext.a"],
+                    CryptoProfile::Cnsa2_0,
+                ),
+                Err(ProtoError::CryptoPolicyViolation {
+                    reason: "digest_algorithm_not_admitted_for_profile"
+                })
+            );
+            assert_eq!(
+                CanonicalCarrier::decode_any_schema_and_verify(
+                    &c256.encode(),
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    &["ext.a"],
+                    CryptoProfile::Cnsa2_0,
+                ),
+                Err(ProtoError::CryptoPolicyViolation {
+                    reason: "digest_algorithm_not_admitted_for_profile"
+                })
+            );
+            assert_eq!(
+                CanonicalCarrier::decode_and_verify(
+                    &c512.encode(),
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    "AgentHello",
+                    &["ext.a"],
+                    CryptoProfile::Cnsa2_0,
+                ),
+                Ok(c512.clone())
+            );
+
+            // ResponseCarrier propagates CryptoProfile to inner CanonicalCarrier.
+            let resp256 = ResponseCarrier::success(c256);
+            assert_eq!(
+                ResponseCarrier::decode_and_verify(
+                    &resp256.encode(),
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    "AgentHello",
+                    &["ext.a"],
+                    CryptoProfile::Cnsa2_0,
+                ),
+                Err(ProtoError::CryptoPolicyViolation {
+                    reason: "digest_algorithm_not_admitted_for_profile"
+                })
+            );
+            let resp512 = ResponseCarrier::success(c512.clone());
+            assert_eq!(
+                ResponseCarrier::decode_and_verify(
+                    &resp512.encode(),
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    "AgentHello",
+                    &["ext.a"],
+                    CryptoProfile::Cnsa2_0,
+                ),
+                Ok(resp512)
+            );
+
+            // Error responses remain valid under CNSA 2.0.
+            if let Ok(err_resp) = ResponseCarrier::error(sample_error_detail()) {
+                assert_eq!(
+                    ResponseCarrier::decode_and_verify(
+                        &err_resp.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        "AgentHello",
+                        &[],
+                        CryptoProfile::Cnsa2_0,
+                    ),
+                    Ok(err_resp)
+                );
+            }
+
+            // Canonical ascending field order enforced on CanonicalCarrier: every non-ascending
+            // tag permutation fails with `non_canonical_field_order`.
+            let digest = c512.digest_bytes();
+            let permutations: [&[u32]; 6] = [
+                &[2, 1, 3, 4, 5],
+                &[1, 3, 2, 4, 5],
+                &[1, 2, 4, 3, 5],
+                &[1, 2, 3, 5, 4],
+                &[5, 4, 3, 2, 1],
+                &[1, 2, 3, 4, 6, 5],
+            ];
+            for order in permutations {
+                let mut reordered = Vec::new();
+                for &tag in order {
+                    match tag {
+                        1 => encode_string_field(1, "AgentHello", &mut reordered),
+                        2 => encode_bytes_field(2, br#"{"k":1}"#, &mut reordered),
+                        3 => encode_string_field(3, "sha512", &mut reordered),
+                        4 => encode_bytes_field(4, digest, &mut reordered),
+                        5 => encode_string_field(5, "req-cnsa-512", &mut reordered),
+                        6 => encode_string_field(6, "ext.a", &mut reordered),
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    CanonicalCarrier::decode_and_verify(
+                        &reordered,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        "AgentHello",
+                        &["ext.a"],
+                        CryptoProfile::Cnsa2_0,
+                    ),
+                    Err(ProtoError::MalformedProtobuf {
+                        reason: "non_canonical_field_order"
+                    })
+                );
+            }
+
+            // Non-ascending tag 5 -> tag 4, tag 6 -> tag 6 (repeated allowed!), tag 6 -> tag 1.
+            let mut valid_with_exts = Vec::new();
+            let ext_digest = DigestAlgorithm::Sha512
+                .compute_carrier_digest(
+                    "AgentHello",
+                    "req-cnsa-512",
+                    &["ext.a", "ext.b"],
+                    br#"{"k":1}"#,
+                )
+                .unwrap_or_default();
+            encode_string_field(1, "AgentHello", &mut valid_with_exts);
+            encode_bytes_field(2, br#"{"k":1}"#, &mut valid_with_exts);
+            encode_string_field(3, "sha512", &mut valid_with_exts);
+            encode_bytes_field(4, &ext_digest, &mut valid_with_exts);
+            encode_string_field(5, "req-cnsa-512", &mut valid_with_exts);
+            encode_string_field(6, "ext.a", &mut valid_with_exts);
+            encode_string_field(6, "ext.b", &mut valid_with_exts);
+            let roundtrip = CanonicalCarrier::decode_and_verify(
+                &valid_with_exts,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                "AgentHello",
+                &["ext.a", "ext.b"],
+                CryptoProfile::Cnsa2_0,
+            );
+            assert!(roundtrip.is_ok());
+            if let Ok(decoded) = roundtrip {
+                assert_eq!(decoded.encode(), valid_with_exts);
+            }
         }
     }
 }

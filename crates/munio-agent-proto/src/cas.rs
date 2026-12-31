@@ -1,16 +1,23 @@
-//! Content-addressed storage (CAS) domain-separated SHA-256 digests, fixed 1 MiB chunk manifest
-//! validation, Merkle nodes, tenant-scoped capability verification, and corrupt-peer quarantine.
+//! Content-addressed storage (CAS) domain-separated SHA-256 / SHA-512 digests, fixed 1 MiB chunk
+//! manifest validation, Merkle nodes, tenant-scoped capability verification, and corrupt-peer
+//! quarantine.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 
 use munio_contracts::digest::{
-    DOMAIN_CAS_CHUNK_SHA256_TAG, DOMAIN_CAS_FILE_SHA256_TAG, DOMAIN_CAS_NODE_SHA256_TAG,
-    Sha256Digest,
+    DOMAIN_CAS_CHUNK_SHA256_TAG, DOMAIN_CAS_CHUNK_SHA512_TAG, DOMAIN_CAS_FILE_SHA256_TAG,
+    DOMAIN_CAS_FILE_SHA512_TAG, DOMAIN_CAS_NODE_SHA256_TAG, DOMAIN_CAS_NODE_SHA512_TAG,
+    Sha256Digest, Sha512Digest,
 };
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, parse as parse_mcj1};
-use munio_crypto::digest::{Sha256DomainHasher, try_sha256_domain};
+use munio_crypto::digest::{
+    Sha256DomainHasher, try_sha256_domain, try_sha512_domain, try_sha512_domain_parts,
+};
+use munio_crypto::registry::CryptoProfile;
 
 use crate::error::ProtoError;
 use crate::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
@@ -23,17 +30,19 @@ use crate::wire::{
 /// Canonical `CanonicalCarrier.schema_id` for [`CasChunkCarrier::metadata_carrier`].
 pub const CAS_CHUNK_SCHEMA_ID: &str = "CasChunk";
 
-/// Maximum chunk entries permitted in a single inline [`CasManifest`] (`8 GiB` at 1 MiB chunks).
+/// Maximum chunk entries permitted in a single inline [`CasManifest`] (`4 GiB` at 1 MiB chunks).
 ///
-/// Sized so the canonical MCJ-1 JSON representation (`8_192 * 108 + 66 = 884_802` bytes) stays
-/// strictly within `MCJ1_MAX_STRING_BYTES` (`1 MiB`) and fits inside a single
-/// [`crate::wire::CanonicalCarrier`]. Multi-TiB/PiB objects compose ordered [`CasManifest`]
-/// slices under a [`CasMerkleNode`] tree where level-`1` nodes hash ordered [`CasManifest`] file
-/// digests (`munio:cas:file:sha256:v1\0`) and level-`>= 2` nodes hash ordered child
-/// [`CasMerkleNode`] digests (`munio:cas:node:sha256:v1\0`) strictly at `level - 1`.
-pub const MAX_CAS_MANIFEST_CHUNKS: usize = 8_192;
+/// Sized so the canonical MCJ-1 JSON representation stays strictly within `MCJ1_MAX_STRING_BYTES`
+/// (`1 MiB`) and fits inside a single [`crate::wire::CanonicalCarrier`] for BOTH SHA-256
+/// (`4_096 * 81 + 27 = 331_803` decoded string bytes; ~442 KiB raw JSON) and CNSA 2.0 SHA-512
+/// (`4_096 * 145 + 27 = 593_947` decoded string bytes; ~704 KiB raw JSON). Multi-TiB/PiB objects
+/// compose ordered [`CasManifest`] slices under a [`CasMerkleNode`] tree where level-`1` nodes
+/// hash ordered [`CasManifest`] file digests (`munio:cas:file:sha{256,512}:v1\0`) and level-`>= 2`
+/// nodes hash ordered child [`CasMerkleNode`] digests (`munio:cas:node:sha{256,512}:v1\0`)
+/// strictly at `level - 1`.
+pub const MAX_CAS_MANIFEST_CHUNKS: usize = 4_096;
 
-/// Exact byte length of a full inline [`CasManifest`] leaf (`8 GiB` = `MAX_CAS_MANIFEST_CHUNKS *
+/// Exact byte length of a full inline [`CasManifest`] leaf (`4 GiB` = `MAX_CAS_MANIFEST_CHUNKS *
 /// CAS_CHUNK_BYTES`).
 ///
 /// Every non-final leaf manifest in a canonical composed [`CasMerkleNode`] tree MUST span
@@ -106,19 +115,115 @@ fn decode_cas_mcj1_object(
     }
 }
 
-fn parse_canonical_sha256_hex(
+/// Content-addressed storage (CAS) digest supporting SHA-256 (standard hybrid profile) and
+/// SHA-512 (hybrid and CNSA 2.0 profiles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CasDigest {
+    /// 32-byte SHA-256 digest (`64` lowercase hexadecimal characters).
+    Sha256(Sha256Digest),
+    /// 64-byte SHA-512 digest (`128` lowercase hexadecimal characters).
+    Sha512(Sha512Digest),
+}
+
+impl CasDigest {
+    /// Return the [`DigestAlgorithm`] of this CAS digest.
+    #[must_use]
+    pub const fn algorithm(self) -> DigestAlgorithm {
+        match self {
+            Self::Sha256(_) => DigestAlgorithm::Sha256,
+            Self::Sha512(_) => DigestAlgorithm::Sha512,
+        }
+    }
+
+    /// Return `true` iff this digest's algorithm is admitted under `profile`.
+    #[must_use]
+    pub const fn is_admitted_for(self, profile: CryptoProfile) -> bool {
+        self.algorithm().is_admitted_for(profile)
+    }
+
+    /// Enforce that this digest's algorithm is admitted under `profile`, failing closed with
+    /// [`ProtoError::CryptoPolicyViolation`] when rejected (for example SHA-256 under
+    /// [`CryptoProfile::Cnsa2_0`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CryptoPolicyViolation`] if the digest algorithm is not admitted for
+    /// `profile`.
+    pub const fn enforce_profile(self, profile: CryptoProfile) -> Result<(), ProtoError> {
+        self.algorithm().enforce_profile(profile)
+    }
+
+    /// Borrow the raw digest bytes (`32` bytes for SHA-256, `64` bytes for SHA-512).
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha256(d) => d.as_bytes().as_slice(),
+            Self::Sha512(d) => d.as_bytes().as_slice(),
+        }
+    }
+
+    /// Format as a strict lowercase hexadecimal string (`64` chars for SHA-256, `128` chars for
+    /// SHA-512).
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        match self {
+            Self::Sha256(d) => d.to_hex(),
+            Self::Sha512(d) => d.to_hex(),
+        }
+    }
+
+    /// Parse a strict canonical lowercase hexadecimal CAS digest (`64` hex chars for SHA-256 or
+    /// `128` hex chars for SHA-512).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCanonicalJson`] if `hex` is neither a valid 64-char SHA-256
+    /// nor a valid 128-char SHA-512 lowercase hexadecimal string.
+    pub fn from_hex(hex: &str) -> Result<Self, ProtoError> {
+        match hex.len() {
+            64 => Sha256Digest::from_hex(hex).map(Self::Sha256).map_err(|_| {
+                ProtoError::InvalidCanonicalJson {
+                    reason: "invalid_cas_digest_hex",
+                }
+            }),
+            128 => Sha512Digest::from_hex(hex).map(Self::Sha512).map_err(|_| {
+                ProtoError::InvalidCanonicalJson {
+                    reason: "invalid_cas_digest_hex",
+                }
+            }),
+            _ => Err(ProtoError::InvalidCanonicalJson {
+                reason: "invalid_cas_digest_hex",
+            }),
+        }
+    }
+}
+
+impl fmt::Display for CasDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl From<Sha256Digest> for CasDigest {
+    fn from(value: Sha256Digest) -> Self {
+        Self::Sha256(value)
+    }
+}
+
+impl From<Sha512Digest> for CasDigest {
+    fn from(value: Sha512Digest) -> Self {
+        Self::Sha512(value)
+    }
+}
+
+fn parse_canonical_cas_digest_hex(
     value: &JsonValue,
     reason: &'static str,
-) -> Result<Sha256Digest, ProtoError> {
+) -> Result<CasDigest, ProtoError> {
     let JsonValue::String(hex) = value else {
         return Err(ProtoError::InvalidCanonicalJson { reason });
     };
-    let digest =
-        Sha256Digest::from_hex(hex).map_err(|_| ProtoError::InvalidCanonicalJson { reason })?;
-    if digest.to_hex() != *hex {
-        return Err(ProtoError::InvalidCanonicalJson { reason });
-    }
-    Ok(digest)
+    CasDigest::from_hex(hex).map_err(|_| ProtoError::InvalidCanonicalJson { reason })
 }
 
 fn parse_non_negative_u64(value: &JsonValue, reason: &'static str) -> Result<u64, ProtoError> {
@@ -168,9 +273,12 @@ fn is_issuer_admitted(issuer_key_id: &str, admitted_issuers: &[&str]) -> bool {
     matched
 }
 
-/// Compute the domain-separated SHA-256 digest of a non-empty CAS chunk (`1..=1 MiB`) using
-/// streaming hashing with zero combined-buffer allocation:
-/// `SHA-256("munio:cas:chunk:sha256:v1\0" || u64_be(chunk_bytes.len()) || chunk_bytes)`.
+/// Compute the domain-separated digest of a non-empty CAS chunk (`1..=1 MiB`) under `algorithm`
+/// using streaming hashing with zero combined-buffer allocation:
+/// - [`DigestAlgorithm::Sha256`]:
+///   `SHA-256("munio:cas:chunk:sha256:v1\0" || u64_be(chunk_bytes.len()) || chunk_bytes)`
+/// - [`DigestAlgorithm::Sha512`]:
+///   `SHA-512("munio:cas:chunk:sha512:v1\0" || u64_be(chunk_bytes.len()) || chunk_bytes)`
 ///
 /// Cryptographically distinct from `munio_crypto::digest::try_digest_cas_object`, which addresses
 /// generic unchunked local-store CAS objects under `DOMAIN_CAS_OBJECT_SHA256_TAG`.
@@ -179,7 +287,10 @@ fn is_issuer_admitted(issuer_key_id: &str, admitted_issuers: &[&str]) -> bool {
 ///
 /// Returns [`ProtoError::CasLayoutViolation`] if `chunk_bytes` is empty or exceeds
 /// [`CAS_CHUNK_BYTES`], or [`ProtoError::LimitExceeded`] if hashing fails length bounds.
-pub fn digest_cas_chunk(chunk_bytes: &[u8]) -> Result<Sha256Digest, ProtoError> {
+pub fn digest_cas_chunk(
+    chunk_bytes: &[u8],
+    algorithm: DigestAlgorithm,
+) -> Result<CasDigest, ProtoError> {
     if chunk_bytes.is_empty() || chunk_bytes.len() > CAS_CHUNK_BYTES as usize {
         return Err(ProtoError::CasLayoutViolation {
             reason: "chunk_size_out_of_bounds",
@@ -188,20 +299,33 @@ pub fn digest_cas_chunk(chunk_bytes: &[u8]) -> Result<Sha256Digest, ProtoError> 
     let map_err = |_| ProtoError::LimitExceeded {
         limit: "cas_chunk_digest_input",
     };
-    let mut hasher = Sha256DomainHasher::try_new(DOMAIN_CAS_CHUNK_SHA256_TAG).map_err(map_err)?;
-    hasher
-        .try_update(&(chunk_bytes.len() as u64).to_be_bytes())
-        .map_err(map_err)?;
-    hasher.try_update(chunk_bytes).map_err(map_err)?;
-    hasher.try_finalize().map_err(map_err)
+    let len_be = (chunk_bytes.len() as u64).to_be_bytes();
+    match algorithm {
+        DigestAlgorithm::Sha256 => {
+            let mut hasher =
+                Sha256DomainHasher::try_new(DOMAIN_CAS_CHUNK_SHA256_TAG).map_err(map_err)?;
+            hasher.try_update(&len_be).map_err(map_err)?;
+            hasher.try_update(chunk_bytes).map_err(map_err)?;
+            hasher
+                .try_finalize()
+                .map(CasDigest::Sha256)
+                .map_err(map_err)
+        }
+        DigestAlgorithm::Sha512 => {
+            try_sha512_domain_parts(DOMAIN_CAS_CHUNK_SHA512_TAG, &[&len_be, chunk_bytes])
+                .map(CasDigest::Sha512)
+                .map_err(map_err)
+        }
+    }
 }
 
-/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 CAS file manifest bytes using
-/// streaming hashing:
-/// `SHA-256("munio:cas:file:sha256:v1\0" || canonical_manifest_bytes)`.
+/// Compute the domain-separated digest of canonical MCJ-1 CAS file manifest bytes under
+/// `algorithm` using streaming hashing:
+/// - [`DigestAlgorithm::Sha256`]: `SHA-256("munio:cas:file:sha256:v1\0" || canonical_manifest_bytes)`
+/// - [`DigestAlgorithm::Sha512`]: `SHA-512("munio:cas:file:sha512:v1\0" || canonical_manifest_bytes)`
 ///
-/// Cryptographically distinct from `DOMAIN_CAS_OBJECT_SHA256_TAG`,
-/// [`DOMAIN_CAS_CHUNK_SHA256_TAG`], and [`DOMAIN_CAS_NODE_SHA256_TAG`].
+/// Cryptographically distinct from `DOMAIN_CAS_OBJECT_SHA256_TAG`, chunk tags, and Merkle node
+/// tags.
 ///
 /// # Errors
 ///
@@ -209,41 +333,66 @@ pub fn digest_cas_chunk(chunk_bytes: &[u8]) -> Result<Sha256Digest, ProtoError> 
 /// [`ProtoError::LimitExceeded`] if hashing fails length bounds.
 pub fn digest_cas_file_manifest(
     canonical_manifest_bytes: &[u8],
-) -> Result<Sha256Digest, ProtoError> {
+    algorithm: DigestAlgorithm,
+) -> Result<CasDigest, ProtoError> {
     if canonical_manifest_bytes.is_empty() {
         return Err(ProtoError::CasLayoutViolation {
             reason: "empty_manifest_bytes",
         });
     }
-    try_sha256_domain(DOMAIN_CAS_FILE_SHA256_TAG, canonical_manifest_bytes).map_err(|_| {
-        ProtoError::LimitExceeded {
-            limit: "cas_file_digest_input",
+    let map_err = |_| ProtoError::LimitExceeded {
+        limit: "cas_file_digest_input",
+    };
+    match algorithm {
+        DigestAlgorithm::Sha256 => {
+            try_sha256_domain(DOMAIN_CAS_FILE_SHA256_TAG, canonical_manifest_bytes)
+                .map(CasDigest::Sha256)
+                .map_err(map_err)
         }
-    })
+        DigestAlgorithm::Sha512 => {
+            try_sha512_domain(DOMAIN_CAS_FILE_SHA512_TAG, canonical_manifest_bytes)
+                .map(CasDigest::Sha512)
+                .map_err(map_err)
+        }
+    }
 }
 
-/// Compute the domain-separated SHA-256 digest of canonical MCJ-1 CAS Merkle node bytes using
-/// streaming hashing:
-/// `SHA-256("munio:cas:node:sha256:v1\0" || canonical_node_bytes)`.
+/// Compute the domain-separated digest of canonical MCJ-1 CAS Merkle node bytes under `algorithm`
+/// using streaming hashing:
+/// - [`DigestAlgorithm::Sha256`]: `SHA-256("munio:cas:node:sha256:v1\0" || canonical_node_bytes)`
+/// - [`DigestAlgorithm::Sha512`]: `SHA-512("munio:cas:node:sha512:v1\0" || canonical_node_bytes)`
 ///
-/// Cryptographically distinct from `DOMAIN_CAS_OBJECT_SHA256_TAG`,
-/// [`DOMAIN_CAS_CHUNK_SHA256_TAG`], and [`DOMAIN_CAS_FILE_SHA256_TAG`].
+/// Cryptographically distinct from `DOMAIN_CAS_OBJECT_SHA256_TAG`, chunk tags, and file manifest
+/// tags.
 ///
 /// # Errors
 ///
 /// Returns [`ProtoError::CasLayoutViolation`] if `canonical_node_bytes` is empty, or
 /// [`ProtoError::LimitExceeded`] if hashing fails length bounds.
-pub fn digest_cas_merkle_node(canonical_node_bytes: &[u8]) -> Result<Sha256Digest, ProtoError> {
+pub fn digest_cas_merkle_node(
+    canonical_node_bytes: &[u8],
+    algorithm: DigestAlgorithm,
+) -> Result<CasDigest, ProtoError> {
     if canonical_node_bytes.is_empty() {
         return Err(ProtoError::CasLayoutViolation {
             reason: "empty_merkle_node_bytes",
         });
     }
-    try_sha256_domain(DOMAIN_CAS_NODE_SHA256_TAG, canonical_node_bytes).map_err(|_| {
-        ProtoError::LimitExceeded {
-            limit: "cas_node_digest_input",
+    let map_err = |_| ProtoError::LimitExceeded {
+        limit: "cas_node_digest_input",
+    };
+    match algorithm {
+        DigestAlgorithm::Sha256 => {
+            try_sha256_domain(DOMAIN_CAS_NODE_SHA256_TAG, canonical_node_bytes)
+                .map(CasDigest::Sha256)
+                .map_err(map_err)
         }
-    })
+        DigestAlgorithm::Sha512 => {
+            try_sha512_domain(DOMAIN_CAS_NODE_SHA512_TAG, canonical_node_bytes)
+                .map(CasDigest::Sha512)
+                .map_err(map_err)
+        }
+    }
 }
 
 /// Single chunk descriptor inside a [`CasManifest`].
@@ -251,9 +400,9 @@ pub fn digest_cas_merkle_node(canonical_node_bytes: &[u8]) -> Result<Sha256Diges
 pub struct CasChunkEntry {
     /// Zero-based contiguous chunk index.
     pub index: u32,
-    /// Domain-separated SHA-256 digest of the chunk (prefix `"munio:cas:chunk:sha256:v1\0"`,
-    /// including the trailing NUL byte).
-    pub digest: Sha256Digest,
+    /// Domain-separated SHA-256 or SHA-512 digest of the chunk (prefix
+    /// `"munio:cas:chunk:sha{256,512}:v1\0"`, including the trailing NUL byte).
+    pub digest: CasDigest,
     /// Exact byte length of the chunk (`CAS_CHUNK_BYTES` for non-final chunks; `1..=CAS_CHUNK_BYTES`
     /// for the final chunk).
     pub length: u32,
@@ -310,9 +459,15 @@ impl CasManifest {
         }
 
         let last_idx = self.chunks.len() - 1;
+        let first_algorithm = self.chunks[0].digest.algorithm();
         let mut sum = 0u64;
         let mut expected_index = 0u32;
         for (pos, entry) in self.chunks.iter().enumerate() {
+            if entry.digest.algorithm() != first_algorithm {
+                return Err(ProtoError::CasLayoutViolation {
+                    reason: "mixed_cas_digest_algorithms",
+                });
+            }
             if entry.index != expected_index {
                 return Err(ProtoError::CasLayoutViolation {
                     reason: "non_contiguous_chunk_index",
@@ -432,7 +587,7 @@ impl CasManifest {
                 .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
             chunks.push(CasChunkEntry {
                 index: parse_non_negative_u32(&idx_val, REASON)?,
-                digest: parse_canonical_sha256_hex(&digest_val, REASON)?,
+                digest: parse_canonical_cas_digest_hex(&digest_val, REASON)?,
                 length: parse_non_negative_u32(&len_val, REASON)?,
             });
         }
@@ -446,27 +601,43 @@ impl CasManifest {
         Ok(manifest)
     }
 
-    /// Compute the domain-separated file manifest digest (prefix `"munio:cas:file:sha256:v1\0"`,
-    /// including the trailing NUL byte).
+    /// Compute the domain-separated file manifest digest under `algorithm` (prefix
+    /// `"munio:cas:file:sha{256,512}:v1\0"`, including the trailing NUL byte).
+    ///
+    /// For non-empty manifests, `algorithm` MUST match the uniform algorithm of all chunk digests
+    /// in `self.chunks`; otherwise fails closed with [`ProtoError::CasLayoutViolation`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] if manifest validation or canonical hashing fails.
-    pub fn file_digest(&self) -> Result<Sha256Digest, ProtoError> {
+    /// Returns [`ProtoError`] if manifest validation, algorithm uniformity, or canonical hashing
+    /// fails.
+    pub fn file_digest(&self, algorithm: DigestAlgorithm) -> Result<CasDigest, ProtoError> {
         let canonical = self.to_canonical_json_bytes()?;
-        digest_cas_file_manifest(&canonical)
+        if let Some(first) = self.chunks.first()
+            && first.digest.algorithm() != algorithm
+        {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms",
+            });
+        }
+        digest_cas_file_manifest(&canonical, algorithm)
     }
 
-    /// Verify that this manifest is valid and matches `expected_file_digest` in constant time.
+    /// Verify that this manifest is valid, that `expected_file_digest` is admitted under
+    /// `profile`, and that the computed file digest matches `expected_file_digest` in constant
+    /// time.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasLayoutViolation`] or [`ProtoError::CasIntegrityFailure`].
+    /// Returns [`ProtoError::CryptoPolicyViolation`], [`ProtoError::CasLayoutViolation`], or
+    /// [`ProtoError::CasIntegrityFailure`].
     pub fn verify_against_file_digest(
         &self,
-        expected_file_digest: &Sha256Digest,
+        expected_file_digest: &CasDigest,
+        profile: CryptoProfile,
     ) -> Result<(), ProtoError> {
-        let computed = self.file_digest()?;
+        expected_file_digest.enforce_profile(profile)?;
+        let computed = self.file_digest(expected_file_digest.algorithm())?;
         if !ct_eq_bytes(computed.as_bytes(), expected_file_digest.as_bytes()) {
             return Err(ProtoError::CasIntegrityFailure {
                 reason: "manifest_digest_mismatch",
@@ -475,30 +646,35 @@ impl CasManifest {
         Ok(())
     }
 
-    /// Consume and verify `self` once against `expected_file_digest`, returning a
+    /// Consume and verify `self` once against `expected_file_digest` under `profile`, returning a
     /// [`VerifiedCasManifest`] suitable for repeated `O(1)` chunk verifications without
     /// re-serializing or re-hashing the manifest.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasLayoutViolation`] or [`ProtoError::CasIntegrityFailure`].
+    /// Returns [`ProtoError::CryptoPolicyViolation`], [`ProtoError::CasLayoutViolation`], or
+    /// [`ProtoError::CasIntegrityFailure`].
     pub fn verify_into(
         self,
-        expected_file_digest: &Sha256Digest,
+        expected_file_digest: &CasDigest,
+        profile: CryptoProfile,
     ) -> Result<VerifiedCasManifest, ProtoError> {
-        self.verify_against_file_digest(expected_file_digest)?;
+        self.verify_against_file_digest(expected_file_digest, profile)?;
         Ok(VerifiedCasManifest {
             manifest: self,
             file_digest: *expected_file_digest,
+            crypto_profile: profile,
         })
     }
 }
 
-/// Authenticated [`CasManifest`] paired with its pre-verified domain-separated file digest.
+/// Authenticated [`CasManifest`] paired with its pre-verified domain-separated file digest and
+/// active [`CryptoProfile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCasManifest {
     manifest: CasManifest,
-    file_digest: Sha256Digest,
+    file_digest: CasDigest,
+    crypto_profile: CryptoProfile,
 }
 
 impl VerifiedCasManifest {
@@ -510,17 +686,23 @@ impl VerifiedCasManifest {
 
     /// Borrow the verified domain-separated file manifest digest.
     #[must_use]
-    pub const fn file_digest(&self) -> &Sha256Digest {
+    pub const fn file_digest(&self) -> &CasDigest {
         &self.file_digest
+    }
+
+    /// Active [`CryptoProfile`] under which this manifest was verified.
+    #[must_use]
+    pub const fn crypto_profile(&self) -> CryptoProfile {
+        self.crypto_profile
     }
 }
 
-/// Interior Merkle tree node hashing an ordered list of child digests under domain prefix
-/// `"munio:cas:node:sha256:v1\0"` (including the trailing NUL byte).
+/// Interior Merkle tree node hashing an ordered list of uniform-algorithm child digests under
+/// domain prefix `"munio:cas:node:sha{256,512}:v1\0"` (including the trailing NUL byte).
 ///
 /// # Normative Composition Rule
 ///
-/// Objects up to [`FULL_CAS_MANIFEST_BYTES`] (`8 GiB`, including empty `0`-byte objects) MUST be
+/// Objects up to [`FULL_CAS_MANIFEST_BYTES`] (`4 GiB`, including empty `0`-byte objects) MUST be
 /// represented as a single standalone [`CasManifest`] without an enclosing [`CasMerkleNode`].
 /// Objects strictly larger than [`FULL_CAS_MANIFEST_BYTES`] are canonically partitioned into
 /// left-packed [`FULL_CAS_MANIFEST_BYTES`] leaves followed by one non-empty final leaf
@@ -528,10 +710,10 @@ impl VerifiedCasManifest {
 /// [`MAX_MERKLE_NODE_CHILDREN`] (`1024`):
 ///
 /// - `level == 1`: `children` are ordered [`CasManifest`] digests computed under
-///   `"munio:cas:file:sha256:v1\0"`, representing ordered manifest slices of a composed CAS
+///   `"munio:cas:file:sha{256,512}:v1\0"`, representing ordered manifest slices of a composed CAS
 ///   object. Verify each child with [`VerifiedCasMerkleNode::verify_leaf_manifest`].
 /// - `level >= 2` (up to [`MAX_MERKLE_TREE_DEPTH`]): `children` are ordered [`CasMerkleNode`]
-///   digests computed under `"munio:cas:node:sha256:v1\0"`, each strictly at
+///   digests computed under `"munio:cas:node:sha{256,512}:v1\0"`, each strictly at
 ///   `child.level == parent.level - 1`. Verify each child with
 ///   [`VerifiedCasMerkleNode::verify_child_node`].
 /// - Canonical root and fullness invariants enforced by
@@ -551,19 +733,25 @@ pub struct CasMerkleNode {
     /// Tree level (`1` above [`CasManifest`] leaves; `2..=MAX_MERKLE_TREE_DEPTH` above child
     /// [`CasMerkleNode`]s at `level - 1`).
     pub level: u16,
-    /// Non-empty ordered child digests (`1..=MAX_MERKLE_NODE_CHILDREN`).
-    pub children: Vec<Sha256Digest>,
+    /// Non-empty ordered uniform-algorithm child digests (`1..=MAX_MERKLE_NODE_CHILDREN`).
+    pub children: Vec<CasDigest>,
 }
 
 impl CasMerkleNode {
-    /// Validate Merkle node level (`1..=MAX_MERKLE_TREE_DEPTH`) and bounded fanout.
+    /// Validate Merkle node level (`1..=MAX_MERKLE_TREE_DEPTH`), bounded fanout, and uniform
+    /// child digest algorithm.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError::CasLayoutViolation`] if `level == 0`,
-    /// `level > MAX_MERKLE_TREE_DEPTH`, `children` is empty, or
-    /// `children.len() > MAX_MERKLE_NODE_CHILDREN`.
+    /// `level > MAX_MERKLE_TREE_DEPTH`, `children` is empty,
+    /// `children.len() > MAX_MERKLE_NODE_CHILDREN`, or `children` mixes SHA-256 and SHA-512
+    /// digests.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        self.validate_and_algorithm().map(|_| ())
+    }
+
+    fn validate_and_algorithm(&self) -> Result<DigestAlgorithm, ProtoError> {
         if self.level == 0 {
             return Err(ProtoError::CasLayoutViolation {
                 reason: "merkle_node_level_zero",
@@ -574,21 +762,31 @@ impl CasMerkleNode {
                 reason: "merkle_node_level_exceeds_max_depth",
             });
         }
-        if self.children.is_empty() || self.children.len() > MAX_MERKLE_NODE_CHILDREN {
+        let Some(first) = self.children.first() else {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_node_children_bounds",
+            });
+        };
+        if self.children.len() > MAX_MERKLE_NODE_CHILDREN {
             return Err(ProtoError::CasLayoutViolation {
                 reason: "merkle_node_children_bounds",
             });
         }
-        Ok(())
+        let first_algorithm = first.algorithm();
+        if self
+            .children
+            .iter()
+            .skip(1)
+            .any(|child| child.algorithm() != first_algorithm)
+        {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms",
+            });
+        }
+        Ok(first_algorithm)
     }
 
-    /// Serialize this Merkle node into canonical MCJ-1 JSON UTF-8 bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtoError`] if validation or MCJ-1 serialization fails.
-    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, ProtoError> {
-        self.validate()?;
+    fn encode_validated_mcj1(&self) -> Result<Vec<u8>, ProtoError> {
         let children = self
             .children
             .iter()
@@ -600,9 +798,19 @@ impl CasMerkleNode {
         encode_cas_mcj1(obj, "cas_node_mcj1_failed")
     }
 
+    /// Serialize this Merkle node into canonical MCJ-1 JSON UTF-8 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] if validation or MCJ-1 serialization fails.
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        self.validate_and_algorithm()?;
+        self.encode_validated_mcj1()
+    }
+
     /// Strictly decode a [`CasMerkleNode`] from exact canonical MCJ-1 JSON UTF-8 bytes,
     /// rejecting non-canonical formatting, unknown members, wrong value types, out-of-range
-    /// levels, non-canonical digest hex, and invalid fanout bounds.
+    /// levels, non-canonical digest hex, mixed digest algorithms, and invalid fanout bounds.
     ///
     /// # Errors
     ///
@@ -631,30 +839,38 @@ impl CasMerkleNode {
         }
         let mut children = Vec::with_capacity(child_items.len());
         for item in &child_items {
-            children.push(parse_canonical_sha256_hex(item, REASON)?);
+            children.push(parse_canonical_cas_digest_hex(item, REASON)?);
         }
         let node = Self { level, children };
         node.validate()?;
         Ok(node)
     }
 
-    /// Compute the domain-separated Merkle node digest (prefix `"munio:cas:node:sha256:v1\0"`,
-    /// including the trailing NUL byte).
+    /// Compute the domain-separated Merkle node digest under the node's uniform child digest
+    /// algorithm (prefix `"munio:cas:node:sha{256,512}:v1\0"`, including the trailing NUL byte).
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] if validation or hashing fails.
-    pub fn node_digest(&self) -> Result<Sha256Digest, ProtoError> {
-        let canonical = self.to_canonical_json_bytes()?;
-        digest_cas_merkle_node(&canonical)
+    pub fn node_digest(&self) -> Result<CasDigest, ProtoError> {
+        let algorithm = self.validate_and_algorithm()?;
+        let canonical = self.encode_validated_mcj1()?;
+        digest_cas_merkle_node(&canonical, algorithm)
     }
 
-    /// Verify that this Merkle node matches `expected_digest` in constant time.
+    /// Verify that `expected_digest` is admitted under `profile` and that this Merkle node matches
+    /// `expected_digest` in constant time.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasLayoutViolation`] or [`ProtoError::CasIntegrityFailure`].
-    pub fn verify_against_digest(&self, expected_digest: &Sha256Digest) -> Result<(), ProtoError> {
+    /// Returns [`ProtoError::CryptoPolicyViolation`], [`ProtoError::CasLayoutViolation`], or
+    /// [`ProtoError::CasIntegrityFailure`].
+    pub fn verify_against_digest(
+        &self,
+        expected_digest: &CasDigest,
+        profile: CryptoProfile,
+    ) -> Result<(), ProtoError> {
+        expected_digest.enforce_profile(profile)?;
         let computed = self.node_digest()?;
         if !ct_eq_bytes(computed.as_bytes(), expected_digest.as_bytes()) {
             return Err(ProtoError::CasIntegrityFailure {
@@ -664,30 +880,35 @@ impl CasMerkleNode {
         Ok(())
     }
 
-    /// Consume and verify `self` against `expected_digest`, returning a
+    /// Consume and verify `self` against `expected_digest` under `profile`, returning a
     /// [`VerifiedCasMerkleNode`] for strict level-checked child traversal.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasLayoutViolation`] or [`ProtoError::CasIntegrityFailure`].
+    /// Returns [`ProtoError::CryptoPolicyViolation`], [`ProtoError::CasLayoutViolation`], or
+    /// [`ProtoError::CasIntegrityFailure`].
     pub fn verify_into(
         self,
-        expected_digest: &Sha256Digest,
+        expected_digest: &CasDigest,
+        profile: CryptoProfile,
     ) -> Result<VerifiedCasMerkleNode, ProtoError> {
-        self.verify_against_digest(expected_digest)?;
+        self.verify_against_digest(expected_digest, profile)?;
         Ok(VerifiedCasMerkleNode {
             node: self,
             node_digest: *expected_digest,
+            crypto_profile: profile,
         })
     }
 }
 
-/// Authenticated [`CasMerkleNode`] paired with its verified domain-separated node digest,
-/// enforcing the normative CAS Merkle composition rules during tree traversal.
+/// Authenticated [`CasMerkleNode`] paired with its verified domain-separated node digest and
+/// active [`CryptoProfile`], enforcing the normative CAS Merkle composition rules during tree
+/// traversal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCasMerkleNode {
     node: CasMerkleNode,
-    node_digest: Sha256Digest,
+    node_digest: CasDigest,
+    crypto_profile: CryptoProfile,
 }
 
 impl VerifiedCasMerkleNode {
@@ -697,10 +918,16 @@ impl VerifiedCasMerkleNode {
         &self.node
     }
 
-    /// Borrow the verified domain-separated node digest (`"munio:cas:node:sha256:v1\0"`).
+    /// Borrow the verified domain-separated node digest (`"munio:cas:node:sha{256,512}:v1\0"`).
     #[must_use]
-    pub const fn node_digest(&self) -> &Sha256Digest {
+    pub const fn node_digest(&self) -> &CasDigest {
         &self.node_digest
+    }
+
+    /// Active [`CryptoProfile`] under which this node was verified.
+    #[must_use]
+    pub const fn crypto_profile(&self) -> CryptoProfile {
+        self.crypto_profile
     }
 
     /// Tree level of this verified node (`1..=MAX_MERKLE_TREE_DEPTH`).
@@ -711,21 +938,22 @@ impl VerifiedCasMerkleNode {
 
     /// Ordered child digests committed by this verified node.
     #[must_use]
-    pub fn children(&self) -> &[Sha256Digest] {
+    pub fn children(&self) -> &[CasDigest] {
         &self.node.children
     }
 
     /// Verify an interior child [`CasMerkleNode`] at `child_index`.
     ///
     /// Enforces `self.level() >= 2`, `child_index < self.children().len()`,
-    /// `child.level == self.level() - 1`, and constant-time match against
-    /// `self.children()[child_index]` under `"munio:cas:node:sha256:v1\0"`.
+    /// `child.level == self.level() - 1`, active [`CryptoProfile`] admission, and constant-time
+    /// match against `self.children()[child_index]` under `"munio:cas:node:sha{256,512}:v1\0"`.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError::CasLayoutViolation`] if `self.level() < 2`, `child_index` is out of
-    /// bounds, or `child` fails layout/level validation, or [`ProtoError::CasIntegrityFailure`]
-    /// if the child digest mismatches.
+    /// bounds, or `child` fails layout/level validation, [`ProtoError::CryptoPolicyViolation`] if
+    /// profile admission fails, or [`ProtoError::CasIntegrityFailure`] if the child digest
+    /// mismatches.
     pub fn verify_child_node(
         &self,
         child_index: usize,
@@ -747,20 +975,21 @@ impl VerifiedCasMerkleNode {
                 reason: "merkle_child_level_mismatch",
             });
         }
-        child.verify_into(expected_digest)
+        child.verify_into(expected_digest, self.crypto_profile)
     }
 
     /// Verify a leaf [`CasManifest`] at `child_index` under a level-`1` Merkle node.
     ///
     /// Enforces `self.level() == 1`, `child_index < self.children().len()`, manifest layout
-    /// validity, and constant-time match against `self.children()[child_index]` under
-    /// `"munio:cas:file:sha256:v1\0"`.
+    /// validity, active [`CryptoProfile`] admission, and constant-time match against
+    /// `self.children()[child_index]` under `"munio:cas:file:sha{256,512}:v1\0"`.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError::CasLayoutViolation`] if `self.level() != 1`, `child_index` is out
-    /// of bounds, or `manifest` fails layout validation, or [`ProtoError::CasIntegrityFailure`]
-    /// if the file manifest digest mismatches.
+    /// of bounds, or `manifest` fails layout validation, [`ProtoError::CryptoPolicyViolation`] if
+    /// profile admission fails, or [`ProtoError::CasIntegrityFailure`] if the file manifest
+    /// digest mismatches.
     pub fn verify_leaf_manifest(
         &self,
         child_index: usize,
@@ -776,7 +1005,7 @@ impl VerifiedCasMerkleNode {
                 reason: "merkle_child_index_out_of_range",
             });
         };
-        manifest.verify_into(expected_digest)
+        manifest.verify_into(expected_digest, self.crypto_profile)
     }
 
     /// Traverse and cryptographically verify the entire canonical composed Merkle tree rooted at
@@ -808,8 +1037,8 @@ impl VerifiedCasMerkleNode {
         load_manifest: &mut FM,
     ) -> Result<u64, ProtoError>
     where
-        FN: FnMut(&Sha256Digest) -> Result<CasMerkleNode, ProtoError>,
-        FM: FnMut(&Sha256Digest) -> Result<CasManifest, ProtoError>,
+        FN: FnMut(&CasDigest) -> Result<CasMerkleNode, ProtoError>,
+        FM: FnMut(&CasDigest) -> Result<CasManifest, ProtoError>,
     {
         self.verify_composed_tree_total_bytes_with_fanout(
             max_visits,
@@ -827,8 +1056,8 @@ impl VerifiedCasMerkleNode {
         load_manifest: &mut FM,
     ) -> Result<u64, ProtoError>
     where
-        FN: FnMut(&Sha256Digest) -> Result<CasMerkleNode, ProtoError>,
-        FM: FnMut(&Sha256Digest) -> Result<CasManifest, ProtoError>,
+        FN: FnMut(&CasDigest) -> Result<CasMerkleNode, ProtoError>,
+        FM: FnMut(&CasDigest) -> Result<CasManifest, ProtoError>,
     {
         if self.node.children.len() < 2 {
             return Err(ProtoError::CasLayoutViolation {
@@ -858,8 +1087,8 @@ impl VerifiedCasMerkleNode {
         load_manifest: &mut FM,
     ) -> Result<u64, ProtoError>
     where
-        FN: FnMut(&Sha256Digest) -> Result<CasMerkleNode, ProtoError>,
-        FM: FnMut(&Sha256Digest) -> Result<CasManifest, ProtoError>,
+        FN: FnMut(&CasDigest) -> Result<CasMerkleNode, ProtoError>,
+        FM: FnMut(&CasDigest) -> Result<CasManifest, ProtoError>,
     {
         let mut total = 0u64;
         let child_count = self.node.children.len();
@@ -934,12 +1163,12 @@ impl VerifiedCasMerkleNode {
 /// digest, chunk index, exact byte length, and constant-time digest equality against the trusted
 /// manifest entry.
 fn verify_chunk_bytes_against_manifest(
-    manifest_digest: &Sha256Digest,
+    manifest_digest: &CasDigest,
     chunk_index: u32,
     data: &[u8],
-    precomputed_digest: Option<Sha256Digest>,
+    precomputed_digest: Option<CasDigest>,
     verified: &VerifiedCasManifest,
-) -> Result<Sha256Digest, ProtoError> {
+) -> Result<CasDigest, ProtoError> {
     if !ct_eq_bytes(
         manifest_digest.as_bytes(),
         verified.file_digest().as_bytes(),
@@ -960,7 +1189,7 @@ fn verify_chunk_bytes_against_manifest(
     }
     let computed = match precomputed_digest {
         Some(digest) => digest,
-        None => digest_cas_chunk(data)?,
+        None => digest_cas_chunk(data, entry.digest.algorithm())?,
     };
     if !ct_eq_bytes(computed.as_bytes(), entry.digest.as_bytes()) {
         return Err(ProtoError::CasIntegrityFailure {
@@ -978,28 +1207,28 @@ fn verify_chunk_bytes_against_manifest(
 /// callers to read raw chunk bytes before verifying them against a trusted manifest.
 ///
 /// ```compile_fail
-/// use munio_agent_proto::cas::VerifiedCasChunk;
+/// use munio_agent_proto::cas::{CasDigest, VerifiedCasChunk};
 /// use munio_contracts::digest::Sha256Digest;
 ///
 /// let _forged = VerifiedCasChunk {
-///     manifest_digest: Sha256Digest::from_bytes([0u8; 32]),
+///     manifest_digest: CasDigest::from(Sha256Digest::from_bytes([0u8; 32])),
 ///     chunk_index: 0,
-///     chunk_digest: Sha256Digest::from_bytes([0u8; 32]),
+///     chunk_digest: CasDigest::from(Sha256Digest::from_bytes([0u8; 32])),
 ///     data: vec![1, 2, 3],
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCasChunk {
-    manifest_digest: Sha256Digest,
+    manifest_digest: CasDigest,
     chunk_index: u32,
-    chunk_digest: Sha256Digest,
+    chunk_digest: CasDigest,
     data: Vec<u8>,
 }
 
 impl VerifiedCasChunk {
-    /// Domain-separated SHA-256 digest of the owning [`VerifiedCasManifest`].
+    /// Domain-separated digest of the owning [`VerifiedCasManifest`].
     #[must_use]
-    pub const fn manifest_digest(&self) -> &Sha256Digest {
+    pub const fn manifest_digest(&self) -> &CasDigest {
         &self.manifest_digest
     }
 
@@ -1009,9 +1238,9 @@ impl VerifiedCasChunk {
         self.chunk_index
     }
 
-    /// Domain-separated SHA-256 digest of the verified chunk bytes.
+    /// Domain-separated digest of the verified chunk bytes.
     #[must_use]
-    pub const fn chunk_digest(&self) -> &Sha256Digest {
+    pub const fn chunk_digest(&self) -> &CasDigest {
         &self.chunk_digest
     }
 
@@ -1035,33 +1264,41 @@ impl VerifiedCasChunk {
 /// returns a [`VerifiedCasChunk`].
 ///
 /// ```compile_fail
-/// use munio_agent_proto::cas::UnboundCasChunkPayload;
+/// use munio_agent_proto::cas::{CasDigest, UnboundCasChunkPayload};
 /// use munio_contracts::digest::Sha256Digest;
 ///
-/// let unbound = UnboundCasChunkPayload::new(Sha256Digest::from_bytes([0u8; 32]), 0, vec![1, 2, 3]);
+/// let unbound = UnboundCasChunkPayload::new(
+///     CasDigest::from(Sha256Digest::from_bytes([0u8; 32])),
+///     0,
+///     vec![1, 2, 3],
+/// );
 /// let _bytes = &unbound.data;
 /// ```
 ///
 /// ```compile_fail
-/// use munio_agent_proto::cas::UnboundCasChunkPayload;
+/// use munio_agent_proto::cas::{CasDigest, UnboundCasChunkPayload};
 /// use munio_contracts::digest::Sha256Digest;
 ///
-/// let unbound = UnboundCasChunkPayload::new(Sha256Digest::from_bytes([0u8; 32]), 0, vec![1, 2, 3]);
+/// let unbound = UnboundCasChunkPayload::new(
+///     CasDigest::from(Sha256Digest::from_bytes([0u8; 32])),
+///     0,
+///     vec![1, 2, 3],
+/// );
 /// let _bytes = unbound.data();
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnboundCasChunkPayload {
-    manifest_digest: Sha256Digest,
+    manifest_digest: CasDigest,
     chunk_index: u32,
     data: Vec<u8>,
-    verified_chunk_digest: Option<Sha256Digest>,
+    verified_chunk_digest: Option<CasDigest>,
 }
 
 impl UnboundCasChunkPayload {
     /// Construct an unbound chunk payload for subsequent verification via
     /// [`Self::bind_to_manifest`].
     #[must_use]
-    pub const fn new(manifest_digest: Sha256Digest, chunk_index: u32, data: Vec<u8>) -> Self {
+    pub const fn new(manifest_digest: CasDigest, chunk_index: u32, data: Vec<u8>) -> Self {
         Self {
             manifest_digest,
             chunk_index,
@@ -1072,7 +1309,7 @@ impl UnboundCasChunkPayload {
 
     /// Declared file manifest digest (not yet verified against a trusted manifest).
     #[must_use]
-    pub const fn manifest_digest(&self) -> &Sha256Digest {
+    pub const fn manifest_digest(&self) -> &CasDigest {
         &self.manifest_digest
     }
 
@@ -1126,24 +1363,31 @@ impl UnboundCasChunkPayload {
 /// base64 or JSON expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CasChunkMetadata {
-    /// Domain-separated SHA-256 digest of the owning [`CasManifest`].
-    pub manifest_digest: Sha256Digest,
+    /// Domain-separated SHA-256 or SHA-512 digest of the owning [`CasManifest`].
+    pub manifest_digest: CasDigest,
     /// Zero-based chunk index (`0..MAX_CAS_MANIFEST_CHUNKS`).
     pub chunk_index: u32,
     /// Exact byte length of `chunk_data` (`1..=CAS_CHUNK_BYTES`).
     pub chunk_length: u32,
-    /// Domain-separated SHA-256 digest of `chunk_data` under `"munio:cas:chunk:sha256:v1\0"`.
-    pub chunk_digest: Sha256Digest,
+    /// Domain-separated SHA-256 or SHA-512 digest of `chunk_data` under
+    /// `"munio:cas:chunk:sha{256,512}:v1\0"`.
+    pub chunk_digest: CasDigest,
 }
 
 impl CasChunkMetadata {
-    /// Validate chunk index and length bounds.
+    /// Validate algorithm uniformity, chunk index, and length bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError::CasLayoutViolation`] if `chunk_index >= MAX_CAS_MANIFEST_CHUNKS` or
-    /// `chunk_length` is outside `1..=CAS_CHUNK_BYTES`.
+    /// Returns [`ProtoError::CasLayoutViolation`] if `manifest_digest` and `chunk_digest` use
+    /// different algorithms, `chunk_index >= MAX_CAS_MANIFEST_CHUNKS`, or `chunk_length` is
+    /// outside `1..=CAS_CHUNK_BYTES`.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.manifest_digest.algorithm() != self.chunk_digest.algorithm() {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms",
+            });
+        }
         if self.chunk_index as usize >= MAX_CAS_MANIFEST_CHUNKS {
             return Err(ProtoError::CasLayoutViolation {
                 reason: "chunk_index_out_of_range",
@@ -1209,10 +1453,10 @@ impl CasChunkMetadata {
             .ok_or(ProtoError::InvalidCanonicalJson { reason: REASON })?;
 
         let metadata = Self {
-            manifest_digest: parse_canonical_sha256_hex(&manifest_digest_val, REASON)?,
+            manifest_digest: parse_canonical_cas_digest_hex(&manifest_digest_val, REASON)?,
             chunk_index: parse_non_negative_u32(&chunk_index_val, REASON)?,
             chunk_length: parse_non_negative_u32(&chunk_length_val, REASON)?,
-            chunk_digest: parse_canonical_sha256_hex(&chunk_digest_val, REASON)?,
+            chunk_digest: parse_canonical_cas_digest_hex(&chunk_digest_val, REASON)?,
         };
         metadata.validate()?;
         Ok(metadata)
@@ -1247,7 +1491,7 @@ pub struct UnboundCasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
-    computed_chunk_digest: Sha256Digest,
+    computed_chunk_digest: CasDigest,
 }
 
 impl UnboundCasChunkCarrier {
@@ -1310,30 +1554,30 @@ pub struct CasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
-    computed_chunk_digest: Sha256Digest,
+    computed_chunk_digest: CasDigest,
 }
 
 impl CasChunkCarrier {
     /// Build and self-verify a [`CasChunkCarrier`] over raw `chunk_data` (`1..=CAS_CHUNK_BYTES`).
     ///
-    /// Computes the domain-separated chunk digest under `"munio:cas:chunk:sha256:v1\0"`, encodes
-    /// [`CasChunkMetadata`] as canonical MCJ-1 JSON inside a [`CanonicalCarrier`] with schema
-    /// [`CAS_CHUNK_SCHEMA_ID`], and retains `chunk_data` as raw bytes without base64 or JSON
-    /// expansion.
+    /// Computes the domain-separated chunk digest matching `manifest_digest.algorithm()` under
+    /// `"munio:cas:chunk:sha{256,512}:v1\0"`, encodes [`CasChunkMetadata`] as canonical MCJ-1 JSON
+    /// inside a [`CanonicalCarrier`] with schema [`CAS_CHUNK_SCHEMA_ID`], and retains `chunk_data`
+    /// as raw bytes without base64 or JSON expansion.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoError`] if `chunk_data` is empty or exceeds [`CAS_CHUNK_BYTES`],
     /// `chunk_index` is out of range, or canonical carrier construction fails.
     pub fn build_verified(
-        manifest_digest: Sha256Digest,
+        manifest_digest: CasDigest,
         chunk_index: u32,
         chunk_data: Vec<u8>,
         digest_algorithm: DigestAlgorithm,
         request_id: &str,
         critical_extensions: &[&str],
     ) -> Result<Self, ProtoError> {
-        let chunk_digest = digest_cas_chunk(&chunk_data)?;
+        let chunk_digest = digest_cas_chunk(&chunk_data, manifest_digest.algorithm())?;
         let chunk_length =
             u32::try_from(chunk_data.len()).map_err(|_| ProtoError::CasLayoutViolation {
                 reason: "chunk_size_out_of_bounds",
@@ -1369,11 +1613,12 @@ impl CasChunkCarrier {
     }
 
     /// Decode and self-consistency-check a Proto3 `CasChunkCarrier` into an
-    /// [`UnboundCasChunkCarrier`], enforcing `max_bytes`, strict-schema rejection of any
-    /// unrecognized field tag, unique required fields `1` (`metadata`) and `2` (`chunk_data`),
-    /// canonical [`CasChunkMetadata`] under schema [`CAS_CHUNK_SCHEMA_ID`], exact
-    /// `chunk_data.len() == metadata.chunk_length`, and constant-time [`digest_cas_chunk`]
-    /// equality against `metadata.chunk_digest`.
+    /// [`UnboundCasChunkCarrier`], enforcing `max_bytes`, canonical ascending wire field order,
+    /// strict-schema rejection of any unrecognized field tag, unique required fields `1`
+    /// (`metadata`) and `2` (`chunk_data`), active [`CryptoProfile`] digest admission on both the
+    /// carrier envelope and CAS metadata digests, canonical [`CasChunkMetadata`] under schema
+    /// [`CAS_CHUNK_SCHEMA_ID`], exact `chunk_data.len() == metadata.chunk_length`, and
+    /// constant-time [`digest_cas_chunk`] equality against `metadata.chunk_digest`.
     ///
     /// Because wire bytes originate from an untrusted peer, callers MUST call
     /// [`UnboundCasChunkCarrier::bind_to_manifest`] against an authenticated
@@ -1381,12 +1626,14 @@ impl CasChunkCarrier {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, unknown, duplicate, or
-    /// missing fields, metadata/carrier verification failure, or chunk length/digest mismatch.
+    /// Returns [`ProtoError`] on size overflow, malformed Proto3 framing, non-canonical field
+    /// ordering, unknown, duplicate, or missing fields, crypto-profile policy rejection,
+    /// metadata/carrier verification failure, or chunk length/digest mismatch.
     pub fn decode_unbound(
         bytes: &[u8],
         max_bytes: u32,
         supported_critical_extensions: &[&str],
+        profile: CryptoProfile,
     ) -> Result<UnboundCasChunkCarrier, ProtoError> {
         if bytes.len() > max_bytes as usize {
             return Err(ProtoError::MessageTooLarge {
@@ -1397,9 +1644,16 @@ impl CasChunkCarrier {
 
         let mut metadata_raw: Option<&[u8]> = None;
         let mut chunk_raw: Option<&[u8]> = None;
+        let mut last_tag: u32 = 0;
 
         let mut cursor = ProtoFieldCursor::new(bytes);
         while let Some((tag, wire_type, raw)) = cursor.next_field()? {
+            if tag < last_tag {
+                return Err(ProtoError::MalformedProtobuf {
+                    reason: "non_canonical_field_order",
+                });
+            }
+            last_tag = tag;
             match tag {
                 1 => {
                     if wire_type != WireType::LengthDelimited {
@@ -1444,15 +1698,17 @@ impl CasChunkCarrier {
             max_bytes,
             CAS_CHUNK_SCHEMA_ID,
             supported_critical_extensions,
+            profile,
         )?;
         let metadata =
             CasChunkMetadata::from_canonical_json_bytes(metadata_carrier.canonical_bytes())?;
+        metadata.manifest_digest.enforce_profile(profile)?;
         if chunk_raw.len() != metadata.chunk_length as usize {
             return Err(ProtoError::CasIntegrityFailure {
                 reason: "chunk_length_mismatch",
             });
         }
-        let computed = digest_cas_chunk(chunk_raw)?;
+        let computed = digest_cas_chunk(chunk_raw, metadata.chunk_digest.algorithm())?;
         if !ct_eq_bytes(computed.as_bytes(), metadata.chunk_digest.as_bytes()) {
             return Err(ProtoError::CasIntegrityFailure {
                 reason: "chunk_digest_mismatch",
@@ -1513,7 +1769,7 @@ impl CasChunkCarrier {
 pub enum CasChunkResponseOutcome {
     /// Successful full-size CAS chunk payload (`tag 1`) awaiting manifest binding via
     /// [`UnboundCasChunkCarrier::bind_to_manifest`].
-    Success(UnboundCasChunkCarrier),
+    Success(Box<UnboundCasChunkCarrier>),
     /// Structured application error response (`tag 2`).
     Error {
         /// Encoded Proto3 `ErrorCarrier`.
@@ -1538,7 +1794,7 @@ impl CasChunkResponseCarrier {
     #[must_use]
     pub fn success(carrier: CasChunkCarrier) -> Self {
         Self {
-            outcome: CasChunkResponseOutcome::Success(carrier.into_unbound()),
+            outcome: CasChunkResponseOutcome::Success(Box::new(carrier.into_unbound())),
         }
     }
 
@@ -1586,13 +1842,18 @@ impl CasChunkResponseCarrier {
         bytes: &[u8],
         max_bytes: u32,
         supported_critical_extensions: &[&str],
+        profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
         let raw_outcome = decode_response_outcome_fields(bytes, max_bytes)?;
         let outcome = match raw_outcome {
             RawResponseOutcome::Success(raw) => {
-                let carrier =
-                    CasChunkCarrier::decode_unbound(raw, max_bytes, supported_critical_extensions)?;
-                CasChunkResponseOutcome::Success(carrier)
+                let carrier = CasChunkCarrier::decode_unbound(
+                    raw,
+                    max_bytes,
+                    supported_critical_extensions,
+                    profile,
+                )?;
+                CasChunkResponseOutcome::Success(Box::new(carrier))
             }
             RawResponseOutcome::Error(raw) => {
                 let (carrier, detail) = ErrorCarrier::decode_and_verify(raw, max_bytes)?;
@@ -1637,7 +1898,7 @@ pub struct VerifiedCasCapabilityClaims {
     /// Intended serving peer / audience identifier bound inside the signed token.
     pub audience_peer_id: String,
     /// Authorized CAS object digest bound inside the signed token.
-    pub object_digest: Sha256Digest,
+    pub object_digest: CasDigest,
     /// Inclusive activation timestamp in Unix seconds bound inside the signed token (`> 0`).
     pub not_before_unix_secs: u64,
     /// Exclusive expiry timestamp in Unix seconds bound inside the signed token
@@ -1685,14 +1946,15 @@ pub struct CasCapabilityScope {
     tenant_id: String,
     holder_agent_id: String,
     audience_peer_id: String,
-    object_digest: Sha256Digest,
+    object_digest: CasDigest,
     not_before_unix_secs: u64,
     expires_at_unix_secs: u64,
 }
 
 impl CasCapabilityScope {
     /// Verify `token_bytes` through `verifier`, enforce that the verified issuer is present in
-    /// `admitted_issuers`, enforce the default maximum capability lifetime
+    /// `admitted_issuers`, enforce active [`CryptoProfile`] admission on the bound object digest,
+    /// enforce the default maximum capability lifetime
     /// ([`DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS`]), and construct a validated
     /// [`CasCapabilityScope`].
     ///
@@ -1702,22 +1964,26 @@ impl CasCapabilityScope {
     /// [`MAX_CAS_CAPABILITY_TOKEN_BYTES`], `admitted_issuers` is empty/invalid, signature
     /// verification fails, claims are malformed, the validity window is invalid or exceeds
     /// [`DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS`], or the token issuer is not in
-    /// `admitted_issuers`.
+    /// `admitted_issuers`; returns [`ProtoError::CryptoPolicyViolation`] if `object_digest` is
+    /// not admitted for `profile`.
     pub fn verify_token<V: CasCapabilityVerifier>(
         verifier: &V,
         token_bytes: &[u8],
         admitted_issuers: &[&str],
+        profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
         Self::verify_token_with_max_lifetime(
             verifier,
             token_bytes,
             admitted_issuers,
             DEFAULT_MAX_CAS_CAPABILITY_LIFETIME_SECS,
+            profile,
         )
     }
 
     /// Verify `token_bytes` through `verifier` with an explicit caller-selected maximum
-    /// capability validity window `max_lifetime_secs` (`1..=MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS`).
+    /// capability validity window `max_lifetime_secs` (`1..=MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS`)
+    /// and active [`CryptoProfile`] digest admission policy.
     ///
     /// Enforces `not_before_unix_secs > 0`, `expires_at_unix_secs > not_before_unix_secs`, and
     /// `expires_at_unix_secs - not_before_unix_secs <= max_lifetime_secs` using checked
@@ -1728,12 +1994,14 @@ impl CasCapabilityScope {
     ///
     /// Returns [`ProtoError::CasCapabilityDenied`] if `max_lifetime_secs` is zero or exceeds
     /// [`MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS`], or if token, issuer, scope, or window
-    /// validation fails.
+    /// validation fails; returns [`ProtoError::CryptoPolicyViolation`] if `object_digest` is not
+    /// admitted for `profile`.
     pub fn verify_token_with_max_lifetime<V: CasCapabilityVerifier>(
         verifier: &V,
         token_bytes: &[u8],
         admitted_issuers: &[&str],
         max_lifetime_secs: u64,
+        profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
         if max_lifetime_secs == 0 || max_lifetime_secs > MAX_CAS_CAPABILITY_LIFETIME_CEILING_SECS {
             return Err(ProtoError::CasCapabilityDenied {
@@ -1747,6 +2015,7 @@ impl CasCapabilityScope {
         }
         validate_admitted_issuers(admitted_issuers)?;
         let claims = verifier.verify_capability_token(token_bytes)?;
+        claims.object_digest.enforce_profile(profile)?;
         if claims.issuer_key_id.is_empty() || claims.issuer_key_id.len() > MAX_FIELD_STRING_BYTES {
             return Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_issuer_key_id",
@@ -1836,7 +2105,7 @@ impl CasCapabilityScope {
 
     /// Authorized CAS object digest.
     #[must_use]
-    pub const fn object_digest(&self) -> &Sha256Digest {
+    pub const fn object_digest(&self) -> &CasDigest {
         &self.object_digest
     }
 
@@ -1875,7 +2144,7 @@ impl CasCapabilityScope {
         requested_tenant: &str,
         requested_holder: &str,
         serving_audience: &str,
-        requested_object: &Sha256Digest,
+        requested_object: &CasDigest,
         now_unix_secs: u64,
     ) -> Result<(), ProtoError> {
         validate_admitted_issuers(admitted_issuers)?;
@@ -1941,7 +2210,7 @@ impl CasCapabilityScope {
         admitted_issuers: &[&str],
         authenticated_peer: &AuthenticatedPeerIdentity,
         serving_audience: &str,
-        requested_object: &Sha256Digest,
+        requested_object: &CasDigest,
         now_unix_secs: u64,
     ) -> Result<(), ProtoError> {
         authenticated_peer.validate()?;
@@ -2279,12 +2548,12 @@ mod kani_proofs {
             chunks: alloc::vec![
                 CasChunkEntry {
                     index: 0,
-                    digest: Sha256Digest::from_bytes([0x11; 32]),
+                    digest: CasDigest::Sha256(Sha256Digest::from_bytes([0x11; 32])),
                     length: len0,
                 },
                 CasChunkEntry {
                     index: 1,
-                    digest: Sha256Digest::from_bytes([0x22; 32]),
+                    digest: CasDigest::Sha256(Sha256Digest::from_bytes([0x22; 32])),
                     length: len1,
                 },
             ],
@@ -2340,8 +2609,11 @@ mod tests {
         }
     }
 
+    const HYBRID: CryptoProfile = CryptoProfile::HybridDefenseInDepth;
+    const CNSA: CryptoProfile = CryptoProfile::Cnsa2_0;
+
     fn verify_test_cap_window(
-        object_digest: Sha256Digest,
+        object_digest: CasDigest,
         not_before_unix_secs: u64,
         expires_at_unix_secs: u64,
         max_lifetime_secs: u64,
@@ -2363,6 +2635,7 @@ mod tests {
             b"signed-cap-token",
             &["iss"],
             max_lifetime_secs,
+            HYBRID,
         )
     }
 
@@ -2371,7 +2644,7 @@ mod tests {
         tenant_id: &str,
         holder_agent_id: &str,
         audience_peer_id: &str,
-        object_digest: Sha256Digest,
+        object_digest: CasDigest,
         expires_at_unix_secs: u64,
         admitted_issuers: &[&str],
     ) -> Result<CasCapabilityScope, ProtoError> {
@@ -2390,13 +2663,13 @@ mod tests {
                 expires_at_unix_secs,
             },
         };
-        CasCapabilityScope::verify_token(&verifier, b"signed-cap-token", admitted_issuers)
+        CasCapabilityScope::verify_token(&verifier, b"signed-cap-token", admitted_issuers, HYBRID)
     }
 
     #[test]
     fn cas_domain_separation_matches_independent_kats_and_separates_from_cas_object() {
         let chunk = b"hello cas chunk";
-        let d_chunk = digest_cas_chunk(chunk);
+        let d_chunk = digest_cas_chunk(chunk, DigestAlgorithm::Sha256);
         assert!(d_chunk.is_ok());
         if let Ok(d) = d_chunk {
             assert_eq!(
@@ -2407,29 +2680,31 @@ mod tests {
             let mut framed = Vec::with_capacity(8 + chunk.len());
             framed.extend_from_slice(&(chunk.len() as u64).to_be_bytes());
             framed.extend_from_slice(chunk);
-            assert_ne!(Ok(d), try_digest_cas_object(&framed));
+            assert_ne!(Ok(d), try_digest_cas_object(&framed).map(CasDigest::from));
         }
 
-        // Empty and > 1 MiB chunks rejected.
-        assert_eq!(
-            digest_cas_chunk(b""),
-            Err(ProtoError::CasLayoutViolation {
-                reason: "chunk_size_out_of_bounds"
-            })
-        );
-        let oversized = vec![0u8; CAS_CHUNK_BYTES as usize + 1];
-        assert_eq!(
-            digest_cas_chunk(&oversized),
-            Err(ProtoError::CasLayoutViolation {
-                reason: "chunk_size_out_of_bounds"
-            })
-        );
+        // Empty and > 1 MiB chunks rejected for both SHA-256 and SHA-512.
+        for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha512] {
+            assert_eq!(
+                digest_cas_chunk(b"", alg),
+                Err(ProtoError::CasLayoutViolation {
+                    reason: "chunk_size_out_of_bounds"
+                })
+            );
+            let oversized = vec![0u8; CAS_CHUNK_BYTES as usize + 1];
+            assert_eq!(
+                digest_cas_chunk(&oversized, alg),
+                Err(ProtoError::CasLayoutViolation {
+                    reason: "chunk_size_out_of_bounds"
+                })
+            );
+        }
 
         // Domain separation between file, node, and generic CAS object digests over identical bytes.
         let payload = br#"{"x":1}"#;
-        let d_file = digest_cas_file_manifest(payload);
-        let d_node = digest_cas_merkle_node(payload);
-        let d_obj = try_digest_cas_object(payload);
+        let d_file = digest_cas_file_manifest(payload, DigestAlgorithm::Sha256);
+        let d_node = digest_cas_merkle_node(payload, DigestAlgorithm::Sha256);
+        let d_obj = try_digest_cas_object(payload).map(CasDigest::from);
         assert!(d_file.is_ok());
         assert!(d_node.is_ok());
         assert!(d_obj.is_ok());
@@ -2446,18 +2721,33 @@ mod tests {
             assert_ne!(df, do_);
             assert_ne!(dn, do_);
         }
-        assert_eq!(
-            digest_cas_file_manifest(b""),
-            Err(ProtoError::CasLayoutViolation {
-                reason: "empty_manifest_bytes"
-            })
-        );
-        assert_eq!(
-            digest_cas_merkle_node(b""),
-            Err(ProtoError::CasLayoutViolation {
-                reason: "empty_merkle_node_bytes"
-            })
-        );
+        // SHA-512 domain separation between chunk, file, and node over identical bytes.
+        let d512_chunk = digest_cas_chunk(payload, DigestAlgorithm::Sha512);
+        let d512_file = digest_cas_file_manifest(payload, DigestAlgorithm::Sha512);
+        let d512_node = digest_cas_merkle_node(payload, DigestAlgorithm::Sha512);
+        assert!(d512_chunk.is_ok() && d512_file.is_ok() && d512_node.is_ok());
+        if let (Ok(dc), Ok(df), Ok(dn)) = (d512_chunk, d512_file, d512_node) {
+            assert_eq!(dc.as_bytes().len(), 64);
+            assert_eq!(df.as_bytes().len(), 64);
+            assert_eq!(dn.as_bytes().len(), 64);
+            assert_ne!(dc, df);
+            assert_ne!(dc, dn);
+            assert_ne!(df, dn);
+        }
+        for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha512] {
+            assert_eq!(
+                digest_cas_file_manifest(b"", alg),
+                Err(ProtoError::CasLayoutViolation {
+                    reason: "empty_manifest_bytes"
+                })
+            );
+            assert_eq!(
+                digest_cas_merkle_node(b"", alg),
+                Err(ProtoError::CasLayoutViolation {
+                    reason: "empty_merkle_node_bytes"
+                })
+            );
+        }
     }
 
     #[test]
@@ -2469,10 +2759,13 @@ mod tests {
             chunks: Vec::new(),
         };
         assert_eq!(empty_manifest.validate(), Ok(()));
-        let empty_digest = empty_manifest.file_digest();
+        let empty_digest = empty_manifest.file_digest(DigestAlgorithm::Sha256);
         assert!(empty_digest.is_ok());
         if let Ok(d) = empty_digest {
-            assert_eq!(empty_manifest.verify_against_file_digest(&d), Ok(()));
+            assert_eq!(
+                empty_manifest.verify_against_file_digest(&d, HYBRID),
+                Ok(())
+            );
         }
 
         // Empty chunks with non-zero total rejected.
@@ -2491,8 +2784,8 @@ mod tests {
         // Two-chunk file (1 MiB + 12 bytes).
         let chunk0_data = vec![0xABu8; CAS_CHUNK_BYTES as usize];
         let chunk1_data = b"final-12byte".to_vec();
-        let d0 = digest_cas_chunk(&chunk0_data);
-        let d1 = digest_cas_chunk(&chunk1_data);
+        let d0 = digest_cas_chunk(&chunk0_data, DigestAlgorithm::Sha256);
+        let d1 = digest_cas_chunk(&chunk1_data, DigestAlgorithm::Sha256);
         assert!(d0.is_ok() && d1.is_ok());
         if let (Ok(d0), Ok(d1)) = (d0, d1) {
             let manifest = CasManifest {
@@ -2512,13 +2805,13 @@ mod tests {
                 ],
             };
             assert_eq!(manifest.validate(), Ok(()));
-            let file_digest = manifest.file_digest();
+            let file_digest = manifest.file_digest(DigestAlgorithm::Sha256);
             assert!(file_digest.is_ok());
             if let Ok(fd) = file_digest {
-                assert_eq!(manifest.verify_against_file_digest(&fd), Ok(()));
-                let wrong_fd = Sha256Digest::from_bytes([0u8; 32]);
+                assert_eq!(manifest.verify_against_file_digest(&fd, HYBRID), Ok(()));
+                let wrong_fd = CasDigest::from(Sha256Digest::from_bytes([0u8; 32]));
                 assert_eq!(
-                    manifest.verify_against_file_digest(&wrong_fd),
+                    manifest.verify_against_file_digest(&wrong_fd, HYBRID),
                     Err(ProtoError::CasIntegrityFailure {
                         reason: "manifest_digest_mismatch"
                     })
@@ -2526,16 +2819,17 @@ mod tests {
 
                 // Verify once into VerifiedCasManifest for O(1) per-chunk checks.
                 assert_eq!(
-                    manifest.clone().verify_into(&wrong_fd),
+                    manifest.clone().verify_into(&wrong_fd, HYBRID),
                     Err(ProtoError::CasIntegrityFailure {
                         reason: "manifest_digest_mismatch"
                     })
                 );
-                let verified_manifest = manifest.clone().verify_into(&fd);
+                let verified_manifest = manifest.clone().verify_into(&fd, HYBRID);
                 assert!(verified_manifest.is_ok());
                 if let Ok(vm) = verified_manifest {
                     assert_eq!(vm.file_digest(), &fd);
                     assert_eq!(vm.manifest(), &manifest);
+                    assert_eq!(vm.crypto_profile(), HYBRID);
 
                     // Valid chunk verification promotes UnboundCasChunkPayload into VerifiedCasChunk.
                     let payload0 = UnboundCasChunkPayload::new(fd, 0, chunk0_data.clone());
@@ -2609,9 +2903,9 @@ mod tests {
                 let nd = node.node_digest();
                 assert!(nd.is_ok());
                 if let Ok(nd) = nd {
-                    assert_eq!(node.verify_against_digest(&nd), Ok(()));
+                    assert_eq!(node.verify_against_digest(&nd, HYBRID), Ok(()));
                     assert_eq!(
-                        node.verify_against_digest(&wrong_fd),
+                        node.verify_against_digest(&wrong_fd, HYBRID),
                         Err(ProtoError::CasIntegrityFailure {
                             reason: "merkle_node_digest_mismatch"
                         })
@@ -2799,7 +3093,7 @@ mod tests {
         assert_eq!(
             CasMerkleNode {
                 level: 0,
-                children: vec![Sha256Digest::from_bytes([1; 32])],
+                children: vec![CasDigest::from(Sha256Digest::from_bytes([1; 32]))],
             }
             .validate(),
             Err(ProtoError::CasLayoutViolation {
@@ -2847,7 +3141,7 @@ mod tests {
 
     #[test]
     fn cas_bounds_and_validation_edge_cases() {
-        let dummy_digest = Sha256Digest::from_bytes([0x42; 32]);
+        let dummy_digest = CasDigest::from(Sha256Digest::from_bytes([0x42; 32]));
         let oversized_str = "z".repeat(MAX_FIELD_STRING_BYTES + 1);
 
         // Manifest too_many_chunks.
@@ -2954,26 +3248,26 @@ mod tests {
             },
         };
         assert_eq!(
-            CasCapabilityScope::verify_token(&valid_verifier, b"", &["iss"]),
+            CasCapabilityScope::verify_token(&valid_verifier, b"", &["iss"], HYBRID),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_capability_token_length"
             })
         );
         let oversized_token = vec![0xAAu8; MAX_CAS_CAPABILITY_TOKEN_BYTES + 1];
         assert_eq!(
-            CasCapabilityScope::verify_token(&valid_verifier, &oversized_token, &["iss"]),
+            CasCapabilityScope::verify_token(&valid_verifier, &oversized_token, &["iss"], HYBRID),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_capability_token_length"
             })
         );
         assert_eq!(
-            CasCapabilityScope::verify_token(&valid_verifier, b"tampered", &["iss"]),
+            CasCapabilityScope::verify_token(&valid_verifier, b"tampered", &["iss"], HYBRID),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_signature"
             })
         );
         assert_eq!(
-            CasCapabilityScope::verify_token(&valid_verifier, b"signed-cap-token", &[]),
+            CasCapabilityScope::verify_token(&valid_verifier, b"signed-cap-token", &[], HYBRID),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_admitted_issuers"
             })
@@ -2983,14 +3277,15 @@ mod tests {
             CasCapabilityScope::verify_token(
                 &valid_verifier,
                 b"signed-cap-token",
-                &too_many_issuers
+                &too_many_issuers,
+                HYBRID,
             ),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_admitted_issuers"
             })
         );
         assert_eq!(
-            CasCapabilityScope::verify_token(&valid_verifier, b"signed-cap-token", &[""]),
+            CasCapabilityScope::verify_token(&valid_verifier, b"signed-cap-token", &[""], HYBRID),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_admitted_issuers"
             })
@@ -2999,7 +3294,8 @@ mod tests {
             CasCapabilityScope::verify_token(
                 &valid_verifier,
                 b"signed-cap-token",
-                &[oversized_str.as_str()]
+                &[oversized_str.as_str()],
+                HYBRID,
             ),
             Err(ProtoError::CasCapabilityDenied {
                 reason: "invalid_admitted_issuers"
@@ -3552,8 +3848,8 @@ mod tests {
 
     #[test]
     fn cas_manifest_and_merkle_node_canonical_json_decode_roundtrip_and_strict_rejections() {
-        let d0 = Sha256Digest::from_bytes([0x1a; 32]);
-        let d1 = Sha256Digest::from_bytes([0x2b; 32]);
+        let d0 = CasDigest::from(Sha256Digest::from_bytes([0x1a; 32]));
+        let d1 = CasDigest::from(Sha256Digest::from_bytes([0x2b; 32]));
         let manifest = CasManifest {
             total_bytes: u64::from(CAS_CHUNK_BYTES) + 7,
             chunk_size: CAS_CHUNK_BYTES,
@@ -3750,44 +4046,71 @@ mod tests {
 
     #[test]
     fn cas_exact_upper_boundaries_succeed_and_fit_mcj1_and_carrier_limits() {
-        let dummy_digest = match digest_cas_chunk(b"x") {
+        let dummy_digest = match digest_cas_chunk(b"x", DigestAlgorithm::Sha256) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let dummy_sha512 = match digest_cas_chunk(b"x", DigestAlgorithm::Sha512) {
             Ok(d) => d,
             Err(_) => return,
         };
 
-        // Real full-boundary CasManifest at exact MAX_CAS_MANIFEST_CHUNKS (8_192) validates,
+        // Real full-boundary CasManifest at exact MAX_CAS_MANIFEST_CHUNKS (4_096) validates,
         // serializes within MCJ1_MAX_STRING_BYTES (1 MiB), computes file_digest, and fits in a
-        // CanonicalCarrier!
-        let max_chunks: Vec<CasChunkEntry> = (0..MAX_CAS_MANIFEST_CHUNKS)
-            .map(|i| CasChunkEntry {
-                index: i as u32,
-                length: CAS_CHUNK_BYTES,
-                digest: dummy_digest,
-            })
-            .collect();
-        let exact_max_manifest = CasManifest {
-            chunk_size: CAS_CHUNK_BYTES,
-            total_bytes: (MAX_CAS_MANIFEST_CHUNKS as u64) * u64::from(CAS_CHUNK_BYTES),
-            chunks: max_chunks,
-        };
-        assert_eq!(exact_max_manifest.validate(), Ok(()));
-        let manifest_json = exact_max_manifest.to_canonical_json_bytes();
-        assert!(manifest_json.is_ok());
-        if let Ok(bytes) = manifest_json {
-            assert!(bytes.len() <= MCJ1_MAX_STRING_BYTES);
-            let json_str = core::str::from_utf8(&bytes).unwrap_or("");
-            assert!(
-                CanonicalCarrier::build_verified(
+        // CanonicalCarrier for BOTH SHA-256 and CNSA 2.0 SHA-512!
+        for (alg, digest, profile) in [
+            (DigestAlgorithm::Sha256, dummy_digest, HYBRID),
+            (DigestAlgorithm::Sha512, dummy_sha512, CNSA),
+        ] {
+            let max_chunks: Vec<CasChunkEntry> = (0..MAX_CAS_MANIFEST_CHUNKS)
+                .map(|i| CasChunkEntry {
+                    index: i as u32,
+                    length: CAS_CHUNK_BYTES,
+                    digest,
+                })
+                .collect();
+            let exact_max_manifest = CasManifest {
+                chunk_size: CAS_CHUNK_BYTES,
+                total_bytes: (MAX_CAS_MANIFEST_CHUNKS as u64) * u64::from(CAS_CHUNK_BYTES),
+                chunks: max_chunks,
+            };
+            assert_eq!(exact_max_manifest.validate(), Ok(()));
+            let manifest_json = exact_max_manifest.to_canonical_json_bytes();
+            assert!(manifest_json.is_ok());
+            if let Ok(bytes) = manifest_json {
+                assert!(bytes.len() <= MCJ1_MAX_STRING_BYTES);
+                assert!(bytes.len() <= DEFAULT_MAX_MESSAGE_BYTES as usize);
+                let json_str = core::str::from_utf8(&bytes).unwrap_or("");
+                let carrier = CanonicalCarrier::build_verified(
                     "CasManifest",
                     json_str,
-                    DigestAlgorithm::Sha256,
+                    alg,
                     "req-max-manifest",
                     &[],
-                )
-                .is_ok()
-            );
+                );
+                assert!(carrier.is_ok());
+                if let Ok(c) = carrier {
+                    assert!(
+                        CanonicalCarrier::decode_and_verify(
+                            &c.encode(),
+                            DEFAULT_MAX_MESSAGE_BYTES,
+                            "CasManifest",
+                            &[],
+                            profile,
+                        )
+                        .is_ok()
+                    );
+                }
+            }
+            let fd = exact_max_manifest.file_digest(alg);
+            assert!(fd.is_ok());
+            if let Ok(fd) = fd {
+                assert_eq!(
+                    exact_max_manifest.verify_against_file_digest(&fd, profile),
+                    Ok(())
+                );
+            }
         }
-        assert!(exact_max_manifest.file_digest().is_ok());
 
         // Exact MCJ1_MAX_SAFE_INT total_bytes is NOT rejected as total_bytes_exceeds_mcj1_safe_int.
         let exact_safe_int = CasManifest {
@@ -3852,7 +4175,7 @@ mod tests {
             },
         };
         let max_issuers = [max_str.as_str()];
-        let cap = CasCapabilityScope::verify_token(&max_verifier, &max_token, &max_issuers);
+        let cap = CasCapabilityScope::verify_token(&max_verifier, &max_token, &max_issuers, HYBRID);
         assert!(cap.is_ok());
         if let Ok(c) = cap {
             assert_eq!(
@@ -3889,9 +4212,9 @@ mod tests {
 
     #[test]
     fn verified_merkle_tree_composition_traversal_and_rejections() -> Result<(), ProtoError> {
-        let c0 = digest_cas_chunk(b"slice-0")?;
-        let c1 = digest_cas_chunk(b"slice-1")?;
-        let c2 = digest_cas_chunk(b"slice-2")?;
+        let c0 = digest_cas_chunk(b"slice-0", DigestAlgorithm::Sha256)?;
+        let c1 = digest_cas_chunk(b"slice-1", DigestAlgorithm::Sha256)?;
+        let c2 = digest_cas_chunk(b"slice-2", DigestAlgorithm::Sha256)?;
 
         let m0 = CasManifest {
             total_bytes: 7,
@@ -3921,9 +4244,9 @@ mod tests {
             }],
         };
 
-        let md0 = m0.file_digest()?;
-        let md1 = m1.file_digest()?;
-        let md2 = m2.file_digest()?;
+        let md0 = m0.file_digest(DigestAlgorithm::Sha256)?;
+        let md1 = m1.file_digest(DigestAlgorithm::Sha256)?;
+        let md2 = m2.file_digest(DigestAlgorithm::Sha256)?;
 
         // Level-1 Merkle nodes compose ordered CasManifest digests.
         let l1_a = CasMerkleNode {
@@ -3950,7 +4273,8 @@ mod tests {
             children: vec![l2_root_digest],
         };
         let l3_root_digest = l3_root.node_digest()?;
-        let v_l3 = l3_root.clone().verify_into(&l3_root_digest)?;
+        let v_l3 = l3_root.clone().verify_into(&l3_root_digest, HYBRID)?;
+        assert_eq!(v_l3.crypto_profile(), HYBRID);
         let v_l2_from_l3 = v_l3.verify_child_node(0, l2_root.clone())?;
         assert_eq!(v_l2_from_l3.level(), 2);
         assert_eq!(
@@ -3976,15 +4300,15 @@ mod tests {
             })
         );
 
-        let wrong_digest = Sha256Digest::from_bytes([0x99; 32]);
+        let wrong_digest = CasDigest::from(Sha256Digest::from_bytes([0x99; 32]));
         assert_eq!(
-            l2_root.clone().verify_into(&wrong_digest),
+            l2_root.clone().verify_into(&wrong_digest, HYBRID),
             Err(ProtoError::CasIntegrityFailure {
                 reason: "merkle_node_digest_mismatch"
             })
         );
 
-        let v_root = l2_root.clone().verify_into(&l2_root_digest)?;
+        let v_root = l2_root.clone().verify_into(&l2_root_digest, HYBRID)?;
         assert_eq!(v_root.node(), &l2_root);
         assert_eq!(v_root.node_digest(), &l2_root_digest);
         assert_eq!(v_root.level(), 2);
@@ -4076,7 +4400,7 @@ mod tests {
             chunk_size: CAS_CHUNK_BYTES,
             chunks: full_leaf_chunks,
         };
-        let full_leaf_md = full_leaf.file_digest()?;
+        let full_leaf_md = full_leaf.file_digest(DigestAlgorithm::Sha256)?;
 
         // Level-1 canonical composed objects: [full, short] and [full, full].
         let l1_full_short = CasMerkleNode {
@@ -4084,14 +4408,16 @@ mod tests {
             children: vec![full_leaf_md, md2],
         };
         let l1_full_short_digest = l1_full_short.node_digest()?;
-        let v_l1_full_short = l1_full_short.verify_into(&l1_full_short_digest)?;
+        let v_l1_full_short = l1_full_short.verify_into(&l1_full_short_digest, HYBRID)?;
 
         let l1_full_full = CasMerkleNode {
             level: 1,
             children: vec![full_leaf_md, full_leaf_md],
         };
         let l1_full_full_digest = l1_full_full.node_digest()?;
-        let v_l1_full_full = l1_full_full.clone().verify_into(&l1_full_full_digest)?;
+        let v_l1_full_full = l1_full_full
+            .clone()
+            .verify_into(&l1_full_full_digest, HYBRID)?;
 
         let l1_final_short = CasMerkleNode {
             level: 1,
@@ -4109,22 +4435,22 @@ mod tests {
             chunk_size: CAS_CHUNK_BYTES,
             chunks: Vec::new(),
         };
-        let empty_leaf_md = empty_leaf.file_digest()?;
+        let empty_leaf_md = empty_leaf.file_digest(DigestAlgorithm::Sha256)?;
         manifests.insert(empty_leaf_md, empty_leaf);
         let mut short_last_chunk_leaf = full_leaf.clone();
         if let Some(last) = short_last_chunk_leaf.chunks.last_mut() {
             last.length = CAS_CHUNK_BYTES - 1;
         }
         short_last_chunk_leaf.total_bytes = FULL_CAS_MANIFEST_BYTES - 1;
-        let short_last_chunk_md = short_last_chunk_leaf.file_digest()?;
+        let short_last_chunk_md = short_last_chunk_leaf.file_digest(DigestAlgorithm::Sha256)?;
         manifests.insert(short_last_chunk_md, short_last_chunk_leaf);
 
-        let mut no_nodes = |_: &Sha256Digest| {
+        let mut no_nodes = |_: &CasDigest| {
             Err(ProtoError::CasIntegrityFailure {
                 reason: "unexpected_node_load",
             })
         };
-        let mut load_manifest = |d: &Sha256Digest| {
+        let mut load_manifest = |d: &CasDigest| {
             manifests
                 .get(d)
                 .cloned()
@@ -4149,7 +4475,7 @@ mod tests {
         };
         let v_redundant_l1 = redundant_l1_root
             .clone()
-            .verify_into(&redundant_l1_root.node_digest()?)?;
+            .verify_into(&redundant_l1_root.node_digest()?, HYBRID)?;
         assert_eq!(
             v_redundant_l1.verify_composed_tree_total_bytes(10, &mut no_nodes, &mut load_manifest),
             Err(ProtoError::CasLayoutViolation {
@@ -4162,7 +4488,7 @@ mod tests {
         };
         let v_redundant_l2 = redundant_l2_root
             .clone()
-            .verify_into(&redundant_l2_root.node_digest()?)?;
+            .verify_into(&redundant_l2_root.node_digest()?, HYBRID)?;
         assert_eq!(
             v_redundant_l2.verify_composed_tree_total_bytes(10, &mut no_nodes, &mut load_manifest),
             Err(ProtoError::CasLayoutViolation {
@@ -4177,7 +4503,7 @@ mod tests {
         };
         let v_l1_empty_first = l1_empty_first
             .clone()
-            .verify_into(&l1_empty_first.node_digest()?)?;
+            .verify_into(&l1_empty_first.node_digest()?, HYBRID)?;
         assert_eq!(
             v_l1_empty_first.verify_composed_tree_total_bytes(
                 10,
@@ -4194,7 +4520,7 @@ mod tests {
         };
         let v_l1_empty_final = l1_empty_final
             .clone()
-            .verify_into(&l1_empty_final.node_digest()?)?;
+            .verify_into(&l1_empty_final.node_digest()?, HYBRID)?;
         assert_eq!(
             v_l1_empty_final.verify_composed_tree_total_bytes(
                 10,
@@ -4214,7 +4540,7 @@ mod tests {
         };
         let v_l1_short_non_final = l1_short_non_final
             .clone()
-            .verify_into(&l1_short_non_final.node_digest()?)?;
+            .verify_into(&l1_short_non_final.node_digest()?, HYBRID)?;
         assert_eq!(
             v_l1_short_non_final.verify_composed_tree_total_bytes(
                 10,
@@ -4231,7 +4557,7 @@ mod tests {
         };
         let v_l1_almost_full = l1_almost_full
             .clone()
-            .verify_into(&l1_almost_full.node_digest()?)?;
+            .verify_into(&l1_almost_full.node_digest()?, HYBRID)?;
         assert_eq!(
             v_l1_almost_full.verify_composed_tree_total_bytes(
                 10,
@@ -4262,20 +4588,20 @@ mod tests {
         };
         let v_l2_underfull = l2_underfull
             .clone()
-            .verify_into(&l2_underfull.node_digest()?)?;
+            .verify_into(&l2_underfull.node_digest()?, HYBRID)?;
         let l2_exact_full = CasMerkleNode {
             level: 2,
             children: vec![l1_1024_digest, l1_final_short_digest],
         };
         let v_l2_exact_full = l2_exact_full
             .clone()
-            .verify_into(&l2_exact_full.node_digest()?)?;
+            .verify_into(&l2_exact_full.node_digest()?, HYBRID)?;
 
         let mut real_fanout_nodes = BTreeMap::new();
         real_fanout_nodes.insert(l1_1023_digest, l1_1023);
         real_fanout_nodes.insert(l1_1024_digest, l1_1024);
         real_fanout_nodes.insert(l1_final_short_digest, l1_final_short.clone());
-        let mut load_real_node = |d: &Sha256Digest| {
+        let mut load_real_node = |d: &CasDigest| {
             real_fanout_nodes
                 .get(d)
                 .cloned()
@@ -4307,13 +4633,13 @@ mod tests {
         );
 
         // Multi-level canonical traversal & visit-budget tests at fanout=2 (fast & deterministic):
-        // Level-2 3-leaf tree: L2([L1([full, full]), L1([short])]) -> 2 * 8 GiB + 7, 6 visits.
+        // Level-2 3-leaf tree: L2([L1([full, full]), L1([short])]) -> 2 * 4 GiB + 7, 6 visits.
         let l2_canonical_3 = CasMerkleNode {
             level: 2,
             children: vec![l1_full_full_digest, l1_final_short_digest],
         };
         let l2_canonical_3_digest = l2_canonical_3.node_digest()?;
-        let v_l2_canonical_3 = l2_canonical_3.verify_into(&l2_canonical_3_digest)?;
+        let v_l2_canonical_3 = l2_canonical_3.verify_into(&l2_canonical_3_digest, HYBRID)?;
 
         let l1_full_then_short_non_rightmost = CasMerkleNode {
             level: 1,
@@ -4326,7 +4652,7 @@ mod tests {
         };
         let v_l2_short_right_of_left = l2_short_right_of_left
             .clone()
-            .verify_into(&l2_short_right_of_left.node_digest()?)?;
+            .verify_into(&l2_short_right_of_left.node_digest()?, HYBRID)?;
 
         let l1_two_shorts = CasMerkleNode {
             level: 1,
@@ -4339,7 +4665,7 @@ mod tests {
         };
         let v_l2_short_inside_rightmost = l2_short_inside_rightmost
             .clone()
-            .verify_into(&l2_short_inside_rightmost.node_digest()?)?;
+            .verify_into(&l2_short_inside_rightmost.node_digest()?, HYBRID)?;
 
         let l2_full_2x2 = CasMerkleNode {
             level: 2,
@@ -4357,14 +4683,14 @@ mod tests {
         };
         let v_l3_canonical_5 = l3_canonical_5
             .clone()
-            .verify_into(&l3_canonical_5.node_digest()?)?;
+            .verify_into(&l3_canonical_5.node_digest()?, HYBRID)?;
         let l3_underfull_left_l2 = CasMerkleNode {
             level: 3,
             children: vec![l2_single_rightmost_digest, l2_single_rightmost_digest],
         };
         let v_l3_underfull_left_l2 = l3_underfull_left_l2
             .clone()
-            .verify_into(&l3_underfull_left_l2.node_digest()?)?;
+            .verify_into(&l3_underfull_left_l2.node_digest()?, HYBRID)?;
 
         let mut nodes = BTreeMap::new();
         nodes.insert(l1_full_full_digest, l1_full_full);
@@ -4378,7 +4704,7 @@ mod tests {
         nodes.insert(l2_single_rightmost_digest, l2_single_rightmost);
 
         let load_node_calls = core::cell::Cell::new(0usize);
-        let mut load_node = |d: &Sha256Digest| {
+        let mut load_node = |d: &CasDigest| {
             load_node_calls.set(load_node_calls.get() + 1);
             nodes
                 .get(d)
@@ -4567,8 +4893,8 @@ mod tests {
         // CasChunkResponseCarrier, and gRPC framing without hitting MCJ1_MAX_STRING_BYTES!
         let full_chunk = vec![0x5Au8; CAS_CHUNK_BYTES as usize];
         let tail_chunk = b"tail-chunk-bytes".to_vec();
-        let d0 = digest_cas_chunk(&full_chunk)?;
-        let d1 = digest_cas_chunk(&tail_chunk)?;
+        let d0 = digest_cas_chunk(&full_chunk, DigestAlgorithm::Sha256)?;
+        let d1 = digest_cas_chunk(&tail_chunk, DigestAlgorithm::Sha256)?;
         let manifest = CasManifest {
             total_bytes: u64::from(CAS_CHUNK_BYTES) + tail_chunk.len() as u64,
             chunk_size: CAS_CHUNK_BYTES,
@@ -4585,8 +4911,8 @@ mod tests {
                 },
             ],
         };
-        let manifest_digest = manifest.file_digest()?;
-        let verified_manifest = manifest.verify_into(&manifest_digest)?;
+        let manifest_digest = manifest.file_digest(DigestAlgorithm::Sha256)?;
+        let verified_manifest = manifest.verify_into(&manifest_digest, HYBRID)?;
 
         let carrier = CasChunkCarrier::build_verified(
             manifest_digest,
@@ -4617,6 +4943,7 @@ mod tests {
                 &encoded_chunk,
                 (encoded_chunk.len() - 1) as u32,
                 &["cas.v1.chunk"],
+                HYBRID,
             ),
             Err(ProtoError::MessageTooLarge {
                 actual: encoded_chunk.len(),
@@ -4627,6 +4954,7 @@ mod tests {
             &encoded_chunk,
             encoded_chunk.len() as u32,
             &["cas.v1.chunk"],
+            HYBRID,
         )?;
         assert_eq!(decoded_exact, carrier.clone().into_unbound());
         assert_eq!(
@@ -4636,7 +4964,7 @@ mod tests {
         assert_eq!(decoded_exact.metadata().chunk_digest, d0);
 
         // Self-consistent chunk from an untrusted peer for a different manifest fails binding.
-        let wrong_manifest_digest = Sha256Digest::from_bytes([0xEE; 32]);
+        let wrong_manifest_digest = CasDigest::from(Sha256Digest::from_bytes([0xEE; 32]));
         let forged_peer_carrier = CasChunkCarrier::build_verified(
             wrong_manifest_digest,
             0,
@@ -4649,6 +4977,7 @@ mod tests {
             &forged_peer_carrier.encode(),
             DEFAULT_MAX_MESSAGE_BYTES,
             &[],
+            HYBRID,
         )?;
         assert_eq!(
             forged_decoded.bind_to_manifest(&verified_manifest),
@@ -4666,6 +4995,7 @@ mod tests {
             unwrapped_wire,
             DEFAULT_MAX_MESSAGE_BYTES,
             &["cas.v1.chunk"],
+            HYBRID,
         )?;
         assert_eq!(decoded_resp, response);
         assert!(matches!(
@@ -4674,10 +5004,10 @@ mod tests {
         ));
         match decoded_resp.into_outcome() {
             CasChunkResponseOutcome::Success(c) => {
-                let verified_from_resp = c.clone().bind_to_manifest(&verified_manifest)?;
+                let verified_from_resp = (*c).clone().bind_to_manifest(&verified_manifest)?;
                 assert_eq!(verified_from_resp.chunk_digest(), &d0);
                 assert_eq!(verified_from_resp.data(), full_chunk.as_slice());
-                let verified_from_payload = c
+                let verified_from_payload = (*c)
                     .into_unbound_payload()
                     .bind_to_manifest(&verified_manifest)?;
                 assert_eq!(verified_from_payload.chunk_digest(), &d0);
@@ -4696,6 +5026,7 @@ mod tests {
                 &response_wire,
                 (response_wire.len() - 1) as u32,
                 &["cas.v1.chunk"],
+                HYBRID,
             ),
             Err(ProtoError::MessageTooLarge {
                 actual: response_wire.len(),
@@ -4707,6 +5038,7 @@ mod tests {
                 &response_wire,
                 response_wire.len() as u32,
                 &["cas.v1.chunk"],
+                HYBRID,
             )
             .is_ok()
         );
@@ -4722,8 +5054,12 @@ mod tests {
         };
         let err_resp = CasChunkResponseCarrier::error(detail.clone())?;
         let err_wire = err_resp.encode();
-        let decoded_err =
-            CasChunkResponseCarrier::decode_unbound(&err_wire, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
+        let decoded_err = CasChunkResponseCarrier::decode_unbound(
+            &err_wire,
+            DEFAULT_MAX_MESSAGE_BYTES,
+            &[],
+            HYBRID,
+        )?;
         assert_eq!(decoded_err, err_resp);
         match decoded_err.outcome() {
             CasChunkResponseOutcome::Error { detail: d, .. } => assert_eq!(d, &detail),
@@ -4819,8 +5155,8 @@ mod tests {
         );
 
         // CasChunkCarrier decode_unbound rejections: missing fields, duplicate fields,
-        // wrong wire types, wrong schema_id, unknown critical extension, tampered data,
-        // mismatched length, and lossless unknown-field preservation.
+        // non-canonical field order, wrong wire types, wrong schema_id, unknown critical
+        // extension, tampered data, mismatched length, and unknown tags.
         let small_carrier = CasChunkCarrier::build_verified(
             manifest_digest,
             1,
@@ -4831,17 +5167,28 @@ mod tests {
         )?;
         let meta_wire = small_carrier.metadata_carrier().encode();
 
+        // Non-canonical descending field order [2, 1] is rejected fail-closed.
+        let mut reversed_wire = Vec::new();
+        encode_bytes_field(2, &tail_chunk, &mut reversed_wire);
+        encode_bytes_field(1, &meta_wire, &mut reversed_wire);
+        assert_eq!(
+            CasChunkCarrier::decode_unbound(&reversed_wire, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
+            Err(ProtoError::MalformedProtobuf {
+                reason: "non_canonical_field_order"
+            })
+        );
+
         // Missing metadata / missing chunk_data / empty fields.
         let mut only_chunk = Vec::new();
         encode_bytes_field(2, &tail_chunk, &mut only_chunk);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&only_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&only_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::MissingRequiredField { field: "metadata" })
         );
         let mut only_meta = Vec::new();
         encode_bytes_field(1, &meta_wire, &mut only_meta);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&only_meta, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&only_meta, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::MissingRequiredField {
                 field: "chunk_data"
             })
@@ -4851,13 +5198,13 @@ mod tests {
         let mut dup_meta = only_meta.clone();
         encode_bytes_field(1, &meta_wire, &mut dup_meta);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&dup_meta, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&dup_meta, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::DuplicateCarrierField { tag: 1 })
         );
         let mut dup_chunk = small_carrier.encode();
         encode_bytes_field(2, &tail_chunk, &mut dup_chunk);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&dup_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&dup_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::DuplicateCarrierField { tag: 2 })
         );
 
@@ -4866,7 +5213,7 @@ mod tests {
         encode_varint_u64(1u64 << 3, &mut bad_wt1);
         encode_varint_u64(7, &mut bad_wt1);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -4875,7 +5222,7 @@ mod tests {
         encode_varint_u64(2u64 << 3, &mut bad_wt2);
         encode_varint_u64(7, &mut bad_wt2);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&bad_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&bad_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -4888,7 +5235,7 @@ mod tests {
         encode_bytes_field(1, &meta_wire, &mut tampered_wire);
         encode_bytes_field(2, &tampered_bytes, &mut tampered_wire);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&tampered_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&tampered_wire, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::CasIntegrityFailure {
                 reason: "chunk_digest_mismatch"
             })
@@ -4897,7 +5244,7 @@ mod tests {
         encode_bytes_field(1, &meta_wire, &mut short_wire);
         encode_bytes_field(2, &tail_chunk[..tail_chunk.len() - 1], &mut short_wire);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&short_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&short_wire, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::CasIntegrityFailure {
                 reason: "chunk_length_mismatch"
             })
@@ -4915,14 +5262,19 @@ mod tests {
         encode_bytes_field(1, &wrong_schema_cc.encode(), &mut wrong_schema_wire);
         encode_bytes_field(2, &tail_chunk, &mut wrong_schema_wire);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&wrong_schema_wire, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(
+                &wrong_schema_wire,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                HYBRID,
+            ),
             Err(ProtoError::SchemaMismatch {
                 expected: CAS_CHUNK_SCHEMA_ID,
                 actual: "WrongSchema".to_string(),
             })
         );
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&encoded_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&encoded_chunk, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::UnknownCriticalExtension(
                 "cas.v1.chunk".to_string()
             ))
@@ -4933,7 +5285,7 @@ mod tests {
         let mut with_unknown = small_carrier.encode();
         encode_bytes_field(99, b"opaque-ext", &mut with_unknown);
         assert_eq!(
-            CasChunkCarrier::decode_unbound(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkCarrier::decode_unbound(&with_unknown, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::UnknownCarrierField { tag: 99 })
         );
 
@@ -4944,13 +5296,14 @@ mod tests {
                 &resp_with_unknown,
                 DEFAULT_MAX_MESSAGE_BYTES,
                 &[],
+                HYBRID,
             ),
             Err(ProtoError::UnknownCarrierField { tag: 42 })
         );
 
         // CasChunkResponseCarrier structural rejections: empty, ambiguous, duplicate, bad wire type.
         assert_eq!(
-            CasChunkResponseCarrier::decode_unbound(&[], DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(&[], DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID),
             Err(ProtoError::EmptyResponseOutcome)
         );
         let mut ambiguous = Vec::new();
@@ -4961,14 +5314,24 @@ mod tests {
             &mut ambiguous,
         );
         assert_eq!(
-            CasChunkResponseCarrier::decode_unbound(&ambiguous, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(
+                &ambiguous,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                HYBRID,
+            ),
             Err(ProtoError::AmbiguousResponseOutcome)
         );
         let mut dup_resp_1 = Vec::new();
         encode_bytes_field(1, &small_carrier.encode(), &mut dup_resp_1);
         encode_bytes_field(1, &small_carrier.encode(), &mut dup_resp_1);
         assert_eq!(
-            CasChunkResponseCarrier::decode_unbound(&dup_resp_1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(
+                &dup_resp_1,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                HYBRID,
+            ),
             Err(ProtoError::DuplicateCarrierField { tag: 1 })
         );
         let mut dup_resp_2 = err_wire.clone();
@@ -4978,11 +5341,21 @@ mod tests {
             &mut dup_resp_2,
         );
         assert_eq!(
-            CasChunkResponseCarrier::decode_unbound(&dup_resp_2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(
+                &dup_resp_2,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                HYBRID,
+            ),
             Err(ProtoError::DuplicateCarrierField { tag: 2 })
         );
         assert_eq!(
-            CasChunkResponseCarrier::decode_unbound(&bad_wt1, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(
+                &bad_wt1,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                HYBRID,
+            ),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -4991,7 +5364,12 @@ mod tests {
         encode_varint_u64(2u64 << 3, &mut bad_resp_wt2);
         encode_varint_u64(5, &mut bad_resp_wt2);
         assert_eq!(
-            CasChunkResponseCarrier::decode_unbound(&bad_resp_wt2, DEFAULT_MAX_MESSAGE_BYTES, &[]),
+            CasChunkResponseCarrier::decode_unbound(
+                &bad_resp_wt2,
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                HYBRID,
+            ),
             Err(ProtoError::MalformedProtobuf {
                 reason: "unexpected_wire_type"
             })
@@ -5003,7 +5381,7 @@ mod tests {
     fn decoded_chunk_carrier_reuses_locally_computed_digest_on_manifest_binding()
     -> Result<(), ProtoError> {
         let data = alloc::vec![0x5Au8; 64];
-        let expected_digest = digest_cas_chunk(&data)?;
+        let expected_digest = digest_cas_chunk(&data, DigestAlgorithm::Sha256)?;
         let manifest = CasManifest {
             total_bytes: 64,
             chunk_size: CAS_CHUNK_BYTES,
@@ -5013,8 +5391,8 @@ mod tests {
                 digest: expected_digest,
             }],
         };
-        let file_digest = manifest.file_digest()?;
-        let verified_manifest = manifest.verify_into(&file_digest)?;
+        let file_digest = manifest.file_digest(DigestAlgorithm::Sha256)?;
+        let verified_manifest = manifest.verify_into(&file_digest, HYBRID)?;
 
         // Direct UnboundCasChunkPayload::new leaves verified_chunk_digest unset and computes it.
         let direct_payload = UnboundCasChunkPayload::new(file_digest, 0, data.clone());
@@ -5040,7 +5418,8 @@ mod tests {
         let producer_verified = producer_payload.bind_to_manifest(&verified_manifest)?;
         assert_eq!(*producer_verified.chunk_digest(), expected_digest);
 
-        let decoded = CasChunkCarrier::decode_unbound(&wire, DEFAULT_MAX_MESSAGE_BYTES, &[])?;
+        let decoded =
+            CasChunkCarrier::decode_unbound(&wire, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID)?;
         assert_eq!(decoded.computed_chunk_digest, expected_digest);
         let decoded_payload = decoded.into_unbound_payload();
         assert_eq!(decoded_payload.verified_chunk_digest, Some(expected_digest));
@@ -5050,7 +5429,7 @@ mod tests {
 
         // Proves verify_chunk_bytes_against_manifest consumes Some(precomputed_digest) directly
         // without re-hashing `data` while still enforcing manifest digest match.
-        let wrong_digest = Sha256Digest::from_bytes([0xFFu8; 32]);
+        let wrong_digest = CasDigest::from(Sha256Digest::from_bytes([0xFFu8; 32]));
         assert_eq!(
             verify_chunk_bytes_against_manifest(
                 &file_digest,
@@ -5077,6 +5456,7 @@ mod tests {
             &other_carrier.encode(),
             DEFAULT_MAX_MESSAGE_BYTES,
             &[],
+            HYBRID,
         )?;
         assert_eq!(
             other_decoded.bind_to_manifest(&verified_manifest),
@@ -5104,6 +5484,297 @@ mod tests {
                 assert!(dbg.len() < long_peer.tenant_id.len() + long_peer.agent_id.len());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cas_digest_sha512_cnsa_profile_enforcement_and_algorithm_uniformity()
+    -> Result<(), ProtoError> {
+        let s256 = CasDigest::from(Sha256Digest::from_bytes([0x1a; 32]));
+        let s512 = CasDigest::from(Sha512Digest::from_bytes([0x3f; 64]));
+
+        assert_eq!(s256.algorithm(), DigestAlgorithm::Sha256);
+        assert_eq!(s512.algorithm(), DigestAlgorithm::Sha512);
+        assert!(s256.is_admitted_for(HYBRID));
+        assert!(!s256.is_admitted_for(CNSA));
+        assert!(s512.is_admitted_for(HYBRID));
+        assert!(s512.is_admitted_for(CNSA));
+        assert_eq!(s256.enforce_profile(HYBRID), Ok(()));
+        assert_eq!(
+            s256.enforce_profile(CNSA),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+        assert_eq!(s512.enforce_profile(CNSA), Ok(()));
+        assert_eq!(s256.as_bytes().len(), 32);
+        assert_eq!(s512.as_bytes().len(), 64);
+        assert_eq!(s256.to_hex().len(), 64);
+        assert_eq!(s512.to_hex().len(), 128);
+        assert_eq!(alloc::format!("{s256}"), s256.to_hex());
+        assert_eq!(alloc::format!("{s512}"), s512.to_hex());
+        assert_eq!(CasDigest::from_hex(&s256.to_hex()), Ok(s256));
+        assert_eq!(CasDigest::from_hex(&s512.to_hex()), Ok(s512));
+        for bad_hex in [
+            "",
+            "abcd",
+            &s256.to_hex().to_uppercase(),
+            &s512.to_hex().to_uppercase(),
+            &"g".repeat(64),
+            &"g".repeat(128),
+            &"a".repeat(96),
+        ] {
+            assert_eq!(
+                CasDigest::from_hex(bad_hex),
+                Err(ProtoError::InvalidCanonicalJson {
+                    reason: "invalid_cas_digest_hex"
+                })
+            );
+        }
+
+        // End-to-end CNSA 2.0 SHA-512 CAS manifest, Merkle node, chunk carrier, response
+        // carrier, and capability verification.
+        let chunk0 = vec![0x77u8; CAS_CHUNK_BYTES as usize];
+        let chunk1 = b"cnsa-sha512-tail".to_vec();
+        let d0 = digest_cas_chunk(&chunk0, DigestAlgorithm::Sha512)?;
+        let d1 = digest_cas_chunk(&chunk1, DigestAlgorithm::Sha512)?;
+        let manifest512 = CasManifest {
+            total_bytes: u64::from(CAS_CHUNK_BYTES) + chunk1.len() as u64,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![
+                CasChunkEntry {
+                    index: 0,
+                    digest: d0,
+                    length: CAS_CHUNK_BYTES,
+                },
+                CasChunkEntry {
+                    index: 1,
+                    digest: d1,
+                    length: chunk1.len() as u32,
+                },
+            ],
+        };
+        let manifest512_json = manifest512.to_canonical_json_bytes()?;
+        assert_eq!(
+            CasManifest::from_canonical_json_bytes(&manifest512_json),
+            Ok(manifest512.clone())
+        );
+        let fd512 = manifest512.file_digest(DigestAlgorithm::Sha512)?;
+        assert_eq!(fd512.algorithm(), DigestAlgorithm::Sha512);
+        let vm512 = manifest512.clone().verify_into(&fd512, CNSA)?;
+        assert_eq!(vm512.crypto_profile(), CNSA);
+
+        // Requesting SHA-256 file_digest on a SHA-512 manifest fails closed.
+        assert_eq!(
+            manifest512.file_digest(DigestAlgorithm::Sha256),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms"
+            })
+        );
+
+        // Full CNSA 2.0 Merkle node + leaf verification.
+        let node512 = CasMerkleNode {
+            level: 1,
+            children: vec![fd512],
+        };
+        let node512_json = node512.to_canonical_json_bytes()?;
+        assert_eq!(
+            CasMerkleNode::from_canonical_json_bytes(&node512_json),
+            Ok(node512.clone())
+        );
+        let nd512 = node512.node_digest()?;
+        assert_eq!(nd512.algorithm(), DigestAlgorithm::Sha512);
+        let v_node512 = node512.verify_into(&nd512, CNSA)?;
+        assert_eq!(v_node512.crypto_profile(), CNSA);
+        let verified_leaf512 = v_node512.verify_leaf_manifest(0, manifest512)?;
+        assert_eq!(verified_leaf512.file_digest(), &fd512);
+
+        // Full CNSA 2.0 CasChunkCarrier + CasChunkResponseCarrier round-trip.
+        let chunk_carrier512 = CasChunkCarrier::build_verified(
+            fd512,
+            1,
+            chunk1.clone(),
+            DigestAlgorithm::Sha512,
+            "req-cnsa-512",
+            &[],
+        )?;
+        let decoded512 = CasChunkCarrier::decode_unbound(
+            &chunk_carrier512.encode(),
+            DEFAULT_MAX_MESSAGE_BYTES,
+            &[],
+            CNSA,
+        )?;
+        let bound512 = decoded512.bind_to_manifest(&vm512)?;
+        assert_eq!(bound512.chunk_digest(), &d1);
+        assert_eq!(bound512.data(), chunk1.as_slice());
+        // Direct payload binding under SHA-512 computes SHA-512 digest on demand.
+        let direct512 =
+            UnboundCasChunkPayload::new(fd512, 1, chunk1.clone()).bind_to_manifest(&vm512)?;
+        assert_eq!(direct512.chunk_digest(), &d1);
+
+        let resp512 = CasChunkResponseCarrier::success(chunk_carrier512);
+        let decoded_resp512 = CasChunkResponseCarrier::decode_unbound(
+            &resp512.encode(),
+            DEFAULT_MAX_MESSAGE_BYTES,
+            &[],
+            CNSA,
+        )?;
+        assert_eq!(decoded_resp512, resp512);
+
+        // CNSA 2.0 capability accepts SHA-512 object digest and rejects SHA-256 object digest.
+        let verifier512 = StubCapabilityVerifier {
+            expected_token: b"cnsa-cap".to_vec(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: "iss-cnsa".to_string(),
+                tenant_id: "t".to_string(),
+                holder_agent_id: "h".to_string(),
+                audience_peer_id: "aud".to_string(),
+                object_digest: fd512,
+                not_before_unix_secs: 10,
+                expires_at_unix_secs: 100,
+            },
+        };
+        let cap512 =
+            CasCapabilityScope::verify_token(&verifier512, b"cnsa-cap", &["iss-cnsa"], CNSA)?;
+        assert_eq!(
+            cap512.authorize(&["iss-cnsa"], "t", "h", "aud", &fd512, 50),
+            Ok(())
+        );
+        assert_eq!(
+            cap512.authorize(&["iss-cnsa"], "t", "h", "aud", &s256, 50),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "scope_mismatch"
+            })
+        );
+
+        let verifier256 = StubCapabilityVerifier {
+            expected_token: b"hybrid-cap".to_vec(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: "iss-h".to_string(),
+                tenant_id: "t".to_string(),
+                holder_agent_id: "h".to_string(),
+                audience_peer_id: "aud".to_string(),
+                object_digest: s256,
+                not_before_unix_secs: 10,
+                expires_at_unix_secs: 100,
+            },
+        };
+        assert_eq!(
+            CasCapabilityScope::verify_token(&verifier256, b"hybrid-cap", &["iss-h"], CNSA),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+
+        // CNSA 2.0 rejects SHA-256 on manifest, Merkle node, chunk carrier (including a SHA-512
+        // CanonicalCarrier wrapping SHA-256 CAS metadata), and chunk response carrier.
+        let d256_tail = digest_cas_chunk(&chunk1, DigestAlgorithm::Sha256)?;
+        let manifest256 = CasManifest {
+            total_bytes: chunk1.len() as u64,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![CasChunkEntry {
+                index: 0,
+                digest: d256_tail,
+                length: chunk1.len() as u32,
+            }],
+        };
+        let fd256 = manifest256.file_digest(DigestAlgorithm::Sha256)?;
+        assert_eq!(
+            manifest256.verify_against_file_digest(&fd256, CNSA),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+        let node256 = CasMerkleNode {
+            level: 1,
+            children: vec![fd256],
+        };
+        let nd256 = node256.node_digest()?;
+        assert_eq!(
+            node256.verify_against_digest(&nd256, CNSA),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+        // SHA-512 outer CanonicalCarrier wrapping SHA-256 CAS metadata must STILL fail under CNSA!
+        let mixed_carrier = CasChunkCarrier::build_verified(
+            fd256,
+            0,
+            chunk1.clone(),
+            DigestAlgorithm::Sha512,
+            "req-cnsa-reject-inner-256",
+            &[],
+        )?;
+        assert_eq!(
+            CasChunkCarrier::decode_unbound(
+                &mixed_carrier.encode(),
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                CNSA,
+            ),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+        let mixed_resp = CasChunkResponseCarrier::success(mixed_carrier);
+        assert_eq!(
+            CasChunkResponseCarrier::decode_unbound(
+                &mixed_resp.encode(),
+                DEFAULT_MAX_MESSAGE_BYTES,
+                &[],
+                CNSA,
+            ),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "digest_algorithm_not_admitted_for_profile"
+            })
+        );
+
+        // Mixed SHA-256 and SHA-512 within a single manifest, Merkle node, or chunk metadata is
+        // rejected fail-closed with mixed_cas_digest_algorithms.
+        let mixed_manifest = CasManifest {
+            total_bytes: u64::from(CAS_CHUNK_BYTES) + chunk1.len() as u64,
+            chunk_size: CAS_CHUNK_BYTES,
+            chunks: vec![
+                CasChunkEntry {
+                    index: 0,
+                    digest: s256,
+                    length: CAS_CHUNK_BYTES,
+                },
+                CasChunkEntry {
+                    index: 1,
+                    digest: s512,
+                    length: chunk1.len() as u32,
+                },
+            ],
+        };
+        assert_eq!(
+            mixed_manifest.validate(),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms"
+            })
+        );
+        let mixed_node = CasMerkleNode {
+            level: 1,
+            children: vec![s256, s512],
+        };
+        assert_eq!(
+            mixed_node.validate(),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms"
+            })
+        );
+        let mixed_meta = CasChunkMetadata {
+            manifest_digest: s512,
+            chunk_index: 0,
+            chunk_length: 1,
+            chunk_digest: s256,
+        };
+        assert_eq!(
+            mixed_meta.validate(),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "mixed_cas_digest_algorithms"
+            })
+        );
         Ok(())
     }
 }

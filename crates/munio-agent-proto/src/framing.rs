@@ -882,7 +882,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
-    fn kani_grpc_stream_decoder_poison_and_split_invariance() {
+    fn kani_grpc_stream_decoder_split_invariance() {
         let split: usize = kani::any();
         kani::assume(split <= 12);
         let b0: u8 = kani::any();
@@ -923,16 +923,28 @@ mod kani_proofs {
         assert_eq!(seen, 2);
         assert!(dec.finish().is_ok());
         assert!(!dec.is_poisoned());
+        kani::cover!(
+            seen == 2 && split == 3,
+            "mid-header split decodes two frames"
+        );
+    }
 
-        // Poison latch proof: compressed frame poisons decoder permanently.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_grpc_stream_decoder_poison_latch() {
+        let flag: u8 = kani::any();
+        kani::assume(flag != 0);
+        let payload_byte: u8 = kani::any();
+        let good_frame = [0x00, 0x00, 0x00, 0x00, 0x01, payload_byte];
+        let bad = [flag, 0x00, 0x00, 0x00, 0x01, 0xAA];
+
         let mut bad_dec = match GrpcFrameDecoder::new(8) {
             Ok(d) => d,
             Err(_) => return,
         };
-        let bad = [0x01, 0x00, 0x00, 0x00, 0x01, 0xAA];
         assert!(matches!(
             bad_dec.decode_each(&bad, |_| Ok(())),
-            Err(ProtoError::CompressedFrameForbidden { flag: 1 })
+            Err(ProtoError::CompressedFrameForbidden { flag: f }) if f == flag
         ));
         assert!(bad_dec.is_poisoned());
         assert_eq!(bad_dec.buffered_len(), 0);
@@ -948,12 +960,8 @@ mod kani_proofs {
                         && reason.as_bytes()[15] == b'd'
             ));
         };
-        assert_poisoned(bad_dec.decode_each(&frame_stream, |_| Ok(())));
+        assert_poisoned(bad_dec.decode_each(&good_frame, |_| Ok(())));
         assert_poisoned(bad_dec.finish());
-        kani::cover!(
-            seen == 2 && split == 3,
-            "mid-header split decodes two frames"
-        );
         kani::cover!(
             bad_dec.is_poisoned(),
             "compressed frame poisons decoder permanently"
