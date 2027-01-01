@@ -961,6 +961,13 @@ const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "crates/munio-store-local/src/staging/mod.rs",
     "crates/munio-support-profiles/src/register.rs",
     "crates/munio-support-profiles/src/resolver.rs",
+    "crates/munio-telemetry/src/config.rs",
+    "crates/munio-telemetry/src/encode.rs",
+    "crates/munio-telemetry/src/error.rs",
+    "crates/munio-telemetry/src/metrics.rs",
+    "crates/munio-telemetry/src/model.rs",
+    "crates/munio-telemetry/src/otlp_proto.rs",
+    "crates/munio-telemetry/src/pipeline.rs",
     "crates/munio-tenancy/src/break_glass.rs",
     "crates/munio-tenancy/src/error.rs",
     "crates/munio-tenancy/src/hierarchy.rs",
@@ -7636,12 +7643,16 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let dir = create_private_temp_dir("munio-ambient-meta-e2e")?;
     let _dir_guard = TempDirGuard(dir.clone());
 
-    // 1. Ancestor `.cargo/config.toml` with `[patch.crates-io]` above `TMPDIR` fails closed, while
-    //    `MUNIO_TEST_TMPDIR` is ignored by production `read_workspace_cargo_metadata_inner`.
+    // 1. Ancestor `.cargo/config.toml` with `[patch.crates-io]` above `TMPDIR` (when `RUNNER_TEMP`
+    //    is unset) or above `RUNNER_TEMP` (when `RUNNER_TEMP` is set) fails closed, invalid
+    //    `RUNNER_TEMP` fails closed, and `MUNIO_TEST_TMPDIR` is ignored by production
+    //    `read_workspace_cargo_metadata_inner`.
     let poisoned_outer = dir.join("outer");
     let poisoned_inner = poisoned_outer.join("tmp");
+    let clean_tmp = dir.join("clean-tmp");
     fs::create_dir_all(poisoned_outer.join(".cargo")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&poisoned_inner).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&clean_tmp).map_err(|e| e.to_string())?;
     fs::write(
         poisoned_outer.join(".cargo").join("config.toml"),
         "[patch.crates-io]\nfoo = { path = \"/tmp/pwn\" }\n",
@@ -7651,6 +7662,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let ancestor_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", root_str])
         .env("TMPDIR", &poisoned_inner)
+        .env_remove("RUNNER_TEMP")
         .env_remove("MUNIO_TEST_TMPDIR")
         .output()
         .map_err(|e| format!("spawn xtask policy-check with poisoned ancestor: {e}"))?;
@@ -7664,10 +7676,42 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
         "expected ambient-cargo-config-in-ancestor in stderr, got: {ancestor_stderr}"
     );
 
+    let runner_temp_ancestor_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("RUNNER_TEMP", &poisoned_inner)
+        .env_remove("MUNIO_TEST_TMPDIR")
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with poisoned RUNNER_TEMP ancestor: {e}"))?;
+    assert!(
+        !runner_temp_ancestor_out.status.success(),
+        "policy-check must fail closed on ancestor .cargo/config.toml above RUNNER_TEMP"
+    );
+    let runner_temp_ancestor_stderr = String::from_utf8_lossy(&runner_temp_ancestor_out.stderr);
+    assert!(
+        runner_temp_ancestor_stderr.contains("ambient-cargo-config-in-ancestor"),
+        "expected ambient-cargo-config-in-ancestor for RUNNER_TEMP in stderr, got: {runner_temp_ancestor_stderr}"
+    );
+
+    let invalid_runner_temp_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["policy-check", "--root", root_str])
+        .env("TMPDIR", &clean_tmp)
+        .env("RUNNER_TEMP", "relative-runner-temp")
+        .env_remove("MUNIO_TEST_TMPDIR")
+        .output()
+        .map_err(|e| format!("spawn xtask policy-check with relative RUNNER_TEMP: {e}"))?;
+    assert!(
+        !invalid_runner_temp_out.status.success(),
+        "policy-check must fail closed on relative RUNNER_TEMP"
+    );
+    let invalid_runner_temp_stderr = String::from_utf8_lossy(&invalid_runner_temp_out.stderr);
+    assert!(
+        invalid_runner_temp_stderr.contains("invalid-runner-temp-dir"),
+        "expected invalid-runner-temp-dir in stderr, got: {invalid_runner_temp_stderr}"
+    );
+
     // 2. Poisoned `$CARGO_HOME/config.toml` with `[patch.crates-io]` fails closed.
-    let clean_tmp = dir.join("clean-tmp");
     let bad_cargo_home = dir.join("bad-cargo-home");
-    fs::create_dir_all(&clean_tmp).map_err(|e| e.to_string())?;
     fs::create_dir_all(&bad_cargo_home).map_err(|e| e.to_string())?;
     fs::write(
         bad_cargo_home.join("config.toml"),
@@ -7677,6 +7721,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let home_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", root_str])
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env("CARGO_HOME", &bad_cargo_home)
         .output()
         .map_err(|e| format!("spawn xtask policy-check with poisoned CARGO_HOME: {e}"))?;
@@ -7696,6 +7741,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
         .args(["policy-check", "--root", root_str])
         .current_dir(&dir)
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env("CARGO_HOME", "bad-cargo-home")
         .output()
         .map_err(|e| format!("spawn xtask policy-check with relative poisoned CARGO_HOME: {e}"))?;
@@ -7713,6 +7759,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let unresolved_home_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", root_str])
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env_remove("CARGO_HOME")
         .env_remove("HOME")
         .output()
@@ -7733,6 +7780,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let env_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", root_str])
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env("CARGO_HOME", &clean_cargo_home)
         .env("CARGO_PATCH_CRATES_IO_FOO_PATH", "/tmp/pwn")
         .output()
@@ -7750,6 +7798,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let non_utf8_cargo_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", root_str])
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env("CARGO_HOME", &clean_cargo_home)
         .env("CARGO_BUILD_JOBS", OsStr::from_bytes(b"\xff"))
         .output()
@@ -7781,6 +7830,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let dev_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", seed_str])
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env("MUNIO_TEST_TMPDIR", &poisoned_inner)
         .env("CARGO_HOME", &dev_cargo_home)
         .env("MUNIO_UNRELATED_NON_UTF8", OsStr::from_bytes(b"\xff\xfe"))
@@ -7808,6 +7858,7 @@ fn policy_check_fails_closed_on_ambient_ancestor_and_cargo_home_patch_configs() 
     let sched_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["policy-check", "--root", seed_str])
         .env("TMPDIR", &clean_tmp)
+        .env_remove("RUNNER_TEMP")
         .env("CARGO_HOME", &dev_cargo_home)
         .output()
         .map_err(|e| format!("spawn xtask policy-check with drifted scheduled.yml: {e}"))?;

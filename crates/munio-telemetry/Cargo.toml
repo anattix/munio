@@ -1,0 +1,20 @@
+[package]
+name = "munio-telemetry"
+description = "OTLP and Splunk HEC telemetry export pipeline, bounded per-destination queues, cardinality-guarded dashboard metrics, and OCSF 1.10.0 bridge for Munio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
+
+[dev-dependencies]
+munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }
+
+[lints]
+workspace = true
