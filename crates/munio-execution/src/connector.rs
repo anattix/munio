@@ -1348,6 +1348,12 @@ impl BoundCredential {
         })
     }
 
+    /// Bound tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
     /// Bound logical operation identifier.
     #[must_use]
     pub fn operation_id(&self) -> &str {
@@ -1358,6 +1364,24 @@ impl BoundCredential {
     #[must_use]
     pub fn lease_id(&self) -> &str {
         &self.lease_id
+    }
+
+    /// Bound canonical execution plan SHA-512 digest.
+    #[must_use]
+    pub const fn plan_digest(&self) -> Sha512Digest {
+        self.plan_digest
+    }
+
+    /// Bound plan step identifier.
+    #[must_use]
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    /// Bound target canonical identifier.
+    #[must_use]
+    pub fn target_id(&self) -> &str {
+        &self.target_id
     }
 
     /// Verify that this credential is bound to the exact
@@ -1390,6 +1414,33 @@ impl BoundCredential {
             now_unix,
             0,
         )
+    }
+
+    /// Verify credential lifetime conservatively across
+    /// `[now_unix - clock_uncertainty_secs, now_unix + clock_uncertainty_secs]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Lease`] (`ClockUncertaintyOverflow`) on timestamp underflow or
+    /// overflow, or [`ExecutionError::AuthDenied`] if the conservative time window falls outside
+    /// `[issued_at_unix, expires_at_unix)`.
+    pub fn verify_validity_window_with_uncertainty(
+        &self,
+        now_unix: u64,
+        clock_uncertainty_secs: u64,
+    ) -> Result<(), ExecutionError> {
+        let earliest = now_unix
+            .checked_sub(clock_uncertainty_secs)
+            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
+        let latest = now_unix
+            .checked_add(clock_uncertainty_secs)
+            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
+        if earliest < self.issued_at_unix || latest >= self.expires_at_unix {
+            return Err(ExecutionError::AuthDenied(
+                "step-bound credential is expired or not yet active",
+            ));
+        }
+        Ok(())
     }
 
     /// Verify credential binding and validity conservatively across
@@ -1426,18 +1477,19 @@ impl BoundCredential {
                 "credential is not bound to this tenant, operation, lease, plan, step, and target",
             ));
         }
-        let earliest = now_unix
-            .checked_sub(clock_uncertainty_secs)
-            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
-        let latest = now_unix
-            .checked_add(clock_uncertainty_secs)
-            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
-        if earliest < self.issued_at_unix || latest >= self.expires_at_unix {
-            return Err(ExecutionError::AuthDenied(
-                "step-bound credential is expired or not yet active",
-            ));
-        }
-        Ok(())
+        self.verify_validity_window_with_uncertainty(now_unix, clock_uncertainty_secs)
+    }
+
+    /// Unix timestamp (seconds) when this bound credential becomes active.
+    #[must_use]
+    pub const fn issued_at_unix(&self) -> u64 {
+        self.issued_at_unix
+    }
+
+    /// Unix timestamp (seconds) when this bound credential expires.
+    #[must_use]
+    pub const fn expires_at_unix(&self) -> u64 {
+        self.expires_at_unix
     }
 
     /// Digest identifying the bound credential material without exposing raw secret bytes.
@@ -5986,6 +6038,26 @@ mod tests {
                 .to_string()
                 .contains("destructive-effect guard was durably committed despite commit error")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bound_credential_exposes_validated_validity_bounds() -> Result<(), ExecutionError> {
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")
+            .map_err(|_| ExecutionError::Validation("bad test tenant"))?;
+        let cred = BoundCredential::new(
+            tenant,
+            "op-window".to_owned(),
+            "lease-window".to_owned(),
+            Sha512Digest::from_bytes([0x11; 64]),
+            "step-window".to_owned(),
+            "target-window".to_owned(),
+            1_700_000_000,
+            1_700_003_600,
+            Sha512Digest::from_bytes([0x22; 64]),
+        )?;
+        assert_eq!(cred.issued_at_unix(), 1_700_000_000);
+        assert_eq!(cred.expires_at_unix(), 1_700_003_600);
         Ok(())
     }
 }

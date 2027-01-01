@@ -38,6 +38,10 @@ pub const REFUSAL_UNKNOWN_HOST_IDENTITY: &str = "unknown_host_identity";
 /// Refusal code emitted when an SSH peer presents a changed host key.
 pub const REFUSAL_HOST_KEY_MISMATCH: &str = "host_key_mismatch";
 
+/// Refusal code emitted when an SSH peer presents an invalid, expired, or unauthorized host
+/// certificate.
+pub const REFUSAL_HOST_CERTIFICATE_INVALID: &str = "host_certificate_invalid";
+
 /// Refusal code emitted when an agent hello fails protocol or floor negotiation.
 pub const REFUSAL_PROTOCOL_INCOMPATIBLE: &str = "protocol_incompatible";
 
@@ -83,6 +87,9 @@ pub enum ExecutionError {
     UnknownHostIdentity,
     /// Target host key changed relative to enrolled pin or host CA.
     HostKeyMismatch,
+    /// Target host certificate failed structural, principal, validity-window, critical-option, or
+    /// cryptographic signature checks.
+    HostCertificateInvalid(&'static str),
     /// Safety gate observed an active unsafe veto (`blocked`).
     SafetyBlocked(&'static str),
     /// Safety gate had missing, stale, conflicting, or indeterminate state (`safety-unknown`).
@@ -122,7 +129,8 @@ impl ExecutionError {
             Self::AuthDenied(_)
             | Self::IntegrityMismatch(_)
             | Self::UnknownHostIdentity
-            | Self::HostKeyMismatch => MunioExitCode::AuthDenied,
+            | Self::HostKeyMismatch
+            | Self::HostCertificateInvalid(_) => MunioExitCode::AuthDenied,
             Self::CryptoProfileUnavailable { .. } | Self::DeliverySignature(_) => {
                 MunioExitCode::CryptoProfileUnavailable
             }
@@ -155,6 +163,7 @@ impl ExecutionError {
             Self::CapabilityUnavailable { .. } => Some(REFUSAL_CAPABILITY_UNAVAILABLE),
             Self::UnknownHostIdentity => Some(REFUSAL_UNKNOWN_HOST_IDENTITY),
             Self::HostKeyMismatch => Some(REFUSAL_HOST_KEY_MISMATCH),
+            Self::HostCertificateInvalid(_) => Some(REFUSAL_HOST_CERTIFICATE_INVALID),
             Self::IntegrityMismatch(_) => Some(REFUSAL_INTEGRITY_MISMATCH),
             Self::StateRecordingFailed { primary, .. } => primary.refusal_code(),
             _ => None,
@@ -196,6 +205,9 @@ impl fmt::Display for ExecutionError {
             Self::HostKeyMismatch => {
                 f.write_str("execution: host_key_mismatch (host key differs from enrolled pin)")
             }
+            Self::HostCertificateInvalid(msg) => {
+                write!(f, "execution: host_certificate_invalid: {msg}")
+            }
             Self::SafetyBlocked(msg) => write!(f, "execution: safety blocked: {msg}"),
             Self::SafetyUnknown(msg) => write!(f, "execution: safety-unknown: {msg}"),
             Self::Lease(err) => write!(f, "execution: {err}"),
@@ -232,6 +244,7 @@ impl core::error::Error for ExecutionError {
             | Self::CapabilityUnavailable { .. }
             | Self::UnknownHostIdentity
             | Self::HostKeyMismatch
+            | Self::HostCertificateInvalid(_)
             | Self::SafetyBlocked(_)
             | Self::SafetyUnknown(_)
             | Self::HostIpc(_)
@@ -272,6 +285,8 @@ impl From<ApproverError> for ExecutionError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]
@@ -306,5 +321,24 @@ mod tests {
             secondary: Box::new(ExecutionError::Conflict("cleanup failed")),
         };
         assert_eq!(no_refusal.refusal_code(), None);
+
+        let cert_err = ExecutionError::HostCertificateInvalid("expired");
+        assert_eq!(cert_err.exit_code(), MunioExitCode::AuthDenied);
+        assert_eq!(
+            cert_err.refusal_code(),
+            Some(REFUSAL_HOST_CERTIFICATE_INVALID)
+        );
+        assert!(cert_err.to_string().contains("host_certificate_invalid"));
+        assert!(cert_err.to_string().contains("expired"));
+        assert!(core::error::Error::source(&cert_err).is_none());
+
+        let wrapped_cert = ExecutionError::StateRecordingFailed {
+            primary: Box::new(cert_err),
+            secondary: Box::new(ExecutionError::Conflict("cleanup failed")),
+        };
+        assert_eq!(
+            wrapped_cert.refusal_code(),
+            Some(REFUSAL_HOST_CERTIFICATE_INVALID)
+        );
     }
 }
