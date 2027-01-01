@@ -56,17 +56,17 @@ const CI_CONCURRENCY_GROUP: &str = "ci-${{ github.workflow }}-${{ github.event_n
 const CI_CONCURRENCY_CANCEL_IN_PROGRESS: &str = "${{ github.event_name == 'pull_request' }}";
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WorkflowTriggers {
-    pr_branches: Option<Vec<String>>,
-    pr_types: Option<Vec<String>>,
-    has_push: bool,
-    push_branches: Option<Vec<String>>,
+pub(crate) struct WorkflowTriggers {
+    pub(crate) pr_branches: Option<Vec<String>>,
+    pub(crate) pr_types: Option<Vec<String>>,
+    pub(crate) has_push: bool,
+    pub(crate) push_branches: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WorkflowTopLevel {
-    triggers: WorkflowTriggers,
-    events: BTreeSet<String>,
+pub(crate) struct WorkflowTopLevel {
+    pub(crate) triggers: WorkflowTriggers,
+    pub(crate) events: BTreeSet<String>,
     has_permissions: bool,
     permissions_empty_map: bool,
     permissions_scalar: Option<String>,
@@ -305,7 +305,7 @@ fn inline_trigger_contains_forbidden_event(val: &str) -> bool {
         .is_ok_and(|ev| FORBIDDEN_WORKFLOW_TRIGGERS.contains(&ev.as_str()))
 }
 
-fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
+pub(crate) fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
     let mut seen_top_keys = BTreeSet::new();
     let mut seen_pr_keys = BTreeSet::new();
     let mut seen_push_keys = BTreeSet::new();
@@ -546,8 +546,8 @@ pub(super) struct WorkflowStep {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct WorkflowJob {
-    pub(super) name: Option<String>,
+pub(crate) struct WorkflowJob {
+    pub(crate) name: Option<String>,
     pub(super) runs_on: Option<String>,
     pub(super) timeout_minutes: Option<u32>,
     pub(super) has_permissions: bool,
@@ -555,13 +555,13 @@ pub(super) struct WorkflowJob {
     pub(super) permissions_scalar: Option<String>,
     pub(super) permissions: BTreeMap<String, String>,
     pub(super) cache_mode: Option<String>,
-    pub(super) if_expr: Option<String>,
-    pub(super) continue_on_error: Option<String>,
-    pub(super) needs: Vec<String>,
+    pub(crate) if_expr: Option<String>,
+    pub(crate) continue_on_error: Option<String>,
+    pub(crate) needs: Vec<String>,
     pub(super) strategy_fail_fast: Option<String>,
     pub(super) strategy_max_parallel: Option<String>,
     pub(super) has_matrix_include: bool,
-    pub(super) matrix_include: Vec<BTreeMap<String, String>>,
+    pub(crate) matrix_include: Vec<BTreeMap<String, String>>,
     pub(super) matrix_axes: BTreeMap<String, String>,
     pub(super) outputs: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
@@ -779,7 +779,7 @@ fn parse_container_object_line(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum JobParseMode {
+pub(crate) enum JobParseMode {
     HygieneStrict,
     ScheduledStrict,
     AllJobsEnvAudit,
@@ -815,7 +815,7 @@ fn parse_workflow_job_by_id(yaml: &str, expected_id: &str) -> Result<Option<Work
     Ok(None)
 }
 
-pub(super) fn parse_workflow_jobs_raw(
+pub(crate) fn parse_workflow_jobs_raw(
     yaml: &str,
     mode: JobParseMode,
 ) -> Result<Vec<(String, WorkflowJob, Option<String>)>, String> {
@@ -1517,7 +1517,7 @@ pub(super) fn parse_workflow_jobs_raw(
     Ok(jobs_out)
 }
 
-pub(super) fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
+pub(crate) fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
     val.is_some_and(|v| !v.eq_ignore_ascii_case("false"))
 }
 

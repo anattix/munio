@@ -15,10 +15,12 @@ use crate::hygiene::{
     read_git_file_at_rev_optional, try_sha256_hex, validate_text_neutrality_with_policy,
 };
 use crate::policy::{
-    CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, current_utc_date,
-    extract_toml_array, extract_toml_string, parse_iso_date_ymd, read_confined_optional_bytes,
-    read_text, resolve_confined_existing_path, validate_governance_exceptions,
-    validate_labels_catalog, validate_rust_toolchain_configs, validate_supply_chain_vet_exemptions,
+    CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, JobParseMode, WorkflowJob,
+    current_utc_date, extract_toml_array, extract_toml_string, is_failure_suppressed_flag,
+    parse_iso_date_ymd, parse_workflow_jobs_raw, parse_workflow_top_level,
+    read_confined_optional_bytes, read_text, resolve_confined_existing_path,
+    validate_governance_exceptions, validate_labels_catalog, validate_rust_toolchain_configs,
+    validate_supply_chain_vet_exemptions,
 };
 
 const MAX_SUMMARY_CHARS: usize = 80;
@@ -192,13 +194,12 @@ fn is_canonical_semver_triplet(raw: &str) -> bool {
     })
 }
 
-fn is_stable_train_version(version: &str) -> bool {
-    let Some(patch) = version.strip_prefix("0.1.") else {
-        return false;
-    };
-    !patch.is_empty()
-        && patch.bytes().all(|b| b.is_ascii_digit())
-        && (patch.len() == 1 || !patch.starts_with('0'))
+fn parse_stable_train_patch(version: &str) -> Option<u64> {
+    let patch = version.strip_prefix("0.1.")?;
+    if !patch.bytes().all(|b| b.is_ascii_digit()) || (patch.len() > 1 && patch.starts_with('0')) {
+        return None;
+    }
+    patch.parse::<u64>().ok()
 }
 
 /// Extract valid `## [X.Y.Z] - YYYY-MM-DD` release headings from `CHANGELOG.md`.
@@ -222,11 +223,13 @@ pub(crate) fn parse_changelog_releases(changelog: &str) -> Vec<ReleaseHeading> {
     releases
 }
 
-/// Return the latest stable `0.1.N` release heading if one has been published.
+/// Return the highest-patch `0.1.N` release heading regardless of changelog ordering.
 pub(crate) fn latest_stable_train_release(releases: &[ReleaseHeading]) -> Option<&ReleaseHeading> {
     releases
         .iter()
-        .find(|heading| is_stable_train_version(&heading.version))
+        .filter_map(|heading| Some((parse_stable_train_patch(&heading.version)?, heading)))
+        .max_by_key(|(patch, _)| *patch)
+        .map(|(_, heading)| heading)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +243,7 @@ fn finalize_crate_fields(fields: BTreeMap<String, String>) -> Result<CrateEntry,
         fields
             .get(key)
             .cloned()
-            .ok_or_else(|| "crate-registry-invalid".to_owned())
+            .ok_or_else(|| format!("crate-registry-invalid: missing required field `{key}`"))
     };
     let package = get_required("package")?;
     let path = get_required("path")?;
@@ -265,7 +268,7 @@ fn finalize_crate_fields(fields: BTreeMap<String, String>) -> Result<CrateEntry,
 /// Strictly parse `governance/crates.toml`.
 pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, String> {
     if crates_toml.contains('\r') {
-        return Err("crate-registry-invalid".to_owned());
+        return Err("crate-registry-invalid: crlf line endings are forbidden".to_owned());
     }
     let mut section = RegistrySection::TopLevel;
     let mut saw_schema_version = false;
@@ -283,12 +286,14 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
             }
             section = match trimmed {
                 "[[crates]]" => RegistrySection::Crate,
-                _ => return Err("crate-registry-invalid".to_owned()),
+                _ => {
+                    return Err("crate-registry-invalid: unexpected section header".to_owned());
+                }
             };
             continue;
         }
         let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
-            return Err("crate-registry-invalid".to_owned());
+            return Err("crate-registry-invalid: malformed key-value line".to_owned());
         };
         let key = raw_key.trim();
         let val = raw_val.trim();
@@ -297,7 +302,9 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
                 if key == "schema_version" && val == "1" && !saw_schema_version {
                     saw_schema_version = true;
                 } else {
-                    return Err("crate-registry-invalid".to_owned());
+                    return Err(
+                        "crate-registry-invalid: expected single schema_version = 1".to_owned()
+                    );
                 }
             }
             RegistrySection::Crate => {
@@ -313,9 +320,10 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
                         | "limitations"
                 ) || current_fields.contains_key(key)
                 {
-                    return Err("crate-registry-invalid".to_owned());
+                    return Err("crate-registry-invalid: unknown or duplicate field".to_owned());
                 }
-                let parsed = parse_toml_basic_string(val, "crate-registry-invalid")?;
+                let parsed =
+                    parse_toml_basic_string(val, "crate-registry-invalid: invalid string value")?;
                 current_fields.insert(key.to_owned(), parsed);
             }
         }
@@ -326,7 +334,7 @@ pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, S
     }
 
     if !saw_schema_version || crates.is_empty() {
-        return Err("crate-registry-invalid".to_owned());
+        return Err("crate-registry-invalid: missing schema_version or crates".to_owned());
     }
 
     Ok(CrateRegistry { crates })
@@ -369,9 +377,9 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_token_delimited(text: &str, token: &str) -> bool {
+fn find_token_delimited(text: &str, token: &str) -> Option<usize> {
     if token.is_empty() {
-        return false;
+        return None;
     }
     let hay_bytes = text.as_bytes();
     let token_bytes = token.as_bytes();
@@ -379,15 +387,32 @@ fn contains_token_delimited(text: &str, token: &str) -> bool {
     hay_bytes
         .windows(token_bytes.len())
         .enumerate()
-        .any(|(start, window)| {
-            window == token_bytes
+        .find_map(|(start, window)| {
+            (window == token_bytes
                 && start
                     .checked_sub(1)
                     .is_none_or(|prev| !is_ident(hay_bytes[prev]))
                 && hay_bytes
                     .get(start.saturating_add(token_bytes.len()))
-                    .is_none_or(|&next| !is_ident(next))
+                    .is_none_or(|&next| !is_ident(next)))
+            .then_some(start)
         })
+}
+
+fn contains_token_delimited(text: &str, token: &str) -> bool {
+    find_token_delimited(text, token).is_some()
+}
+
+fn contains_ordered_token_pair(text: &str, from: &str, to: &str) -> bool {
+    let Some(first_start) = find_token_delimited(text, from) else {
+        return false;
+    };
+    let rest = &text[first_start.saturating_add(from.len())..];
+    contains_token_delimited(rest, to)
+}
+
+fn crate_field_invalid(package: &str, field: &str) -> String {
+    format!("crate-registry-invalid: crate `{package}` has invalid `{field}`")
 }
 
 /// Validate all semantic invariants of `governance/crates.toml` entries.
@@ -405,25 +430,26 @@ pub(crate) fn validate_crate_registry_entries(
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
         {
-            return Err("crate-registry-invalid".to_owned());
+            return Err("crate-registry-invalid: entry has invalid package name".to_owned());
         }
+        let pkg = entry.package.as_str();
         if !is_safe_relative_path(&entry.path) {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "path"));
         }
         if !declared_areas.contains(&entry.area) {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "area"));
         }
         if !ALLOWED_ROLES.contains(&entry.role.as_str()) {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "role"));
         }
         if !ALLOWED_MATURITIES.contains(&entry.maturity.as_str()) {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "maturity"));
         }
         if entry.maturity == "stable" && entry.since == "unreleased" {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "since"));
         }
         if entry.since != "unreleased" && !released_versions.contains(&entry.since) {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "since"));
         }
         if entry.summary.is_empty()
             || entry.summary.trim() != entry.summary
@@ -432,20 +458,21 @@ pub(crate) fn validate_crate_registry_entries(
             || entry.summary.bytes().any(|b| b.is_ascii_control())
             || contains_ascii_word_case_insensitive(&entry.summary, product_token)
         {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "summary"));
         }
         validate_text_neutrality_with_policy(&entry.summary, hygiene_policy)
-            .map_err(|_| "crate-registry-invalid".to_owned())?;
+            .map_err(|_| crate_field_invalid(pkg, "summary"))?;
 
         if entry.limitations.chars().count() > MAX_LIMITATIONS_CHARS
             || entry.limitations.trim() != entry.limitations
             || entry.limitations.bytes().any(|b| b.is_ascii_control())
+            || contains_ascii_word_case_insensitive(&entry.limitations, product_token)
         {
-            return Err("crate-registry-invalid".to_owned());
+            return Err(crate_field_invalid(pkg, "limitations"));
         }
         if !entry.limitations.is_empty() {
             validate_text_neutrality_with_policy(&entry.limitations, hygiene_policy)
-                .map_err(|_| "crate-registry-invalid".to_owned())?;
+                .map_err(|_| crate_field_invalid(pkg, "limitations"))?;
         }
     }
     Ok(())
@@ -583,8 +610,64 @@ fn extract_unreleased_changelog_section(changelog: &str) -> Option<String> {
     in_section.then(|| lines.join("\n"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrateTransition<'a> {
+    MaturityChanged {
+        package: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
+    SinceChanged {
+        package: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
+    AddedElevatedMaturity {
+        package: &'a str,
+        to: &'a str,
+    },
+    AddedReleasedSince {
+        package: &'a str,
+        to: &'a str,
+    },
+    Removed {
+        package: &'a str,
+    },
+}
+
+fn bullet_documents_transition(bullet: &str, transition: CrateTransition<'_>) -> bool {
+    match transition {
+        CrateTransition::MaturityChanged { package, from, to } => {
+            contains_token_delimited(bullet, package)
+                && contains_ascii_word_case_insensitive(bullet, "maturity")
+                && contains_ordered_token_pair(bullet, from, to)
+        }
+        CrateTransition::SinceChanged { package, from, to } => {
+            contains_token_delimited(bullet, package)
+                && contains_ascii_word_case_insensitive(bullet, "since")
+                && contains_ordered_token_pair(bullet, from, to)
+        }
+        CrateTransition::AddedElevatedMaturity { package, to } => {
+            contains_token_delimited(bullet, package)
+                && contains_ascii_word_case_insensitive(bullet, "maturity")
+                && contains_token_delimited(bullet, to)
+        }
+        CrateTransition::AddedReleasedSince { package, to } => {
+            contains_token_delimited(bullet, package)
+                && contains_ascii_word_case_insensitive(bullet, "since")
+                && contains_token_delimited(bullet, to)
+        }
+        CrateTransition::Removed { package } => {
+            contains_token_delimited(bullet, package)
+                && (contains_ascii_word_case_insensitive(bullet, "remove")
+                    || contains_ascii_word_case_insensitive(bullet, "removed"))
+        }
+    }
+}
+
 /// Verify that every crate maturity transition, release-baseline (`since`) change, or crate
-/// removal relative to `base_registry` is documented in an `[Unreleased]` bullet in `CHANGELOG.md`.
+/// removal relative to `base_registry` is explicitly documented in an `[Unreleased]` bullet in
+/// `CHANGELOG.md` with its field keyword and ordered `(from -> to)` tokens.
 pub(crate) fn validate_maturity_transitions(
     base_registry: &CrateRegistry,
     current_registry: &CrateRegistry,
@@ -601,31 +684,45 @@ pub(crate) fn validate_maturity_transitions(
         })
         .collect();
     let mut current_packages = BTreeSet::new();
-    let mut transitions: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut transitions: Vec<CrateTransition<'_>> = Vec::new();
     for entry in &current_registry.crates {
         current_packages.insert(entry.package.as_str());
         match base_map.get(entry.package.as_str()) {
             Some(&(prev_maturity, prev_since)) => {
                 if prev_maturity != entry.maturity.as_str() {
-                    transitions.push((entry.package.as_str(), Some(entry.maturity.as_str())));
+                    transitions.push(CrateTransition::MaturityChanged {
+                        package: entry.package.as_str(),
+                        from: prev_maturity,
+                        to: entry.maturity.as_str(),
+                    });
                 }
                 if prev_since != entry.since.as_str() {
-                    transitions.push((entry.package.as_str(), Some(entry.since.as_str())));
+                    transitions.push(CrateTransition::SinceChanged {
+                        package: entry.package.as_str(),
+                        from: prev_since,
+                        to: entry.since.as_str(),
+                    });
                 }
             }
             None => {
                 if matches!(entry.maturity.as_str(), "preview" | "stable") {
-                    transitions.push((entry.package.as_str(), Some(entry.maturity.as_str())));
+                    transitions.push(CrateTransition::AddedElevatedMaturity {
+                        package: entry.package.as_str(),
+                        to: entry.maturity.as_str(),
+                    });
                 }
                 if entry.since != "unreleased" {
-                    transitions.push((entry.package.as_str(), Some(entry.since.as_str())));
+                    transitions.push(CrateTransition::AddedReleasedSince {
+                        package: entry.package.as_str(),
+                        to: entry.since.as_str(),
+                    });
                 }
             }
         }
     }
     for &package in base_map.keys() {
         if !current_packages.contains(package) {
-            transitions.push((package, None));
+            transitions.push(CrateTransition::Removed { package });
         }
     }
     if transitions.is_empty() {
@@ -639,11 +736,10 @@ pub(crate) fn validate_maturity_transitions(
         .map(str::trim_start)
         .filter(|line| line.starts_with("- ") || line.starts_with("* "))
         .collect();
-    for (package, required_token) in transitions {
-        let documented = bullets.iter().any(|bullet| {
-            contains_token_delimited(bullet, package)
-                && required_token.is_none_or(|token| contains_token_delimited(bullet, token))
-        });
+    for transition in transitions {
+        let documented = bullets
+            .iter()
+            .any(|bullet| bullet_documents_transition(bullet, transition));
         if !documented {
             return Err("changelog-transition-missing".to_owned());
         }
@@ -709,18 +805,22 @@ pub(crate) fn validate_adr_inventory(repo_root: &Path, inventory_toml: &str) -> 
     Ok(())
 }
 
+const REPO_SLUG_INVALID_ERR: &str =
+    "crate-registry-invalid: Cargo.toml workspace.package.repository";
+const MUTATION_SHARDS_REQUIRED_IF: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
+
 /// Extract `<org>/<repo>` slug from `[workspace.package].repository` in `Cargo.toml`.
 pub(crate) fn extract_repo_slug(root_cargo_toml: &str) -> Result<String, String> {
     let url = extract_toml_string(root_cargo_toml, "workspace.package", "repository")
-        .map_err(|_| "crate-registry-invalid".to_owned())?
-        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
+        .map_err(|_| REPO_SLUG_INVALID_ERR.to_owned())?
+        .ok_or_else(|| REPO_SLUG_INVALID_ERR.to_owned())?;
     let rest = url
         .strip_prefix("https://github.com/")
-        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
+        .ok_or_else(|| REPO_SLUG_INVALID_ERR.to_owned())?;
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     let Some((org, repo)) = rest.split_once('/') else {
-        return Err("crate-registry-invalid".to_owned());
+        return Err(REPO_SLUG_INVALID_ERR.to_owned());
     };
     let valid_seg = |s: &str| {
         !s.is_empty()
@@ -728,151 +828,117 @@ pub(crate) fn extract_repo_slug(root_cargo_toml: &str) -> Result<String, String>
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
     };
     if !valid_seg(org) || !valid_seg(repo) {
-        return Err("crate-registry-invalid".to_owned());
+        return Err(REPO_SLUG_INVALID_ERR.to_owned());
     }
     Ok(format!("{org}/{repo}"))
 }
 
-/// Extract ordered unique PostgreSQL major versions from the `postgres-rls-conformance-matrix` job
-/// in `.github/workflows/ci.yml`.
+fn parse_ci_jobs_map(ci_yml: &str) -> Option<BTreeMap<String, WorkflowJob>> {
+    let parsed = parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit).ok()?;
+    let mut map = BTreeMap::new();
+    for (id, job, job_err) in parsed {
+        if job_err.is_some() {
+            return None;
+        }
+        map.insert(id, job);
+    }
+    Some(map)
+}
+
+fn job_is_actively_enforced(job: &WorkflowJob, allowed_if: Option<&str>) -> bool {
+    !is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        && job.if_expr.as_deref() == allowed_if
+}
+
+/// Extract ordered unique PostgreSQL major versions from the active
+/// `postgres-rls-conformance-matrix` + `postgres-rls-conformance` job pair in
+/// `.github/workflows/ci.yml`.
 pub(crate) fn extract_postgres_majors_from_ci(ci_yml: &str) -> Vec<String> {
-    let mut in_job = false;
+    let Some(jobs) = parse_ci_jobs_map(ci_yml) else {
+        return Vec::new();
+    };
+    let Some(matrix_job) = jobs.get("postgres-rls-conformance-matrix") else {
+        return Vec::new();
+    };
+    let Some(gate_job) = jobs.get("postgres-rls-conformance") else {
+        return Vec::new();
+    };
+    if !job_is_actively_enforced(matrix_job, None)
+        || !job_is_actively_enforced(gate_job, Some("always()"))
+        || gate_job.name.as_deref() != Some("PostgreSQL RLS Conformance")
+        || !gate_job
+            .needs
+            .iter()
+            .any(|dep| dep == "postgres-rls-conformance-matrix")
+    {
+        return Vec::new();
+    }
     let mut majors = Vec::new();
     let mut seen = BTreeSet::new();
-
-    for raw_line in ci_yml.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line == "  postgres-rls-conformance-matrix:" {
-            in_job = true;
-            continue;
-        }
-        if in_job {
-            let trimmed = line.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && line.starts_with("  ")
-                && !line.starts_with("   ")
-                && trimmed.ends_with(':')
-            {
-                break;
-            }
-            if let Some((_, rhs)) = line.split_once("pg_version:") {
-                let candidate = rhs.trim().trim_matches('"').trim_matches('\'');
-                if !candidate.is_empty()
-                    && candidate.bytes().all(|b| b.is_ascii_digit())
-                    && seen.insert(candidate.to_owned())
-                {
-                    majors.push(candidate.to_owned());
-                }
-            }
+    for entry in &matrix_job.matrix_include {
+        if let Some(candidate) = entry.get("pg_version")
+            && !candidate.is_empty()
+            && candidate.bytes().all(|b| b.is_ascii_digit())
+            && seen.insert(candidate.clone())
+        {
+            majors.push(candidate.clone());
         }
     }
     majors
 }
 
-/// Return true when `.github/workflows/ci.yml` declares both `push:` and `schedule:` triggers.
+/// Return true when `.github/workflows/ci.yml` declares both `push` and `schedule` triggers and
+/// actively enforces `mutation-plan` + `mutation-shards`.
 pub(crate) fn ci_has_push_and_schedule_triggers(ci_yml: &str) -> bool {
-    let mut in_on = false;
-    let mut has_push = false;
-    let mut has_schedule = false;
-    for raw_line in ci_yml.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line == "on:" {
-            in_on = true;
-            continue;
-        }
-        if in_on {
-            if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
-                break;
-            }
-            if line.starts_with("  ") && !line.starts_with("   ") {
-                let key = line.trim();
-                if key.starts_with("push:") {
-                    has_push = true;
-                } else if key.starts_with("schedule:") {
-                    has_schedule = true;
-                }
-            }
-        }
-    }
-    has_push && has_schedule
-}
-
-fn yaml_inline_branch_list_contains_main(rhs: &str) -> bool {
-    let trimmed = rhs.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+    let Ok(top) = parse_workflow_top_level(ci_yml) else {
         return false;
     };
-    inner.split(',').any(|item| {
-        let val = item.trim().trim_matches('"').trim_matches('\'');
-        val == "main"
-    })
+    if !top.events.contains("push") || !top.events.contains("schedule") {
+        return false;
+    }
+    let Some(jobs) = parse_ci_jobs_map(ci_yml) else {
+        return false;
+    };
+    let Some(plan_job) = jobs.get("mutation-plan") else {
+        return false;
+    };
+    let Some(shards_job) = jobs.get("mutation-shards") else {
+        return false;
+    };
+    job_is_actively_enforced(plan_job, None)
+        && job_is_actively_enforced(shards_job, Some(MUTATION_SHARDS_REQUIRED_IF))
+        && shards_job.needs.iter().any(|dep| dep == "mutation-plan")
 }
 
 /// Return true when `.github/workflows/ci.yml` declares both `pull_request` and `push` to `main`
-/// triggers and defines a job named `Bounded Kani Formal Verification`.
+/// triggers and actively enforces `kani-proofs-matrix` + `kani-proofs`
+/// (`Bounded Kani Formal Verification`).
 pub(crate) fn ci_runs_kani_on_pr_and_main(ci_yml: &str) -> bool {
-    let mut in_on = false;
-    let mut in_push = false;
-    let mut in_push_branches = false;
-    let mut has_pr = false;
-    let mut has_push_main = false;
-    let mut in_jobs = false;
-    let mut has_kani_job = false;
-
-    for raw_line in ci_yml.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(' ') {
-            in_on = line == "on:";
-            in_jobs = line == "jobs:";
-            in_push = false;
-            in_push_branches = false;
-            continue;
-        }
-        if in_on {
-            if line.starts_with("  ") && !line.starts_with("   ") {
-                in_push_branches = false;
-                if trimmed.starts_with("pull_request:") {
-                    has_pr = true;
-                    in_push = false;
-                } else {
-                    in_push = trimmed.starts_with("push:");
-                }
-            } else if in_push && line.starts_with("    ") && !line.starts_with("     ") {
-                if let Some(rhs) = trimmed.strip_prefix("branches:") {
-                    let rhs = rhs.trim();
-                    if rhs.is_empty() {
-                        in_push_branches = true;
-                    } else {
-                        in_push_branches = false;
-                        if yaml_inline_branch_list_contains_main(rhs) {
-                            has_push_main = true;
-                        }
-                    }
-                } else {
-                    in_push_branches = false;
-                }
-            } else if in_push_branches
-                && let Some(item) = trimmed.strip_prefix('-')
-                && item.trim().trim_matches('"').trim_matches('\'') == "main"
-            {
-                has_push_main = true;
-            }
-        } else if in_jobs
-            && line.starts_with("    ")
-            && !line.starts_with("     ")
-            && let Some(rhs) = trimmed.strip_prefix("name:")
-            && rhs.trim().trim_matches('"').trim_matches('\'') == "Bounded Kani Formal Verification"
-        {
-            has_kani_job = true;
-        }
+    let Ok(top) = parse_workflow_top_level(ci_yml) else {
+        return false;
+    };
+    let pushes_main = top.triggers.has_push
+        && top
+            .triggers
+            .push_branches
+            .as_deref()
+            .is_some_and(|branches| branches.iter().any(|b| b == "main"));
+    if !top.events.contains("pull_request") || !pushes_main {
+        return false;
     }
-
-    has_pr && has_push_main && has_kani_job
+    let Some(jobs) = parse_ci_jobs_map(ci_yml) else {
+        return false;
+    };
+    let Some(matrix_job) = jobs.get("kani-proofs-matrix") else {
+        return false;
+    };
+    let Some(gate_job) = jobs.get("kani-proofs") else {
+        return false;
+    };
+    job_is_actively_enforced(matrix_job, None)
+        && job_is_actively_enforced(gate_job, Some("always()"))
+        && gate_job.name.as_deref() == Some("Bounded Kani Formal Verification")
+        && gate_job.needs.iter().any(|dep| dep == "kani-proofs-matrix")
 }
 
 /// Return true when `.github/rulesets/branches.json` lists `context` as a required status check.
@@ -996,7 +1062,8 @@ pub(crate) fn render_release_status_block(
     }
 }
 
-/// Render the `crate-table` generated block in `Cargo.toml` member order.
+/// Render the `crate-table` generated block in `Cargo.toml` member order, followed by any
+/// declared crate limitations.
 pub(crate) fn render_crate_table_block(registry: &CrateRegistry) -> String {
     let mut lines = Vec::with_capacity(registry.crates.len() + 2);
     lines.push("| Crate | Area | Role | Maturity | Since | Summary |".to_owned());
@@ -1006,6 +1073,18 @@ pub(crate) fn render_crate_table_block(registry: &CrateRegistry) -> String {
             "| `{}` | {} | {} | {} | {} | {} |",
             entry.package, entry.area, entry.role, entry.maturity, entry.since, entry.summary
         ));
+    }
+    let with_limitations: Vec<&CrateEntry> = registry
+        .crates
+        .iter()
+        .filter(|entry| !entry.limitations.is_empty())
+        .collect();
+    if !with_limitations.is_empty() {
+        lines.push(String::new());
+        lines.push("Declared crate limitations:".to_owned());
+        for entry in with_limitations {
+            lines.push(format!("- `{}`: {}", entry.package, entry.limitations));
+        }
     }
     lines.join("\n")
 }
@@ -1107,9 +1186,63 @@ fn parse_end_marker(line: &str) -> Option<&str> {
     Some(name)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodeFenceState {
+    ch: u8,
+    len: usize,
+}
+
+fn parse_code_fence_open(line: &str) -> Option<CodeFenceState> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = *rest.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some(CodeFenceState { ch: first, len })
+}
+
+fn is_code_fence_close(line: &str, open: CodeFenceState) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let len = rest.bytes().take_while(|&b| b == open.ch).count();
+    len >= open.len && rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// Update CommonMark fenced code block state for `line`.
+/// Returns `true` when `line` opens, continues, or closes a fenced code block.
+fn update_code_fence_state(state: &mut Option<CodeFenceState>, line: &str) -> bool {
+    if let Some(open) = *state {
+        if is_code_fence_close(line, open) {
+            *state = None;
+        }
+        return true;
+    }
+    if let Some(open) = parse_code_fence_open(line) {
+        *state = Some(open);
+        return true;
+    }
+    false
+}
+
 /// Rewrite every `BEGIN/END GENERATED` block in `readme` deterministically.
 ///
 /// Fails closed if any required block is missing, duplicated, unknown, unclosed, or contains CRLF.
+/// Markers inside prose fenced code blocks are preserved verbatim.
 pub(crate) fn rewrite_generated_blocks(
     readme: &str,
     blocks: &RenderedBlocks,
@@ -1120,6 +1253,7 @@ pub(crate) fn rewrite_generated_blocks(
     let mut out_lines: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut active_block: Option<String> = None;
+    let mut fence_state: Option<CodeFenceState> = None;
 
     for line in readme.strip_suffix('\n').unwrap_or(readme).split('\n') {
         if let Some(current) = active_block.as_deref() {
@@ -1145,6 +1279,10 @@ pub(crate) fn rewrite_generated_blocks(
             continue;
         }
 
+        if update_code_fence_state(&mut fence_state, line) {
+            out_lines.push(line.to_owned());
+            continue;
+        }
         if let Some(begin_name) = parse_begin_marker(line) {
             if block_content(blocks, begin_name).is_none() || !seen.insert(begin_name.to_owned()) {
                 return Err("readme-generated-block-drift".to_owned());
@@ -1233,35 +1371,23 @@ pub(crate) fn validate_readme_name_isolation(
     let product_token = extract_readme_product_token(readme)?;
     let mut saw_h1 = false;
     let mut in_generated = false;
-    let mut fence_marker: Option<&'static str> = None;
+    let mut fence_state: Option<CodeFenceState> = None;
 
     for line in readme.split('\n') {
-        if let Some(marker) = fence_marker {
-            if line.trim_start().starts_with(marker) {
-                fence_marker = None;
+        if in_generated {
+            if parse_end_marker(line).is_some() {
+                in_generated = false;
             }
             continue;
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            fence_marker = Some("```");
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            fence_marker = Some("~~~");
+        if update_code_fence_state(&mut fence_state, line) {
             continue;
         }
         if parse_begin_marker(line).is_some() {
             in_generated = true;
             continue;
         }
-        if parse_end_marker(line).is_some() {
-            in_generated = false;
-            continue;
-        }
-        if in_generated {
-            continue;
-        }
+        let trimmed = line.trim_start();
         if !saw_h1 && trimmed.starts_with("# ") {
             saw_h1 = true;
             continue;
@@ -1280,25 +1406,14 @@ pub(crate) fn validate_readme_name_isolation(
 pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String> {
     let mut slugs = BTreeSet::new();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut fence_marker: Option<&'static str> = None;
+    let mut fence_state: Option<CodeFenceState> = None;
 
     for raw_line in markdown.lines() {
         let line = raw_line.trim_end_matches('\r');
+        if update_code_fence_state(&mut fence_state, line) {
+            continue;
+        }
         let trimmed = line.trim_start();
-        if let Some(marker) = fence_marker {
-            if trimmed.starts_with(marker) {
-                fence_marker = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") {
-            fence_marker = Some("```");
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            fence_marker = Some("~~~");
-            continue;
-        }
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if hashes == 0 || hashes > 6 {
             continue;
@@ -1368,141 +1483,316 @@ fn parse_markdown_reference_definition(line: &str) -> Option<(String, String)> {
     Some((label, dest.to_owned()))
 }
 
+fn skip_optional_markdown_ws(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let mut saw_newline = false;
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b' ' | b'\t' => pos = pos.saturating_add(1),
+            b'\n' => {
+                if saw_newline {
+                    return None;
+                }
+                saw_newline = true;
+                pos = pos.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+    Some(pos)
+}
+
+fn parse_inline_link_title(bytes: &[u8], pos: usize) -> Option<usize> {
+    let open = *bytes.get(pos)?;
+    let close = match open {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut scan = pos.saturating_add(1);
+    while let Some(&b) = bytes.get(scan) {
+        if b == b'\\'
+            && bytes
+                .get(scan.saturating_add(1))
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            scan = scan.saturating_add(2);
+            continue;
+        }
+        if b == b'\n' && bytes.get(scan.saturating_add(1)) == Some(&b'\n') {
+            return None;
+        }
+        if open == b'(' && b == b'(' {
+            return None;
+        }
+        if b == close {
+            return Some(scan.saturating_add(1));
+        }
+        scan = scan.saturating_add(1);
+    }
+    None
+}
+
+fn unescape_markdown_ascii_punct(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            let _ = chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_inline_link_tail(doc: &str, open_paren_idx: usize) -> Option<(Option<String>, usize)> {
+    let bytes = doc.as_bytes();
+    let mut pos = skip_optional_markdown_ws(bytes, open_paren_idx.saturating_add(1))?;
+    if bytes.get(pos) == Some(&b')') {
+        return Some((None, pos.saturating_add(1)));
+    }
+    let dest = if bytes.get(pos) == Some(&b'<') {
+        let start = pos.saturating_add(1);
+        let mut scan = start;
+        let mut end = None;
+        while let Some(&b) = bytes.get(scan) {
+            if b == b'\\'
+                && bytes
+                    .get(scan.saturating_add(1))
+                    .is_some_and(u8::is_ascii_punctuation)
+            {
+                scan = scan.saturating_add(2);
+                continue;
+            }
+            if b == b'<' || b == b'\n' || b == b'\r' {
+                return None;
+            }
+            if b == b'>' {
+                end = Some(scan);
+                break;
+            }
+            scan = scan.saturating_add(1);
+        }
+        let close = end?;
+        pos = close.saturating_add(1);
+        doc[start..close].trim()
+    } else {
+        let start = pos;
+        let mut depth = 0usize;
+        while let Some(&b) = bytes.get(pos) {
+            if b == b'\\'
+                && bytes
+                    .get(pos.saturating_add(1))
+                    .is_some_and(u8::is_ascii_punctuation)
+            {
+                pos = pos.saturating_add(2);
+                continue;
+            }
+            if b == b' ' || b.is_ascii_control() {
+                break;
+            }
+            if b == b'(' {
+                depth = depth.saturating_add(1);
+                pos = pos.saturating_add(1);
+            } else if b == b')' {
+                if depth == 0 {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+                pos = pos.saturating_add(1);
+            } else {
+                pos = pos.saturating_add(1);
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        &doc[start..pos]
+    };
+    let dest = (!dest.is_empty()).then(|| unescape_markdown_ascii_punct(dest));
+    let after_dest = pos;
+    pos = skip_optional_markdown_ws(bytes, pos)?;
+    if bytes.get(pos) == Some(&b')') {
+        return Some((dest, pos.saturating_add(1)));
+    }
+    if pos == after_dest {
+        return None;
+    }
+    pos = parse_inline_link_title(bytes, pos)?;
+    pos = skip_optional_markdown_ws(bytes, pos)?;
+    if bytes.get(pos) != Some(&b')') {
+        return None;
+    }
+    Some((dest, pos.saturating_add(1)))
+}
+
+fn find_matching_backtick_run(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
+    let mut scan = start;
+    while scan < bytes.len() {
+        if bytes[scan] == b'\n' && bytes.get(scan.saturating_add(1)) == Some(&b'\n') {
+            return None;
+        }
+        if bytes[scan] == b'`' {
+            let tail = bytes[scan.saturating_add(1)..]
+                .iter()
+                .take_while(|&&b| b == b'`')
+                .count();
+            let count = tail.saturating_add(1);
+            if count == run_len {
+                return Some(scan.saturating_add(count));
+            }
+            scan = scan.saturating_add(count);
+            continue;
+        }
+        scan = scan.saturating_add(1);
+    }
+    None
+}
+
+fn parse_ref_label_tail(doc: &str, open_bracket_idx: usize) -> Option<(&str, usize)> {
+    let bytes = doc.as_bytes();
+    let start = open_bracket_idx.saturating_add(1);
+    let mut scan = start;
+    while let Some(&b) = bytes.get(scan) {
+        if b == b'\\'
+            && bytes
+                .get(scan.saturating_add(1))
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            scan = scan.saturating_add(2);
+            continue;
+        }
+        if b == b'['
+            || b == b'`'
+            || (b == b'\n' && bytes.get(scan.saturating_add(1)) == Some(&b'\n'))
+        {
+            return None;
+        }
+        if b == b']' {
+            return Some((&doc[start..scan], scan.saturating_add(1)));
+        }
+        scan = scan.saturating_add(1);
+    }
+    None
+}
+
 /// Extract all Markdown inline links (`[...](target)` and `![...](target)`), reference links
 /// (`[text][label]`, `[label][]`, `[label]`), and HTTP(S) autolinks (`<https://...>`) outside
-/// fenced code blocks and inline code spans.
+/// CommonMark fenced code blocks and equal-length backtick inline code spans.
 pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
     let mut ref_defs: BTreeMap<String, String> = BTreeMap::new();
-    let mut fence_marker: Option<&'static str> = None;
+    let mut fence_state: Option<CodeFenceState> = None;
+    let mut doc_lines: Vec<&str> = Vec::new();
 
     for raw_line in markdown.lines() {
         let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim_start();
-        if let Some(marker) = fence_marker {
-            if trimmed.starts_with(marker) {
-                fence_marker = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") {
-            fence_marker = Some("```");
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            fence_marker = Some("~~~");
+        if update_code_fence_state(&mut fence_state, line) {
+            doc_lines.push("");
             continue;
         }
         if let Some((label, dest)) = parse_markdown_reference_definition(line) {
             ref_defs.entry(label).or_insert(dest);
+            doc_lines.push("");
+            continue;
         }
+        doc_lines.push(line);
     }
 
+    let doc = doc_lines.join("\n");
+    let bytes = doc.as_bytes();
     let mut links = Vec::new();
-    fence_marker = None;
+    let mut bracket_starts: Vec<usize> = Vec::new();
+    let mut idx = 0usize;
 
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim_start();
-        if let Some(marker) = fence_marker {
-            if trimmed.starts_with(marker) {
-                fence_marker = None;
-            }
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'\\'
+            && bytes
+                .get(idx.saturating_add(1))
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            idx = idx.saturating_add(2);
             continue;
         }
-        if trimmed.starts_with("```") {
-            fence_marker = Some("```");
+        if b == b'\n' && bytes.get(idx.saturating_add(1)) == Some(&b'\n') {
+            bracket_starts.clear();
+            idx = idx.saturating_add(1);
             continue;
         }
-        if trimmed.starts_with("~~~") {
-            fence_marker = Some("~~~");
-            continue;
-        }
-        if parse_markdown_reference_definition(line).is_some() {
-            continue;
-        }
-
-        let mut in_code = false;
-        let mut bracket_starts: Vec<usize> = Vec::new();
-        let bytes = line.as_bytes();
-        let mut idx = 0usize;
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if b == b'`' {
-                in_code = !in_code;
-                idx = idx.saturating_add(1);
-                continue;
-            }
-            if in_code {
-                idx = idx.saturating_add(1);
-                continue;
-            }
-            if b == b'<'
-                && let Some(rel_close) = line[idx + 1..].find('>')
+        if b == b'`' {
+            let tail = bytes[idx.saturating_add(1)..]
+                .iter()
+                .take_while(|&&c| c == b'`')
+                .count();
+            let run_len = tail.saturating_add(1);
+            if let Some(after_close) =
+                find_matching_backtick_run(bytes, idx.saturating_add(run_len), run_len)
             {
-                let candidate = &line[idx + 1..idx + 1 + rel_close];
-                if (candidate.starts_with("https://") || candidate.starts_with("http://"))
-                    && !candidate
-                        .bytes()
-                        .any(|c| c.is_ascii_whitespace() || c == b'<')
+                idx = after_close;
+            } else {
+                idx = idx.saturating_add(run_len);
+            }
+            continue;
+        }
+        if b == b'<'
+            && let Some(rel_close) = doc[idx.saturating_add(1)..].find('>')
+        {
+            let candidate =
+                &doc[idx.saturating_add(1)..idx.saturating_add(1).saturating_add(rel_close)];
+            if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+                && !candidate
+                    .bytes()
+                    .any(|c| c.is_ascii_whitespace() || c == b'<')
+            {
+                links.push(candidate.to_owned());
+                idx = idx.saturating_add(rel_close).saturating_add(2);
+                continue;
+            }
+        }
+        if b == b'[' {
+            bracket_starts.push(idx.saturating_add(1));
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if b == b']'
+            && let Some(span) = bracket_starts.pop().map(|start| &doc[start..idx])
+        {
+            if bytes.get(idx.saturating_add(1)) == Some(&b'(') {
+                if let Some((maybe_target, next_idx)) =
+                    parse_inline_link_tail(&doc, idx.saturating_add(1))
                 {
-                    links.push(candidate.to_owned());
-                    idx = idx.saturating_add(rel_close).saturating_add(2);
+                    if let Some(target) = maybe_target {
+                        links.push(target);
+                    }
+                    idx = next_idx;
                     continue;
                 }
-            }
-            if b == b'[' {
-                bracket_starts.push(idx + 1);
-                idx = idx.saturating_add(1);
-                continue;
-            }
-            if b == b']' {
-                let text_span = bracket_starts.pop().map(|start| &line[start..idx]);
-                if bytes.get(idx + 1) == Some(&b'(') {
-                    let mut depth = 1usize;
-                    let mut scan = idx + 2;
-                    while scan < bytes.len() && depth > 0 {
-                        match bytes[scan] {
-                            b'(' => depth = depth.saturating_add(1),
-                            b')' => depth = depth.saturating_sub(1),
-                            _ => {}
-                        }
-                        scan = scan.saturating_add(1);
-                    }
-                    if depth == 0 {
-                        let raw_target = &line[idx + 2..scan - 1];
-                        if let Some(target) = parse_markdown_destination(raw_target) {
-                            links.push(target.to_owned());
-                        }
-                        idx = scan;
-                        continue;
-                    }
-                } else if bytes.get(idx + 1) == Some(&b'[')
-                    && let Some(rel_end) = line[idx + 2..].find(']')
-                {
-                    let raw_ref = &line[idx + 2..idx + 2 + rel_end];
-                    if !raw_ref.contains('[') && !raw_ref.contains('`') {
-                        let lookup = if raw_ref.trim().is_empty() {
-                            text_span.map(normalize_markdown_ref_label)
-                        } else {
-                            Some(normalize_markdown_ref_label(raw_ref))
-                        };
-                        if let Some(key) = lookup
-                            && let Some(dest) = ref_defs.get(&key)
-                        {
-                            links.push(dest.clone());
-                            idx = idx.saturating_add(rel_end).saturating_add(3);
-                            continue;
-                        }
-                    }
-                } else if let Some(span) = text_span {
-                    let key = normalize_markdown_ref_label(span);
-                    if let Some(dest) = ref_defs.get(&key) {
-                        links.push(dest.clone());
-                    }
+            } else if bytes.get(idx.saturating_add(1)) == Some(&b'[')
+                && let Some((raw_ref, next_idx)) = parse_ref_label_tail(&doc, idx.saturating_add(1))
+            {
+                let lookup = if raw_ref.trim().is_empty() {
+                    normalize_markdown_ref_label(span)
+                } else {
+                    normalize_markdown_ref_label(raw_ref)
+                };
+                if let Some(dest) = ref_defs.get(&lookup) {
+                    links.push(dest.clone());
+                    idx = next_idx;
+                    continue;
+                }
+            } else if !span.contains('`') {
+                let key = normalize_markdown_ref_label(span);
+                if let Some(dest) = ref_defs.get(&key) {
+                    links.push(dest.clone());
                 }
             }
-            idx = idx.saturating_add(1);
         }
+        idx = idx.saturating_add(1);
     }
     links
 }
@@ -1538,6 +1828,8 @@ fn normalize_relative_repo_target(doc_rel_path: &str, link_path: &str) -> Option
     Some(normalized)
 }
 
+const REPO_STATE_ERR_PREFIX: &str = "repository-state-invalid: governance/repository-state.toml: ";
+
 /// Strictly parse `governance/repository-state.toml` feature flags (`has_discussions`,
 /// `private_vulnerability_reporting`). Rejects missing, duplicate, or unknown keys, non-boolean
 /// values, and section headers fail-closed.
@@ -1550,41 +1842,48 @@ pub(crate) fn parse_repo_state_snapshot(toml_text: &str) -> Result<RepoStateSnap
             continue;
         }
         if trimmed.starts_with('[') {
-            return Err("doc-link-broken".to_owned());
+            return Err(format!("{REPO_STATE_ERR_PREFIX}unexpected section header"));
         }
         let Some((k, v)) = trimmed.split_once('=') else {
-            return Err("doc-link-broken".to_owned());
+            return Err(format!("{REPO_STATE_ERR_PREFIX}malformed key-value line"));
         };
         let key = k.trim();
         let val = match v.trim() {
             "true" => true,
             "false" => false,
-            _ => return Err("doc-link-broken".to_owned()),
+            _ => return Err(format!("{REPO_STATE_ERR_PREFIX}non-boolean value")),
         };
         match key {
             "has_discussions" => {
                 if has_discussions.replace(val).is_some() {
-                    return Err("doc-link-broken".to_owned());
+                    return Err(format!("{REPO_STATE_ERR_PREFIX}duplicate key"));
                 }
             }
             "private_vulnerability_reporting" => {
                 if private_vulnerability_reporting.replace(val).is_some() {
-                    return Err("doc-link-broken".to_owned());
+                    return Err(format!("{REPO_STATE_ERR_PREFIX}duplicate key"));
                 }
             }
-            _ => return Err("doc-link-broken".to_owned()),
+            _ => return Err(format!("{REPO_STATE_ERR_PREFIX}unknown key")),
         }
     }
     let Some(has_discussions) = has_discussions else {
-        return Err("doc-link-broken".to_owned());
+        return Err(format!("{REPO_STATE_ERR_PREFIX}missing required key"));
     };
     let Some(private_vulnerability_reporting) = private_vulnerability_reporting else {
-        return Err("doc-link-broken".to_owned());
+        return Err(format!("{REPO_STATE_ERR_PREFIX}missing required key"));
     };
     Ok(RepoStateSnapshot {
         has_discussions,
         private_vulnerability_reporting,
     })
+}
+
+fn github_repo_route_path(subpath: &str) -> String {
+    let path_only = subpath
+        .split_once(['?', '#'])
+        .map_or(subpath, |(path, _)| path);
+    path_only.trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn validate_single_doc_links(
@@ -1603,12 +1902,13 @@ fn validate_single_doc_links(
         }
         if target.starts_with("https://") || target.starts_with("http://") {
             if let Some(subpath) = target.strip_prefix(&repo_prefix) {
-                if subpath == "discussions" || subpath.starts_with("discussions/") {
+                let route = github_repo_route_path(subpath);
+                if route == "discussions" || route.starts_with("discussions/") {
                     if !repo_state.has_discussions {
                         return Err("doc-link-broken".to_owned());
                     }
-                } else if (subpath == "security/advisories"
-                    || subpath.starts_with("security/advisories/"))
+                } else if (route == "security/advisories"
+                    || route.starts_with("security/advisories/"))
                     && !repo_state.private_vulnerability_reporting
                 {
                     return Err("doc-link-broken".to_owned());
@@ -1681,25 +1981,27 @@ pub(crate) fn validate_community_doc_links(
 
 fn load_repo_state_snapshot(repo_root: &Path) -> Result<RepoStateSnapshot, String> {
     let text = read_text(repo_root, "governance/repository-state.toml")
-        .map_err(|_| "doc-link-broken".to_owned())?;
+        .map_err(|_| format!("{REPO_STATE_ERR_PREFIX}unreadable"))?;
     parse_repo_state_snapshot(&text)
 }
 
 fn read_maturity_base_file(repo_root: &Path, raw_path: &str) -> Result<String, String> {
     let candidate = Path::new(raw_path);
     let resolved = if candidate.is_relative() {
-        resolve_confined_existing_path(repo_root, candidate, true, false)
-            .map_err(|_| "crate-registry-invalid".to_owned())?
+        resolve_confined_existing_path(repo_root, candidate, true, false).map_err(|_| {
+            "maturity-base-unreadable: path must be a regular file inside repository".to_owned()
+        })?
     } else {
-        let meta =
-            fs::symlink_metadata(candidate).map_err(|_| "crate-registry-invalid".to_owned())?;
+        let meta = fs::symlink_metadata(candidate)
+            .map_err(|_| "maturity-base-unreadable: path not accessible".to_owned())?;
         // `symlink_metadata` reports symlinks, directories, and special files as `!is_file()`.
         if !meta.file_type().is_file() {
-            return Err("crate-registry-invalid".to_owned());
+            return Err("maturity-base-unreadable: path must be a regular file".to_owned());
         }
         candidate.to_path_buf()
     };
-    fs::read_to_string(&resolved).map_err(|_| "crate-registry-invalid".to_owned())
+    fs::read_to_string(&resolved)
+        .map_err(|_| "maturity-base-unreadable: failed to read file".to_owned())
 }
 
 static README_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1912,11 +2214,11 @@ fn execute_docs_status_with_inputs(
     maturity_base_rev: Option<&str>,
 ) -> Result<(), String> {
     if maturity_base.is_some() && maturity_base_rev.is_some() {
-        return Err("crate-registry-invalid".to_owned());
+        return Err("conflicting-maturity-base-flags".to_owned());
     }
     let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
     let crates_toml = read_text(repo_root, "governance/crates.toml")
-        .map_err(|_| "crate-registry-invalid".to_owned())?;
+        .map_err(|_| "crate-registry-invalid: governance/crates.toml: unreadable".to_owned())?;
     let labels_json = read_text(repo_root, ".github/labels.json")?;
     let changelog = read_text(repo_root, "CHANGELOG.md")?;
     let inventory_toml = read_text(repo_root, "governance/inventory.toml")?;
@@ -2106,49 +2408,26 @@ mod tests {
         );
 
         // Reject CRLF, bad schema version, unknown/removed section, duplicate key, missing required key
-        assert_eq!(
-            parse_crate_registry(&sample_registry_toml().replace('\n', "\r\n")),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry(
-                &sample_registry_toml().replace("schema_version = 1", "schema_version = 2")
-            ),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry(&format!("{}\n[extra]\na = \"b\"\n", sample_registry_toml())),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry(&format!(
+        for bad_toml in [
+            sample_registry_toml().replace('\n', "\r\n"),
+            sample_registry_toml().replace("schema_version = 1", "schema_version = 2"),
+            format!("{}\n[extra]\na = \"b\"\n", sample_registry_toml()),
+            format!(
                 "{}\n[[root_paths]]\npath = \"governance/\"\narea = \"governance\"\n",
                 sample_registry_toml()
-            )),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry(
-                "schema_version = 1\n[[crates]]\npackage = \"a\"\npackage = \"b\"\n"
             ),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\n[[crates]]\npackage = \"a\"\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\n[[crates]]\nunknown = \"x\"\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
-        assert_eq!(
-            parse_crate_registry("schema_version = 1\nnot-a-kv-line\n"),
-            Err("crate-registry-invalid".to_owned())
-        );
+            "schema_version = 1\n[[crates]]\npackage = \"a\"\npackage = \"b\"\n".to_owned(),
+            "schema_version = 1\n[[crates]]\npackage = \"a\"\n".to_owned(),
+            "schema_version = 1\n".to_owned(),
+            "schema_version = 1\n[[crates]]\nunknown = \"x\"\n".to_owned(),
+            "schema_version = 1\nnot-a-kv-line\n".to_owned(),
+        ] {
+            let err = parse_crate_registry(&bad_toml);
+            assert!(
+                matches!(err, Err(ref msg) if msg.starts_with("crate-registry-invalid: ")),
+                "expected structured crate-registry-invalid for:\n{bad_toml}\ngot: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -2165,21 +2444,21 @@ mod tests {
         bad.crates[0].area = "missing".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `area`".to_owned())
         );
         // Invalid role
         let mut bad = base.clone();
         bad.crates[0].role = "daemon".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `role`".to_owned())
         );
         // Invalid maturity
         let mut bad = base.clone();
         bad.crates[0].maturity = "beta".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `maturity`".to_owned())
         );
         // Stable maturity cannot pair with unreleased since
         let mut bad = base.clone();
@@ -2187,7 +2466,7 @@ mod tests {
         bad.crates[0].since = "unreleased".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `since`".to_owned())
         );
         // Stable maturity with a released version passes
         let mut good_stable = base.clone();
@@ -2208,52 +2487,58 @@ mod tests {
         bad.crates[0].since = "0.1.9".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `since`".to_owned())
         );
         // Summary too long / pipe / product name / leading space
         let mut bad = base.clone();
         bad.crates[0].summary = "a".repeat(81);
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `summary`".to_owned())
         );
         let mut bad = base.clone();
         bad.crates[0].summary = "Bad | pipe".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `summary`".to_owned())
         );
         let mut bad = base.clone();
         bad.crates[0].summary = "Mentions Demo inside summary".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `summary`".to_owned())
         );
         let mut bad = base.clone();
         bad.crates[0].summary = " leading space".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `summary`".to_owned())
         );
-        // Limitations too long
+        // Limitations too long / product name
         let mut bad = base.clone();
         bad.crates[0].limitations = "x".repeat(121);
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `limitations`".to_owned())
+        );
+        let mut bad = base.clone();
+        bad.crates[0].limitations = "Mentions Demo inside limitations".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid: crate `demo-core` has invalid `limitations`".to_owned())
         );
         // Bad package name and bad path
         let mut bad = base.clone();
         bad.crates[0].package = "UPPER".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: entry has invalid package name".to_owned())
         );
         let mut bad = base;
         bad.crates[0].path = "../escape".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `path`".to_owned())
         );
     }
 
@@ -2334,7 +2619,7 @@ mod tests {
 \n\
 ## [Unreleased]\n\
 \n\
-- Promote `demo-core` maturity to `preview`.\n\
+- Promote `demo-core` maturity from `unassessed` to `preview`.\n\
 \n\
 ## [0.1.0] - 2026-12-27\n\
 \n\
@@ -2365,6 +2650,23 @@ mod tests {
             validate_maturity_transitions(&base, &promoted, changelog),
             Ok(())
         );
+        // Reversed order or missing field keyword fails closed
+        assert_eq!(
+            validate_maturity_transitions(
+                &base,
+                &promoted,
+                "# Changelog\n\n## [Unreleased]\n\n- Move `demo-core` maturity `preview` <- `unassessed`.\n"
+            ),
+            Err("changelog-transition-missing".to_owned())
+        );
+        assert_eq!(
+            validate_maturity_transitions(
+                &base,
+                &promoted,
+                "# Changelog\n\n## [Unreleased]\n\n- Move `demo-core` from `unassessed` to `preview`.\n"
+            ),
+            Err("changelog-transition-missing".to_owned())
+        );
         assert_eq!(
             validate_maturity_transitions(&base, &base, "# Changelog\n"),
             Ok(())
@@ -2382,7 +2684,7 @@ mod tests {
 
         // Newly added crates starting at unassessed/experimental with since="unreleased" need no
         // changelog bullet, whereas newly added crates starting at preview/stable OR with a
-        // released `since` version require one.
+        // released `since` version require one naming the field keyword.
         let empty_base = CrateRegistry { crates: Vec::new() };
         let mut unreleased_base = base.clone();
         unreleased_base.crates[1].since = "unreleased".to_owned();
@@ -2395,10 +2697,18 @@ mod tests {
             Err("changelog-transition-missing".to_owned())
         );
         let added_since_changelog =
-            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` baseline at `0.1.0`.\n";
+            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` baseline since `0.1.0`.\n";
         assert_eq!(
             validate_maturity_transitions(&empty_base, &base, added_since_changelog),
             Ok(())
+        );
+        assert_eq!(
+            validate_maturity_transitions(
+                &empty_base,
+                &base,
+                "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` baseline at `0.1.0`.\n"
+            ),
+            Err("changelog-transition-missing".to_owned())
         );
         let mut promoted_unreleased = unreleased_base.clone();
         promoted_unreleased.crates[0].maturity = "preview".to_owned();
@@ -2417,31 +2727,52 @@ mod tests {
             Err("changelog-transition-missing".to_owned())
         );
 
-        // Changing `since` on an existing crate requires a changelog bullet mentioning package + since.
+        // Changing `since` on an existing crate requires `since` keyword + ordered `from -> to`.
         let mut since_bumped = base.clone();
         since_bumped.crates[0].since = "0.1.0".to_owned();
         assert_eq!(
             validate_maturity_transitions(&base, &since_bumped, changelog),
             Err("changelog-transition-missing".to_owned())
         );
-        let since_changelog =
-            "# Changelog\n\n## [Unreleased]\n\n- Tag `demo-core` release baseline `0.1.0`.\n";
+        let since_changelog = "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` since from `unreleased` to `0.1.0`.\n";
         assert_eq!(
             validate_maturity_transitions(&base, &since_bumped, since_changelog),
             Ok(())
         );
+        assert_eq!(
+            validate_maturity_transitions(
+                &base,
+                &since_bumped,
+                "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` since `0.1.0` (was `unreleased`).\n"
+            ),
+            Err("changelog-transition-missing".to_owned())
+        );
 
-        // Removing a crate from governance/crates.toml requires an [Unreleased] changelog bullet.
+        // Removing a crate requires an [Unreleased] bullet naming package + remove/removed.
         let mut removed_one = base.clone();
         removed_one.crates.pop();
         assert_eq!(
             validate_maturity_transitions(&base, &removed_one, changelog),
             Err("changelog-transition-missing".to_owned())
         );
+        assert_eq!(
+            validate_maturity_transitions(
+                &base,
+                &removed_one,
+                "# Changelog\n\n## [Unreleased]\n\n- Mention `xtask` without deleting.\n"
+            ),
+            Err("changelog-transition-missing".to_owned())
+        );
         let removed_changelog =
             "# Changelog\n\n## [Unreleased]\n\n- Remove `xtask` from the workspace.\n";
         assert_eq!(
             validate_maturity_transitions(&base, &removed_one, removed_changelog),
+            Ok(())
+        );
+        let removed_past_changelog =
+            "# Changelog\n\n## [Unreleased]\n\n- Removed `xtask` from the workspace.\n";
+        assert_eq!(
+            validate_maturity_transitions(&base, &removed_one, removed_past_changelog),
             Ok(())
         );
     }
@@ -2679,8 +3010,17 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "  schedule:\n",
             "    - cron: '0 3 * * *'\n",
             "jobs:\n",
+            "  mutation-plan:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "  mutation-shards:\n",
+            "    needs: [mutation-plan]\n",
+            "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "  kani-proofs-matrix:\n",
+            "    runs-on: ubuntu-24.04\n",
             "  kani-proofs:\n",
             "    name: Bounded Kani Formal Verification\n",
+            "    needs: [kani-proofs-matrix]\n",
+            "    if: always()\n",
             "  postgres-rls-conformance-matrix:\n",
             "    strategy:\n",
             "      matrix:\n",
@@ -2688,6 +3028,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "          - pg_version: \"15\"\n",
             "          - pg_version: \"18\"\n",
             "          - pg_version: \"19\"\n",
+            "  postgres-rls-conformance:\n",
+            "    name: PostgreSQL RLS Conformance\n",
+            "    needs: [postgres-rls-conformance-matrix]\n",
+            "    if: always()\n",
             "  next-job:\n",
             "    steps:\n",
             "      - run: echo \"pg_version: 99\"\n",
@@ -2710,38 +3054,36 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "      - develop\n",
             "      - 'main'\n",
             "jobs:\n",
-            "  kani:\n",
+            "  kani-proofs-matrix:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "  kani-proofs:\n",
             "    name: \"Bounded Kani Formal Verification\"\n",
+            "    needs: [kani-proofs-matrix]\n",
+            "    if: always()\n",
         );
         assert!(ci_runs_kani_on_pr_and_main(ci_block_branches));
         assert!(ci_runs_kani_on_pr_and_main(
-            "on:\n  pull_request:\n  push:\n    branches: [dev, \"main\"]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n"
+            "on:\n  pull_request:\n  push:\n    branches: [dev, \"main\"]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n"
         ));
         for failing_ci in [
             // Missing pull_request
-            "on:\n  push:\n    branches: [main]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            "on:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n",
             // Missing push to main (only develop)
-            "on:\n  pull_request:\n  push:\n    branches: [develop]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // Missing Kani job
-            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  k:\n    name: Other Job\n",
-            // Step-level 8-space name must not count as job-level name
-            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  k:\n    steps:\n      - name: Bounded Kani Formal Verification\n        name: Bounded Kani Formal Verification\n",
-            // 2-space job key named `name:` must not count as job-level name
-            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  name: Bounded Kani Formal Verification\n",
+            "on:\n  pull_request:\n  push:\n    branches: [develop]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n",
+            // Missing Kani job name
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Other Job\n    needs: [kani-proofs-matrix]\n    if: always()\n",
+            // Missing kani-proofs-matrix job
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n",
+            // Missing kani-proofs gate job
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n",
+            // Disabled via if: false or continue-on-error: true
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    if: false\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    continue-on-error: true\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [other]\n    if: always()\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: false\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n    continue-on-error: true\n",
             // Branches under pull_request must not satisfy push.branches
-            "on:\n  pull_request:\n    branches: [main]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // Non-bracket inline branches syntax rejected
-            "on:\n  pull_request:\n  push:\n    branches: main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // `paths:` after `branches:` resets `in_push_branches`
-            "on:\n  pull_request:\n  push:\n    branches:\n      - develop\n    paths:\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // Inline `branches: [dev]` resets `in_push_branches`
-            "on:\n  pull_request:\n  push:\n    branches: [dev]\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // Subsequent 2-space trigger resets `in_push` and `in_push_branches`
-            "on:\n  pull_request:\n  push:\n    branches:\n  workflow_dispatch:\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // Top-level key resets `in_on`, `in_push`, and `in_push_branches`
-            "on:\n  pull_request:\n  push:\n    branches:\npermissions:\n      - main\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
-            // 4-space nested `pull_request:` under `push:` must not satisfy top-level `pull_request:`
-            "on:\n  push:\n    pull_request:\n    branches: [main]\njobs:\n  k:\n    name: Bounded Kani Formal Verification\n",
+            "on:\n  pull_request:\n    branches: [main]\njobs:\n  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n  kani-proofs:\n    name: Bounded Kani Formal Verification\n    needs: [kani-proofs-matrix]\n    if: always()\n",
         ] {
             assert!(
                 !ci_runs_kani_on_pr_and_main(failing_ci),
@@ -2757,7 +3099,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         );
         assert_eq!(
             extract_repo_slug("[workspace.package]\nrepository = \"https://example.com/a/b\"\n"),
-            Err("crate-registry-invalid".to_owned())
+            Err(REPO_SLUG_INVALID_ERR.to_owned())
         );
     }
 
@@ -2786,10 +3128,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "[state]\nhas_discussions = false\nprivate_vulnerability_reporting = true\n",
             "has_discussions = false\nprivate_vulnerability_reporting = true\nunknown = true\n",
         ] {
-            assert_eq!(
-                parse_repo_state_snapshot(bad),
-                Err("doc-link-broken".to_owned()),
-                "expected failure for {bad}"
+            let err = parse_repo_state_snapshot(bad);
+            assert!(
+                matches!(err, Err(ref msg) if msg.starts_with(REPO_STATE_ERR_PREFIX)),
+                "expected repository-state-invalid for {bad}, got {err:?}"
             );
         }
     }
@@ -2857,21 +3199,27 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         assert!(!is_canonical_semver_triplet("0.1"));
         assert!(!is_canonical_semver_triplet("0.1.0.1"));
         assert!(!is_canonical_semver_triplet("0.1.a"));
-        assert!(is_stable_train_version("0.1.0"));
-        assert!(is_stable_train_version("0.1.12"));
-        assert!(!is_stable_train_version("0.1.01"));
-        assert!(!is_stable_train_version("0.1."));
-        assert!(!is_stable_train_version("0.2.0"));
-        assert!(!is_stable_train_version("1.0.0"));
+        assert_eq!(parse_stable_train_patch("0.1.0"), Some(0));
+        assert_eq!(parse_stable_train_patch("0.1.12"), Some(12));
+        assert_eq!(parse_stable_train_patch("0.1.01"), None);
+        assert_eq!(parse_stable_train_patch("0.1."), None);
+        assert_eq!(parse_stable_train_patch("0.2.0"), None);
+        assert_eq!(parse_stable_train_patch("1.0.0"), None);
 
-        // latest_stable_train_release skips non-0.1.N versions
+        // latest_stable_train_release picks the numerically highest 0.1.N regardless of ordering
         let releases = parse_changelog_releases(
-            "## [1.0.0] - 2027-01-01\r\n## [bad\r\n## [0.1.2] - 2026-12-28\r\n## [0.1.0] - bad-date\r\n",
+            "## [1.0.0] - 2027-01-01\r\n## [bad\r\n## [0.1.9] - 2026-12-28\r\n## [0.1.10] - 2026-12-29\r\n## [0.1.2] - 2026-12-27\r\n## [0.1.0] - bad-date\r\n",
         );
-        assert_eq!(releases.len(), 2);
+        assert_eq!(releases.len(), 4);
         assert_eq!(
             latest_stable_train_release(&releases).map(|r| r.version.as_str()),
-            Some("0.1.2")
+            Some("0.1.10")
+        );
+        let reversed_order =
+            parse_changelog_releases("## [0.1.10] - 2026-12-29\n## [0.1.9] - 2026-12-28\n");
+        assert_eq!(
+            latest_stable_train_release(&reversed_order).map(|r| r.version.as_str()),
+            Some("0.1.10")
         );
         assert_eq!(latest_stable_train_release(&releases[..1]), None);
     }
@@ -2898,14 +3246,22 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         assert_eq!(parsed.crates.len(), 1);
         assert_eq!(parsed.crates[0].limitations, "");
 
-        // Missing schema_version / duplicate schema_version
+        // Missing schema_version / duplicate schema_version / missing required field
         assert_eq!(
             parse_crate_registry("[[crates]]\npackage = \"a\"\n"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: missing required field `path`".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(minimal.trim_start_matches("schema_version = 1\n")),
+            Err("crate-registry-invalid: missing schema_version or crates".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n"),
+            Err("crate-registry-invalid: missing schema_version or crates".to_owned())
         );
         assert_eq!(
             parse_crate_registry("schema_version = 1\nschema_version = 1\n"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: expected single schema_version = 1".to_owned())
         );
 
         // Word/token boundary checks with false prefix/suffix before true match
@@ -2938,37 +3294,37 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         bad.crates[0].summary = "Uses bannedword".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `summary`".to_owned())
         );
         let mut bad = parsed.clone();
         bad.crates[0].limitations = "Uses bannedword".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `limitations`".to_owned())
         );
         let mut bad = parsed.clone();
         bad.crates[0].limitations = " leading".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `limitations`".to_owned())
         );
         let mut bad = parsed.clone();
         bad.crates[0].limitations = "bad\tctrl".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `limitations`".to_owned())
         );
         let mut bad = parsed.clone();
         bad.crates[0].summary = "bad\tctrl".to_owned();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: crate `demo-core` has invalid `summary`".to_owned())
         );
         let mut bad = parsed;
         bad.crates[0].package = String::new();
         assert_eq!(
             validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: entry has invalid package name".to_owned())
         );
 
         // parse_workspace_members_order
@@ -3100,7 +3456,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         ] {
             assert_eq!(
                 extract_repo_slug(bad_cargo),
-                Err("crate-registry-invalid".to_owned())
+                Err(REPO_SLUG_INVALID_ERR.to_owned())
             );
         }
 
@@ -3341,7 +3697,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         // 2. Community doc links & repository-state.toml (must fail closed when absent)
         assert_eq!(
             load_repo_state_snapshot(&tmp),
-            Err("doc-link-broken".to_owned())
+            Err(format!("{REPO_STATE_ERR_PREFIX}unreadable"))
         );
         assert!(fs::create_dir_all(tmp.join("governance")).is_ok());
         assert!(
@@ -3490,7 +3846,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             .unwrap_or_else(|| PathBuf::from("."));
         let labels_json =
             fs::read_to_string(real_root.join(".github/labels.json")).unwrap_or_default();
-        let changelog = "# Changelog\n\n## [Unreleased]\n\n- Promote `demo-core` to `preview`.\n";
+        let changelog = "# Changelog\n\n## [Unreleased]\n\n- Promote `demo-core` maturity from `experimental` to `preview`.\n";
         let gates_toml = concat!(
             "[kani]\nmode = \"ci\"\nharnesses = [\"h1\"]\n",
             "[coverage.xtask_decisions]\nmin_line_percent = 95\nfiles = [\"xtask/src/cli.rs\"]\n",
@@ -3553,7 +3909,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 Some("base-crates.toml"),
                 Some("HEAD"),
             ),
-            Err("crate-registry-invalid".to_owned())
+            Err("conflicting-maturity-base-flags".to_owned())
         );
         // Write reconciles README.md atomically
         assert_eq!(
@@ -3617,7 +3973,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 Some("../outside.toml"),
                 None,
             ),
-            Err("crate-registry-invalid".to_owned())
+            Err(
+                "maturity-base-unreadable: path must be a regular file inside repository"
+                    .to_owned()
+            )
         );
         assert_eq!(
             execute_docs_status_with_inputs(
@@ -3630,7 +3989,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 Some("nonexistent.toml"),
                 None,
             ),
-            Err("crate-registry-invalid".to_owned())
+            Err(
+                "maturity-base-unreadable: path must be a regular file inside repository"
+                    .to_owned()
+            )
         );
 
         #[cfg(unix)]
@@ -3654,7 +4016,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             if symlink(&outside_file, &sym_state).is_ok() {
                 assert_eq!(
                     load_repo_state_snapshot(&tmp),
-                    Err("doc-link-broken".to_owned())
+                    Err(format!("{REPO_STATE_ERR_PREFIX}unreadable"))
                 );
                 let _ = fs::remove_file(&sym_state);
             }
@@ -3683,12 +4045,15 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             if symlink(&base_crates, &sym_base).is_ok() {
                 assert_eq!(
                     read_maturity_base_file(&tmp, "sym-base.toml"),
-                    Err("crate-registry-invalid".to_owned())
+                    Err(
+                        "maturity-base-unreadable: path must be a regular file inside repository"
+                            .to_owned()
+                    )
                 );
                 let sym_base_abs = sym_base.to_string_lossy().into_owned();
                 assert_eq!(
                     read_maturity_base_file(&tmp, &sym_base_abs),
-                    Err("crate-registry-invalid".to_owned())
+                    Err("maturity-base-unreadable: path must be a regular file".to_owned())
                 );
                 let _ = fs::remove_file(&sym_base);
             }
@@ -3734,11 +4099,11 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         );
         assert_eq!(
             parse_crate_registry(&format!("{complete_crate}package = \"dup\"\n")),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: unknown or duplicate field".to_owned())
         );
         assert_eq!(
             parse_crate_registry(&format!("{complete_crate}extra = \"nope\"\n")),
-            Err("crate-registry-invalid".to_owned())
+            Err("crate-registry-invalid: unknown or duplicate field".to_owned())
         );
 
         // 2. Exact MAX_SUMMARY_CHARS (80) and MAX_LIMITATIONS_CHARS (120) pass
@@ -3820,18 +4185,24 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             extract_repo_slug(
                 "[workspace.package]\nrepository = \"https://github.com/bad$org/repo\"\n"
             ),
-            Err("crate-registry-invalid".to_owned())
+            Err(REPO_SLUG_INVALID_ERR.to_owned())
         );
 
         // 6. extract_postgres_majors_from_ci empty, duplicate, and non-digit filtering
         let ci_pg = concat!(
             "jobs:\n",
             "  postgres-rls-conformance-matrix:\n",
-            "    matrix:\n",
-            "      - pg_version: \"\"\n",
-            "      - pg_version: \"18\"\n",
-            "      - pg_version: \"18\"\n",
-            "      - pg_version: \"latest\"\n",
+            "    strategy:\n",
+            "      matrix:\n",
+            "        include:\n",
+            "          - pg_version: \"\"\n",
+            "          - pg_version: \"18\"\n",
+            "          - pg_version: \"18\"\n",
+            "          - pg_version: \"latest\"\n",
+            "  postgres-rls-conformance:\n",
+            "    name: PostgreSQL RLS Conformance\n",
+            "    needs: [postgres-rls-conformance-matrix]\n",
+            "    if: always()\n",
         );
         assert_eq!(
             extract_postgres_majors_from_ci(ci_pg),
@@ -3845,6 +4216,12 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "# scheduled nightly\n",
             "  schedule:\n",
             "    - cron: '0 3 * * *'\n",
+            "jobs:\n",
+            "  mutation-plan:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "  mutation-shards:\n",
+            "    needs: [mutation-plan]\n",
+            "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
         );
         assert!(ci_has_push_and_schedule_triggers(ci_comment_on));
 
@@ -4027,11 +4404,22 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
         }
 
-        // Now add ci.yml with push + schedule, but gates with 1 surviving mutant -> still omitted
+        // Now add ci.yml with push + schedule + active mutation pair, but gates with 1 surviving mutant -> still omitted
         assert!(
             fs::write(
                 tmp.join(".github/workflows/ci.yml"),
-                "on:\n  push:\n  schedule:\n    - cron: '0 3 * * *'\n"
+                concat!(
+                    "on:\n",
+                    "  push:\n",
+                    "  schedule:\n",
+                    "    - cron: '0 3 * * *'\n",
+                    "jobs:\n",
+                    "  mutation-plan:\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "  mutation-shards:\n",
+                    "    needs: [mutation-plan]\n",
+                    "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+                )
             )
             .is_ok()
         );
@@ -4115,8 +4503,12 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                         "  schedule:\n",
                         "    - cron: '0 3 * * *'\n",
                         "jobs:\n",
-                        "  kani:\n",
+                        "  kani-proofs-matrix:\n",
+                        "    runs-on: ubuntu-24.04\n",
+                        "  kani-proofs:\n",
                         "    name: Bounded Kani Formal Verification\n",
+                        "    needs: [kani-proofs-matrix]\n",
+                        "    if: always()\n",
                     )
                 )
                 .is_ok()
@@ -4254,5 +4646,196 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commonmark_fences_links_routes_limitations_and_ci_pairs_cover_every_branch() {
+        // 1. CommonMark fenced code block state machine
+        assert_eq!(
+            parse_code_fence_open("   ```rust"),
+            Some(CodeFenceState { ch: b'`', len: 3 })
+        );
+        assert_eq!(parse_code_fence_open("    ```rust"), None);
+        assert_eq!(parse_code_fence_open("``rust"), None);
+        assert_eq!(parse_code_fence_open("```bad`info"), None);
+        assert_eq!(
+            parse_code_fence_open("~~~~info`ok"),
+            Some(CodeFenceState { ch: b'~', len: 4 })
+        );
+        let fence = CodeFenceState { ch: b'`', len: 4 };
+        assert!(!is_code_fence_close("```", fence));
+        assert!(!is_code_fence_close("~~~~", fence));
+        assert!(!is_code_fence_close("    ````", fence));
+        assert!(!is_code_fence_close("```` trailing", fence));
+        assert!(is_code_fence_close("   `````   ", fence));
+
+        // Markers inside fenced code blocks in prose do not trigger generated-block rewrite
+        let blocks = RenderedBlocks {
+            badges: "b".to_owned(),
+            release_status: "rs".to_owned(),
+            crate_table: "ct".to_owned(),
+            assurance: "as".to_owned(),
+            releases: "rel".to_owned(),
+        };
+        let readme_with_fenced_marker = concat!(
+            "# Demo\n",
+            "````md\n",
+            "```sh\n",
+            "<!-- BEGIN GENERATED: badges (source: fake) -->\n",
+            "<!-- END GENERATED: badges -->\n",
+            "```\n",
+            "````\n",
+            "<!-- BEGIN GENERATED: badges (source: x) -->\nold\n<!-- END GENERATED: badges -->\n",
+            "<!-- BEGIN GENERATED: release-status (source: x) -->\nold\n<!-- END GENERATED: release-status -->\n",
+            "<!-- BEGIN GENERATED: crate-table (source: x) -->\nold\n<!-- END GENERATED: crate-table -->\n",
+            "<!-- BEGIN GENERATED: assurance (source: x) -->\nold\n<!-- END GENERATED: assurance -->\n",
+            "<!-- BEGIN GENERATED: releases (source: x) -->\nold\n<!-- END GENERATED: releases -->\n",
+        );
+        let rewritten = rewrite_generated_blocks(readme_with_fenced_marker, &blocks);
+        assert!(rewritten.is_ok());
+        if let Ok(out) = rewritten {
+            assert!(out.contains("<!-- BEGIN GENERATED: badges (source: fake) -->"));
+            assert!(out.contains("\nb\n"));
+        }
+
+        // 4-backtick outer fence containing a 3-backtick inner fence hides headings, links, and prose
+        let nested_fence_md = concat!(
+            "# Demo\n\n",
+            "````md\n",
+            "```sh\n",
+            "Demo inside nested fence\n",
+            "# Hidden Heading\n",
+            "[hidden](missing.md)\n",
+            "```\n",
+            "Still inside outer fence: Demo and [still-hidden](missing2.md)\n",
+            "````\n",
+            "## Visible Heading\n",
+            "[visible](ok.md)\n",
+        );
+        assert_eq!(
+            validate_readme_name_isolation(nested_fence_md, &empty_hygiene()),
+            Ok(())
+        );
+        let slugs = extract_markdown_heading_slugs(nested_fence_md);
+        assert!(slugs.contains("visible-heading"));
+        assert!(!slugs.contains("hidden-heading"));
+        assert_eq!(
+            extract_markdown_links(nested_fence_md),
+            vec!["ok.md".to_owned()]
+        );
+
+        // 2. CommonMark inline links: backslash escapes, multi-backtick spans, unmatched backticks,
+        //    multi-line links & ref links, optional titles, and blank-line resets.
+        let complex_md = concat!(
+            "Unmatched ` backtick before [real](docs/real.md)\n",
+            "Multi-backtick ``[ignored](docs/ignored.md)`` and [esc\\]text](docs/esc\\)path.md \"tit\\\"le\")\n",
+            "Single title [s](docs/s.md 'o\\'k') and paren title [p](docs/p.md (t\\)ok))\n",
+            "Multi-line [split\nlabel](docs/multi.md\n  \"multiline title\")\n",
+            "Blank line [not\n\na link](docs/blank.md)\n",
+            "Multi-line ref [ref\nlabel][my ref]\n",
+            "Newline in dest [bad](docs/\nnewline.md) and unclosed title [bad2](docs/x.md \"unclosed)\n",
+            "Angle [ang](<docs/a\\>b.md> \"t\") and unclosed angle [bad3](<docs/a.md)\n",
+            "\n[my ref]: docs/ref-target.md\n",
+        );
+        assert_eq!(
+            extract_markdown_links(complex_md),
+            vec![
+                "docs/real.md".to_owned(),
+                "docs/esc)path.md".to_owned(),
+                "docs/s.md".to_owned(),
+                "docs/p.md".to_owned(),
+                "docs/multi.md".to_owned(),
+                "docs/ref-target.md".to_owned(),
+                "docs/a>b.md".to_owned(),
+            ]
+        );
+        assert_eq!(skip_optional_markdown_ws(b"  \n\n  x", 0), None);
+        assert_eq!(skip_optional_markdown_ws(b"  \n  x", 0), Some(5));
+        assert_eq!(parse_inline_link_title(b"\"a\n\nb\"", 0), None);
+        assert_eq!(parse_inline_link_title(b"\"a\nb\"", 0), Some(5));
+        assert_eq!(parse_inline_link_title(b"\"a\\\"b\"x", 0), Some(6));
+        assert_eq!(parse_inline_link_title(b"(a(b))", 0), None);
+        assert_eq!(parse_inline_link_title(b"plain", 0), None);
+        assert_eq!(parse_inline_link_tail("(<docs/a<b.md>)", 0), None);
+        assert_eq!(parse_inline_link_tail("(<docs/a\nb.md>)", 0), None);
+        assert_eq!(parse_inline_link_tail("(<docs/a\rb.md>)", 0), None);
+        assert_eq!(parse_inline_link_tail("(docs/a(b.md)", 0), None);
+        assert_eq!(parse_inline_link_tail("(\x01)", 0), None);
+        assert_eq!(
+            parse_inline_link_tail("(docs/a.md\n\"t\")", 0),
+            Some((Some("docs/a.md".to_owned()), 15))
+        );
+        assert_eq!(find_matching_backtick_run(b"``code``", 2, 2), Some(8));
+        assert_eq!(find_matching_backtick_run(b"``code```", 2, 2), None);
+        assert_eq!(find_matching_backtick_run(b"``a\nb``", 2, 2), Some(7));
+        assert_eq!(find_matching_backtick_run(b"``a\n\nb``", 2, 2), None);
+        assert_eq!(parse_ref_label_tail("[my\nref]", 0), Some(("my\nref", 8)));
+        assert_eq!(parse_ref_label_tail("[my\n\nref]", 0), None);
+
+        // 3. Route normalization (query, fragment, trailing slash, ASCII case)
+        assert_eq!(
+            github_repo_route_path("Discussions/?q=1#top"),
+            "discussions"
+        );
+        assert_eq!(
+            github_repo_route_path("Security/Advisories/New#form"),
+            "security/advisories/new"
+        );
+        assert_eq!(github_repo_route_path("issues?state=open"), "issues");
+
+        // 4. Crate table renders declared limitations when present and omits section when empty
+        let reg_with_lim = match parse_crate_registry(sample_registry_toml()) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let rendered_with_lim = render_crate_table_block(&reg_with_lim);
+        assert!(rendered_with_lim.contains("Declared crate limitations:"));
+        assert!(rendered_with_lim.contains("- `xtask`: Offline checks only"));
+        assert!(!rendered_with_lim.contains("- `demo-core`:"));
+        let mut reg_no_lim = reg_with_lim;
+        reg_no_lim.crates[1].limitations.clear();
+        let rendered_no_lim = render_crate_table_block(&reg_no_lim);
+        assert!(!rendered_no_lim.contains("Declared crate limitations:"));
+
+        // 5. Token ordering and CI active job-pair edge cases
+        assert!(contains_ordered_token_pair("from `a` to `b`", "a", "b"));
+        assert!(!contains_ordered_token_pair("from `b` to `a`", "a", "b"));
+        assert!(!contains_ordered_token_pair("from `a` only", "a", "b"));
+        assert!(!contains_ordered_token_pair("from `ab` to `b`", "a", "b"));
+
+        for bad_mutation_ci in [
+            "on:\n  push:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "on:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    if: false\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    continue-on-error: true\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [other]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: false\n",
+            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n",
+        ] {
+            assert!(
+                !ci_has_push_and_schedule_triggers(bad_mutation_ci),
+                "expected false for:\n{bad_mutation_ci}"
+            );
+        }
+        for bad_pg_ci in [
+            "jobs:\n  postgres-rls-conformance-matrix:\n    if: false\n    strategy:\n      matrix:\n        include:\n          - pg_version: \"18\"\n  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    needs: [postgres-rls-conformance-matrix]\n    if: always()\n",
+            "jobs:\n  postgres-rls-conformance-matrix:\n    strategy:\n      matrix:\n        include:\n          - pg_version: \"18\"\n  postgres-rls-conformance:\n    name: Wrong Name\n    needs: [postgres-rls-conformance-matrix]\n    if: always()\n",
+            "jobs:\n  postgres-rls-conformance-matrix:\n    strategy:\n      matrix:\n        include:\n          - pg_version: \"18\"\n  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    needs: [other]\n    if: always()\n",
+            "jobs:\n  postgres-rls-conformance-matrix:\n    strategy:\n      matrix:\n        include:\n          - pg_version: \"18\"\n  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    needs: [postgres-rls-conformance-matrix]\n    if: false\n",
+            "jobs:\n  postgres-rls-conformance-matrix:\n    strategy:\n      matrix:\n        include:\n          - pg_version: \"18\"\n",
+        ] {
+            assert!(
+                extract_postgres_majors_from_ci(bad_pg_ci).is_empty(),
+                "expected empty majors for:\n{bad_pg_ci}"
+            );
+        }
+
+        // 6. parse_stable_train_patch boundaries
+        assert_eq!(parse_stable_train_patch("0.1.0"), Some(0));
+        assert_eq!(parse_stable_train_patch("0.1.10"), Some(10));
+        assert_eq!(parse_stable_train_patch("0.1.01"), None);
+        assert_eq!(parse_stable_train_patch("0.1.+1"), None);
+        assert_eq!(parse_stable_train_patch("0.2.0"), None);
+        assert_eq!(parse_stable_train_patch("0.1."), None);
     }
 }

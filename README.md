@@ -14,18 +14,25 @@ isolation and auditable evidence.
 **Status: pre-release.** No version has been published yet.
 <!-- END GENERATED: release-status -->
 
-## What it does
+## Architecture intent
 
-- **Policy and authorization**: policy evaluation with explicit support profiles,
-  authorization and tenancy models backed by PostgreSQL row-level-security
-  conformance checks.
-- **Controlled execution**: a kernel that orchestrates host adapters for inventory
-  and patching, gated by human approval where policy requires it.
-- **Evidence**: every decision and action produces verifiable evidence bundles.
+The workspace is structured around three core pillars (all crates are currently
+pre-release and `unassessed`; see the generated crate table and assurance
+evidence below for current status):
 
-What is implemented, experimental or out of scope is listed per crate below.
-Bounded proofs and tests cover named properties; they are not a proof that the
-whole system is correct.
+- **Policy and authorization**: designed for policy evaluation with explicit
+  support profiles, authorization, and tenancy models exercised by PostgreSQL
+  row-level-security conformance tests.
+- **Controlled execution**: designed around a kernel that orchestrates host
+  adapters for inventory and patching, gated by human approval where policy
+  requires it.
+- **Evidence**: designed so decisions and actions emit verifiable evidence
+  bundles.
+
+Each workspace crate's area, role, maturity level, release baseline, summary,
+and any declared limitations are listed in the generated table below. Bounded
+proofs and tests cover named properties; they are not a proof that the whole
+system is correct.
 
 ## Workspace
 
@@ -56,6 +63,7 @@ whole system is correct.
 | `munio-selfservice` | cli | library | unassessed | unreleased | Self-service entitlements, multi-session targeting, and requests |
 | `munio-store-local` | store | library | unassessed | unreleased | Local filesystem repository, trust-floor store, and receipt journal |
 | `munio-support-profiles` | policy | library | unassessed | unreleased | Named support-profile register and capability resolver |
+| `munio-telemetry` | evidence | library | unassessed | unreleased | OTLP 1.12.0, Splunk HEC, cardinality-guarded metrics, and OCSF bridges |
 | `munio-tenancy` | authz | library | unassessed | unreleased | Tenant lifecycle, hierarchy, sites, delegations, and break-glass |
 | `munio-test-support` | governance | test-support | unassessed | unreleased | Shared deterministic property-test helpers for workspace tests |
 | `munio-trust-anchor` | crypto | library | unassessed | unreleased | Freshness-anchor log, signed checkpoints, and floor coordination |
@@ -116,7 +124,7 @@ Coverage, mutation and bounded-proof gates need extra tools; see
 ## Assurance
 
 <!-- BEGIN GENERATED: assurance (sources: ci/gates.toml, .github/workflows/ci.yml, deny.toml, supply-chain/config.toml; check: cargo xtask docs-status --check) -->
-- 165 bounded Kani harnesses, checked in CI on every pull request and on `main`.
+- 173 bounded Kani harnesses, checked in CI on every pull request and on `main`.
 - Per-file line coverage of at least 95 % for declared decision files.
 - Per-file line coverage of at least 90 % for the CLI surface.
 - Zero surviving viable mutants on declared decision files; full-workspace mutation sweeps run on `main` and nightly.

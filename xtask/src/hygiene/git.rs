@@ -981,7 +981,7 @@ where
         ));
     }
     let text =
-        String::from_utf8(show_out.stdout).map_err(|_| "crate-registry-invalid".to_owned())?;
+        String::from_utf8(show_out.stdout).map_err(|_| "maturity-base-unreadable".to_owned())?;
     Ok(Some(text))
 }
 
@@ -2319,7 +2319,7 @@ mod tests {
             Err("missing-git-object".to_owned())
         );
 
-        // 8. show non-UTF-8 blob -> crate-registry-invalid
+        // 8. show non-UTF-8 blob -> maturity-base-unreadable
         call = 0;
         assert_eq!(
             read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
@@ -2342,7 +2342,7 @@ mod tests {
                     }),
                 }
             }),
-            Err("crate-registry-invalid".to_owned())
+            Err("maturity-base-unreadable".to_owned())
         );
 
         // 9. Happy path -> returns Ok(Some(text)) with verified command arguments

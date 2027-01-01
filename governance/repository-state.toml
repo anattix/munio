@@ -1,2 +1,4 @@
+# Declared repository feature state checked offline during documentation link validation.
+# Keep this file synchronized with live GitHub repository settings.
 has_discussions = false
 private_vulnerability_reporting = true

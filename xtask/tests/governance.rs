@@ -13034,9 +13034,12 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
     );
     fs::write(&crates_toml_path, &bad_crates_toml)
         .map_err(|e| format!("write bad crates.toml: {e}"))?;
-    assert_eq!(
-        run_policy_check_clean_env(seed_str),
-        Err("crate-registry-invalid".to_owned())
+    let bad_area_err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected crate-registry-invalid on undeclared area".to_owned())?;
+    assert!(
+        bad_area_err.starts_with("crate-registry-invalid: ") && bad_area_err.contains("area"),
+        "unexpected error: {bad_area_err}"
     );
     fs::write(&crates_toml_path, &orig_crates_toml)
         .map_err(|e| format!("restore crates.toml: {e}"))?;
@@ -13674,9 +13677,13 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
     );
     assert_ne!(bad_summary, orig_crates);
     fs::write(&crates_path, &bad_summary).map_err(|e| format!("write bad summary: {e}"))?;
-    assert_eq!(
-        run_policy_check_clean_env(seed_str),
-        Err("crate-registry-invalid".to_owned())
+    let bad_summary_err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected crate-registry-invalid on summary with product name".to_owned())?;
+    assert!(
+        bad_summary_err.starts_with("crate-registry-invalid: ")
+            && bad_summary_err.contains("summary"),
+        "unexpected error: {bad_summary_err}"
     );
     fs::write(&crates_path, &orig_crates).map_err(|e| format!("restore crates.toml: {e}"))?;
 
@@ -13700,7 +13707,7 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
         fs::read_to_string(&changelog_path).map_err(|e| format!("read CHANGELOG: {e}"))?;
     let noted_changelog = orig_changelog.replacen(
         "## [Unreleased]\n",
-        "## [Unreleased]\n\n### Changed\n- Reclassified `munio-contracts` maturity to `unassessed`.\n",
+        "## [Unreleased]\n\n### Changed\n- Reclassified `munio-contracts` maturity from `experimental` to `unassessed`.\n",
         1,
     );
     fs::write(&changelog_path, &noted_changelog)
