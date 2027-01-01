@@ -15,6 +15,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
+  and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
+  - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,
+    delegated `munio_custody::secret::scrub_bytes` to the centralized `munio-crypto`
+    implementation while preserving `munio-custody`'s opt-in `scrub-observer` instrumentation,
+    and removed `munio_custody::secret::ct_eq_slices` in favor of importing
+    `munio_crypto::scrub::ct_eq_slices` directly across callers.
+  - Added best-effort drop scrubbing to `Sha256Hasher` (matching `Sha512Hasher`), cleared
+    compression message-schedule words, and exposed `try_sha256_parts` and
+    `try_sha256_parts_into` for caller-owned drop-scrubbed output buffers.
+  - Added `munio_crypto::kdf` providing `#![no_std]` zero-allocation-per-iteration
+    `HmacSha256Key`, `hmac_sha256_into`, `hmac_sha256_parts_into`, and
+    `pbkdf2_hmac_sha256_into` with bounded Kani block-count/output-limit verification, verified
+    against RFC 4231 Test Cases 1–7, OpenSSL PBKDF2-HMAC-SHA-256 vectors (RFC 6070 inputs,
+    HMAC-SHA-256 PRF), the RFC 7677 §3 SCRAM-SHA-256 worked example, and edge-case extension
+    vectors.
 - **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
   confinement (`xtask`, `.github/workflows/ci.yml`):**
   - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured
@@ -88,20 +104,43 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     implementing `munio_execution::AgentlessConnector` over pluggable `WinRmTransport` and
     `WinRmAuthProvider` traits (requiring concrete production socket/TLS and GSSAPI/SSPI
     adapters for end-to-end network enforcement), with hardened bounded namespace-aware DTD-free
-    XML 1.0 parsing, `[MS-PSRP]` rev 21.0 binary fragment framing, bounded replay-fenced fragment
-    reassembly, `[MS-PSRP]` §2.2.5.3.1 string escaping/decoding, complete `INIT_RUNSPACEPOOL` and
-    PSRP 2.3+ `CREATE_PIPELINE` schemas with multi-fragment `Command`/`Send` continuation framing,
-    RunspacePool (`APPLICATION_PRIVATE_DATA`) and
-    Pipeline (bounded informational streams) state machines, namespace-validated WS-Man SOAP 1.2
-    envelopes with `<w:OperationTimeout>` idle-receive handling, `.NET` mixed-endian GUID
-    formatting, strict RFC 4648 Base64, RFC 5929 §4.1 `tls-server-end-point` channel binding,
-    strict RFC 9112 HTTP/1.1 framing, allowlisted Kerberos-only SPNEGO header/OID validation with
-    multi-round HTTP 401 `Negotiate` continuation and single-use token zeroization, mTLS client
-    certificate binding, JEA constrained endpoint policies, `LIM-WINRM-LEGACY-MECH` and
-    `LIM-WINRM-PQ` policy enforcement with explicit unpinned chain+hostname verification,
-    authoritative typed-result handling with effect-uncertainty reporting, and thirteen bounded
-    Kani proofs registered in `ci/gates.toml` covering XML escaping/DTD rejection, strict Base64,
-    PSRP fragment headers/reassembly/string escaping, and HTTP/1.1 status-line parsing.
+    XML 1.0 parsing (including strict UTF-8 BOM rejection on PSRP CLIXML payloads and duplicate
+    BOM rejection on SOAP envelopes), `[MS-PSRP]` rev 21.0 binary fragment framing, bounded
+    replay-fenced fragment reassembly, `[MS-PSRP]` §2.2.5.3.1 string escaping/decoding, complete
+    `INIT_RUNSPACEPOOL` and PSRP 2.3+ `CREATE_PIPELINE` schemas with multi-fragment `Command`/`Send`
+    continuation framing, RunspacePool (`APPLICATION_PRIVATE_DATA`) and Pipeline (bounded
+    informational streams) state machines, namespace-validated WS-Man SOAP 1.2 envelopes with
+    `<w:OperationTimeout>` idle-receive handling and clamped per-`Receive` deadlines, `.NET`
+    mixed-endian GUID formatting, strict RFC 4648 Base64, RFC 5929 §4.1 `tls-server-end-point`
+    channel binding, strict RFC 9112 HTTP/1.1 framing, allowlisted Kerberos-only SPNEGO
+    header/OID validation with multi-round HTTP 401 `Negotiate` continuation and single-use token
+    zeroization, mTLS client certificate binding, JEA constrained endpoint policies,
+    `LIM-WINRM-LEGACY-MECH` and `LIM-WINRM-PQ` policy enforcement with explicit unpinned
+    chain+hostname verification, authoritative typed-result handling with effect-uncertainty and
+    bounded orphaned-shell tracking, and thirteen bounded Kani proofs registered in `ci/gates.toml`
+    covering XML escaping/DTD rejection, strict Base64, PSRP fragment headers/reassembly/string
+    escaping, and HTTP/1.1 status-line parsing.
+- **Agent and CAS wire protocol crate and protobuf schemas (`munio-agent-proto`, `munio-contracts`, `api/proto/munio/{agent,cas}/v1/*.proto`, `xtask`, `ci/gates.toml`, `.github/workflows/ci.yml`, `governance/ownership.toml`):**
+  - Added `no_std + alloc` crate `munio-agent-proto` (`#![forbid(unsafe_code)]`) implementing
+    transport-independent gRPC 5-byte length-prefixed framing with strict identity-only compression,
+    linear partition-invariant bounded streaming decode, and transport binding selection
+    (`H3MunioGrpcV1` / `H2GrpcV1`), canonical Proto3 varint and wire encoding with strict-schema
+    unknown-tag rejection and canonical ascending tag order enforcement on Munio carriers
+    (`CanonicalCarrier` / `ErrorCarrier` / `ResponseCarrier` / `CasChunkCarrier` /
+    `CasChunkResponseCarrier`) and bounded accept-and-strip interoperability handling on standard
+    `ProtobufAny` / `GoogleRpcStatus` trailers, domain-separated metadata-bound carrier digests
+    with negotiated `CryptoProfile`-bound digest admission (`HybridDefenseInDepth` admits
+    SHA-256/SHA-512; `Cnsa2_0` admits SHA-512 only) through a shared preimage hasher, strict
+    `WireCounter` and authenticated `AgentHello` / `AgentNegotiation` structural crypto assurance
+    derivation with canonical `negotiated_critical_extensions` acknowledgment and caller-verified
+    exception/profile-selection digest references, bounded work-stream and monotonic receipt-window
+    trackers, relay hop-envelope verification, centralized domain-separated SHA-256/SHA-512 CAS
+    chunk/file/Merkle digests (`CasDigest`, `VerifiedCasManifest`, `VerifiedCasMerkleNode`
+    level-checked tree composition, unbound-versus-manifest-bound CAS chunk verification,
+    trust-boundary tenant-scoped holder- and audience-bound, issuer-checked capability scopes, and
+    overflow-preserving fail-closed peer-quarantine saturation), workspace dependency firewall and
+    `no_std` cross-target CI enforcement in `xtask`, structural protobuf schema drift tests,
+    deterministic generative decoder invariant tests, and nine bounded Kani harnesses.
 - **Telemetry export pipeline, cardinality-guarded metrics, and OCSF bridges (`munio-telemetry`):**
   - Added `crates/munio-telemetry` providing pinned OTLP `1.12.0` (`OtlpGrpc` binary Protobuf
     with gRPC framing, `OtlpHttp`, `GrafanaLokiOtlp` relying on native OTLP log attributes for

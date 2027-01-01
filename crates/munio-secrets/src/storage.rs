@@ -42,6 +42,7 @@ use munio_crypto::registry::{
     SignatureSuite, VerifiedProfileException, VerifiedProfileSelection,
 };
 use munio_crypto::roles::SignatureVerifier;
+use munio_crypto::scrub::ct_eq_slices;
 use munio_crypto::verify::{
     CoSignatureEnvelope, GovernanceTrustRoot, TrustedComponentKey, governance_suite_admits_profile,
     verify_cosignature_envelope_with_policy,
@@ -53,7 +54,7 @@ use munio_custody::protection::{
     CustodyAuthorityRole, ProtectedEnvelopeBackend, VerifiedProtectedEnvelope,
     encode_custody_authority_registration_subject, seal_protected_payload,
 };
-use munio_custody::secret::{SecretBytes, ct_eq_slices};
+use munio_custody::secret::SecretBytes;
 
 use crate::auth::{ClockJumpPolicy, IdleClockAdvanceAudit, TrustedClock, is_all_zero_ct};
 use crate::error::SecretsError;

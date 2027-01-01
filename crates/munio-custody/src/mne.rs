@@ -16,12 +16,13 @@ use munio_contracts::envelope_frame::{
 };
 use munio_crypto::digest::{Sha512StreamHasher, sha3_512_into, try_sha384, try_sha512};
 use munio_crypto::registry::EnvelopeSuite;
+use munio_crypto::scrub::ct_eq_slices;
 
 use crate::kdf::{
     hkdf_expand_sha384, hkdf_expand_sha512, hkdf_extract_sha384, hkdf_extract_sha512, hmac_sha384,
     hmac_sha512,
 };
-use crate::secret::{SecretBytes, SecretVec, ct_eq_slices};
+use crate::secret::{SecretBytes, SecretVec};
 
 /// Maximum admitted plaintext byte length per MNE-01 chunk (`1 MiB = 1_048_576` bytes).
 pub const MAX_CHUNK_PLAINTEXT_LEN: usize = 1_048_576;

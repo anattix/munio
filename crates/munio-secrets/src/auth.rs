@@ -13,8 +13,9 @@ use munio_contracts::envelope_frame::write_lp;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_crypto::digest::try_sha256;
 use munio_crypto::roles::SignatureVerifier;
+use munio_crypto::scrub::ct_eq_slices;
 use munio_custody::kdf::hmac_sha512;
-use munio_custody::secret::{SecretBytes, SecretVec, ct_eq_slices, scrub_bytes};
+use munio_custody::secret::{SecretBytes, SecretVec, scrub_bytes};
 
 use crate::codec::{decode_pem, parse_oidc_compact_jws, parse_x509_v3_ca_cert, parse_x509_v3_cert};
 use crate::error::SecretsError;

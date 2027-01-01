@@ -43,7 +43,7 @@ github_handle = "@romainwager"
 admitted_crates = []
 
 [io_free_domain_crates]
-crates = ["munio-execution", "munio-kernel"]
+crates = ["munio-agent-proto", "munio-execution", "munio-kernel"]
 allowed_dependencies = [
   "munio-approver-verify",
   "munio-contracts",
