@@ -38,6 +38,7 @@ const KANI_PROOFS_AGGREGATE_NAME: &str = "Bounded Kani Formal Verification";
 const MAX_KANI_PROOFS_TIMEOUT_MINUTES: u32 = 120;
 const MAX_KANI_PROOFS_AGGREGATE_TIMEOUT_MINUTES: u32 = 15;
 const MUTATION_PLAN_JOB: &str = "mutation-plan";
+const MAX_PRIMARY_MUTATION_PLAN_TIMEOUT_MINUTES: u32 = 15;
 const MUTATION_SHARDS_JOB: &str = "mutation-shards";
 const MUTATION_SHARDS_IF_EXPR: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
 const MUTATION_SHARDS_MATRIX_EXPR: &str = "${{ fromJson(needs.mutation-plan.outputs.shards) }}";
@@ -838,12 +839,20 @@ fn step_provisions_pinned_native_nextest(
 }
 
 fn step_clean_shell_lines(step: &WorkflowStep, require_explicit_bash: bool) -> Option<Vec<String>> {
+    step_clean_shell_lines_with_id(step, None, require_explicit_bash)
+}
+
+fn step_clean_shell_lines_with_id(
+    step: &WorkflowStep,
+    expected_id: Option<&str>,
+    require_explicit_bash: bool,
+) -> Option<Vec<String>> {
     let shell_ok = if require_explicit_bash {
         step.shell.as_deref() == Some("bash")
     } else {
         step.shell.is_none() || step.shell.as_deref() == Some("bash")
     };
-    if step.id.is_some()
+    if step.id.as_deref() != expected_id
         || step.uses.is_some()
         || step.if_expr.is_some()
         || !shell_ok
@@ -1076,6 +1085,111 @@ fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
         return false;
     };
     lines == ["set -euo pipefail", "cargo xtask verify-coverage"]
+}
+
+fn step_runs_primary_mutation_plan(step: &WorkflowStep) -> bool {
+    if step.env.len() != 2
+        || step.env.get("EVENT_NAME").map(String::as_str) != Some("${{ github.event_name }}")
+        || step.env.get("PR_BASE_SHA").map(String::as_str)
+            != Some("${{ github.event.pull_request.base.sha }}")
+    {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines_with_id(step, Some("plan"), false) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail",
+            "diag_file=\"${RUNNER_TEMP}/mutation-plan-diagnostics.json\"",
+            "if [ \"${EVENT_NAME}\" = \"pull_request\" ] && [ -n \"${PR_BASE_SHA}\" ]; then",
+            "plan_raw=\"$(cargo xtask verify-mutants --plan --diff-base \"${PR_BASE_SHA}\" --diagnostics-file \"${diag_file}\")\"",
+            "else",
+            "plan_raw=\"$(cargo xtask verify-mutants --plan --diagnostics-file \"${diag_file}\")\"",
+            "fi",
+            "plan_compact=\"$(printf '%s' \"${plan_raw}\" | jq -ec '.')\"",
+            "mode=\"$(printf '%s' \"${plan_compact}\" | jq -er '.mode')\"",
+            "reason=\"$(printf '%s' \"${plan_compact}\" | jq -er '.reason')\"",
+            "shards=\"$(printf '%s' \"${plan_compact}\" | jq -ec '.shards')\"",
+            "plan_digest=\"$(printf '%s' \"${plan_compact}\" | jq -er '.plan_digest')\"",
+            "target_count=\"$(printf '%s' \"${plan_compact}\" | jq -er '.targets | length')\"",
+            "case \"${mode}\" in",
+            "full|scoped)",
+            "if [ \"${shards}\" = \"[]\" ] || [ \"${target_count}\" -le 0 ]; then",
+            "echo \"invalid non-skip mutation plan: targets=${target_count} shards=${shards}\" >&2",
+            "exit 1",
+            "fi",
+            ";;",
+            "skip)",
+            "if [ \"${EVENT_NAME}\" != \"pull_request\" ] || [ \"${reason}\" != \"inert-files-only\" ] || [ \"${shards}\" != \"[]\" ] || [ \"${target_count}\" -ne 0 ]; then",
+            "echo \"invalid skip mutation plan: event=${EVENT_NAME} reason=${reason} targets=${target_count} shards=${shards}\" >&2",
+            "exit 1",
+            "fi",
+            ";;",
+            "*)",
+            "echo \"unexpected mutation mode: ${mode}\" >&2",
+            "exit 1",
+            ";;",
+            "esac",
+            "echo \"mode=${mode}\" >> \"${GITHUB_OUTPUT}\"",
+            "echo \"reason=${reason}\" >> \"${GITHUB_OUTPUT}\"",
+            "echo \"shards=${shards}\" >> \"${GITHUB_OUTPUT}\"",
+            "echo \"plan_digest=${plan_digest}\" >> \"${GITHUB_OUTPUT}\"",
+            "echo \"plan_json=${plan_compact}\" >> \"${GITHUB_OUTPUT}\"",
+            "echo \"Mutation plan: mode=${mode} reason=${reason} targets=${target_count} shards=${shards} digest=${plan_digest}\"",
+            "if [ ! -f \"${diag_file}\" ]; then",
+            "echo \"missing mutation plan diagnostics file: ${diag_file}\" >&2",
+            "exit 1",
+            "fi",
+            "if [ -n \"${GITHUB_STEP_SUMMARY:-}\" ]; then",
+            "jq -r '\"### Mutation Plan\\n\\n- Mode: `\\(.mode)`\\n- Reason: `\\(.reason)`\\n- Plan digest: `\\(.plan_digest)`\\n- Changed paths: \\(.changed_paths_total) (inert: \\(.inert_paths | length), scoped Rust: \\(.scoped_rust_paths | length), other: \\(.non_inert_non_scoped_paths | length))\\n- Affected packages: \\(.affected_packages | length) (closure: \\(.reverse_dependency_closure | length))\\n- Targets: \\(.selected_target_count)/\\(.declared_target_count) (closure targets: \\(.closure_target_count), shards: \\(.shard_count))\\n- Preparation failure class: `\\(.preparation_failure_class // \"none\")`\"' \"${diag_file}\" >> \"${GITHUB_STEP_SUMMARY}\"",
+            "fi",
+        ]
+}
+
+const REQUIRED_PRIMARY_MUTATION_PLAN_OUTPUTS: [(&str, &str); 5] = [
+    ("mode", "${{ steps.plan.outputs.mode }}"),
+    ("reason", "${{ steps.plan.outputs.reason }}"),
+    ("shards", "${{ steps.plan.outputs.shards }}"),
+    ("plan_digest", "${{ steps.plan.outputs.plan_digest }}"),
+    ("plan_json", "${{ steps.plan.outputs.plan_json }}"),
+];
+
+fn job_exports_primary_mutation_plan_outputs(job: &WorkflowJob) -> bool {
+    job.outputs.len() == REQUIRED_PRIMARY_MUTATION_PLAN_OUTPUTS.len()
+        && REQUIRED_PRIMARY_MUTATION_PLAN_OUTPUTS
+            .iter()
+            .all(|(key, expected)| job.outputs.get(*key).map(String::as_str) == Some(*expected))
+}
+
+fn validate_primary_mutation_plan_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    pre_cargo_action: &str,
+) -> bool {
+    if job.name.is_some()
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job
+            .timeout_minutes
+            .is_some_and(|mins| mins <= MAX_PRIMARY_MUTATION_PLAN_TIMEOUT_MINUTES)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || !job_exports_primary_mutation_plan_outputs(job)
+        || job.runs_on.as_deref() != Some(primary_runner)
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+    {
+        return false;
+    }
+    let [checkout, pre_cargo, run_plan] = job.steps.as_slice() else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_runs_primary_mutation_plan(run_plan)
 }
 
 fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
@@ -1918,6 +2032,7 @@ pub(crate) fn validate_ci_matrix_bindings(
     let mut aggregate_job: Option<WorkflowJob> = None;
     let mut supply_chain_job: Option<WorkflowJob> = None;
     let mut coverage_job: Option<WorkflowJob> = None;
+    let mut mutation_plan_job: Option<WorkflowJob> = None;
     let mut mutation_shards_job: Option<WorkflowJob> = None;
     let mut kani_proofs_matrix_job: Option<WorkflowJob> = None;
     let mut kani_proofs_aggregate_job: Option<WorkflowJob> = None;
@@ -1949,6 +2064,11 @@ pub(crate) fn validate_ci_matrix_bindings(
                 return Err(err);
             }
             coverage_job = Some(job);
+        } else if job_id == MUTATION_PLAN_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            mutation_plan_job = Some(job);
         } else if job_id == MUTATION_SHARDS_JOB {
             if let Some(err) = job_err {
                 return Err(err);
@@ -2063,6 +2183,15 @@ pub(crate) fn validate_ci_matrix_bindings(
         &primary.host_runner,
         &contract.pre_cargo_action,
         &primary_cov_spec,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let mutation_plan_job =
+        mutation_plan_job.ok_or_else(|| "missing-ci-matrix-primary-tool-job".to_owned())?;
+    if !validate_primary_mutation_plan_job(
+        &mutation_plan_job,
+        &primary.host_runner,
+        &contract.pre_cargo_action,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
@@ -2573,6 +2702,73 @@ jobs:
         run: |
           set -euo pipefail
           cargo xtask verify-coverage
+  mutation-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      reason: ${{ steps.plan.outputs.reason }}
+      shards: ${{ steps.plan.outputs.shards }}
+      plan_digest: ${{ steps.plan.outputs.plan_digest }}
+      plan_json: ${{ steps.plan.outputs.plan_json }}
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Compute digest-bound fail-closed mutation plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          diag_file=\"${RUNNER_TEMP}/mutation-plan-diagnostics.json\"
+          if [ \"${EVENT_NAME}\" = \"pull_request\" ] && [ -n \"${PR_BASE_SHA}\" ]; then
+            plan_raw=\"$(cargo xtask verify-mutants --plan --diff-base \"${PR_BASE_SHA}\" --diagnostics-file \"${diag_file}\")\"
+          else
+            plan_raw=\"$(cargo xtask verify-mutants --plan --diagnostics-file \"${diag_file}\")\"
+          fi
+          plan_compact=\"$(printf '%s' \"${plan_raw}\" | jq -ec '.')\"
+          mode=\"$(printf '%s' \"${plan_compact}\" | jq -er '.mode')\"
+          reason=\"$(printf '%s' \"${plan_compact}\" | jq -er '.reason')\"
+          shards=\"$(printf '%s' \"${plan_compact}\" | jq -ec '.shards')\"
+          plan_digest=\"$(printf '%s' \"${plan_compact}\" | jq -er '.plan_digest')\"
+          target_count=\"$(printf '%s' \"${plan_compact}\" | jq -er '.targets | length')\"
+          case \"${mode}\" in
+            full|scoped)
+              if [ \"${shards}\" = \"[]\" ] || [ \"${target_count}\" -le 0 ]; then
+                echo \"invalid non-skip mutation plan: targets=${target_count} shards=${shards}\" >&2
+                exit 1
+              fi
+              ;;
+            skip)
+              if [ \"${EVENT_NAME}\" != \"pull_request\" ] || [ \"${reason}\" != \"inert-files-only\" ] || [ \"${shards}\" != \"[]\" ] || [ \"${target_count}\" -ne 0 ]; then
+                echo \"invalid skip mutation plan: event=${EVENT_NAME} reason=${reason} targets=${target_count} shards=${shards}\" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo \"unexpected mutation mode: ${mode}\" >&2
+              exit 1
+              ;;
+          esac
+          echo \"mode=${mode}\" >> \"${GITHUB_OUTPUT}\"
+          echo \"reason=${reason}\" >> \"${GITHUB_OUTPUT}\"
+          echo \"shards=${shards}\" >> \"${GITHUB_OUTPUT}\"
+          echo \"plan_digest=${plan_digest}\" >> \"${GITHUB_OUTPUT}\"
+          echo \"plan_json=${plan_compact}\" >> \"${GITHUB_OUTPUT}\"
+          echo \"Mutation plan: mode=${mode} reason=${reason} targets=${target_count} shards=${shards} digest=${plan_digest}\"
+          if [ ! -f \"${diag_file}\" ]; then
+            echo \"missing mutation plan diagnostics file: ${diag_file}\" >&2
+            exit 1
+          fi
+          if [ -n \"${GITHUB_STEP_SUMMARY:-}\" ]; then
+            jq -r '\"### Mutation Plan\\n\\n- Mode: `\\(.mode)`\\n- Reason: `\\(.reason)`\\n- Plan digest: `\\(.plan_digest)`\\n- Changed paths: \\(.changed_paths_total) (inert: \\(.inert_paths | length), scoped Rust: \\(.scoped_rust_paths | length), other: \\(.non_inert_non_scoped_paths | length))\\n- Affected packages: \\(.affected_packages | length) (closure: \\(.reverse_dependency_closure | length))\\n- Targets: \\(.selected_target_count)/\\(.declared_target_count) (closure targets: \\(.closure_target_count), shards: \\(.shard_count))\\n- Preparation failure class: `\\(.preparation_failure_class // \"none\")`\"' \"${diag_file}\" >> \"${GITHUB_STEP_SUMMARY}\"
+          fi
   mutation-shards:
     needs: [mutation-plan]
     if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
@@ -3612,6 +3808,16 @@ jobs:
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  mutation-plan:\n", "  other-mutation-plan:\n"),
+                "1.100.1",
+            ),
+            Err("missing-ci-matrix-primary-tool-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  mutation-shards:\n", "  other-mutants:\n"),
                 "1.100.1",
             ),
@@ -3666,6 +3872,11 @@ jobs:
             SAMPLE_CI.replacen(
                 "  coverage-check:\n    runs-on: ubuntu-24.04\n",
                 "  coverage-check:\n    runs-on: ubuntu-24.04\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n",
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    bogus: 1\n",
                 1,
             ),
             SAMPLE_CI.replacen(
@@ -4076,6 +4287,88 @@ jobs:
             SAMPLE_CI.replace(
                 "  coverage-check:\n",
                 "  coverage-check:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            // Primary `mutation-plan` job & step drift.
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    name: Custom Plan\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    if: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n",
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n",
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 16\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    needs: [coverage-check]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n",
+                "  mutation-plan:\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    strategy:\n      matrix:\n        include:\n          - target: a\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n",
+                "  mutation-plan:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            SAMPLE_CI.replace("        id: plan\n", "        id: other\n"),
+            SAMPLE_CI.replace(
+                "          EVENT_NAME: ${{ github.event_name }}\n",
+                "          EVENT_NAME: push\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+                "          PR_BASE_SHA: deadbeef\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+                "          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "diag_file=\"${RUNNER_TEMP}/mutation-plan-diagnostics.json\"",
+                "diag_file=\"mutation-plan-diagnostics.json\"",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Compute digest-bound fail-closed mutation plan\n        id: plan\n        env:\n",
+                "      - name: Compute digest-bound fail-closed mutation plan\n        id: plan\n        shell: sh\n        env:\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@v4\n",
+            ),
+            SAMPLE_CI.replace(
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/other\n",
             ),
             // Primary `mutation-shards` job & step drift.
             SAMPLE_CI.replace(
@@ -6590,5 +6883,52 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             ),
             Err("unsupported-workflow-yaml".to_owned())
         );
+
+        // Regression tests for mutation-plan job exported output map bindings:
+        // constant value, missing key, extra key, renamed key, wrong producer step id,
+        // swapped mapping, and omitted outputs block must all be rejected.
+        for bad_outputs_ci in [
+            SAMPLE_CI.replace(
+                "      mode: ${{ steps.plan.outputs.mode }}\n",
+                "      mode: skip\n",
+            ),
+            SAMPLE_CI.replace(
+                "      shards: ${{ steps.plan.outputs.shards }}\n",
+                "      shards: \"[]\"\n",
+            ),
+            SAMPLE_CI.replace("      reason: ${{ steps.plan.outputs.reason }}\n", ""),
+            SAMPLE_CI.replace(
+                "      plan_json: ${{ steps.plan.outputs.plan_json }}\n",
+                "      plan_json: ${{ steps.plan.outputs.plan_json }}\n      extra: ${{ steps.plan.outputs.extra }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      mode: ${{ steps.plan.outputs.mode }}\n",
+                "      plan_mode: ${{ steps.plan.outputs.mode }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n",
+                "      plan_digest: ${{ steps.other.outputs.plan_digest }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      mode: ${{ steps.plan.outputs.mode }}\n",
+                "      mode: ${{ steps.plan.outputs.reason }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "    outputs:\n      mode: ${{ steps.plan.outputs.mode }}\n      reason: ${{ steps.plan.outputs.reason }}\n      shards: ${{ steps.plan.outputs.shards }}\n      plan_digest: ${{ steps.plan.outputs.plan_digest }}\n      plan_json: ${{ steps.plan.outputs.plan_json }}\n",
+                "",
+            ),
+        ] {
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &bad_outputs_ci,
+                    "1.100.1",
+                ),
+                Err("ci-matrix-job-drift".to_owned()),
+                "expected ci-matrix-job-drift for mutated mutation-plan outputs:\n{bad_outputs_ci}"
+            );
+        }
     }
 }
