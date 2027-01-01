@@ -25,6 +25,7 @@ pub(crate) struct VerifyMutantsArgs<'a> {
     pub(crate) shard: Option<&'a str>,
     pub(crate) diff_base: Option<&'a str>,
     pub(crate) plan: bool,
+    pub(crate) diagnostics_file: Option<&'a str>,
     pub(crate) plan_file: Option<&'a str>,
     pub(crate) expected_plan_digest: Option<&'a str>,
     pub(crate) pr_shards: u32,
@@ -307,7 +308,7 @@ pub(crate) fn parse_root_only_args(
 }
 
 /// Parse arguments for `xtask verify-mutants` (`--root`, `--shard`, `--diff-base`, `--plan`,
-/// `--plan-file`, `--expected-plan-digest`, `--pr-shards`, `--full-shards`).
+/// `--diagnostics-file`, `--plan-file`, `--expected-plan-digest`, `--pr-shards`, `--full-shards`).
 pub(crate) fn parse_verify_mutants_args<'a>(
     args: &'a [String],
     default_root: &Path,
@@ -316,6 +317,7 @@ pub(crate) fn parse_verify_mutants_args<'a>(
     let mut shard: Option<&'a str> = None;
     let mut diff_base: Option<&'a str> = None;
     let mut plan = false;
+    let mut diagnostics_file: Option<&'a str> = None;
     let mut plan_file: Option<&'a str> = None;
     let mut expected_plan_digest: Option<&'a str> = None;
     let mut pr_shards: Option<u32> = None;
@@ -353,6 +355,15 @@ pub(crate) fn parse_verify_mutants_args<'a>(
                     return Err("duplicate-plan-flag".to_owned());
                 }
                 plan = true;
+            }
+            "--diagnostics-file" => {
+                if diagnostics_file.is_some() {
+                    return Err("duplicate-diagnostics-file-flag".to_owned());
+                }
+                diagnostics_file = Some(next_non_flag(
+                    &mut iter,
+                    "missing-diagnostics-file-argument",
+                )?);
             }
             "--plan-file" => {
                 if plan_file.is_some() {
@@ -394,6 +405,9 @@ pub(crate) fn parse_verify_mutants_args<'a>(
     if !plan && diff_base.is_some() {
         return Err("diff-base-requires-plan".to_owned());
     }
+    if !plan && diagnostics_file.is_some() {
+        return Err("diagnostics-file-requires-plan".to_owned());
+    }
     if !plan && (pr_shards.is_some() || full_shards.is_some()) {
         return Err("shard-count-requires-plan".to_owned());
     }
@@ -410,6 +424,7 @@ pub(crate) fn parse_verify_mutants_args<'a>(
         shard,
         diff_base,
         plan,
+        diagnostics_file,
         plan_file,
         expected_plan_digest,
         pr_shards: pr_shards_val,
@@ -1094,6 +1109,7 @@ mod tests {
                 shard: None,
                 diff_base: None,
                 plan: false,
+                diagnostics_file: None,
                 plan_file: None,
                 expected_plan_digest: None,
                 pr_shards: 8,
@@ -1119,6 +1135,7 @@ mod tests {
                 shard: Some("0/4"),
                 diff_base: None,
                 plan: false,
+                diagnostics_file: None,
                 plan_file: Some("/tmp/plan.json"),
                 expected_plan_digest: Some(valid_digest),
                 pr_shards: DEFAULT_PR_MUTANT_SHARDS,
@@ -1132,6 +1149,7 @@ mod tests {
                 shard: Some("11/12"),
                 diff_base: None,
                 plan: false,
+                diagnostics_file: None,
                 plan_file: None,
                 expected_plan_digest: None,
                 pr_shards: DEFAULT_PR_MUTANT_SHARDS,
@@ -1144,6 +1162,8 @@ mod tests {
                     "--plan",
                     "--diff-base",
                     "0123456789abcdef0123456789abcdef01234567",
+                    "--diagnostics-file",
+                    "/tmp/mutation-plan-diagnostics.json",
                     "--pr-shards",
                     "4",
                     "--full-shards",
@@ -1156,6 +1176,7 @@ mod tests {
                 shard: None,
                 diff_base: Some("0123456789abcdef0123456789abcdef01234567"),
                 plan: true,
+                diagnostics_file: Some("/tmp/mutation-plan-diagnostics.json"),
                 plan_file: None,
                 expected_plan_digest: None,
                 pr_shards: 4,
@@ -1172,6 +1193,7 @@ mod tests {
                 shard: None,
                 diff_base: None,
                 plan: true,
+                diagnostics_file: None,
                 plan_file: None,
                 expected_plan_digest: None,
                 pr_shards: 4,
@@ -1229,6 +1251,28 @@ mod tests {
                 "invalid-diff-base-argument",
             ),
             (vec_s(&["--plan", "--plan"]), "duplicate-plan-flag"),
+            (
+                vec_s(&["--plan", "--diagnostics-file"]),
+                "missing-diagnostics-file-argument",
+            ),
+            (
+                vec_s(&["--plan", "--diagnostics-file", "--diff-base"]),
+                "missing-diagnostics-file-argument",
+            ),
+            (
+                vec_s(&[
+                    "--plan",
+                    "--diagnostics-file",
+                    "/tmp/a.json",
+                    "--diagnostics-file",
+                    "/tmp/b.json",
+                ]),
+                "duplicate-diagnostics-file-flag",
+            ),
+            (
+                vec_s(&["--diagnostics-file", "/tmp/diag.json"]),
+                "diagnostics-file-requires-plan",
+            ),
             (vec_s(&["--plan-file"]), "missing-plan-file-argument"),
             (
                 vec_s(&["--plan-file", "--shard"]),

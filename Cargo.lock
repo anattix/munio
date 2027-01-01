@@ -281,6 +281,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-telemetry"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-evidence",
+ "munio-test-support",
+]
+
+[[package]]
 name = "munio-tenancy"
 version = "0.1.0"
 dependencies = [
