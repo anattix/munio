@@ -959,14 +959,14 @@ impl fmt::Debug for HttpSoapRequest {
 /// Fields are private so callers and transport adapters cannot bypass RFC 9112 framing,
 /// `Transfer-Encoding` smuggling rejection, `Content-Length` enforcement, or HTTP `200`
 /// `Content-Type` validation by constructing an arbitrary `WinRmHttpResponse` directly.
-/// [`fmt::Debug`] is implemented manually to omit raw `WWW-Authenticate` tokens and response
-/// body bytes.
-#[derive(Clone, PartialEq, Eq)]
+/// Both `www_authenticate` (which may carry Kerberos mutual-authentication tokens) and `body`
+/// (which may carry sensitive remote command output) are backed by exact-capacity [`SecretVec`]
+/// buffers zeroized on drop, and [`fmt::Debug`] omits their contents.
 pub struct WinRmHttpResponse {
     status_code: u16,
-    www_authenticate: Option<String>,
+    www_authenticate: Option<SecretVec>,
     content_type: Option<String>,
-    body: Vec<u8>,
+    body: SecretVec,
 }
 
 impl fmt::Debug for WinRmHttpResponse {
@@ -990,7 +990,9 @@ impl WinRmHttpResponse {
     /// Optional combined `WWW-Authenticate` response header value.
     #[must_use]
     pub fn www_authenticate(&self) -> Option<&str> {
-        self.www_authenticate.as_deref()
+        self.www_authenticate
+            .as_ref()
+            .and_then(|s| std::str::from_utf8(s.as_slice()).ok())
     }
 
     /// Optional `Content-Type` response header value.
@@ -1002,12 +1004,12 @@ impl WinRmHttpResponse {
     /// Borrow the validated response body bytes (bounded to [`MAX_HTTP_BODY_BYTES`]).
     #[must_use]
     pub fn body(&self) -> &[u8] {
-        &self.body
+        self.body.as_slice()
     }
 
-    /// Consume this response and return the validated response body bytes.
+    /// Consume this response and return the validated zeroizing response body buffer.
     #[must_use]
-    pub fn into_body(self) -> Vec<u8> {
+    pub fn into_body(self) -> SecretVec {
         self.body
     }
 }
@@ -1066,18 +1068,21 @@ Content-Length: {}\r\n",
             "HTTP SOAP request headers exceed MAX_HTTP_HEADER_BYTES",
         ));
     }
-    let mut buf = Vec::with_capacity(header_len + soap_xml.len());
-    buf.extend_from_slice(prefix.as_bytes());
+    let mut bytes = SecretVec::with_exact_capacity(header_len + soap_xml.len());
+    let cap_err = |_| WinRmError::WsMan("HTTP SOAP request buffer capacity overflow");
+    bytes
+        .try_extend_from_slice(prefix.as_bytes())
+        .map_err(cap_err)?;
     if let Some(ab) = auth_bytes {
-        buf.extend_from_slice(b"Authorization: ");
-        buf.extend_from_slice(ab);
-        buf.extend_from_slice(b"\r\n");
+        bytes
+            .try_extend_from_slice(b"Authorization: ")
+            .map_err(cap_err)?;
+        bytes.try_extend_from_slice(ab).map_err(cap_err)?;
+        bytes.try_extend_from_slice(b"\r\n").map_err(cap_err)?;
     }
-    buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(soap_xml);
-    Ok(HttpSoapRequest {
-        bytes: SecretVec::new(buf),
-    })
+    bytes.try_extend_from_slice(b"\r\n").map_err(cap_err)?;
+    bytes.try_extend_from_slice(soap_xml).map_err(cap_err)?;
+    Ok(HttpSoapRequest { bytes })
 }
 
 /// Decode a strict bounded HTTP/1.1 SOAP response, rejecting:
@@ -1116,7 +1121,7 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
     let status_code = parse_http_status_line(status_line)?;
 
     let mut content_length: Option<usize> = None;
-    let mut www_authenticate: Option<String> = None;
+    let mut www_auth_parts: Vec<&str> = Vec::new();
     let mut content_type: Option<String> = None;
     let mut header_count = 0usize;
 
@@ -1161,15 +1166,7 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
             content_length = Some(len);
         } else if name.eq_ignore_ascii_case("www-authenticate") {
             if !val_trimmed.is_empty() {
-                match &mut www_authenticate {
-                    Some(existing) => {
-                        existing.push_str(", ");
-                        existing.push_str(val_trimmed);
-                    }
-                    None => {
-                        www_authenticate = Some(val_trimmed.to_owned());
-                    }
-                }
+                www_auth_parts.push(val_trimmed);
             }
         } else if name.eq_ignore_ascii_case("content-type") {
             if content_type.is_some() {
@@ -1202,11 +1199,34 @@ pub fn decode_http_soap_response(raw: &[u8]) -> Result<WinRmHttpResponse, WinRmE
         }
     }
 
+    let cap_err = |_| WinRmError::WsMan("HTTP SOAP response buffer capacity overflow");
+    let www_authenticate = if www_auth_parts.is_empty() {
+        None
+    } else {
+        let total_len = www_auth_parts
+            .iter()
+            .map(|part| part.len())
+            .sum::<usize>()
+            .saturating_add(2 * (www_auth_parts.len() - 1));
+        let mut auth_secret = SecretVec::with_exact_capacity(total_len);
+        for (idx, part) in www_auth_parts.iter().enumerate() {
+            if idx > 0 {
+                auth_secret.try_extend_from_slice(b", ").map_err(cap_err)?;
+            }
+            auth_secret
+                .try_extend_from_slice(part.as_bytes())
+                .map_err(cap_err)?;
+        }
+        Some(auth_secret)
+    };
+    let mut body = SecretVec::with_exact_capacity(body_slice.len());
+    body.try_extend_from_slice(body_slice).map_err(cap_err)?;
+
     Ok(WinRmHttpResponse {
         status_code,
         www_authenticate,
         content_type,
-        body: body_slice.to_vec(),
+        body,
     })
 }
 
@@ -1343,6 +1363,11 @@ fn is_valid_http_origin_form_path(path: &str) -> bool {
 ///    `post_soap` calls so connection-oriented HTTP Negotiate authentication remains bound to one
 ///    TLS session and is never pooled across sessions, strictly enforcing the finite wall-clock
 ///    `deadline` passed to every `post_soap` call.
+/// 5. When `client_cert` is `Some(...)`, complete full server certificate verification (pin match
+///    or X.509 trust-chain and hostname verification) and `policy` floor checks (TLS version,
+///    admitted named groups, and TLS 1.2 EMS/no-renegotiation invariants) BEFORE transmitting the
+///    TLS client `Certificate` / `CertificateVerify` handshake messages so an unauthenticated peer
+///    never receives the client certificate identity.
 pub trait WinRmTransport {
     /// Active authenticated persistent HTTPS connection handle.
     type Connection;
@@ -2453,8 +2478,8 @@ pub(crate) mod tests {
             let raw =
                 format!("HTTP/1.1 200 OK\r\nContent-Type: {bad_ct}\r\nContent-Length: 0\r\n\r\n");
             assert_eq!(
-                decode_http_soap_response(raw.as_bytes()),
-                Err(WinRmError::WsMan(
+                decode_http_soap_response(raw.as_bytes()).err(),
+                Some(WinRmError::WsMan(
                     "HTTP 200 WinRM response Content-Type must be application/soap+xml"
                 )),
                 "expected Content-Type rejection for {bad_ct:?}"
@@ -2502,16 +2527,18 @@ pub(crate) mod tests {
         assert_eq!(
             decode_http_soap_response(
                 b"HTTP/1.1 500 Err\r\n: empty-name\r\nContent-Length: 0\r\n\r\n"
-            ),
-            Err(WinRmError::WsMan(
+            )
+            .err(),
+            Some(WinRmError::WsMan(
                 "unsafe HTTP response header name or value"
             ))
         );
         assert_eq!(
             decode_http_soap_response(
                 b"HTTP/1.1 500 Err\r\nX-Ctrl: bad\x01val\r\nContent-Length: 0\r\n\r\n"
-            ),
-            Err(WinRmError::WsMan(
+            )
+            .err(),
+            Some(WinRmError::WsMan(
                 "unsafe HTTP response header name or value"
             ))
         );
@@ -2527,19 +2554,19 @@ pub(crate) mod tests {
                 .as_slice(),
         ] {
             assert_eq!(
-                decode_http_soap_response(illegal_ws),
-                Err(WinRmError::WsMan(
+                decode_http_soap_response(illegal_ws).err(),
+                Some(WinRmError::WsMan(
                     "unsafe HTTP response header name or value"
                 ))
             );
         }
         assert_eq!(
-            decode_http_soap_response(b"HTTP/1.1 500 Err\r\nContent-Length:\r\n\r\n"),
-            Err(WinRmError::WsMan("invalid Content-Length header"))
+            decode_http_soap_response(b"HTTP/1.1 500 Err\r\nContent-Length:\r\n\r\n").err(),
+            Some(WinRmError::WsMan("invalid Content-Length header"))
         );
         assert_eq!(
-            decode_http_soap_response(b"HTTP/1.1 500 Err\r\nContent-Length: 12x\r\n\r\n"),
-            Err(WinRmError::WsMan("invalid Content-Length header"))
+            decode_http_soap_response(b"HTTP/1.1 500 Err\r\nContent-Length: 12x\r\n\r\n").err(),
+            Some(WinRmError::WsMan("invalid Content-Length header"))
         );
         assert_eq!(
             decode_http_soap_response(
@@ -2548,8 +2575,9 @@ pub(crate) mod tests {
                     MAX_HTTP_BODY_BYTES + 1
                 )
                 .as_bytes()
-            ),
-            Err(WinRmError::WsMan(
+            )
+            .err(),
+            Some(WinRmError::WsMan(
                 "HTTP response Content-Length exceeds MAX_HTTP_BODY_BYTES"
             ))
         );
@@ -2833,15 +2861,15 @@ pub(crate) mod tests {
         );
         exact_max_frame.push(b'x');
         assert_eq!(
-            decode_http_soap_response(&exact_max_frame),
-            Err(WinRmError::WsMan(
+            decode_http_soap_response(&exact_max_frame).err(),
+            Some(WinRmError::WsMan(
                 "HTTP response exceeds maximum bounded frame size"
             ))
         );
         exact_max_frame.push(b'x');
         assert_eq!(
-            decode_http_soap_response(&exact_max_frame),
-            Err(WinRmError::WsMan(
+            decode_http_soap_response(&exact_max_frame).err(),
+            Some(WinRmError::WsMan(
                 "HTTP response exceeds maximum bounded frame size"
             ))
         );
@@ -2850,6 +2878,22 @@ pub(crate) mod tests {
         assert!(decode_http_soap_response(&truncated_status).is_err());
         truncated_status.clear();
         assert!(decode_http_soap_response(&truncated_status).is_err());
+
+        // Zeroizing exact-capacity SecretVec backing for WWW-Authenticate and body.
+        let secret_resp = decode_http_soap_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nWWW-Authenticate: Negotiate AAAA\r\nWWW-Authenticate: Kerberos BBBB\r\nContent-Length: 9\r\n\r\n<secret/>",
+        )?;
+        let dbg = format!("{secret_resp:?}");
+        assert!(!dbg.contains("AAAA"));
+        assert!(!dbg.contains("BBBB"));
+        assert!(!dbg.contains("<secret/>"));
+        assert_eq!(
+            secret_resp.www_authenticate(),
+            Some("Negotiate AAAA, Kerberos BBBB")
+        );
+        let body_secret = secret_resp.into_body();
+        assert_eq!(body_secret.as_slice(), b"<secret/>");
+        assert_eq!(body_secret.capacity(), 9);
 
         Ok(())
     }

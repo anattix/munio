@@ -9,7 +9,7 @@ use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::is_canonical_identifier;
 use munio_contracts::mcj1::{self, JsonValue};
 use munio_crypto::digest::try_sha256;
-use munio_custody::secret::{SecretBytes, scrub_bytes};
+use munio_custody::secret::{SecretBytes, SecretVec, scrub_bytes};
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
     ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
@@ -53,6 +53,29 @@ pub const DEFAULT_RECEIVE_WALL_BUDGET_SECS: u64 = 300;
 
 /// Hard upper bound on configurable WS-Man `Receive` wall-clock budget in seconds (`1` hour).
 pub const MAX_RECEIVE_WALL_BUDGET_SECS: u64 = 3_600;
+
+/// Transport response grace margin added on top of WS-Man `<w:OperationTimeout>` when computing
+/// per-exchange socket deadlines so a peer returning a normal `OperationTimeout` SOAP fault at
+/// `PT<N>S` is not prematurely cut off by the local socket timer.
+pub const EXCHANGE_RESPONSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Bounded ring capacity of [`OrphanedShellRecord`] entries retained on [`WinRmConnector`] when
+/// remote WS-Man shell deletion cannot be confirmed.
+pub const MAX_ORPHANED_SHELL_RECORDS: usize = 64;
+
+/// Structured record emitted on [`WinRmConnector`] whenever a remote WS-Man shell may still exist
+/// on the target peer because `Create` failed ambiguously after transmission or `Delete` could not
+/// be confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanedShellRecord {
+    /// Connector-local monotonic session sequence number.
+    pub session_id: u64,
+    /// Remote WS-Man `ShellId` when known (`None` if `Create` failed before a valid `ShellId`
+    /// could be parsed).
+    pub shell_id: Option<String>,
+    /// Static reason tag explaining why shell deletion could not be confirmed.
+    pub reason: &'static str,
+}
 
 /// Default WS-Man HTTP path (`"/wsman"`).
 const WSMAN_HTTP_PATH: &str = "/wsman";
@@ -465,6 +488,8 @@ pub struct WinRmConnector<T, A, C = SystemWinRmClock> {
     clock: C,
     instance_entropy: SecretBytes<32>,
     session_counter: u64,
+    orphaned_shells: Vec<OrphanedShellRecord>,
+    orphaned_shell_overflow: u64,
 }
 
 fn validate_instance_entropy(mut entropy: [u8; 32]) -> Result<SecretBytes<32>, WinRmError> {
@@ -559,6 +584,8 @@ impl<T, A, C> WinRmConnector<T, A, C> {
             clock,
             instance_entropy,
             session_counter: 0,
+            orphaned_shells: Vec::new(),
+            orphaned_shell_overflow: 0,
         })
     }
 
@@ -583,6 +610,41 @@ impl<T, A, C> WinRmConnector<T, A, C> {
     #[must_use]
     pub const fn auth_provider(&self) -> &A {
         &self.auth_provider
+    }
+
+    /// Borrow the bounded queue of remote shells whose deletion could not be confirmed.
+    #[must_use]
+    pub fn orphaned_shells(&self) -> &[OrphanedShellRecord] {
+        &self.orphaned_shells
+    }
+
+    /// Drain and return all currently queued [`OrphanedShellRecord`] entries.
+    #[must_use]
+    pub fn take_orphaned_shells(&mut self) -> Vec<OrphanedShellRecord> {
+        std::mem::take(&mut self.orphaned_shells)
+    }
+
+    /// Number of orphaned-shell events dropped because [`MAX_ORPHANED_SHELL_RECORDS`] was full.
+    #[must_use]
+    pub const fn orphaned_shell_overflow_count(&self) -> u64 {
+        self.orphaned_shell_overflow
+    }
+
+    fn record_orphaned_shell(
+        &mut self,
+        session_id: u64,
+        shell_id: Option<String>,
+        reason: &'static str,
+    ) {
+        if self.orphaned_shells.len() < MAX_ORPHANED_SHELL_RECORDS {
+            self.orphaned_shells.push(OrphanedShellRecord {
+                session_id,
+                shell_id,
+                reason,
+            });
+        } else {
+            self.orphaned_shell_overflow = self.orphaned_shell_overflow.saturating_add(1);
+        }
     }
 
     /// Derive a 16-byte `.NET` / `[MS-DTYP]` mixed-endian RFC 4122 v4 GUID by hashing
@@ -648,12 +710,29 @@ where
     C: WinRmClock,
 {
     fn exchange_deadline(&self) -> Result<Instant, WinRmError> {
+        let total = Duration::from_secs(u64::from(self.config.operation_timeout_secs))
+            .checked_add(EXCHANGE_RESPONSE_GRACE)
+            .ok_or(WinRmError::Psrp("winrm exchange deadline overflow"))?;
         self.clock
             .now()
-            .checked_add(Duration::from_secs(u64::from(
-                self.config.operation_timeout_secs,
-            )))
+            .checked_add(total)
             .ok_or(WinRmError::Psrp("winrm exchange deadline overflow"))
+    }
+
+    fn receive_call_deadline(
+        &self,
+        op_timeout_secs: u32,
+        wall_deadline: Instant,
+    ) -> Result<Instant, WinRmError> {
+        let per_call = Duration::from_secs(u64::from(op_timeout_secs))
+            .checked_add(EXCHANGE_RESPONSE_GRACE)
+            .ok_or(WinRmError::Psrp("winrm receive deadline overflow"))?;
+        let candidate = self
+            .clock
+            .now()
+            .checked_add(per_call)
+            .ok_or(WinRmError::Psrp("winrm receive deadline overflow"))?;
+        Ok(candidate.min(wall_deadline))
     }
 
     fn build_creation_fragments(
@@ -707,8 +786,14 @@ where
 
     /// Execute the initial WS-Man `Create` exchange, supporting bounded HTTP `401 Unauthorized`
     /// `Negotiate` multi-round continuation up to [`MAX_NEGOTIATE_ROUNDS`]. Every outbound
-    /// [`AuthHeader`] is dropped and zeroized immediately after transmission, and the entire
-    /// exchange is bounded by a finite monotonic deadline derived from `operation_timeout_secs`.
+    /// [`AuthHeader`] is dropped and zeroized immediately after transmission, raw HTTP response
+    /// bytes are scrubbed after decoding into a zeroizing [`SecretVec`], and the entire exchange
+    /// is bounded by a finite monotonic deadline derived from `operation_timeout_secs` plus
+    /// [`EXCHANGE_RESPONSE_GRACE`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Initial Create exchange carries connection, credential, channel binding, auth header, payload, correlation id, and orphan-tracking flag explicitly"
+    )]
     fn send_soap_with_negotiate(
         &mut self,
         conn: &mut T::Connection,
@@ -717,7 +802,8 @@ where
         mut current_header: Option<AuthHeader>,
         soap_xml: &[u8],
         expected_relates_to: &str,
-    ) -> Result<Vec<u8>, WinRmError> {
+        create_transmitted: &mut bool,
+    ) -> Result<SecretVec, WinRmError> {
         let deadline = self.exchange_deadline()?;
         let mut auth_started = current_header.is_some();
         let mut saw_server_token_reply = false;
@@ -729,15 +815,26 @@ where
                 current_header.as_ref(),
                 soap_xml,
             )?;
-            let raw_resp = self.transport.post_soap(conn, &request, deadline)?;
+            if current_header.is_some()
+                || !matches!(
+                    self.config.auth_mechanism,
+                    WinRmAuthMechanism::KerberosSpnego(_)
+                )
+            {
+                *create_transmitted = true;
+            }
+            let mut raw_resp = self.transport.post_soap(conn, &request, deadline)?;
             // Zeroize and drop the framed HTTP request and auth token immediately after
-            // `post_soap`.
+            // `post_soap`, and scrub the raw response buffer right after decoding.
             drop(request);
             drop(current_header);
+            let decode_res = decode_http_soap_response(&raw_resp);
+            scrub_bytes(&mut raw_resp);
             ensure_within_exchange_deadline(self.clock.now(), deadline)?;
-            let resp = decode_http_soap_response(&raw_resp)?;
+            let resp = decode_res?;
 
             if resp.status_code() == 401 {
+                *create_transmitted = false;
                 if !matches!(
                     self.config.auth_mechanism,
                     WinRmAuthMechanism::KerberosSpnego(_)
@@ -789,6 +886,7 @@ where
                 continue;
             }
             if resp.status_code() == 403 {
+                *create_transmitted = false;
                 return Err(WinRmError::AuthFailed(
                     "winrm peer rejected authorization (HTTP 403)",
                 ));
@@ -797,6 +895,7 @@ where
                 if let Err(err @ WinRmError::SoapFault { .. }) =
                     parse_soap_fault(resp.body(), expected_relates_to)
                 {
+                    *create_transmitted = false;
                     return Err(err);
                 }
                 return Err(WinRmError::WsMan("winrm peer returned non-200 HTTP status"));
@@ -839,7 +938,7 @@ where
         soap_xml: &[u8],
         expected_relates_to: &str,
         deadline: Instant,
-    ) -> Result<Vec<u8>, WinRmError> {
+    ) -> Result<SecretVec, WinRmError> {
         if *conn_unusable {
             return Err(WinRmError::ConnectionLost(
                 "winrm connection is unusable after prior transport, framing, or timeout fault",
@@ -851,7 +950,7 @@ where
             auth_header.as_ref(),
             soap_xml,
         )?;
-        let raw_resp = match self.transport.post_soap(conn, &request, deadline) {
+        let mut raw_resp = match self.transport.post_soap(conn, &request, deadline) {
             Ok(raw) => raw,
             Err(err) => {
                 *conn_unusable = true;
@@ -860,7 +959,9 @@ where
         };
         drop(request);
         drop(auth_header);
-        let resp = match decode_http_soap_response(&raw_resp) {
+        let decode_res = decode_http_soap_response(&raw_resp);
+        scrub_bytes(&mut raw_resp);
+        let resp = match decode_res {
             Ok(r) => r,
             Err(err) => {
                 *conn_unusable = true;
@@ -868,6 +969,7 @@ where
             }
         };
         if resp.status_code() == 401 || resp.status_code() == 403 {
+            *conn_unusable = true;
             return Err(WinRmError::AuthFailed(
                 "winrm peer rejected authentication or authorization",
             ));
@@ -891,7 +993,7 @@ where
         soap_xml: &[u8],
         expected_relates_to: &str,
         deadline: Instant,
-    ) -> Result<Vec<u8>, WinRmError> {
+    ) -> Result<SecretVec, WinRmError> {
         let Some(conn) = session.conn.as_mut() else {
             return Err(WinRmError::ConnectionLost(
                 "winrm session connection is closed",
@@ -910,11 +1012,17 @@ where
     fn retire_untrusted_session(&mut self, session: &mut WinRmSession<T::Connection>) {
         session.poisoned = true;
         if let Some(mut conn) = session.conn.take() {
-            if !session.conn_unusable {
+            if session.conn_unusable {
+                self.record_orphaned_shell(
+                    session.session_id,
+                    Some(session.shell_id.clone()),
+                    "retire_conn_unusable",
+                );
+            } else {
                 let to_url = session.endpoint.wsman_url();
                 let seq = session.next_seq.saturating_add(1);
                 session.next_seq = seq;
-                self.best_effort_delete_shell(
+                if !self.best_effort_delete_shell(
                     &mut conn,
                     &mut session.conn_unusable,
                     session.session_id,
@@ -925,7 +1033,13 @@ where
                     &session.channel_binding,
                     &session.shell_id,
                     seq,
-                );
+                ) {
+                    self.record_orphaned_shell(
+                        session.session_id,
+                        Some(session.shell_id.clone()),
+                        "retire_delete_failed",
+                    );
+                }
             }
             self.transport.close(conn);
         }
@@ -1068,7 +1182,7 @@ where
             self.retire_untrusted_session(session);
             return Err(PipelineRunError::PostDispatch);
         }
-        let cmd_resp = match parse_command_response(&cmd_body, &cmd_mid) {
+        let cmd_resp = match parse_command_response(cmd_body.as_slice(), &cmd_mid) {
             Ok(resp) => resp,
             Err(_err) => {
                 self.best_effort_signal_terminate(session, &to_url, &cmd_id);
@@ -1166,7 +1280,7 @@ where
                 session.conn_unusable = true;
                 return Err(err);
             }
-            parse_send_response(&send_body, &send_mid)?;
+            parse_send_response(send_body.as_slice(), &send_mid)?;
         }
 
         let mut pipeline = PipelineFsm::new(session.pool.rpid(), pid)?;
@@ -1208,9 +1322,14 @@ where
                 &session.credential,
                 &session.channel_binding,
             )?;
-            let recv_body = match self
-                .send_session_soap_checked(session, recv_hdr, &recv_env, &recv_mid, deadline)
-            {
+            let recv_call_deadline = self.receive_call_deadline(op_timeout_secs, deadline)?;
+            let recv_body = match self.send_session_soap_checked(
+                session,
+                recv_hdr,
+                &recv_env,
+                &recv_mid,
+                recv_call_deadline,
+            ) {
                 Ok(body) => {
                     if let Err(err) = ensure_within_deadline(self.clock.now(), deadline) {
                         session.conn_unusable = true;
@@ -1229,7 +1348,17 @@ where
                 }
                 Err(err) => return Err(err),
             };
-            let recv_resp = parse_receive_response(&recv_body, &recv_mid)?;
+            let recv_resp = parse_receive_response(recv_body.as_slice(), &recv_mid)?;
+            if recv_resp.command_state.is_some()
+                && !recv_resp
+                    .command_state_command_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(command_id))
+            {
+                return Err(WinRmError::WsMan(
+                    "ReceiveResponse CommandState CommandId missing or mismatched",
+                ));
+            }
             for chunk in recv_resp.streams {
                 if chunk.name != "stdout" {
                     return Err(WinRmError::WsMan(
@@ -1300,7 +1429,7 @@ where
             && let Ok(sig_body) =
                 self.send_session_soap_checked(session, sig_hdr, &sig_env, &sig_mid, sig_deadline)
         {
-            let _ = parse_signal_response(&sig_body, &sig_mid);
+            let _ = parse_signal_response(sig_body.as_slice(), &sig_mid);
         }
     }
 
@@ -1332,9 +1461,9 @@ where
         channel_binding: &TlsChannelBinding,
         shell_id: &str,
         seq: u64,
-    ) {
+    ) -> bool {
         if *conn_unusable {
-            return;
+            return false;
         }
         if let Ok(mid_bytes) = self.derive_guid(b"munio-wsman-del", session_id, seq) {
             let mid = format_message_id(&mid_bytes);
@@ -1349,9 +1478,10 @@ where
                 && let Ok(body) =
                     self.send_soap_checked(conn, conn_unusable, hdr, &env, &mid, del_deadline)
             {
-                let _ = parse_delete_response(&body, &mid);
+                return parse_delete_response(body.as_slice(), &mid).is_ok();
             }
         }
+        false
     }
 
     #[expect(
@@ -1415,13 +1545,14 @@ where
                 op_timeout_secs,
             )?;
             let recv_hdr = self.subsequent_header(endpoint, credential, channel_binding)?;
+            let recv_call_deadline = self.receive_call_deadline(op_timeout_secs, deadline)?;
             let recv_body = match self.send_soap_checked(
                 conn,
                 conn_unusable,
                 recv_hdr,
                 &recv_env,
                 &recv_mid,
-                deadline,
+                recv_call_deadline,
             ) {
                 Ok(body) => {
                     if let Err(err) = ensure_within_deadline(self.clock.now(), deadline) {
@@ -1439,7 +1570,12 @@ where
                 }
                 Err(err) => return Err(err),
             };
-            let recv_resp = parse_receive_response(&recv_body, &recv_mid)?;
+            let recv_resp = parse_receive_response(recv_body.as_slice(), &recv_mid)?;
+            if recv_resp.command_state.is_some() {
+                return Err(WinRmError::WsMan(
+                    "shell-level ReceiveResponse must not carry CommandState",
+                ));
+            }
             for chunk in recv_resp.streams {
                 if chunk.name != "stdout" {
                     return Err(WinRmError::WsMan(
@@ -1609,6 +1745,7 @@ where
             }
         };
 
+        let mut create_transmitted = false;
         let create_body = match self.send_soap_with_negotiate(
             &mut conn,
             credential,
@@ -1616,16 +1753,25 @@ where
             auth_header,
             &create_env,
             &create_mid,
+            &mut create_transmitted,
         ) {
             Ok(b) => b,
             Err(err) => {
+                if create_transmitted {
+                    self.record_orphaned_shell(
+                        session_id,
+                        None,
+                        "create_exchange_failed_after_transmission",
+                    );
+                }
                 self.transport.close(conn);
                 return Err(err.into());
             }
         };
-        let create_resp = match parse_create_response(&create_body, &create_mid) {
+        let create_resp = match parse_create_response(create_body.as_slice(), &create_mid) {
             Ok(r) => r,
             Err(err) => {
+                self.record_orphaned_shell(session_id, None, "create_response_parse_failed");
                 self.transport.close(conn);
                 return Err(err.into());
             }
@@ -1649,18 +1795,28 @@ where
         ) {
             Ok(opened) => opened,
             Err(err) => {
-                if !conn_unusable {
-                    self.best_effort_delete_shell(
-                        &mut conn,
-                        &mut conn_unusable,
+                if conn_unusable {
+                    self.record_orphaned_shell(
                         session_id,
-                        &endpoint_clone,
-                        &to_url,
-                        &resource_uri,
-                        credential,
-                        &channel_binding,
-                        &create_resp.shell_id,
-                        seq.saturating_add(1),
+                        Some(create_resp.shell_id.clone()),
+                        "runspace_open_failed_conn_unusable",
+                    );
+                } else if !self.best_effort_delete_shell(
+                    &mut conn,
+                    &mut conn_unusable,
+                    session_id,
+                    &endpoint_clone,
+                    &to_url,
+                    &resource_uri,
+                    credential,
+                    &channel_binding,
+                    &create_resp.shell_id,
+                    seq.saturating_add(1),
+                ) {
+                    self.record_orphaned_shell(
+                        session_id,
+                        Some(create_resp.shell_id.clone()),
+                        "runspace_open_failed_delete_failed",
                     );
                 }
                 self.transport.close(conn);
@@ -1812,10 +1968,16 @@ where
 
     fn release(&mut self, mut session: Self::Session) {
         if let Some(mut conn) = session.conn.take() {
-            if !session.conn_unusable {
+            if session.conn_unusable {
+                self.record_orphaned_shell(
+                    session.session_id,
+                    Some(session.shell_id.clone()),
+                    "release_conn_unusable",
+                );
+            } else {
                 let seq = session.next_seq.saturating_add(1);
                 let to_url = session.endpoint.wsman_url();
-                self.best_effort_delete_shell(
+                if !self.best_effort_delete_shell(
                     &mut conn,
                     &mut session.conn_unusable,
                     session.session_id,
@@ -1826,7 +1988,13 @@ where
                     &session.channel_binding,
                     &session.shell_id,
                     seq,
-                );
+                ) {
+                    self.record_orphaned_shell(
+                        session.session_id,
+                        Some(session.shell_id.clone()),
+                        "release_delete_failed",
+                    );
+                }
             }
             self.transport.close(conn);
         }
@@ -2035,7 +2203,7 @@ mod tests {
     use munio_crypto::digest::try_sha512;
 
     use super::*;
-    use crate::auth::KerberosSpnegoConfig;
+    use crate::auth::{ClientCertBinding, KerberosSpnegoConfig};
     use crate::psrp::MAX_PSRP_FRAGMENT_BYTES;
     use crate::transport::ServerCertBindingMaterial;
     use crate::wsman::WSMAN_FAULT_CODE_OPERATION_TIMEDOUT;
@@ -3228,15 +3396,17 @@ mod tests {
         let mut conn_unusable = false;
         let deadline = Instant::now() + Duration::from_secs(30);
         assert_eq!(
-            conn_a.send_soap_checked(
-                &mut unit_conn,
-                &mut conn_unusable,
-                None,
-                dummy_soap.as_bytes(),
-                "uuid:1",
-                deadline
-            ),
-            Err(WinRmError::SoapFault {
+            conn_a
+                .send_soap_checked(
+                    &mut unit_conn,
+                    &mut conn_unusable,
+                    None,
+                    dummy_soap.as_bytes(),
+                    "uuid:1",
+                    deadline
+                )
+                .err(),
+            Some(WinRmError::SoapFault {
                 code: String::from("w:InternalError"),
                 reason: String::from("shell crashed"),
                 wsman_fault_code: None,
@@ -3840,6 +4010,8 @@ mod tests {
             ),
             Err(WinRmError::AuthFailed(_))
         ));
+        assert!(conn_unusable);
+        conn_unusable = false;
         assert!(matches!(
             engine.send_soap_checked(
                 &mut conn,
@@ -3851,6 +4023,8 @@ mod tests {
             ),
             Err(WinRmError::AuthFailed(_))
         ));
+        assert!(conn_unusable);
+        conn_unusable = false;
         assert!(matches!(
             engine.send_soap_checked(
                 &mut conn,
@@ -3999,7 +4173,7 @@ mod tests {
         );
         assert_eq!(
             engine.transport.seen_deadlines[0],
-            t0 + Duration::from_secs(45)
+            t0 + Duration::from_secs(45) + EXCHANGE_RESPONSE_GRACE
         );
         assert_eq!(
             engine.transport.seen_deadlines[1],
@@ -4030,10 +4204,11 @@ mod tests {
             engine.transport.seen_envelopes[5]
                 .contains("<w:OperationTimeout>PT6S</w:OperationTimeout>")
         );
-        // Command at t0 + 4s gets operation_timeout_secs (45s); Receive gets 10s; Signal at t0 + 9s gets 45s.
+        // Command at t0 + 4s gets operation_timeout_secs (45s) + EXCHANGE_RESPONSE_GRACE;
+        // Receive gets min(op_timeout + grace, wall_budget=10s); Signal/Delete get 45s + grace.
         assert_eq!(
             engine.transport.seen_deadlines[3],
-            t0 + Duration::from_secs(4 + 45)
+            t0 + Duration::from_secs(4 + 45) + EXCHANGE_RESPONSE_GRACE
         );
         assert_eq!(
             engine.transport.seen_deadlines[4],
@@ -4045,12 +4220,12 @@ mod tests {
         );
         assert_eq!(
             engine.transport.seen_deadlines[6],
-            t0 + Duration::from_secs(9 + 45)
+            t0 + Duration::from_secs(9 + 45) + EXCHANGE_RESPONSE_GRACE
         );
         engine.release(sess);
         assert_eq!(
             engine.transport.seen_deadlines[7],
-            t0 + Duration::from_secs(9 + 45)
+            t0 + Duration::from_secs(9 + 45) + EXCHANGE_RESPONSE_GRACE
         );
 
         // Case 2: Post-call overrun during RunspacePool Receive rejects even if the response
@@ -4207,13 +4382,13 @@ mod tests {
         // 3c: Command exchange itself overruns before CommandResponse parsed -> Signal(requested
         // cmd_id) + Delete + close + poisoned; retry sends nothing.
         run_overrun_case(
-            Duration::from_secs(45),
+            Duration::from_secs(45) + EXCHANGE_RESPONSE_GRACE,
             operation_timeout_resp(),
             Duration::ZERO,
             false,
         )?;
 
-        // Case 4: Stalled Create exchange exceeding operation_timeout_secs fails closed.
+        // Case 4: Stalled Create exchange exceeding operation_timeout_secs + grace fails closed.
         let clock_overrun_create = Rc::new(Cell::new(Instant::now()));
         let mut engine_overrun_create = WinRmConnector::with_clock(
             make_cfg()?,
@@ -4230,12 +4405,18 @@ mod tests {
         )?;
         engine_overrun_create.transport.advance_clock_on_post = Some((
             Rc::clone(&clock_overrun_create),
-            vec![Duration::from_secs(45)],
+            vec![Duration::from_secs(45) + EXCHANGE_RESPONSE_GRACE],
         ));
         assert!(matches!(
             engine_overrun_create.acquire(&appraisal, &cred),
             Err(ExecutionError::Connector(_))
         ));
+        assert_eq!(engine_overrun_create.orphaned_shells().len(), 1);
+        assert_eq!(engine_overrun_create.orphaned_shells()[0].shell_id, None);
+        assert_eq!(
+            engine_overrun_create.orphaned_shells()[0].reason,
+            "create_exchange_failed_after_transmission"
+        );
         Ok(())
     }
 
@@ -5613,6 +5794,344 @@ mod tests {
         assert_eq!(eng_inflight.transport_adapter().close_calls, 1);
         assert!(eng_inflight.execute_step(&mut sess_inf, &step_inf).is_err());
         eng_inflight.release(sess_inf);
+        Ok(())
+    }
+
+    #[test]
+    fn receive_call_deadline_auth_unusable_orphan_tracking_and_command_state_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let client_cert_obs = Some((cred.material_digest(), Sha512Digest::from_bytes([0x42; 64])));
+        let make_transport = |responses: Vec<Vec<u8>>| {
+            let mut transport = StubTransport::new(responses, pin);
+            transport.client_cert_obs = client_cert_obs;
+            transport
+        };
+        let cert_auth = WinRmAuthMechanism::ClientCertificate(ClientCertBinding {
+            cert_sha512: cred.material_digest(),
+            issuer_sha512: Sha512Digest::from_bytes([0x42; 64]),
+        });
+        let step_input = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-hardening-extra"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+
+        // 1. Per-Receive deadline is clamped to min(now + op_timeout + grace, wall_deadline),
+        //    strictly tighter than a larger wall budget.
+        let t0 = Instant::now();
+        let clk = Rc::new(Cell::new(t0));
+        let cfg = WinRmConnectorConfig::new(
+            ep.clone(),
+            cert_auth.clone(),
+            JeaEndpointPolicy::default_powershell(),
+            MAX_PSRP_FRAGMENT_BYTES,
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+            SecretBytes::from_array([0x61; 32]),
+        )?
+        .with_operation_timeout_secs(10)?
+        .with_receive_wall_budget_secs(120)?;
+        let mut eng = WinRmConnector::with_clock(
+            cfg,
+            make_transport(Vec::new()),
+            StubAuth::new(),
+            FakeClock {
+                now: Rc::clone(&clk),
+            },
+        )?;
+        let rpid = eng.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid = eng.derive_guid(b"munio-psrp-pid", 1, 3)?;
+        let inv_nonce = eng.derive_invocation_nonce(1, 3)?;
+        let cmd_id = format_dotnet_guid_upper(&pid);
+        let cap_b64 = encode_server_psrp_b64(
+            1,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
+        )?;
+        let open_b64 = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        let ok_json = bound_json(
+            "Munio-InvokeTypedStep",
+            "target-win-01",
+            "step-hardening-extra",
+            &plan_digest.to_hex(),
+            &inv_nonce,
+            &[("status", JsonValue::String(String::from("failed")))],
+        )?;
+        let out_b64 = encode_server_psrp_b64(
+            3,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+                rpid,
+                pid,
+                format!("<S>{}</S>", escape_xml_text(&ok_json)?),
+            )?,
+        )?;
+        let done_b64 = encode_server_psrp_b64(
+            4,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid,
+                pid,
+                String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            )?,
+        )?;
+        eng.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>sh-grace</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_b64}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_b64}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cmd_id}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id}\">{out_b64}</rsp:Stream><rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id}\">{done_b64}</rsp:Stream><rsp:CommandState CommandId=\"{cmd_id}\" State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done\"/></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("<rsp:SignalResponse/>")),
+            // Delete fails with HTTP 500 -> recorded as orphaned shell on release!
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ];
+        eng.transport.advance_clock_on_post = Some((
+            Rc::clone(&clk),
+            vec![
+                Duration::from_secs(12), // Create within 10s + 5s grace
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+            ],
+        ));
+        let mut sess = eng.acquire(&appraisal, &cred)?;
+        assert_eq!(
+            eng.transport.seen_deadlines[0],
+            t0 + Duration::from_secs(10) + EXCHANGE_RESPONSE_GRACE
+        );
+        // Open Receive gets min(t0+12 + 15, t0+12 + 120) = t0 + 27s (strictly < wall deadline).
+        assert_eq!(
+            eng.transport.seen_deadlines[1],
+            t0 + Duration::from_secs(12 + 10) + EXCHANGE_RESPONSE_GRACE
+        );
+        assert_eq!(
+            eng.execute_step(&mut sess, &step_input)?,
+            ConnectorStepResult::Failed
+        );
+        // Pipeline Receive also gets op_timeout + grace (strictly < 120s wall deadline).
+        assert_eq!(
+            eng.transport.seen_deadlines[3],
+            t0 + Duration::from_secs(12 + 10) + EXCHANGE_RESPONSE_GRACE
+        );
+        eng.release(sess);
+        let orphans = eng.take_orphaned_shells();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].shell_id.as_deref(), Some("sh-grace"));
+        assert_eq!(orphans[0].reason, "release_delete_failed");
+        assert!(eng.orphaned_shells().is_empty());
+
+        // 2. Mid-session HTTP 401/403 marks connection unusable (skipping follow-up Signal/Delete)
+        //    and records an orphaned shell.
+        for status_line in [
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let mut eng_auth = WinRmConnector::new(
+                WinRmConnectorConfig::new(
+                    ep.clone(),
+                    cert_auth.clone(),
+                    JeaEndpointPolicy::default_powershell(),
+                    MAX_PSRP_FRAGMENT_BYTES,
+                    DEFAULT_MAX_RECEIVE_ROUNDS,
+                    SecretBytes::from_array([0x62; 32]),
+                )?,
+                make_transport(Vec::new()),
+                StubAuth::new(),
+            )?;
+            let rpid_a = eng_auth.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+            let cap_a = encode_server_psrp_b64(
+                1,
+                &PsrpMessage::new(
+                    crate::psrp::PSRP_DESTINATION_CLIENT,
+                    crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                    [0u8; 16],
+                    [0u8; 16],
+                    String::from(
+                        "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+                    ),
+                )?,
+            )?;
+            let open_a = encode_server_psrp_b64(
+                2,
+                &PsrpMessage::new(
+                    crate::psrp::PSRP_DESTINATION_CLIENT,
+                    crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                    rpid_a,
+                    [0u8; 16],
+                    String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+                )?,
+            )?;
+            eng_auth.transport.responses = vec![
+                soap_ok_resp(wrap_soap(
+                    "<rsp:Shell><rsp:ShellId>sh-auth-drop</rsp:ShellId></rsp:Shell>",
+                )),
+                soap_ok_resp(wrap_soap(&format!(
+                    "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_a}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_a}</rsp:Stream></rsp:ReceiveResponse>"
+                ))),
+                status_line.as_bytes().to_vec(),
+            ];
+            let mut sess_a = eng_auth.acquire(&appraisal, &cred)?;
+            assert_eq!(
+                eng_auth.execute_step(&mut sess_a, &step_input)?,
+                ConnectorStepResult::ConnectionLost
+            );
+            // Connection marked unusable on 401/403 so neither Signal nor Delete is sent.
+            assert_eq!(eng_auth.transport.seen_envelopes.len(), 3);
+            assert_eq!(eng_auth.orphaned_shells().len(), 1);
+            assert_eq!(
+                eng_auth.orphaned_shells()[0].shell_id.as_deref(),
+                Some("sh-auth-drop")
+            );
+            assert_eq!(eng_auth.orphaned_shells()[0].reason, "retire_conn_unusable");
+            eng_auth.release(sess_a);
+        }
+
+        // 3. Shell-level ReceiveResponse with CommandState fails closed and deletes/tracks shell.
+        let mut eng_shell_cs = WinRmConnector::new(
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                cert_auth.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                SecretBytes::from_array([0x63; 32]),
+            )?,
+            make_transport(vec![
+                soap_ok_resp(wrap_soap(
+                    "<rsp:Shell><rsp:ShellId>sh-bad-cs</rsp:ShellId></rsp:Shell>",
+                )),
+                soap_ok_resp(wrap_soap(
+                    "<rsp:ReceiveResponse><rsp:CommandState CommandId=\"cmd-x\" State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running\"/></rsp:ReceiveResponse>",
+                )),
+                soap_ok_resp(wrap_soap("")),
+            ]),
+            StubAuth::new(),
+        )?;
+        assert!(eng_shell_cs.acquire(&appraisal, &cred).is_err());
+        assert!(eng_shell_cs.orphaned_shells().is_empty());
+
+        // 4. Pipeline ReceiveResponse with mismatched or missing CommandState/@CommandId fails closed.
+        for bad_cs in [
+            "<rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running\"/>",
+            "<rsp:CommandState CommandId=\"wrong-cmd\" State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running\"/>",
+        ] {
+            let mut eng_pipe_cs = WinRmConnector::new(
+                WinRmConnectorConfig::new(
+                    ep.clone(),
+                    cert_auth.clone(),
+                    JeaEndpointPolicy::default_powershell(),
+                    MAX_PSRP_FRAGMENT_BYTES,
+                    DEFAULT_MAX_RECEIVE_ROUNDS,
+                    SecretBytes::from_array([0x64; 32]),
+                )?,
+                make_transport(Vec::new()),
+                StubAuth::new(),
+            )?;
+            let rpid_p = eng_pipe_cs.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+            let pid_p = eng_pipe_cs.derive_guid(b"munio-psrp-pid", 1, 3)?;
+            let cid_p = format_dotnet_guid_upper(&pid_p);
+            let cap_p = encode_server_psrp_b64(
+                1,
+                &PsrpMessage::new(
+                    crate::psrp::PSRP_DESTINATION_CLIENT,
+                    crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                    [0u8; 16],
+                    [0u8; 16],
+                    String::from(
+                        "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+                    ),
+                )?,
+            )?;
+            let open_p = encode_server_psrp_b64(
+                2,
+                &PsrpMessage::new(
+                    crate::psrp::PSRP_DESTINATION_CLIENT,
+                    crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                    rpid_p,
+                    [0u8; 16],
+                    String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+                )?,
+            )?;
+            eng_pipe_cs.transport.responses = vec![
+                soap_ok_resp(wrap_soap(
+                    "<rsp:Shell><rsp:ShellId>sh-pipe-cs</rsp:ShellId></rsp:Shell>",
+                )),
+                soap_ok_resp(wrap_soap(&format!(
+                    "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_p}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_p}</rsp:Stream></rsp:ReceiveResponse>"
+                ))),
+                soap_ok_resp(wrap_soap(&format!(
+                    "<rsp:CommandResponse><rsp:CommandId>{cid_p}</rsp:CommandId></rsp:CommandResponse>"
+                ))),
+                soap_ok_resp(wrap_soap(&format!(
+                    "<rsp:ReceiveResponse>{bad_cs}</rsp:ReceiveResponse>"
+                ))),
+                soap_ok_resp(wrap_soap("<rsp:SignalResponse/>")),
+                soap_ok_resp(wrap_soap("")),
+            ];
+            let mut sess_p = eng_pipe_cs.acquire(&appraisal, &cred)?;
+            assert_eq!(
+                eng_pipe_cs.execute_step(&mut sess_p, &step_input)?,
+                ConnectorStepResult::ConnectionLost
+            );
+            assert!(sess_p.is_poisoned());
+            eng_pipe_cs.release(sess_p);
+        }
+
+        // 5. Create parse failure & orphan queue overflow cap are tracked cleanly.
+        let mut eng_ovf = WinRmConnector::new(
+            WinRmConnectorConfig::new(
+                ep,
+                cert_auth,
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                SecretBytes::from_array([0x65; 32]),
+            )?,
+            make_transport(vec![soap_ok_resp(wrap_soap("<rsp:Unexpected/>"))]),
+            StubAuth::new(),
+        )?;
+        assert!(eng_ovf.acquire(&appraisal, &cred).is_err());
+        assert_eq!(eng_ovf.orphaned_shells().len(), 1);
+        assert_eq!(eng_ovf.orphaned_shells()[0].shell_id, None);
+        assert_eq!(
+            eng_ovf.orphaned_shells()[0].reason,
+            "create_response_parse_failed"
+        );
+        for i in 0..(MAX_ORPHANED_SHELL_RECORDS + 3) {
+            eng_ovf.record_orphaned_shell(i as u64, None, "synthetic_overflow");
+        }
+        assert_eq!(eng_ovf.orphaned_shells().len(), MAX_ORPHANED_SHELL_RECORDS);
+        assert_eq!(eng_ovf.orphaned_shell_overflow_count(), 4);
+
         Ok(())
     }
 }

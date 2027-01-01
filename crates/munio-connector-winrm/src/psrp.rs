@@ -2,7 +2,7 @@
 //! 40-byte message headers, and RunspacePool / Pipeline state machines.
 
 use crate::error::WinRmError;
-use crate::xml::{XmlDocument, parse_document};
+use crate::xml::{XmlDocument, parse_document_without_bom};
 
 /// Fixed binary header size of an `[MS-PSRP]` fragment (`object_id[8] || fragment_id[8] ||
 /// flags[1] || blob_length[4]`).
@@ -21,8 +21,18 @@ pub const PSRP_FLAG_END: u8 = 0x02;
 /// Mask of valid fragment flag bits (bits `2..=7` are reserved and MUST be zero).
 const PSRP_VALID_FLAGS_MASK: u8 = 0x03;
 
-/// Maximum admitted payload bytes in a single PSRP fragment (`64 KiB`).
+/// Maximum outbound payload bytes produced in a single PSRP fragment (`64 KiB`).
 pub const MAX_PSRP_FRAGMENT_BYTES: usize = 64 * 1024;
+
+/// Maximum inbound payload bytes admitted in a single PSRP fragment received from a peer.
+///
+/// Windows WinRM servers commonly emit single-fragment `[MS-PSRP]` frames larger than `64 KiB`
+/// when `MaxEnvelopeSizekb` is `512 KiB`. Bounding inbound fragments to the maximum raw payload
+/// that can fit inside a Base64-encoded [`crate::wsman::MAX_WSMAN_ENVELOPE_BYTES`] envelope
+/// minus [`PSRP_FRAGMENT_HEADER_BYTES`] interoperates cleanly while keeping per-fragment memory
+/// strictly bounded.
+pub const MAX_INBOUND_PSRP_FRAGMENT_BYTES: usize =
+    (crate::wsman::MAX_WSMAN_ENVELOPE_BYTES / 4) * 3 - PSRP_FRAGMENT_HEADER_BYTES;
 
 /// Maximum admitted reassembled PSRP message size (`512 KiB`).
 pub const MAX_PSRP_MESSAGE_BYTES: usize = 512 * 1024;
@@ -32,6 +42,12 @@ pub const MAX_INFLIGHT_OBJECTS: usize = 16;
 
 /// Maximum fragments admitted for a single PSRP object.
 pub const MAX_FRAGMENTS_PER_OBJECT: u64 = 128;
+
+/// Maximum fragments admitted in a single decoded WS-Man `<rsp:Stream>` chunk across distinct
+/// objects (`4,096`), preventing stream-level chunk caps from prematurely rejecting valid batches
+/// of many small single-fragment PSRP objects while [`PsrpReassembler`] still enforces
+/// [`MAX_FRAGMENTS_PER_OBJECT`] per object.
+pub const MAX_FRAGMENTS_PER_STREAM_CHUNK: usize = 4_096;
 
 /// Maximum cumulative buffered bytes across all in-flight objects in [`PsrpReassembler`].
 pub const MAX_REASSEMBLER_BUFFER_BYTES: usize = 1024 * 1024;
@@ -410,14 +426,15 @@ impl PsrpFragment {
     /// # Errors
     ///
     /// Returns [`WinRmError::Psrp`] if `object_id == 0`, reserved flag bits are set, `data` is
-    /// empty or exceeds [`MAX_PSRP_FRAGMENT_BYTES`], or `START` is set on `fragment_id > 0`.
+    /// empty or exceeds [`MAX_INBOUND_PSRP_FRAGMENT_BYTES`], or `START` is set on
+    /// `fragment_id > 0`.
     pub fn encode(&self) -> Result<Vec<u8>, WinRmError> {
         validate_fragment_header(
             self.object_id,
             self.fragment_id,
             self.flags,
             self.data.len(),
-            MAX_PSRP_FRAGMENT_BYTES,
+            MAX_INBOUND_PSRP_FRAGMENT_BYTES,
         )?;
         let blob_len = u32::try_from(self.data.len())
             .map_err(|_| WinRmError::Psrp("psrp fragment length exceeds u32"))?;
@@ -437,7 +454,7 @@ impl PsrpFragment {
     /// Returns [`WinRmError::Psrp`] if the frame is truncated, has trailing bytes, or violates
     /// fragment header invariants.
     pub fn decode_single(bytes: &[u8]) -> Result<Self, WinRmError> {
-        let (frag, consumed) = decode_fragment_prefix(bytes, MAX_PSRP_FRAGMENT_BYTES)?;
+        let (frag, consumed) = decode_fragment_prefix(bytes, MAX_INBOUND_PSRP_FRAGMENT_BYTES)?;
         if consumed != bytes.len() {
             return Err(WinRmError::Psrp(
                 "trailing bytes after single psrp fragment",
@@ -518,7 +535,7 @@ pub(crate) fn decode_fragment_prefix(
 /// # Errors
 ///
 /// Returns [`WinRmError::Psrp`] if the stream is empty, truncated, exceeds
-/// [`MAX_FRAGMENTS_PER_OBJECT`], or contains an invalid fragment.
+/// [`MAX_FRAGMENTS_PER_STREAM_CHUNK`], or contains an invalid fragment.
 pub fn decode_fragment_stream(bytes: &[u8]) -> Result<Vec<PsrpFragment>, WinRmError> {
     if bytes.is_empty() {
         return Err(WinRmError::Psrp("empty psrp fragment stream"));
@@ -526,12 +543,13 @@ pub fn decode_fragment_stream(bytes: &[u8]) -> Result<Vec<PsrpFragment>, WinRmEr
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset < bytes.len() {
-        if out.len() >= usize::try_from(MAX_FRAGMENTS_PER_OBJECT).unwrap_or(128) {
+        if out.len() >= MAX_FRAGMENTS_PER_STREAM_CHUNK {
             return Err(WinRmError::Psrp(
                 "psrp fragment stream exceeds fragment cap",
             ));
         }
-        let (frag, consumed) = decode_fragment_prefix(&bytes[offset..], MAX_PSRP_FRAGMENT_BYTES)?;
+        let (frag, consumed) =
+            decode_fragment_prefix(&bytes[offset..], MAX_INBOUND_PSRP_FRAGMENT_BYTES)?;
         out.push(frag);
         offset += consumed;
     }
@@ -734,7 +752,7 @@ impl PsrpReassembler {
             frag.fragment_id,
             frag.flags,
             frag.data.len(),
-            MAX_PSRP_FRAGMENT_BYTES,
+            MAX_INBOUND_PSRP_FRAGMENT_BYTES,
         )?;
         if self.is_completed_or_retired(frag.object_id) {
             return Err(WinRmError::Psrp(
@@ -937,7 +955,7 @@ impl PsrpMessage {
                 "psrp message exceeds MAX_PSRP_MESSAGE_BYTES",
             ));
         }
-        let xml = parse_document(data_xml.as_bytes())?;
+        let xml = parse_document_without_bom(data_xml.as_bytes())?;
         Ok(Self {
             destination,
             message_type,
@@ -1753,6 +1771,7 @@ fn extract_clixml_string(doc: &XmlDocument) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xml::parse_document;
 
     const RPID: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     const PID: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -3801,6 +3820,97 @@ mod tests {
             b"<Obj xmlns=\"urn:evil\"><MS><S N=\"MessageData\">spoof</S></MS></Obj>",
         )?;
         assert_eq!(extract_information_record_message(&bad_info), None);
+
+        // Inbound PSRP fragments larger than outbound MAX_PSRP_FRAGMENT_BYTES (64 KiB) up to
+        // MAX_INBOUND_PSRP_FRAGMENT_BYTES are admitted, while MAX_INBOUND_PSRP_FRAGMENT_BYTES + 1
+        // is rejected.
+        assert_eq!(
+            MAX_INBOUND_PSRP_FRAGMENT_BYTES,
+            (crate::wsman::MAX_WSMAN_ENVELOPE_BYTES / 4) * 3 - PSRP_FRAGMENT_HEADER_BYTES
+        );
+        let large_inbound = PsrpFragment {
+            object_id: 1,
+            fragment_id: 0,
+            flags: PSRP_FLAG_START | PSRP_FLAG_END,
+            data: vec![0x5Au8; MAX_INBOUND_PSRP_FRAGMENT_BYTES],
+        };
+        let encoded_large = large_inbound.encode()?;
+        let decoded_large = PsrpFragment::decode_single(&encoded_large)?;
+        assert_eq!(decoded_large.data.len(), MAX_INBOUND_PSRP_FRAGMENT_BYTES);
+        let stream_large = decode_fragment_stream(&encoded_large)?;
+        assert_eq!(stream_large.len(), 1);
+        let mut r_large = PsrpReassembler::new();
+        let assembled_large = r_large.push(decoded_large)?;
+        assert_eq!(
+            assembled_large.as_ref().map(Vec::len),
+            Some(MAX_INBOUND_PSRP_FRAGMENT_BYTES)
+        );
+        let oversized_inbound = PsrpFragment {
+            object_id: 2,
+            fragment_id: 0,
+            flags: PSRP_FLAG_START | PSRP_FLAG_END,
+            data: vec![0x5Au8; MAX_INBOUND_PSRP_FRAGMENT_BYTES + 1],
+        };
+        assert!(oversized_inbound.encode().is_err());
+
+        // Stream chunk cap admits >128 distinct single-fragment objects up to
+        // MAX_FRAGMENTS_PER_STREAM_CHUNK and rejects MAX_FRAGMENTS_PER_STREAM_CHUNK + 1.
+        let mut batch_stream = Vec::new();
+        for obj_id in 1..=u64::try_from(MAX_FRAGMENTS_PER_STREAM_CHUNK)
+            .map_err(|_| WinRmError::Psrp("u64 conversion"))?
+        {
+            let f = PsrpFragment {
+                object_id: obj_id,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![0x01],
+            }
+            .encode()?;
+            batch_stream.extend_from_slice(&f);
+        }
+        let decoded_batch = decode_fragment_stream(&batch_stream)?;
+        assert_eq!(decoded_batch.len(), MAX_FRAGMENTS_PER_STREAM_CHUNK);
+        let extra_frag = PsrpFragment {
+            object_id: u64::try_from(MAX_FRAGMENTS_PER_STREAM_CHUNK + 1)
+                .map_err(|_| WinRmError::Psrp("u64 conversion"))?,
+            fragment_id: 0,
+            flags: PSRP_FLAG_START | PSRP_FLAG_END,
+            data: vec![0x01],
+        }
+        .encode()?;
+        batch_stream.extend_from_slice(&extra_frag);
+        assert_eq!(
+            decode_fragment_stream(&batch_stream),
+            Err(WinRmError::Psrp(
+                "psrp fragment stream exceeds fragment cap"
+            ))
+        );
+
+        // PsrpMessage::new rejects any leading UTF-8 BOM in data_xml, and PsrpMessage::decode
+        // strips at most one leading UTF-8 BOM and rejects a double BOM.
+        assert!(
+            PsrpMessage::new(
+                PSRP_DESTINATION_CLIENT,
+                PSRP_MSG_PIPELINE_OUTPUT,
+                RPID,
+                PID,
+                String::from("\u{FEFF}<S>bom</S>"),
+            )
+            .is_err()
+        );
+        let mut double_bom_wire = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_PIPELINE_OUTPUT,
+            RPID,
+            PID,
+            String::from("<S>ok</S>"),
+        )?
+        .encode();
+        double_bom_wire.splice(
+            PSRP_MESSAGE_HEADER_BYTES..PSRP_MESSAGE_HEADER_BYTES,
+            [0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF],
+        );
+        assert!(PsrpMessage::decode(&double_bom_wire).is_err());
 
         Ok(())
     }

@@ -600,17 +600,31 @@ pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinR
                         "Kerberos v5 GSS-API token missing RFC 4121 TOK_ID",
                     ));
                 };
-                if after_oid.len() < 3 {
+                let expected_app_tag = match [tok_hi, tok_lo] {
+                    [0x01, 0x00] => 0x6E,
+                    [0x02, 0x00] => 0x6F,
+                    _ => {
+                        return Err(WinRmError::AuthFailed(
+                            "Kerberos v5 GSS-API token carries unsupported RFC 4121 TOK_ID",
+                        ));
+                    }
+                };
+                let inner_slice = &after_oid[2..];
+                if inner_slice.is_empty() {
                     return Err(WinRmError::AuthFailed(
                         "Kerberos v5 GSS-API token has empty inner payload",
                     ));
                 }
-                match [tok_hi, tok_lo] {
-                    [0x01, 0x00] => Ok(NegotiateTokenKind::KerberosApReq),
-                    [0x02, 0x00] => Ok(NegotiateTokenKind::KerberosApRep),
-                    _ => Err(WinRmError::AuthFailed(
-                        "Kerberos v5 GSS-API token carries unsupported RFC 4121 TOK_ID",
-                    )),
+                let (inner_tag, inner_body) = parse_der_exact_tlv(inner_slice)?;
+                if inner_tag != expected_app_tag || inner_body.is_empty() {
+                    return Err(WinRmError::AuthFailed(
+                        "Kerberos v5 GSS-API token inner ASN.1 element does not match TOK_ID",
+                    ));
+                }
+                if expected_app_tag == 0x6E {
+                    Ok(NegotiateTokenKind::KerberosApReq)
+                } else {
+                    Ok(NegotiateTokenKind::KerberosApRep)
                 }
             } else {
                 Err(WinRmError::AuthFailed(
@@ -1714,24 +1728,50 @@ mod tests {
             None
         );
 
-        // 2. Direct Kerberos v5 & MS Kerberos v5 GSS-API 0x60 tokens (exact 3-byte TOK_ID+body
-        //    minimum accepted; 2-byte TOK_ID without body or empty payload rejected).
+        // 2. Direct Kerberos v5 & MS Kerberos v5 GSS-API 0x60 tokens require a complete canonical
+        //    DER TLV matching the RFC 4121 TOK_ID application tag (`0x6E` AP-REQ, `0x6F` AP-REP)
+        //    with non-empty body and zero trailing bytes.
         for krb_oid in [KRB5_OID_DER, MS_KRB5_OID_DER] {
-            let mut min_ok_tok = krb_oid.to_vec();
-            min_ok_tok.extend_from_slice(&[0x01, 0x00, 0x6E]);
+            let mut ok_ap_req = krb_oid.to_vec();
+            ok_ap_req.extend_from_slice(&[0x01, 0x00, 0x6E, 0x01, 0x00]);
             assert_eq!(
-                classify_negotiate_token(&tlv(0x60, &min_ok_tok))?,
+                classify_negotiate_token(&tlv(0x60, &ok_ap_req))?,
                 NegotiateTokenKind::KerberosApReq
             );
-            let mut tok_id_only = krb_oid.to_vec();
-            tok_id_only.extend_from_slice(&[0x01, 0x00]);
-            assert!(matches!(
-                classify_negotiate_token(&tlv(0x60, &tok_id_only)),
-                Err(WinRmError::AuthFailed(_))
-            ));
-            let mut ok_tok = krb_oid.to_vec();
-            ok_tok.extend_from_slice(&[0x01, 0x00, 0x6E, 0x01, 0x00]);
-            assert_eq!(inspect_spnego_neg_state(&tlv(0x60, &ok_tok))?, None);
+            assert_eq!(inspect_spnego_neg_state(&tlv(0x60, &ok_ap_req))?, None);
+
+            let mut ok_ap_rep = krb_oid.to_vec();
+            ok_ap_rep.extend_from_slice(&[0x02, 0x00, 0x6F, 0x01, 0x00]);
+            assert_eq!(
+                classify_negotiate_token(&tlv(0x60, &ok_ap_rep))?,
+                NegotiateTokenKind::KerberosApRep
+            );
+
+            for bad_tail in [
+                // Missing inner DER TLV or truncated header
+                &[0x01u8, 0x00][..],
+                &[0x01, 0x00, 0x6E][..],
+                &[0x01, 0x00, 0x6E, 0x00][..],
+                &[0x01, 0x00, 0x6E, 0x02, 0x00][..],
+                // Non-minimal DER length (`0x81 0x01` instead of `0x01`)
+                &[0x01, 0x00, 0x6E, 0x81, 0x01, 0x00][..],
+                // Trailing garbage after canonical inner DER TLV
+                &[0x01, 0x00, 0x6E, 0x01, 0x00, 0xAA][..],
+                &[0x02, 0x00, 0x6F, 0x01, 0x00, 0xBB][..],
+                // Mismatched application tag vs TOK_ID (`0x6F` under AP-REQ, `0x6E` under AP-REP,
+                // or plain SEQUENCE `0x30`)
+                &[0x01, 0x00, 0x6F, 0x01, 0x00][..],
+                &[0x02, 0x00, 0x6E, 0x01, 0x00][..],
+                &[0x01, 0x00, 0x30, 0x01, 0x00][..],
+                &[0x02, 0x00, 0x6F, 0x00][..],
+            ] {
+                let mut malformed = krb_oid.to_vec();
+                malformed.extend_from_slice(bad_tail);
+                assert!(matches!(
+                    classify_negotiate_token(&tlv(0x60, &malformed)),
+                    Err(WinRmError::AuthFailed(_))
+                ));
+            }
             assert!(matches!(
                 inspect_spnego_neg_state(&tlv(0x60, &krb_oid)),
                 Err(WinRmError::AuthFailed(_))

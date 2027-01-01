@@ -5,7 +5,9 @@
 use munio_custody::secret::SecretVec;
 
 use crate::error::WinRmError;
-use crate::xml::{XmlDocument, XmlElement, escape_xml_attr, escape_xml_text, parse_document};
+use crate::xml::{
+    XmlDocument, XmlElement, escape_xml_attr, escape_xml_text, parse_document_with_text_limit,
+};
 
 /// Canonical WS-Man SOAP 1.2 content type required on every WinRM request and response.
 pub const WSMAN_SOAP_CONTENT_TYPE: &str = "application/soap+xml;charset=UTF-8";
@@ -19,6 +21,13 @@ pub const DEFAULT_PSRP_RESOURCE_URI: &str =
 
 /// Maximum admitted WS-Man SOAP envelope size in bytes (`512 KiB`).
 pub const MAX_WSMAN_ENVELOPE_BYTES: usize = 512 * 1024;
+
+/// Maximum admitted single XML text node size inside a WS-Man SOAP 1.2 envelope (`512 KiB`).
+///
+/// Base64-encoded `[MS-PSRP]` `<rsp:Stream>` and `<p:creationXml>` elements can exceed the
+/// generic `256 KiB` CLIXML text node limit while remaining bounded by
+/// [`MAX_WSMAN_ENVELOPE_BYTES`].
+pub const MAX_WSMAN_SOAP_TEXT_BYTES: usize = MAX_WSMAN_ENVELOPE_BYTES;
 
 /// Default WS-Man `<w:OperationTimeout>` duration in seconds (`PT60S`).
 pub const DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS: u32 = 60;
@@ -284,6 +293,8 @@ pub struct WsManReceiveResponse {
     pub streams: Vec<WsManStreamChunk>,
     /// Optional reported command state.
     pub command_state: Option<CommandState>,
+    /// Optional `CommandId` attribute carried on `<rsp:CommandState>`.
+    pub command_state_command_id: Option<String>,
 }
 
 fn validate_wsman_id(id: &str, field_err: &'static str) -> Result<(), WinRmError> {
@@ -785,7 +796,11 @@ fn parse_soap_body_and_check_fault(
             "inbound wsman SOAP envelope exceeds MAX_WSMAN_ENVELOPE_BYTES",
         ));
     }
-    let doc = parse_document(xml_bytes)?;
+    let doc = parse_document_with_text_limit(
+        xml_bytes,
+        MAX_WSMAN_ENVELOPE_BYTES,
+        MAX_WSMAN_SOAP_TEXT_BYTES,
+    )?;
     if !doc.root.has_ns(SOAP_ENV_NS, "Envelope") {
         return Err(WinRmError::WsMan(
             "SOAP response root is not SOAP 1.2 Envelope",
@@ -883,16 +898,13 @@ fn find_descendant_by_ns<'a>(
     None
 }
 
-fn find_shell_id_selector(elem: &XmlElement) -> Option<&XmlElement> {
+fn collect_shell_id_selectors<'a>(elem: &'a XmlElement, out: &mut Vec<&'a XmlElement>) {
     for child in &elem.children {
         if child.has_ns(WSMAN_NS, "Selector") && child.attr("Name") == Some("ShellId") {
-            return Some(child);
+            out.push(child);
         }
-        if let Some(found) = find_shell_id_selector(child) {
-            return Some(found);
-        }
+        collect_shell_id_selectors(child, out);
     }
-    None
 }
 
 fn sole_body_child<'a>(
@@ -965,13 +977,99 @@ pub fn parse_create_response(
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
         .ok_or(WinRmError::WsMan("Create response missing Body"))?;
-    let shell_id_elem = find_shell_id_selector(body)
-        .or_else(|| find_descendant_by_ns(body, RSP_NS, "ShellId"))
-        .ok_or(WinRmError::WsMan("Create response missing ShellId"))?;
-    let shell_id = shell_id_elem.simple_text()?.trim().to_owned();
-    validate_wsman_id(&shell_id, "invalid ShellId in Create response")?;
 
-    let creation_bytes = if let Some(elem) = find_descendant_by_ns(body, PSRP_NS, "creationXml") {
+    let mut resource_created: Option<&XmlElement> = None;
+    let mut shell_elem: Option<&XmlElement> = None;
+    let mut creation_xml_elem: Option<&XmlElement> = None;
+
+    for child in &body.children {
+        if child.has_ns(WST_NS, "ResourceCreated") {
+            if resource_created.is_some() {
+                return Err(WinRmError::WsMan(
+                    "Create response contains duplicate ResourceCreated element",
+                ));
+            }
+            resource_created = Some(child);
+        } else if child.has_ns(RSP_NS, "Shell") {
+            if shell_elem.is_some() {
+                return Err(WinRmError::WsMan(
+                    "Create response contains duplicate Shell element",
+                ));
+            }
+            shell_elem = Some(child);
+        } else if child.has_ns(PSRP_NS, "creationXml") {
+            if creation_xml_elem.is_some() {
+                return Err(WinRmError::WsMan(
+                    "Create response contains duplicate creationXml element",
+                ));
+            }
+            creation_xml_elem = Some(child);
+        } else {
+            return Err(WinRmError::WsMan(
+                "Create response Body contains unexpected child element",
+            ));
+        }
+    }
+
+    let mut shell_ids: Vec<String> = Vec::new();
+    if let Some(rc) = resource_created {
+        let mut selectors = Vec::new();
+        collect_shell_id_selectors(rc, &mut selectors);
+        if selectors.len() > 1 {
+            return Err(WinRmError::WsMan(
+                "Create response ResourceCreated contains duplicate ShellId selector",
+            ));
+        }
+        if let Some(sel) = selectors.first() {
+            let sid = sel.simple_text()?.trim().to_owned();
+            validate_wsman_id(&sid, "invalid ShellId in Create response")?;
+            shell_ids.push(sid);
+        }
+    }
+
+    if let Some(shell) = shell_elem {
+        if let Some(attr_sid) = shell.attr("ShellId") {
+            let sid = attr_sid.trim().to_owned();
+            validate_wsman_id(&sid, "invalid ShellId in Create response")?;
+            shell_ids.push(sid);
+        }
+        let sid_children = shell.children_by_ns(RSP_NS, "ShellId");
+        if sid_children.len() > 1 {
+            return Err(WinRmError::WsMan(
+                "Create response Shell contains duplicate ShellId element",
+            ));
+        }
+        if let Some(sid_elem) = sid_children.first() {
+            let sid = sid_elem.simple_text()?.trim().to_owned();
+            validate_wsman_id(&sid, "invalid ShellId in Create response")?;
+            shell_ids.push(sid);
+        }
+        let creation_children = shell.children_by_ns(PSRP_NS, "creationXml");
+        if creation_children.len() > 1 {
+            return Err(WinRmError::WsMan(
+                "Create response contains duplicate creationXml element",
+            ));
+        }
+        if let Some(cx) = creation_children.first() {
+            if creation_xml_elem.is_some() {
+                return Err(WinRmError::WsMan(
+                    "Create response contains duplicate creationXml element",
+                ));
+            }
+            creation_xml_elem = Some(*cx);
+        }
+    }
+
+    let Some(shell_id) = shell_ids.first().cloned() else {
+        return Err(WinRmError::WsMan("Create response missing ShellId"));
+    };
+    if shell_ids.iter().skip(1).any(|other| other != &shell_id) {
+        return Err(WinRmError::WsMan(
+            "conflicting ShellId values in Create response",
+        ));
+    }
+
+    let creation_bytes = if let Some(elem) = creation_xml_elem {
         let trimmed = elem.simple_text()?.trim();
         if trimmed.is_empty() {
             None
@@ -1064,46 +1162,73 @@ pub fn parse_receive_response(
     )?;
 
     let mut streams = Vec::new();
-    for stream_elem in resp.children_by_ns(RSP_NS, "Stream") {
-        let name = stream_elem
-            .attr("Name")
-            .ok_or(WinRmError::WsMan(
-                "ReceiveResponse Stream missing Name attribute",
-            ))?
-            .to_owned();
-        let command_id = stream_elem.attr("CommandId").map(str::to_owned);
-        let trimmed = stream_elem.simple_text()?.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let bytes = decode_base64_strict(trimmed)
-            .map_err(|_| WinRmError::WsMan("invalid base64 in ReceiveResponse Stream"))?;
-        streams.push(WsManStreamChunk {
-            name,
-            command_id,
-            bytes,
-        });
-    }
+    let mut command_state: Option<CommandState> = None;
+    let mut command_state_command_id: Option<String> = None;
 
-    let command_state = if let Some(cs) = resp.child_by_ns(RSP_NS, "CommandState") {
-        let state_uri = cs
-            .attr("State")
-            .ok_or(WinRmError::WsMan("CommandState missing State attribute"))?;
-        match state_uri {
-            COMMAND_STATE_DONE => Some(CommandState::Done),
-            COMMAND_STATE_RUNNING => Some(CommandState::Running),
-            COMMAND_STATE_PENDING => Some(CommandState::Pending),
-            _ => {
-                return Err(WinRmError::WsMan("unrecognized CommandState URI"));
+    for child in &resp.children {
+        if child.has_ns(RSP_NS, "Stream") {
+            let name = child
+                .attr("Name")
+                .ok_or(WinRmError::WsMan(
+                    "ReceiveResponse Stream missing Name attribute",
+                ))?
+                .to_owned();
+            let command_id = match child.attr("CommandId") {
+                Some(raw_cid) => {
+                    validate_wsman_id(raw_cid, "invalid CommandId in ReceiveResponse Stream")?;
+                    Some(raw_cid.to_owned())
+                }
+                None => None,
+            };
+            let trimmed = child.simple_text()?.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            let bytes = decode_base64_strict(trimmed)
+                .map_err(|_| WinRmError::WsMan("invalid base64 in ReceiveResponse Stream"))?;
+            streams.push(WsManStreamChunk {
+                name,
+                command_id,
+                bytes,
+            });
+        } else if child.has_ns(RSP_NS, "CommandState") {
+            if command_state.is_some() {
+                return Err(WinRmError::WsMan(
+                    "ReceiveResponse contains duplicate CommandState",
+                ));
+            }
+            let state_uri = child
+                .attr("State")
+                .ok_or(WinRmError::WsMan("CommandState missing State attribute"))?;
+            command_state = match state_uri {
+                COMMAND_STATE_DONE => Some(CommandState::Done),
+                COMMAND_STATE_RUNNING => Some(CommandState::Running),
+                COMMAND_STATE_PENDING => Some(CommandState::Pending),
+                _ => {
+                    return Err(WinRmError::WsMan("unrecognized CommandState URI"));
+                }
+            };
+            command_state_command_id = match child.attr("CommandId") {
+                Some(raw_cid) => {
+                    validate_wsman_id(
+                        raw_cid,
+                        "invalid CommandId in ReceiveResponse CommandState",
+                    )?;
+                    Some(raw_cid.to_owned())
+                }
+                None => None,
+            };
+        } else {
+            return Err(WinRmError::WsMan(
+                "ReceiveResponse contains unexpected child element",
+            ));
         }
-    } else {
-        None
-    };
+    }
 
     Ok(WsManReceiveResponse {
         streams,
         command_state,
+        command_state_command_id,
     })
 }
 
@@ -1241,7 +1366,7 @@ mod tests {
 </s:Envelope>"
             )
         );
-        let parsed_id_req = parse_document(&id_env)?;
+        let parsed_id_req = crate::xml::parse_document(&id_env)?;
         assert!(parsed_id_req.root.has_ns(SOAP_ENV_NS, "Envelope"));
         assert!(
             parsed_id_req
@@ -1511,6 +1636,7 @@ mod tests {
                     bytes: b"frag-bytes".to_vec(),
                 }],
                 command_state: Some(CommandState::Done),
+                command_state_command_id: None,
             }
         );
 
@@ -1914,6 +2040,224 @@ mod tests {
             parse_soap_body_and_check_fault(two_relates_to.as_bytes(), None),
             Err(WinRmError::WsMan(
                 "SOAP response contains duplicate RelatesTo headers"
+            ))
+        );
+
+        // Large (> 256 KiB) Base64 Stream text node inside a valid <= 512 KiB SOAP envelope.
+        let big_raw = vec![0xA5u8; 240 * 1024];
+        let big_b64 = encode_base64_strict(&big_raw);
+        assert!(big_b64.len() > 256 * 1024);
+        let big_recv = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:big</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse>\
+            <rsp:Stream Name=\"stdout\" CommandId=\"cmd-big\">{big_b64}</rsp:Stream>\
+            <rsp:CommandState CommandId=\"cmd-big\" State=\"{COMMAND_STATE_RUNNING}\"/>\
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert!(big_recv.len() <= MAX_WSMAN_ENVELOPE_BYTES);
+        let parsed_big = parse_receive_response(big_recv.as_bytes(), "uuid:big")?;
+        assert_eq!(parsed_big.streams.len(), 1);
+        assert_eq!(parsed_big.streams[0].bytes.len(), big_raw.len());
+        assert_eq!(parsed_big.command_state, Some(CommandState::Running));
+        assert_eq!(
+            parsed_big.command_state_command_id.as_deref(),
+            Some("cmd-big")
+        );
+
+        // Strict CreateResponse grammar: dual matching ShellId accepted; conflicting/duplicate/unexpected rejected.
+        let dual_match = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c1</a:RelatesTo></s:Header><s:Body>\
+            <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-1</w:Selector></w:SelectorSet></x:ResourceCreated>\
+            <rsp:Shell ShellId=\"sh-1\"><rsp:ShellId>sh-1</rsp:ShellId><rsp:Owner>CONTOSO\\svc</rsp:Owner></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dual_match.as_bytes(), "uuid:c1")?.shell_id,
+            "sh-1"
+        );
+
+        let conflicting_sid = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c2</a:RelatesTo></s:Header><s:Body>\
+            <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-a</w:Selector></w:SelectorSet></x:ResourceCreated>\
+            <rsp:Shell><rsp:ShellId>sh-b</rsp:ShellId></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(conflicting_sid.as_bytes(), "uuid:c2"),
+            Err(WinRmError::WsMan(
+                "conflicting ShellId values in Create response"
+            ))
+        );
+
+        let dup_rc = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c3</a:RelatesTo></s:Header><s:Body>\
+            <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-1</w:Selector></w:SelectorSet></x:ResourceCreated>\
+            <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-1</w:Selector></w:SelectorSet></x:ResourceCreated>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_rc.as_bytes(), "uuid:c3"),
+            Err(WinRmError::WsMan(
+                "Create response contains duplicate ResourceCreated element"
+            ))
+        );
+
+        let dup_shell = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c4</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_shell.as_bytes(), "uuid:c4"),
+            Err(WinRmError::WsMan(
+                "Create response contains duplicate Shell element"
+            ))
+        );
+
+        let dup_creation_xml = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c5</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId><p:creationXml>AA==</p:creationXml></rsp:Shell>\
+            <p:creationXml>AA==</p:creationXml>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_creation_xml.as_bytes(), "uuid:c5"),
+            Err(WinRmError::WsMan(
+                "Create response contains duplicate creationXml element"
+            ))
+        );
+
+        let unexpected_create_child = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c6</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
+            <rsp:Smuggled/>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(unexpected_create_child.as_bytes(), "uuid:c6"),
+            Err(WinRmError::WsMan(
+                "Create response Body contains unexpected child element"
+            ))
+        );
+
+        let dup_selector = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c7</a:RelatesTo></s:Header><s:Body>\
+            <x:ResourceCreated><w:SelectorSet>\
+            <w:Selector Name=\"ShellId\">sh-1</w:Selector>\
+            <w:Selector Name=\"ShellId\">sh-1</w:Selector>\
+            </w:SelectorSet></x:ResourceCreated>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_selector.as_bytes(), "uuid:c7"),
+            Err(WinRmError::WsMan(
+                "Create response ResourceCreated contains duplicate ShellId selector"
+            ))
+        );
+
+        let dup_shell_id_elem = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c8</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_shell_id_elem.as_bytes(), "uuid:c8"),
+            Err(WinRmError::WsMan(
+                "Create response Shell contains duplicate ShellId element"
+            ))
+        );
+
+        let dup_body_creation = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c9</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
+            <p:creationXml>AA==</p:creationXml><p:creationXml>AA==</p:creationXml>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_body_creation.as_bytes(), "uuid:c9"),
+            Err(WinRmError::WsMan(
+                "Create response contains duplicate creationXml element"
+            ))
+        );
+
+        let dup_shell_creation = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c10</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId><p:creationXml>AA==</p:creationXml><p:creationXml>AA==</p:creationXml></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_create_response(dup_shell_creation.as_bytes(), "uuid:c10"),
+            Err(WinRmError::WsMan(
+                "Create response contains duplicate creationXml element"
+            ))
+        );
+
+        // Strict ReceiveResponse grammar: unexpected child, duplicate CommandState, invalid CommandId.
+        let unexpected_recv_child = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:r1</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse><rsp:Unexpected/></rsp:ReceiveResponse>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_receive_response(unexpected_recv_child.as_bytes(), "uuid:r1"),
+            Err(WinRmError::WsMan(
+                "ReceiveResponse contains unexpected child element"
+            ))
+        );
+
+        let dup_cmd_state = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:r2</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse>\
+            <rsp:CommandState CommandId=\"cmd-1\" State=\"{COMMAND_STATE_RUNNING}\"/>\
+            <rsp:CommandState CommandId=\"cmd-1\" State=\"{COMMAND_STATE_DONE}\"/>\
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_receive_response(dup_cmd_state.as_bytes(), "uuid:r2"),
+            Err(WinRmError::WsMan(
+                "ReceiveResponse contains duplicate CommandState"
+            ))
+        );
+
+        let bad_cs_cid = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:r3</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse>\
+            <rsp:CommandState CommandId=\"bad cmd!\" State=\"{COMMAND_STATE_DONE}\"/>\
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_receive_response(bad_cs_cid.as_bytes(), "uuid:r3"),
+            Err(WinRmError::Validation(
+                "invalid CommandId in ReceiveResponse CommandState"
+            ))
+        );
+
+        let bad_stream_cid = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:r4</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse>\
+            <rsp:Stream Name=\"stdout\" CommandId=\"bad cmd!\">AA==</rsp:Stream>\
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_receive_response(bad_stream_cid.as_bytes(), "uuid:r4"),
+            Err(WinRmError::Validation(
+                "invalid CommandId in ReceiveResponse Stream"
             ))
         );
         Ok(())

@@ -249,8 +249,8 @@ pub fn escape_xml_attr(raw: &str) -> Result<String, WinRmError> {
     Ok(out)
 }
 
-/// Parse a bounded, DTD-free XML 1.0 document from raw UTF-8 bytes (stripping an optional leading
-/// UTF-8 BOM `0xEF 0xBB 0xBF`).
+/// Parse a bounded, DTD-free XML 1.0 document from raw UTF-8 bytes (stripping at most one
+/// optional leading UTF-8 BOM `0xEF 0xBB 0xBF`).
 ///
 /// # Errors
 ///
@@ -271,6 +271,52 @@ pub fn parse_document(input: &[u8]) -> Result<XmlDocument, WinRmError> {
             max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
             max_retained_bytes: MAX_XML_RETAINED_BYTES,
         },
+        true,
+    )
+}
+
+/// Parse a bounded, DTD-free XML 1.0 document that must NOT carry a leading UTF-8 BOM (used by
+/// `[MS-PSRP]` after the message decoder has already stripped at most one optional leading BOM).
+pub(crate) fn parse_document_without_bom(input: &[u8]) -> Result<XmlDocument, WinRmError> {
+    parse_document_with_budget(
+        input,
+        XmlParseLimits {
+            max_bytes: MAX_XML_BYTES,
+            max_depth: MAX_XML_DEPTH,
+            max_elements: MAX_XML_ELEMENTS,
+            max_attrs: MAX_XML_ATTRS_PER_ELEMENT,
+            max_name_bytes: MAX_XML_NAME_BYTES,
+            max_text_bytes: MAX_XML_TEXT_BYTES,
+            max_ns_uri_bytes: MAX_XML_NAMESPACE_URI_BYTES,
+            max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
+            max_retained_bytes: MAX_XML_RETAINED_BYTES,
+        },
+        false,
+    )
+}
+
+/// Parse a bounded, DTD-free WS-Man SOAP 1.2 XML document with explicit envelope byte and single
+/// text-node limits derived from the negotiated WS-Man `MaxEnvelopeSize` (keeping CLIXML parsing
+/// on the tighter [`MAX_XML_TEXT_BYTES`] ceiling).
+pub(crate) fn parse_document_with_text_limit(
+    input: &[u8],
+    max_bytes: usize,
+    max_text_bytes: usize,
+) -> Result<XmlDocument, WinRmError> {
+    parse_document_with_budget(
+        input,
+        XmlParseLimits {
+            max_bytes,
+            max_depth: MAX_XML_DEPTH,
+            max_elements: MAX_XML_ELEMENTS,
+            max_attrs: MAX_XML_ATTRS_PER_ELEMENT,
+            max_name_bytes: MAX_XML_NAME_BYTES,
+            max_text_bytes,
+            max_ns_uri_bytes: MAX_XML_NAMESPACE_URI_BYTES,
+            max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
+            max_retained_bytes: MAX_XML_RETAINED_BYTES,
+        },
+        true,
     )
 }
 
@@ -287,14 +333,29 @@ pub(crate) struct XmlParseLimits {
     pub(crate) max_retained_bytes: usize,
 }
 
-/// Validate byte budget, strip an optional UTF-8 BOM, decode UTF-8, and reject any illegal XML 1.0
-/// control character across the entire input before parsing begins.
-pub(crate) fn validate_xml_input_bytes(input: &[u8], max_bytes: usize) -> Result<&str, WinRmError> {
+/// Validate byte budget, strip an optional single UTF-8 BOM when `allow_bom` is `true`, decode
+/// UTF-8, and reject any illegal XML 1.0 control character across the entire input before parsing
+/// begins.
+pub(crate) fn validate_xml_input_bytes_with_bom_policy(
+    input: &[u8],
+    max_bytes: usize,
+    allow_bom: bool,
+) -> Result<&str, WinRmError> {
     if input.len() > max_bytes {
         return Err(WinRmError::Xml("xml document exceeds maximum byte size"));
     }
-    let stripped = match input {
-        [0xEF, 0xBB, 0xBF, rest @ ..] => rest,
+    let stripped = match (allow_bom, input) {
+        (true, [0xEF, 0xBB, 0xBF, rest @ ..]) => {
+            if rest.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                return Err(WinRmError::Xml("xml document contains duplicate UTF-8 BOM"));
+            }
+            rest
+        }
+        (false, [0xEF, 0xBB, 0xBF, ..]) => {
+            return Err(WinRmError::Xml(
+                "unexpected leading UTF-8 BOM in XML document",
+            ));
+        }
         _ => input,
     };
     let text = std::str::from_utf8(stripped)
@@ -352,14 +413,16 @@ pub(crate) fn parse_document_with_limits(
             max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
             max_retained_bytes: MAX_XML_RETAINED_BYTES,
         },
+        true,
     )
 }
 
 pub(crate) fn parse_document_with_budget(
     input: &[u8],
     limits: XmlParseLimits,
+    allow_bom: bool,
 ) -> Result<XmlDocument, WinRmError> {
-    let text = validate_xml_input_bytes(input, limits.max_bytes)?;
+    let text = validate_xml_input_bytes_with_bom_policy(input, limits.max_bytes, allow_bom)?;
     let mut parser = XmlParser {
         text,
         pos: 0,
@@ -370,10 +433,7 @@ pub(crate) fn parse_document_with_budget(
         ns_intern: BTreeMap::new(),
         active_ns: BTreeMap::new(),
     };
-    if matches!(
-        input,
-        [b'<', b'?', b'x', b'm', b'l', ..] | [0xEF, 0xBB, 0xBF, b'<', b'?', b'x', b'm', b'l', ..]
-    ) {
+    if text.as_bytes().starts_with(b"<?xml") {
         parser.parse_xml_decl()?;
     }
     parser.skip_ws_and_comments()?;
@@ -1605,7 +1665,8 @@ mod tests {
         assert!(
             parse_document_with_budget(
                 br#"<r xmlns:a="urn:1234567" xmlns:b="urn:7654321"/>"#,
-                exact_total_limits
+                exact_total_limits,
+                true
             )
             .is_ok()
         );
@@ -1616,7 +1677,8 @@ mod tests {
         assert_eq!(
             parse_document_with_budget(
                 br#"<r xmlns:a="urn:1234567" xmlns:b="urn:7654321"/>"#,
-                tight_total_limits
+                tight_total_limits,
+                true
             ),
             Err(WinRmError::Xml(
                 "XML total declared namespace bytes exceed maximum limit"
@@ -1633,14 +1695,15 @@ mod tests {
             max_retained_bytes: 114,
             ..default_limits
         };
-        let exact_doc = parse_document_with_budget(many_empty.as_bytes(), exact_retained_limits)?;
+        let exact_doc =
+            parse_document_with_budget(many_empty.as_bytes(), exact_retained_limits, true)?;
         assert_eq!(exact_doc.retained_storage_bytes(), 114);
         let tight_retained_limits = XmlParseLimits {
             max_retained_bytes: 113,
             ..default_limits
         };
         assert_eq!(
-            parse_document_with_budget(many_empty.as_bytes(), tight_retained_limits),
+            parse_document_with_budget(many_empty.as_bytes(), tight_retained_limits, true),
             Err(WinRmError::Xml(
                 "XML retained storage exceeds maximum byte budget"
             ))
@@ -1779,8 +1842,8 @@ mod tests {
             max_total_ns_bytes: MAX_XML_TOTAL_NAMESPACE_BYTES,
             max_retained_bytes: MAX_XML_RETAINED_BYTES,
         };
-        assert!(parse_document_with_budget("<éé/>".as_bytes(), tight).is_ok()); // 4 UTF-8 bytes
-        assert!(parse_document_with_budget("<ééa/>".as_bytes(), tight).is_err()); // 5 UTF-8 bytes
+        assert!(parse_document_with_budget("<éé/>".as_bytes(), tight, true).is_ok()); // 4 UTF-8 bytes
+        assert!(parse_document_with_budget("<ééa/>".as_bytes(), tight, true).is_err()); // 5 UTF-8 bytes
 
         // simple_text() rejects mixed content elements cleanly.
         let mixed = parse_document(b"<r>before<c/>after</r>")?;
