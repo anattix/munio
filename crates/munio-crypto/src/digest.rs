@@ -180,6 +180,27 @@ fn try_sha256_with_max_bytes(bytes: &[u8], max_bytes: u64) -> Result<Sha256Diges
     hasher.try_finalize().map(Sha256Digest::from_bytes)
 }
 
+fn try_sha256_parts_into_with_max_bytes(
+    parts: &[&[u8]],
+    out: &mut [u8; 32],
+    max_bytes: u64,
+) -> Result<(), DigestError> {
+    let mut hasher = Sha256Hasher::with_max_bytes(max_bytes);
+    for part in parts {
+        hasher.try_update(part)?;
+    }
+    hasher.try_finalize_into(out)
+}
+
+fn try_sha256_parts_with_max_bytes(
+    parts: &[&[u8]],
+    max_bytes: u64,
+) -> Result<Sha256Digest, DigestError> {
+    let mut out = [0u8; 32];
+    try_sha256_parts_into_with_max_bytes(parts, &mut out, max_bytes)?;
+    Ok(Sha256Digest::from_bytes(out))
+}
+
 fn try_sha256_domain_with_max_bytes(
     domain: DomainTag<'_>,
     bytes: &[u8],
@@ -276,6 +297,32 @@ fn try_sha512_domain_parts_with_max_bytes(
 /// Returns [`DigestError::InputTooLong`] if `bytes.len()` exceeds `(2^64 - 1) / 8` bytes.
 pub fn try_sha256(bytes: &[u8]) -> Result<Sha256Digest, DigestError> {
     try_sha256_with_max_bytes(bytes, MAX_SHA256_BYTES)
+}
+
+/// Compute a streaming SHA-256 digest over multiple byte slices and write the 32-byte result
+/// directly into caller-owned storage `out`.
+///
+/// Internal hasher state and staging buffers are scrubbed on drop (safe-Rust best effort) so
+/// callers deriving key material can target a drop-scrubbed output buffer without copying through
+/// an unguarded digest value. On error, `out` is left unmodified.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the cumulative byte length across `parts` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_sha256_parts_into(parts: &[&[u8]], out: &mut [u8; 32]) -> Result<(), DigestError> {
+    try_sha256_parts_into_with_max_bytes(parts, out, MAX_SHA256_BYTES)
+}
+
+/// Compute a streaming SHA-256 digest over multiple byte slices without allocating a concatenated
+/// buffer.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if the cumulative byte length across `parts` exceeds
+/// `(2^64 - 1) / 8` bytes.
+pub fn try_sha256_parts(parts: &[&[u8]]) -> Result<Sha256Digest, DigestError> {
+    try_sha256_parts_with_max_bytes(parts, MAX_SHA256_BYTES)
 }
 
 /// Compute a streaming domain-separated SHA-256 digest over a validated NUL-terminated
@@ -1598,6 +1645,34 @@ mod tests {
         assert_eq!(
             try_sha512_domain_parts_with_max_bytes(tag, &[b"ab", b"cd"], tag_len + 4)?,
             try_sha512_parts(&[tag.as_bytes(), b"ab", b"cd"])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sha256_parts_and_parts_into_match_single_shot_and_enforce_bounds() -> Result<(), DigestError>
+    {
+        let payload = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let expected = try_sha256(payload)?;
+        assert_eq!(
+            try_sha256_parts(&[&payload[..17], b"", &payload[17..39], &payload[39..]])?,
+            expected
+        );
+        assert_eq!(try_sha256_parts(&[])?, try_sha256(b"")?);
+
+        let mut direct = [0u8; 32];
+        try_sha256_parts_into(&[&payload[..23], &payload[23..]], &mut direct)?;
+        assert_eq!(direct, *expected.as_bytes());
+
+        let mut untouched = [0xEEu8; 32];
+        assert_eq!(
+            try_sha256_parts_into_with_max_bytes(&[b"ab", b"cd"], &mut untouched, 3),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(untouched, [0xEEu8; 32]);
+        assert_eq!(
+            try_sha256_parts_with_max_bytes(&[b"ab", b"cd"], 3),
+            Err(DigestError::InputTooLong)
         );
         Ok(())
     }

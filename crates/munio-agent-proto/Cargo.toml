@@ -1,0 +1,16 @@
+[package]
+name = "munio-agent-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Wire contracts, gRPC-over-H3/H2 framing, canonical Protobuf carriers, session negotiation, and CAS transfer verification for munio.agent.v1 and munio.cas.v1"
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+
+[lints]
+workspace = true

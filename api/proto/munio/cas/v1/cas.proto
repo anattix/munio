@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Munio Read-Only Content-Addressed Storage (CAS) Peer Wire Contract (Proto3).
+
+syntax = "proto3";
+
+package munio.cas.v1;
+
+// Canonical MCJ-1 payload carrier with domain-separated metadata-bound digest.
+//
+// Strict-schema wire policy: decoders reject any unrecognized field tags
+// fail-closed rather than preserving or relaying opaque fields outside the
+// metadata-bound digest preimage.
+message CanonicalCarrier {
+  string schema_id = 1;
+  bytes canonical_bytes = 2;
+  string digest_algorithm = 3;
+  bytes digest_bytes = 4;
+  string request_id = 5;
+  repeated string critical_extensions = 6;
+}
+
+// Structured application error carrier wrapping canonical MCJ-1 ErrorDetail bytes.
+//
+// Tags 1..=6 are reserved at the schema level to prevent accidental reuse of
+// `CanonicalCarrier` field numbers. Strict-schema wire policy: decoders reject
+// any tag other than 7 (including reserved tags 1..=6) fail-closed rather than
+// preserving or relaying unvalidated opaque fields.
+message ErrorCarrier {
+  reserved 1 to 6;
+  bytes error_detail_bytes = 7;
+}
+
+// Exclusive response outcome for canonical MCJ-1 CAS RPCs (`GetManifest`, `HasObjects`).
+//
+// Strict-schema wire policy: decoders reject any tag outside `outcome` (1, 2)
+// fail-closed.
+message ResponseCarrier {
+  oneof outcome {
+    CanonicalCarrier success = 1;
+    ErrorCarrier error = 2;
+  }
+}
+
+// Binary-capable CAS chunk carrier pairing canonical MCJ-1 chunk metadata
+// (`schema_id = "CasChunk"`) with raw chunk payload bytes up to `CAS_CHUNK_BYTES` (1 MiB).
+//
+// Strict-schema wire policy: decoders reject any tag other than 1 or 2
+// fail-closed rather than preserving or relaying opaque fields outside the
+// verified chunk/metadata boundary.
+message CasChunkCarrier {
+  CanonicalCarrier metadata = 1;
+  bytes chunk_data = 2;
+}
+
+// Exclusive response outcome for `CasService.GetChunk`.
+//
+// Strict-schema wire policy: decoders reject any tag outside `outcome` (1, 2)
+// fail-closed.
+message CasChunkResponseCarrier {
+  oneof outcome {
+    CasChunkCarrier success = 1;
+    ErrorCarrier error = 2;
+  }
+}
+
+// Read-only peer CAS manifest, chunk, and presence service.
+service CasService {
+  rpc GetManifest(CanonicalCarrier) returns (ResponseCarrier);
+  rpc GetChunk(CanonicalCarrier) returns (CasChunkResponseCarrier);
+  rpc HasObjects(CanonicalCarrier) returns (ResponseCarrier);
+}

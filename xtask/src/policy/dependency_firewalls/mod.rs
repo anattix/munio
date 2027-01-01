@@ -31,6 +31,7 @@ const STORE_LOCAL_CRATE: &str = "munio-store-local";
 const STORE_PG_CRATE: &str = "munio-store-pg";
 const TRUST_ANCHOR_CRATE: &str = "munio-trust-anchor";
 const HOST_LINUX_CRATE: &str = "munio-host-linux";
+const AGENT_PROTO_CRATE: &str = "munio-agent-proto";
 const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, STORE_PG_CRATE];
 const APPROVER_APP_CRATE: &str = "munio-approver-app";
 const APPROVER_LIB_CRATE: &str = "munio-approver";
@@ -39,6 +40,11 @@ const APP_FORBIDDEN_SURFACE_CRATES: [&str; 3] = ["munio", "munio-cli", "munio-ap
 const MANAGEMENT_SURFACE_CRATES: [&str; 4] = ["munio", "munio-cli", APP_CRATE, "munio-api"];
 const XTASK_CRATE: &str = "xtask";
 const TEST_SUPPORT_CRATE: &str = "munio-test-support";
+
+/// Allowed workspace crates in the non-dev transitive dependency closure of `munio-agent-proto`
+/// (pure `#![no_std]` + `alloc` wire contract with zero external runtime crates).
+const AGENT_PROTO_ALLOWED_RUNTIME_CRATES: [&str; 3] =
+    [AGENT_PROTO_CRATE, "munio-contracts", "munio-crypto"];
 
 /// Planned workspace crates not yet landed on `main` whose dependency firewall rules are
 /// pre-registered so isolation holds from the first commit that introduces each crate.
@@ -459,6 +465,7 @@ fn all_referenced_firewall_crates() -> Vec<&'static str> {
     out.extend_from_slice(&MANAGEMENT_STORE_CRATES);
     out.extend_from_slice(&MANAGEMENT_SURFACE_CRATES);
     out.extend_from_slice(&XTASK_ALLOWED_WORKSPACE_DEPS);
+    out.extend_from_slice(&AGENT_PROTO_ALLOWED_RUNTIME_CRATES);
     out.extend_from_slice(&APPROVER_APP_ALLOWED_RUNTIME_CRATES);
     out
 }
@@ -810,6 +817,24 @@ fn validate_dependency_firewalls_graph(
         )?;
     }
 
+    // 1b. Pure `#![no_std]` wire contract firewall for `munio-agent-proto`: only `munio-contracts`
+    //     and `munio-crypto` are permitted in its non-dev workspace closure, and zero external
+    //     (registry/third-party) runtime crates are permitted.
+    if let Some(&agent_proto_id) = name_to_id.get(AGENT_PROTO_CRATE) {
+        let runtime_closure =
+            non_dev_workspace_closure(agent_proto_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        for dep in &runtime_closure {
+            if !AGENT_PROTO_ALLOWED_RUNTIME_CRATES.contains(dep) {
+                return Err("firewall-agent-proto-disallowed-runtime-dep".to_owned());
+            }
+        }
+        let external_closure =
+            non_dev_external_closure(agent_proto_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        if !external_closure.is_empty() {
+            return Err("firewall-agent-proto-disallowed-external-dep".to_owned());
+        }
+    }
+
     // 2. Approver host strict allowlist (both non-dev workspace/external and full resolved closures).
     if let Some(&approver_app_id) = name_to_id.get(APPROVER_APP_CRATE) {
         let runtime_closure =
@@ -1118,6 +1143,14 @@ mod tests {
                 ),
                 ("munio", &[("munio-cli", None)]),
                 ("munio-host-linux", &[("munio-contracts", None)]),
+                (
+                    "munio-agent-proto",
+                    &[
+                        ("munio-contracts", None),
+                        ("munio-crypto", None),
+                        ("munio-test-support", Some("dev")),
+                    ],
+                ),
                 ("xtask", &[]),
             ],
             &[
@@ -1172,6 +1205,10 @@ mod tests {
                 ("munio-cli", &["munio-contracts", "munio-app"]),
                 ("munio", &["munio-cli"]),
                 ("munio-host-linux", &["munio-contracts"]),
+                (
+                    "munio-agent-proto",
+                    &["munio-contracts", "munio-crypto", "munio-test-support"],
+                ),
                 ("xtask", &[]),
             ],
         )
@@ -1203,6 +1240,7 @@ mod tests {
             "munio-cli",
             "munio",
             "munio-host-linux",
+            "munio-agent-proto",
             "xtask",
         ]
         .into_iter()
@@ -3295,6 +3333,73 @@ mod tests {
         assert_eq!(
             validate_graph_only(disallowed_getrandom_features),
             Err("firewall-disallowed-getrandom-features".to_owned())
+        );
+    }
+
+    #[test]
+    fn agent_proto_firewall_enforces_pure_no_std_runtime_dependency_boundary() {
+        let valid_agent_proto = make_metadata(
+            &[
+                ("munio-contracts", &[]),
+                ("munio-crypto", &[("munio-contracts", None)]),
+                ("munio-test-support", &[]),
+                (
+                    "munio-agent-proto",
+                    &[
+                        ("munio-contracts", None),
+                        ("munio-crypto", None),
+                        ("munio-test-support", Some("dev")),
+                    ],
+                ),
+            ],
+            &[
+                ("munio-contracts", &[]),
+                ("munio-crypto", &["munio-contracts"]),
+                ("munio-test-support", &[]),
+                (
+                    "munio-agent-proto",
+                    &["munio-contracts", "munio-crypto", "munio-test-support"],
+                ),
+            ],
+        );
+        assert_eq!(validate_graph_only(&valid_agent_proto), Ok(()));
+
+        let disallowed_workspace_dep = make_metadata(
+            &[
+                ("munio-contracts", &[]),
+                ("munio-custody", &[("munio-contracts", None)]),
+                (
+                    "munio-agent-proto",
+                    &[("munio-contracts", None), ("munio-custody", None)],
+                ),
+            ],
+            &[
+                ("munio-contracts", &[]),
+                ("munio-custody", &["munio-contracts"]),
+                ("munio-agent-proto", &["munio-contracts", "munio-custody"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&disallowed_workspace_dep),
+            Err("firewall-agent-proto-disallowed-runtime-dep".to_owned())
+        );
+
+        let disallowed_external_dep = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-agent-proto#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-agent-proto#0.1.0\",\"name\":\"munio-agent-proto\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"serde\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"serde#1.0.0\",\"name\":\"serde\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-agent-proto#0.1.0\",\"dependencies\":[\"serde#1.0.0\"],\"features\":[]},",
+            "{\"id\":\"serde#1.0.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(disallowed_external_dep),
+            Err("firewall-agent-proto-disallowed-external-dep".to_owned())
         );
     }
 

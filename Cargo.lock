@@ -55,6 +55,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-agent-proto"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+]
+
+[[package]]
 name = "munio-app"
 version = "0.1.0"
 dependencies = [
@@ -130,6 +138,19 @@ dependencies = [
  "munio-contracts",
  "munio-crypto",
  "munio-evidence",
+ "munio-support-profiles",
+]
+
+[[package]]
+name = "munio-connector-ssh"
+version = "0.1.0"
+dependencies = [
+ "munio-approver-verify",
+ "munio-contracts",
+ "munio-crypto",
+ "munio-custody",
+ "munio-execution",
+ "munio-kernel",
  "munio-support-profiles",
 ]
 
