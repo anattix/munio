@@ -1,6 +1,8 @@
 //! Clean-room `[MS-PSRP]` (revision 21.0) binary fragment framing, bounded stateful reassembly,
 //! 40-byte message headers, and RunspacePool / Pipeline state machines.
 
+use std::collections::VecDeque;
+
 use crate::error::WinRmError;
 use crate::xml::{XmlDocument, parse_document_without_bom};
 
@@ -660,7 +662,7 @@ pub struct PsrpReassembler {
     total_buffered_bytes: usize,
     inflight: Vec<(u64, InflightObject)>,
     retired_through: u64,
-    completed_above_frontier: Vec<u64>,
+    completed_above_frontier: VecDeque<u64>,
 }
 
 impl Default for PsrpReassembler {
@@ -715,7 +717,7 @@ impl PsrpReassembler {
             total_buffered_bytes: 0,
             inflight: Vec::with_capacity(max_inflight_objects.min(4)),
             retired_through: 0,
-            completed_above_frontier: Vec::with_capacity(4),
+            completed_above_frontier: VecDeque::with_capacity(max_completed_history.min(4)),
         }
     }
 
@@ -834,15 +836,6 @@ impl PsrpReassembler {
                 "psrp reassembled object exceeds max_message_bytes",
             ));
         }
-        let next_total = self
-            .total_buffered_bytes
-            .checked_add(frag.data.len())
-            .ok_or(WinRmError::Psrp("psrp reassembler buffer size overflow"))?;
-        if next_total > self.max_total_buffer_bytes {
-            return Err(WinRmError::Psrp(
-                "psrp reassembler exceeded max_total_buffer_bytes",
-            ));
-        }
 
         if frag.is_end() {
             self.record_completed(frag.object_id)?;
@@ -854,6 +847,16 @@ impl PsrpReassembler {
             return Ok(Some(completed.buf));
         }
 
+        let next_total = self
+            .total_buffered_bytes
+            .checked_add(frag.data.len())
+            .ok_or(WinRmError::Psrp("psrp reassembler buffer size overflow"))?;
+        if next_total > self.max_total_buffer_bytes {
+            return Err(WinRmError::Psrp(
+                "psrp reassembler exceeded max_total_buffer_bytes",
+            ));
+        }
+
         let entry = &mut self.inflight[pos].1;
         entry.buf.extend_from_slice(&frag.data);
         entry.next_fragment_id += 1;
@@ -861,17 +864,20 @@ impl PsrpReassembler {
         Ok(None)
     }
 
+    fn insert_above_frontier(&mut self, object_id: u64) {
+        if let Err(idx) = self.completed_above_frontier.binary_search(&object_id) {
+            self.completed_above_frontier.insert(idx, object_id);
+        }
+    }
+
     fn advance_retired_frontier(&mut self) {
-        let mut retired_count = 0usize;
-        for &id in &self.completed_above_frontier {
-            if id == self.retired_through.saturating_add(1) {
-                self.retired_through = id;
-                retired_count += 1;
-            } else {
+        while let Some(&front) = self.completed_above_frontier.front() {
+            if front != self.retired_through.saturating_add(1) {
                 break;
             }
+            let _ = self.completed_above_frontier.pop_front();
+            self.retired_through = front;
         }
-        self.completed_above_frontier.drain(..retired_count);
     }
 
     fn record_completed(&mut self, object_id: u64) -> Result<(), WinRmError> {
@@ -883,7 +889,7 @@ impl PsrpReassembler {
         if self.completed_above_frontier.len() >= self.max_completed_history {
             let oldest = self
                 .completed_above_frontier
-                .first()
+                .front()
                 .copied()
                 .map_or(object_id, |first| first.min(object_id));
             if self.inflight.iter().any(|(id, _)| *id < oldest) {
@@ -892,22 +898,16 @@ impl PsrpReassembler {
                 ));
             }
             self.retired_through = oldest;
-            if self.completed_above_frontier.first().copied() == Some(oldest) {
-                self.completed_above_frontier.remove(0);
+            if self.completed_above_frontier.front().copied() == Some(oldest) {
+                let _ = self.completed_above_frontier.pop_front();
             }
             if object_id > oldest {
-                let insert_idx = match self.completed_above_frontier.binary_search(&object_id) {
-                    Ok(idx) | Err(idx) => idx,
-                };
-                self.completed_above_frontier.insert(insert_idx, object_id);
+                self.insert_above_frontier(object_id);
             }
             self.advance_retired_frontier();
             return Ok(());
         }
-        let insert_idx = match self.completed_above_frontier.binary_search(&object_id) {
-            Ok(idx) | Err(idx) => idx,
-        };
-        self.completed_above_frontier.insert(insert_idx, object_id);
+        self.insert_above_frontier(object_id);
         self.advance_retired_frontier();
         Ok(())
     }
@@ -1612,6 +1612,12 @@ fn parse_protocol_version(raw: &str) -> Result<(u16, u16), WinRmError> {
     let (maj, min) = trimmed
         .split_once('.')
         .ok_or(WinRmError::Psrp("malformed PSRP protocolversion"))?;
+    if maj.is_empty() || !maj.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WinRmError::Psrp("invalid PSRP protocol major version"));
+    }
+    if min.is_empty() || !min.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WinRmError::Psrp("invalid PSRP protocol minor version"));
+    }
     let major: u16 = maj
         .parse()
         .map_err(|_| WinRmError::Psrp("invalid PSRP protocol major version"))?;
@@ -1655,7 +1661,7 @@ fn extract_top_level_clixml_member<'a>(
                 return Err(WinRmError::Psrp("duplicate CLIXML control member"));
             }
             let text = child
-                .simple_text()
+                .strict_simple_text()
                 .map_err(|_| WinRmError::Psrp("CLIXML control member contains mixed content"))?;
             if text.trim().is_empty() {
                 return Err(WinRmError::Psrp("CLIXML control member has empty value"));
@@ -3662,7 +3668,7 @@ mod tests {
             );
         }
         assert_eq!(r_older.retired_through, 0);
-        assert_eq!(r_older.completed_above_frontier, vec![4, 6]);
+        assert_eq!(r_older.completed_above_frontier, VecDeque::from([4, 6]));
         assert_eq!(
             r_older.push(PsrpFragment {
                 object_id: 2,
@@ -3673,7 +3679,7 @@ mod tests {
             Some(vec![0x22])
         );
         assert_eq!(r_older.retired_through, 2);
-        assert_eq!(r_older.completed_above_frontier, vec![4, 6]);
+        assert_eq!(r_older.completed_above_frontier, VecDeque::from([4, 6]));
         assert!(
             r_older
                 .push(PsrpFragment {
@@ -3703,7 +3709,7 @@ mod tests {
             );
         }
         assert_eq!(r_newer.retired_through, 4);
-        assert_eq!(r_newer.completed_above_frontier, vec![6, 8]);
+        assert_eq!(r_newer.completed_above_frontier, VecDeque::from([6, 8]));
         assert!(
             r_newer
                 .push(PsrpFragment {
@@ -3714,6 +3720,160 @@ mod tests {
                 })
                 .is_err()
         );
+
+        // Interleaved near-cap completion: filling max_total_buffer_bytes across two objects
+        // (including via a continuation fragment reaching the exact cap) must succeed, a further
+        // non-END continuation fragment must fail closed on max_total_buffer_bytes, and a valid
+        // END fragment within max_message_bytes must still complete and free memory.
+        let mut r_cap = PsrpReassembler::with_limits(4, 8, 12, 16);
+        assert_eq!(
+            r_cap.push(PsrpFragment {
+                object_id: 1,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: vec![0xAA; 6],
+            })?,
+            None
+        );
+        assert_eq!(
+            r_cap.push(PsrpFragment {
+                object_id: 2,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START,
+                data: vec![0xBB; 6],
+            })?,
+            None
+        );
+        assert_eq!(
+            r_cap.push(PsrpFragment {
+                object_id: 1,
+                fragment_id: 1,
+                flags: 0,
+                data: vec![0xCC; 4],
+            })?,
+            None
+        );
+        assert_eq!(r_cap.buffered_bytes(), 16);
+        assert!(
+            r_cap
+                .push(PsrpFragment {
+                    object_id: 2,
+                    fragment_id: 1,
+                    flags: 0,
+                    data: vec![0xCC; 1],
+                })
+                .is_err()
+        );
+        let done_1 = r_cap.push(PsrpFragment {
+            object_id: 1,
+            fragment_id: 2,
+            flags: PSRP_FLAG_END,
+            data: vec![0xDD; 2],
+        })?;
+        assert_eq!(done_1.as_deref().map(<[u8]>::len), Some(12));
+        assert_eq!(r_cap.buffered_bytes(), 6);
+
+        // Descending-ID out-of-order single-fragment completion inserts at the front of the
+        // sorted VecDeque up to MAX_COMPLETED_OBJECT_HISTORY, then drains contiguously to the
+        // frontier via O(1) pop_front when object_id 1 arrives; exceeding
+        // MAX_COMPLETED_OBJECT_HISTORY in ascending sparse order enforces the sliding fence via
+        // O(1) pop_front + back insert, and middle insertions remain sorted via binary search.
+        let mut r_desc = PsrpReassembler::new();
+        // Verify middle insertion into sorted VecDeque (non-monotonic out-of-order IDs).
+        for obj_id in [2u64, 6u64, 4u64] {
+            assert_eq!(
+                r_desc.push(PsrpFragment {
+                    object_id: obj_id,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x54],
+                })?,
+                Some(vec![0x54])
+            );
+        }
+        assert_eq!(r_desc.completed_above_frontier, VecDeque::from([2, 4, 6]));
+        let mut r_desc = PsrpReassembler::new();
+        let max_hist = u64::try_from(MAX_COMPLETED_OBJECT_HISTORY).unwrap_or(4096);
+        for obj_id in (2..=max_hist + 1).rev() {
+            assert_eq!(
+                r_desc.push(PsrpFragment {
+                    object_id: obj_id,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x55],
+                })?,
+                Some(vec![0x55])
+            );
+        }
+        assert_eq!(
+            r_desc.completed_above_frontier.len(),
+            MAX_COMPLETED_OBJECT_HISTORY
+        );
+        assert_eq!(
+            r_desc.push(PsrpFragment {
+                object_id: 1,
+                fragment_id: 0,
+                flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                data: vec![0x55],
+            })?,
+            Some(vec![0x55])
+        );
+        assert!(r_desc.completed_above_frontier.is_empty());
+        assert_eq!(r_desc.retired_through, max_hist + 1);
+        assert!(
+            r_desc
+                .push(PsrpFragment {
+                    object_id: max_hist + 1,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x55],
+                })
+                .is_err()
+        );
+        // Exceeding MAX_COMPLETED_OBJECT_HISTORY in ascending sparse order evicts the oldest
+        // element and advances retired_through.
+        let evict_base = max_hist + 10;
+        for offset in 0..=(max_hist + 8) {
+            let obj_id = evict_base + offset * 2;
+            assert_eq!(
+                r_desc.push(PsrpFragment {
+                    object_id: obj_id,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x56],
+                })?,
+                Some(vec![0x56])
+            );
+        }
+        assert!(r_desc.completed_above_frontier.len() <= MAX_COMPLETED_OBJECT_HISTORY);
+        assert!(r_desc.retired_through >= evict_base);
+        assert!(
+            r_desc
+                .push(PsrpFragment {
+                    object_id: evict_base,
+                    fragment_id: 0,
+                    flags: PSRP_FLAG_START | PSRP_FLAG_END,
+                    data: vec![0x56],
+                })
+                .is_err()
+        );
+
+        // Strict ASCII-digit protocolversion parsing rejects leading `+` or embedded comments/refs.
+        for bad_ver in ["+2.3", "2.+3", "+2.+3", ".3", "2."] {
+            assert!(parse_protocol_version(bad_ver).is_err());
+        }
+        let comment_ver_msg = PsrpMessage::new(
+            PSRP_DESTINATION_CLIENT,
+            PSRP_MSG_SESSION_CAPABILITY,
+            [0u8; 16],
+            [0u8; 16],
+            String::from(
+                "<Obj><MS><Version N=\"protocolversion\">2<!--x-->.3</Version></MS></Obj>",
+            ),
+        )?;
+        let mut pool_strict = RunspacePoolFsm::new([0x31; 16])?;
+        pool_strict.begin_open()?;
+        assert!(pool_strict.apply_server_message(&comment_ver_msg).is_err());
 
         // 8-hex PSRP escape boundary checks: non-underscore delimiters stay literal; out-of-range
         // high nibbles (h0, h1) reject in strict decode and substitute U+FFFD in lossy decode.

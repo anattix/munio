@@ -91,13 +91,33 @@ fn xml_parser_fuzz_corpus_mutations_and_roundtrip_properties()
         b"<a><b><c><d><e/></d></c></b></a>",
     ];
 
+    let must_reject_seeds: &[&[u8]] = &[
+        b"<!DOCTYPE x [<!ENTITY y \"z\">]><x>&y;</x>",
+        b"<r><![CDATA[abc]]></r>",
+    ];
+    for seed in must_reject_seeds {
+        assert!(
+            parse_document(seed).is_err(),
+            "forbidden XML construct seed must be rejected"
+        );
+    }
+
     let mut rng = SplitMix64::new(0x584D_4C5F_4655_5A5A);
-    // 1. Deterministic corpus mutations + pure random byte streams: must never panic and any
-    //    accepted document must obey retained storage ceilings.
+    // 1. Deterministic corpus mutations + pure random byte streams: must never panic, any
+    //    accepted document must obey retained storage ceilings, and any mutation preserving a
+    //    forbidden DOCTYPE/ENTITY/CDATA marker must be rejected.
     for _ in 0..1_500 {
         let base = corpus[rng.next_usize(corpus.len())];
         let mutated = rng.mutate_bytes(base);
+        let contains_forbidden = mutated
+            .windows(9)
+            .any(|w| w == b"<!DOCTYPE" || w == b"<![CDATA[")
+            || mutated.windows(8).any(|w| w == b"<!ENTITY");
         if let Ok(doc) = parse_document(&mutated) {
+            assert!(
+                !contains_forbidden,
+                "mutated XML carrying forbidden DOCTYPE/ENTITY/CDATA must not parse"
+            );
             assert!(doc.retained_storage_bytes() <= MAX_XML_RETAINED_BYTES);
             assert!(!doc.root.local_name.is_empty());
         }

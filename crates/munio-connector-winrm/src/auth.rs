@@ -469,7 +469,9 @@ fn validate_spnego_neg_token_init(after_oid: &[u8]) -> Result<(), WinRmError> {
     Ok(())
 }
 
-fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<Option<SpnegoNegState>, WinRmError> {
+fn validate_spnego_neg_token_resp(
+    body: &[u8],
+) -> Result<(Option<SpnegoNegState>, bool), WinRmError> {
     if body.is_empty() {
         return Err(WinRmError::AuthFailed(
             "empty SPNEGO NegTokenResp body in Negotiate token",
@@ -482,6 +484,7 @@ fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<Option<SpnegoNegState>,
         ));
     }
     let mut neg_state: Option<SpnegoNegState> = None;
+    let mut has_response_token = false;
     let mut last_tag: Option<u8> = None;
     while !seq_rest.is_empty() {
         let (field_tag, field_val, next) = parse_der_tlv(seq_rest)?;
@@ -533,6 +536,7 @@ fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<Option<SpnegoNegState>,
                         "SPNEGO NegTokenResp responseToken must be a non-empty OCTET STRING",
                     ));
                 }
+                has_response_token = true;
             }
             0xA3 => {
                 // mechListMIC [3] OCTET STRING
@@ -551,22 +555,10 @@ fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<Option<SpnegoNegState>,
         }
         seq_rest = next;
     }
-    Ok(neg_state)
+    Ok((neg_state, has_response_token))
 }
 
-/// Classify and validate decoded binary bytes of an HTTP `Negotiate` token (client or server):
-/// - rejects raw `NTLMSSP\0` payloads and NTLM SPNEGO OIDs (`LIM-WINRM-LEGACY-MECH`);
-/// - requires canonical DER outer framing starting with `0x60` (`APPLICATION [0]` GSS-API token
-///   carrying a valid Kerberos-only SPNEGO `NegTokenInit`, or a direct Kerberos v5 / Microsoft
-///   Kerberos v5 RFC 4121 §4.1 `AP-REQ` `[0x01, 0x00]` or `AP-REP` `[0x02, 0x00]` with non-empty
-///   inner ASN.1 body) or `0xA1` (canonical SPNEGO `NegTokenResp` with Kerberos-only
-///   `supportedMech` and valid `negState`).
-///
-/// # Errors
-///
-/// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
-/// [`WinRmError::AuthFailed`] if the DER structure, OID, or Kerberos `TOK_ID` is invalid.
-pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinRmError> {
+fn classify_negotiate_token_detail(token: &[u8]) -> Result<(NegotiateTokenKind, bool), WinRmError> {
     if token.is_empty() {
         return Err(WinRmError::AuthFailed("empty Negotiate token"));
     }
@@ -593,7 +585,7 @@ pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinR
             let oid_tlv = &body[..oid_len];
             if oid_tlv == SPNEGO_OID_DER {
                 validate_spnego_neg_token_init(after_oid)?;
-                Ok(NegotiateTokenKind::SpnegoNegTokenInit)
+                Ok((NegotiateTokenKind::SpnegoNegTokenInit, false))
             } else if oid_tlv == KRB5_OID_DER || oid_tlv == MS_KRB5_OID_DER {
                 let Some((&tok_hi, &tok_lo)) = after_oid.first().zip(after_oid.get(1)) else {
                     return Err(WinRmError::AuthFailed(
@@ -622,9 +614,9 @@ pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinR
                     ));
                 }
                 if expected_app_tag == 0x6E {
-                    Ok(NegotiateTokenKind::KerberosApReq)
+                    Ok((NegotiateTokenKind::KerberosApReq, false))
                 } else {
-                    Ok(NegotiateTokenKind::KerberosApRep)
+                    Ok((NegotiateTokenKind::KerberosApRep, true))
                 }
             } else {
                 Err(WinRmError::AuthFailed(
@@ -632,13 +624,33 @@ pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinR
                 ))
             }
         }
-        0xA1 => Ok(NegotiateTokenKind::SpnegoNegTokenResp(
-            validate_spnego_neg_token_resp(body)?,
-        )),
+        0xA1 => {
+            let (state, has_response_token) = validate_spnego_neg_token_resp(body)?;
+            Ok((
+                NegotiateTokenKind::SpnegoNegTokenResp(state),
+                has_response_token,
+            ))
+        }
         _ => Err(WinRmError::AuthFailed(
             "Negotiate token must be a DER GSS-API (0x60) or SPNEGO NegTokenResp (0xA1) element",
         )),
     }
+}
+
+/// Classify and validate decoded binary bytes of an HTTP `Negotiate` token (client or server):
+/// - rejects raw `NTLMSSP\0` payloads and NTLM SPNEGO OIDs (`LIM-WINRM-LEGACY-MECH`);
+/// - requires canonical DER outer framing starting with `0x60` (`APPLICATION [0]` GSS-API token
+///   carrying a valid Kerberos-only SPNEGO `NegTokenInit`, or a direct Kerberos v5 / Microsoft
+///   Kerberos v5 RFC 4121 §4.1 `AP-REQ` `[0x01, 0x00]` or `AP-REP` `[0x02, 0x00]` with non-empty
+///   inner ASN.1 body) or `0xA1` (canonical SPNEGO `NegTokenResp` with Kerberos-only
+///   `supportedMech` and valid `negState`).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
+/// [`WinRmError::AuthFailed`] if the DER structure, OID, or Kerberos `TOK_ID` is invalid.
+pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinRmError> {
+    Ok(classify_negotiate_token_detail(token)?.0)
 }
 
 /// Validate decoded binary bytes of an HTTP `Negotiate` token (client or server) and return the
@@ -665,7 +677,9 @@ pub fn inspect_spnego_neg_state(token: &[u8]) -> Result<Option<SpnegoNegState>, 
 ///   and HTTP `200`.
 /// - On HTTP `401` (`is_completion == false`), rejects `KerberosApRep`, `AcceptCompleted`,
 ///   `Reject`, and an omitted `negState` on the first server token reply.
-/// - On HTTP `200` (`is_completion == true`), admits `SpnegoNegTokenResp(Some(AcceptCompleted))`,
+/// - On HTTP `200` (`is_completion == true`), admits `SpnegoNegTokenResp(Some(AcceptCompleted))`
+///   (requiring a non-empty `responseToken` on the first server reply so mutual authentication
+///   cannot be bypassed with a token-less `accept-completed` wrapper),
 ///   `SpnegoNegTokenResp(None)` only after an earlier server reply (`!is_first_server_reply`),
 ///   and `KerberosApRep`, rejecting incomplete/rejected states and a first-reply omitted
 ///   `negState`.
@@ -673,16 +687,23 @@ pub fn inspect_spnego_neg_state(token: &[u8]) -> Result<Option<SpnegoNegState>, 
 /// # Errors
 ///
 /// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
-/// [`WinRmError::AuthFailed`] if the token kind or `negState` is invalid for the HTTP status and
-/// negotiation round.
+/// [`WinRmError::AuthFailed`] if the token kind, `negState`, or missing first-reply
+/// `responseToken` is invalid for the HTTP status and negotiation round.
 pub fn validate_server_negotiate_response_token(
     token: &[u8],
     is_first_server_reply: bool,
     is_completion: bool,
 ) -> Result<NegotiateTokenKind, WinRmError> {
-    let kind = classify_negotiate_token(token)?;
+    let (kind, has_response_token) = classify_negotiate_token_detail(token)?;
     if is_completion {
         match kind {
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
+                if is_first_server_reply && !has_response_token =>
+            {
+                Err(WinRmError::AuthFailed(
+                    "first server SPNEGO NegTokenResp in HTTP 200 missing required responseToken for mutual authentication",
+                ))
+            }
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
             | NegotiateTokenKind::KerberosApRep => Ok(kind),
             NegotiateTokenKind::SpnegoNegTokenResp(None) if !is_first_server_reply => Ok(kind),
@@ -1995,7 +2016,11 @@ mod tests {
         let init_tok = sample_spnego_init_token();
         let ap_req_tok = sample_krb5_init_token();
         let ap_rep_tok = sample_krb5_ap_rep_token();
-        let resp_complete = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x00])));
+        let resp_complete_no_token = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x00])));
+        let mut resp_complete_with_token_fields = tlv(0xA0, &tlv(0x0A, &[0x00]));
+        resp_complete_with_token_fields
+            .extend_from_slice(&tlv(0xA2, &tlv(0x04, &[0x6F, 0x01, 0x00])));
+        let resp_complete = spnego_resp(&resp_complete_with_token_fields);
         let resp_incomplete = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x01])));
         let resp_reject = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x02])));
         let resp_mic = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x03])));
@@ -2057,6 +2082,18 @@ mod tests {
         // HTTP 200 (is_completion = true)
         assert_eq!(
             validate_server_negotiate_response_token(&resp_complete, true, true)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
+        );
+        // First-reply HTTP 200 AcceptCompleted without responseToken fails closed; subsequent
+        // completion round (after an earlier 401 server token) may omit responseToken.
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_complete_no_token, true, true),
+            Err(WinRmError::AuthFailed(
+                "first server SPNEGO NegTokenResp in HTTP 200 missing required responseToken for mutual authentication"
+            ))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_complete_no_token, false, true)?,
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
         );
         assert_eq!(

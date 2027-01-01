@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::is_canonical_identifier;
@@ -12,8 +12,9 @@ use munio_crypto::digest::try_sha256;
 use munio_custody::secret::{SecretBytes, SecretVec, scrub_bytes};
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
-    ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
-    RebootBootObservation, VerifiedTransportAppraisal,
+    ConnectorTransport, ExecutionError, MAX_BOUND_CREDENTIAL_LIFETIME_SECS,
+    NegotiatedTransportProperties, PostconditionResult, RebootBootObservation,
+    VerifiedTransportAppraisal,
 };
 
 use crate::auth::{
@@ -63,6 +64,17 @@ pub const EXCHANGE_RESPONSE_GRACE: Duration = Duration::from_secs(5);
 /// remote WS-Man shell deletion cannot be confirmed.
 pub const MAX_ORPHANED_SHELL_RECORDS: usize = 64;
 
+/// Default conservative clock-uncertainty margin in seconds applied when enforcing
+/// [`BoundCredential`] validity windows.
+pub const DEFAULT_CLOCK_UNCERTAINTY_SECS: u64 = 0;
+
+/// Maximum configurable clock-uncertainty margin in seconds (`5` minutes).
+pub const MAX_CLOCK_UNCERTAINTY_SECS: u64 = 300;
+
+const _: () = {
+    assert!(MAX_CLOCK_UNCERTAINTY_SECS * 2 < MAX_BOUND_CREDENTIAL_LIFETIME_SECS);
+};
+
 /// Structured record emitted on [`WinRmConnector`] whenever a remote WS-Man shell may still exist
 /// on the target peer because `Create` failed ambiguously after transmission or `Delete` could not
 /// be confirmed.
@@ -94,6 +106,7 @@ pub struct WinRmConnectorConfig {
     max_receive_rounds: usize,
     operation_timeout_secs: u32,
     receive_wall_budget: Duration,
+    clock_uncertainty_secs: u64,
     nonce_seed: SecretBytes<32>,
 }
 
@@ -110,6 +123,7 @@ impl fmt::Debug for WinRmConnectorConfig {
                 "receive_wall_budget_secs",
                 &self.receive_wall_budget.as_secs(),
             )
+            .field("clock_uncertainty_secs", &self.clock_uncertainty_secs)
             .field("nonce_seed", &"[REDACTED]")
             .finish()
     }
@@ -160,8 +174,25 @@ impl WinRmConnectorConfig {
             max_receive_rounds,
             operation_timeout_secs: DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,
             receive_wall_budget: Duration::from_secs(DEFAULT_RECEIVE_WALL_BUDGET_SECS),
+            clock_uncertainty_secs: DEFAULT_CLOCK_UNCERTAINTY_SECS,
             nonce_seed,
         })
+    }
+
+    /// Override the conservative clock-uncertainty margin in seconds applied when enforcing
+    /// [`BoundCredential`] validity windows (`0..=MAX_CLOCK_UNCERTAINTY_SECS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Validation`] if `secs` exceeds [`MAX_CLOCK_UNCERTAINTY_SECS`].
+    pub fn with_clock_uncertainty_secs(mut self, secs: u64) -> Result<Self, WinRmError> {
+        if secs > MAX_CLOCK_UNCERTAINTY_SECS {
+            return Err(WinRmError::Validation(
+                "winrm clock_uncertainty_secs exceeds MAX_CLOCK_UNCERTAINTY_SECS ceiling",
+            ));
+        }
+        self.clock_uncertainty_secs = secs;
+        Ok(self)
     }
 
     /// Override the WS-Man `<w:OperationTimeout>` value (`1..=MAX_WSMAN_OPERATION_TIMEOUT_SECS`).
@@ -246,6 +277,12 @@ impl WinRmConnectorConfig {
     #[must_use]
     pub const fn receive_wall_budget_secs(&self) -> u64 {
         self.receive_wall_budget.as_secs()
+    }
+
+    /// Configured conservative clock-uncertainty margin in seconds.
+    #[must_use]
+    pub const fn clock_uncertainty_secs(&self) -> u64 {
+        self.clock_uncertainty_secs
     }
 }
 
@@ -415,6 +452,7 @@ pub struct WinRmSession<C> {
     observation: WinRmTransportObservation,
     channel_binding: TlsChannelBinding,
     credential: BoundCredential,
+    clock_uncertainty_secs: u64,
     shell_id: String,
     pool: RunspacePoolFsm,
     reassembler: PsrpReassembler,
@@ -462,21 +500,56 @@ impl<C> WinRmSession<C> {
     }
 }
 
-/// Monotonic clock source used by [`WinRmConnector`] to enforce Receive polling deadlines and
-/// clamp `<w:OperationTimeout>` values deterministically.
+/// Clock source used by [`WinRmConnector`] to enforce Receive polling deadlines, clamp
+/// `<w:OperationTimeout>` values deterministically, and validate [`BoundCredential`] Unix
+/// validity windows on every acquisition and pipeline execution.
 pub trait WinRmClock {
     /// Return the current monotonic instant.
     fn now(&self) -> Instant;
+
+    /// Sample the current trusted Unix timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Validation`] if a valid Unix timestamp cannot be obtained.
+    fn now_unix(&self) -> Result<u64, WinRmError>;
 }
 
-/// Default monotonic clock backed by [`Instant::now`].
+/// Default clock backed by [`Instant::now`] and [`SystemTime::now`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SystemWinRmClock;
+
+fn system_time_to_unix_secs(now: SystemTime) -> Result<u64, WinRmError> {
+    now.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| WinRmError::Validation("system clock precedes Unix epoch"))
+}
 
 impl WinRmClock for SystemWinRmClock {
     fn now(&self) -> Instant {
         Instant::now()
     }
+
+    fn now_unix(&self) -> Result<u64, WinRmError> {
+        system_time_to_unix_secs(SystemTime::now())
+    }
+}
+
+fn verify_bound_credential_window(
+    credential: &BoundCredential,
+    now_unix: u64,
+    clock_uncertainty_secs: u64,
+) -> Result<(), WinRmError> {
+    let earliest = now_unix.checked_sub(clock_uncertainty_secs);
+    let latest = now_unix.checked_add(clock_uncertainty_secs);
+    if earliest.is_none_or(|t| t < credential.issued_at_unix())
+        || latest.is_none_or(|t| t >= credential.expires_at_unix())
+    {
+        return Err(WinRmError::AuthFailed(
+            "step-bound credential is outside its valid time window",
+        ));
+    }
+    Ok(())
 }
 
 /// First-party pure-Rust WinRM / WS-Man / `[MS-PSRP]` connector implementing
@@ -1071,6 +1144,24 @@ where
                 "winrm session is poisoned after a prior pipeline failure",
             )));
         }
+        if input.plan_digest != session.credential.plan_digest()
+            || input.step_id != session.credential.step_id()
+            || input.target_id != session.credential.target_id()
+        {
+            return Err(PipelineRunError::PreDispatch(WinRmError::Integrity(
+                "agentless step input does not match session BoundCredential scope",
+            )));
+        }
+        let now_unix = self
+            .clock
+            .now_unix()
+            .map_err(PipelineRunError::PreDispatch)?;
+        verify_bound_credential_window(
+            &session.credential,
+            now_unix,
+            session.clock_uncertainty_secs,
+        )
+        .map_err(PipelineRunError::PreDispatch)?;
         session
             .pool
             .require_opened()
@@ -1619,6 +1710,11 @@ where
         // 1. Validate mechanism & fail closed on legacy mechanisms BEFORE touching transport.
         validate_auth_mechanism(&self.config.auth_mechanism, &self.config.endpoint)?;
 
+        // 1b. Enforce step-bound credential validity window (with conservative clock uncertainty)
+        //     BEFORE touching transport so expired or not-yet-valid credentials never dial a peer.
+        let now_unix = self.clock.now_unix()?;
+        verify_bound_credential_window(credential, now_unix, self.config.clock_uncertainty_secs)?;
+
         // 2. Derive concrete TLS policy from VerifiedTransportAppraisal.
         let policy = WinRmTlsPolicy::from_appraisal(appraisal, &self.config.endpoint)?;
 
@@ -1833,6 +1929,7 @@ where
             observation: live_obs,
             channel_binding,
             credential: credential.clone(),
+            clock_uncertainty_secs: self.config.clock_uncertainty_secs,
             shell_id: create_resp.shell_id,
             pool,
             reassembler,
@@ -2203,6 +2300,7 @@ mod tests {
     use munio_crypto::digest::try_sha512;
 
     use super::*;
+    use crate::WSMAN_SOAP_CONTENT_TYPE;
     use crate::auth::{ClientCertBinding, KerberosSpnegoConfig};
     use crate::psrp::MAX_PSRP_FRAGMENT_BYTES;
     use crate::transport::ServerCertBindingMaterial;
@@ -2217,8 +2315,13 @@ mod tests {
 
     // Valid DER GSS-API SPNEGO client NegTokenInit (mechTypes=[KRB5_OID]).
     const VALID_CLIENT_SPNEGO_HDR: &str = "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=";
-    // Valid DER SPNEGO NegTokenResp accept-completed: 0xA1 0x07 0x30 0x05 0xA0 0x03 0x0A 0x01 0x00.
-    const VALID_SERVER_SPNEGO_COMPLETE: &str = "Negotiate oQcwBaADCgEA";
+    // Valid DER SPNEGO NegTokenResp accept-completed carrying a non-empty responseToken [2]:
+    // 0xA1 0x0E 0x30 0x0C 0xA0 0x03 0x0A 0x01 0x00 0xA2 0x05 0x04 0x03 0x6F 0x01 0x00.
+    const VALID_SERVER_SPNEGO_COMPLETE: &str = "Negotiate oQ4wDKADCgEAogUEA28BAA==";
+    // Valid DER SPNEGO NegTokenResp accept-completed without responseToken (valid only on
+    // subsequent completion rounds after an earlier server reply, rejected on first HTTP 200):
+    // 0xA1 0x07 0x30 0x05 0xA0 0x03 0x0A 0x01 0x00.
+    const VALID_SERVER_SPNEGO_COMPLETE_NO_TOKEN: &str = "Negotiate oQcwBaADCgEA";
     // Valid DER SPNEGO NegTokenResp accept-incomplete: 0xA1 0x07 0x30 0x05 0xA0 0x03 0x0A 0x01 0x01.
     const VALID_SERVER_SPNEGO_CONTINUE: &str = "Negotiate oQcwBaADCgEB";
     // Valid DER SPNEGO NegTokenResp reject: 0xA1 0x07 0x30 0x05 0xA0 0x03 0x0A 0x01 0x02.
@@ -2274,6 +2377,7 @@ mod tests {
             server_hostname_verified_for: Some(String::from("win01.corp.example")),
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_cipher_suite: None,
             tls12_renegotiation_disabled: None,
             tls12_extended_master_secret: None,
         }
@@ -2993,11 +3097,30 @@ mod tests {
 
     struct FakeClock {
         now: Rc<Cell<Instant>>,
+        unix_now: Rc<Cell<u64>>,
+    }
+
+    impl FakeClock {
+        fn new(now: Rc<Cell<Instant>>) -> Self {
+            let unix = SystemWinRmClock.now_unix().unwrap_or(1_700_000_100);
+            Self {
+                now,
+                unix_now: Rc::new(Cell::new(unix)),
+            }
+        }
+
+        fn with_unix(now: Rc<Cell<Instant>>, unix_now: Rc<Cell<u64>>) -> Self {
+            Self { now, unix_now }
+        }
     }
 
     impl WinRmClock for FakeClock {
         fn now(&self) -> Instant {
             self.now.get()
+        }
+
+        fn now_unix(&self) -> Result<u64, WinRmError> {
+            Ok(self.unix_now.get())
         }
     }
 
@@ -3243,12 +3366,14 @@ mod tests {
         Ok(crate::wsman::encode_base64_strict(&frag.encode()?))
     }
 
-    fn make_appraisal_and_cred(
+    fn make_appraisal_and_cred_for_step(
         pin: Sha512Digest,
+        step_id: &str,
     ) -> Result<
         (VerifiedTransportAppraisal, BoundCredential, Sha512Digest),
         Box<dyn std::error::Error>,
     > {
+        let now_unix = SystemWinRmClock.now_unix()?;
         let tenant_id =
             munio_contracts::ids::TenantId::parse("11111111-1111-4111-8111-111111111111")?;
         let profile = munio_execution::ConnectorProfile::new(
@@ -3272,7 +3397,7 @@ mod tests {
             impact_class: ImpactClass::Observe,
             plan_digest: None,
             authorized_target_set: None,
-            now_unix: 1_700_000_000,
+            now_unix,
             min_epochs: munio_approver_verify::verifier::TrustedEpochFloors {
                 min_trust_epoch: 0,
                 min_revocation_epoch: 0,
@@ -3294,13 +3419,22 @@ mod tests {
             String::from("op-unit-1"),
             String::from("lease-unit-1"),
             plan_digest,
-            String::from("step-boot-err"),
+            String::from(step_id),
             String::from("target-win-01"),
-            1_700_000_000,
-            1_700_000_300,
+            now_unix.saturating_sub(60),
+            now_unix.saturating_add(600),
             Sha512Digest::from_bytes([0x22; 64]),
         )?;
         Ok((appraisal, cred, plan_digest))
+    }
+
+    fn make_appraisal_and_cred(
+        pin: Sha512Digest,
+    ) -> Result<
+        (VerifiedTransportAppraisal, BoundCredential, Sha512Digest),
+        Box<dyn std::error::Error>,
+    > {
+        make_appraisal_and_cred_for_step(pin, "step-boot-err")
     }
 
     #[test]
@@ -3445,7 +3579,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-timeout-poll")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -3792,7 +3927,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-boot-probe")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -4045,7 +4181,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-clock-clamp")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -4074,9 +4211,7 @@ mod tests {
             make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
-            FakeClock {
-                now: Rc::clone(&clock_cell),
-            },
+            FakeClock::new(Rc::clone(&clock_cell)),
         )?;
         let rpid = engine.derive_guid(b"munio-psrp-rpid", 1, 0)?;
         let pid = engine.derive_guid(b"munio-psrp-pid", 1, 4)?;
@@ -4235,9 +4370,7 @@ mod tests {
             make_cfg()?,
             StubTransport::new(Vec::new(), pin),
             StubAuth::new(),
-            FakeClock {
-                now: Rc::clone(&clock_overrun_open),
-            },
+            FakeClock::new(Rc::clone(&clock_overrun_open)),
         )?;
         let rpid_o = engine_overrun_open.derive_guid(b"munio-psrp-rpid", 1, 0)?;
         let cap_o = encode_server_psrp_b64(
@@ -4292,9 +4425,7 @@ mod tests {
                 make_cfg()?,
                 StubTransport::new(Vec::new(), pin),
                 StubAuth::new(),
-                FakeClock {
-                    now: Rc::clone(&clk),
-                },
+                FakeClock::new(Rc::clone(&clk)),
             )?;
             let rpid_c = eng.derive_guid(b"munio-psrp-rpid", 1, 0)?;
             let pid_c = eng.derive_guid(b"munio-psrp-pid", 1, 3)?;
@@ -4399,9 +4530,7 @@ mod tests {
                 pin,
             ),
             StubAuth::new(),
-            FakeClock {
-                now: Rc::clone(&clock_overrun_create),
-            },
+            FakeClock::new(Rc::clone(&clock_overrun_create)),
         )?;
         engine_overrun_create.transport.advance_clock_on_post = Some((
             Rc::clone(&clock_overrun_create),
@@ -4425,7 +4554,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-send-hardening")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -4824,7 +4954,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-cmd-failure")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -5054,7 +5185,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-interleaved")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -5245,7 +5377,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-fault-corr")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -5397,7 +5530,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) = make_appraisal_and_cred_for_step(pin, "step-framing")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -5783,7 +5916,8 @@ mod tests {
             plan_digest,
             sealed_refs: None,
         };
-        let mut sess_inf = eng_inflight.acquire(&appraisal, &cred)?;
+        let (appraisal_inf, cred_inf, _) = make_appraisal_and_cred_for_step(pin, "step-inflight")?;
+        let mut sess_inf = eng_inflight.acquire(&appraisal_inf, &cred_inf)?;
         assert_eq!(
             eng_inflight.execute_step(&mut sess_inf, &step_inf)?,
             ConnectorStepResult::Applied {
@@ -5802,7 +5936,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-hardening-extra")?;
         let client_cert_obs = Some((cred.material_digest(), Sha512Digest::from_bytes([0x42; 64])));
         let make_transport = |responses: Vec<Vec<u8>>| {
             let mut transport = StubTransport::new(responses, pin);
@@ -5839,9 +5974,7 @@ mod tests {
             cfg,
             make_transport(Vec::new()),
             StubAuth::new(),
-            FakeClock {
-                now: Rc::clone(&clk),
-            },
+            FakeClock::new(Rc::clone(&clk)),
         )?;
         let rpid = eng.derive_guid(b"munio-psrp-rpid", 1, 0)?;
         let pid = eng.derive_guid(b"munio-psrp-pid", 1, 3)?;
@@ -6140,7 +6273,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let pin = test_server_cert_pin()?;
-        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let (appraisal, cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-orphan-retire")?;
         let cert_auth = WinRmAuthMechanism::ClientCertificate(crate::auth::ClientCertBinding {
             cert_sha512: cred.material_digest(),
             issuer_sha512: Sha512Digest::from_bytes([0x67; 64]),
@@ -6317,6 +6451,263 @@ mod tests {
         assert!(require_single_json_object(&[String::from("[1,2]")]).is_err());
         assert!(require_single_json_object(&[String::from("{malformed")]).is_err());
         assert!(require_single_json_object(&[]).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn credential_window_scope_binding_clock_uncertainty_and_first_reply_mutual_auth_token()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let base_cfg = WinRmConnectorConfig::new(
+            ep.clone(),
+            krb.clone(),
+            JeaEndpointPolicy::default_powershell(),
+            MAX_PSRP_FRAGMENT_BYTES,
+            4,
+            SecretBytes::from_array([0x77; 32]),
+        )?;
+        assert_eq!(
+            base_cfg.clock_uncertainty_secs(),
+            DEFAULT_CLOCK_UNCERTAINTY_SECS
+        );
+        let cfg_max_unc = base_cfg.with_clock_uncertainty_secs(MAX_CLOCK_UNCERTAINTY_SECS)?;
+        assert_eq!(
+            cfg_max_unc.clock_uncertainty_secs(),
+            MAX_CLOCK_UNCERTAINTY_SECS
+        );
+        assert!(format!("{cfg_max_unc:?}").contains("clock_uncertainty_secs: 300"));
+        assert_eq!(
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                4,
+                SecretBytes::from_array([0x77; 32]),
+            )?
+            .with_clock_uncertainty_secs(MAX_CLOCK_UNCERTAINTY_SECS + 1)
+            .err(),
+            Some(WinRmError::Validation(
+                "winrm clock_uncertainty_secs exceeds MAX_CLOCK_UNCERTAINTY_SECS ceiling"
+            ))
+        );
+
+        // system_time_to_unix_secs rejects pre-epoch SystemTime and accepts post-epoch.
+        assert!(system_time_to_unix_secs(UNIX_EPOCH + Duration::from_secs(42)).is_ok());
+        assert_eq!(
+            system_time_to_unix_secs(UNIX_EPOCH - Duration::from_secs(1)),
+            Err(WinRmError::Validation("system clock precedes Unix epoch"))
+        );
+
+        let (appraisal, _default_cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-cred-scope")?;
+        let tenant_id =
+            munio_contracts::ids::TenantId::parse("11111111-1111-4111-8111-111111111111")?;
+        let cred = BoundCredential::new(
+            tenant_id,
+            String::from("op-window"),
+            String::from("lease-window"),
+            plan_digest,
+            String::from("step-cred-scope"),
+            String::from("target-win-01"),
+            1_700_000_000,
+            1_700_000_300,
+            Sha512Digest::from_bytes([0x22; 64]),
+        )?;
+
+        // verify_bound_credential_window exact boundaries and checked arithmetic.
+        assert!(verify_bound_credential_window(&cred, 1_700_000_000, 0).is_ok());
+        assert!(verify_bound_credential_window(&cred, 1_700_000_299, 0).is_ok());
+        assert!(verify_bound_credential_window(&cred, 1_699_999_999, 0).is_err());
+        assert!(verify_bound_credential_window(&cred, 1_700_000_300, 0).is_err());
+        assert!(verify_bound_credential_window(&cred, 1_700_000_010, 10).is_ok());
+        assert!(verify_bound_credential_window(&cred, 1_700_000_009, 10).is_err());
+        assert!(verify_bound_credential_window(&cred, 1_700_000_289, 10).is_ok());
+        assert!(verify_bound_credential_window(&cred, 1_700_000_290, 10).is_err());
+        assert!(verify_bound_credential_window(&cred, 5, 10).is_err());
+        assert!(verify_bound_credential_window(&cred, u64::MAX - 5, 10).is_err());
+
+        // acquire() fails closed BEFORE touching transport when credential is expired or not yet active.
+        for bad_now in [
+            1_699_999_999u64,
+            1_700_000_009,
+            1_700_000_290,
+            1_700_000_300,
+        ] {
+            let clk = Rc::new(Cell::new(Instant::now()));
+            let unix_clk = Rc::new(Cell::new(bad_now));
+            let cfg = WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                4,
+                SecretBytes::from_array([0x78; 32]),
+            )?
+            .with_clock_uncertainty_secs(10)?;
+            let mut eng = WinRmConnector::with_clock(
+                cfg,
+                StubTransport::new(Vec::new(), pin),
+                StubAuth::new(),
+                FakeClock::with_unix(clk, unix_clk),
+            )?;
+            assert!(matches!(
+                eng.acquire(&appraisal, &cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+            assert!(eng.transport.seen_envelopes.is_empty());
+            assert_eq!(eng.transport.close_calls, 0);
+        }
+
+        // First-reply HTTP 200 SPNEGO AcceptCompleted WITHOUT responseToken fails closed;
+        // multi-round HTTP 401 AcceptIncomplete -> HTTP 200 AcceptCompleted without responseToken succeeds.
+        let mut eng_no_tok = WinRmConnector::with_clock(
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                4,
+                SecretBytes::from_array([0x79; 32]),
+            )?,
+            StubTransport::new(
+                vec![http_raw_resp(
+                    200,
+                    Some(VALID_SERVER_SPNEGO_COMPLETE_NO_TOKEN),
+                    Some(WSMAN_SOAP_CONTENT_TYPE),
+                    wrap_soap("<rsp:Shell><rsp:ShellId>sh-no-tok</rsp:ShellId></rsp:Shell>")
+                        .as_bytes(),
+                )],
+                pin,
+            ),
+            StubAuth::new(),
+            FakeClock::with_unix(
+                Rc::new(Cell::new(Instant::now())),
+                Rc::new(Cell::new(1_700_000_100)),
+            ),
+        )?;
+        assert!(matches!(
+            eng_no_tok.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+
+        let clk_ok = Rc::new(Cell::new(Instant::now()));
+        let unix_ok = Rc::new(Cell::new(1_700_000_100));
+        let mut eng = WinRmConnector::with_clock(
+            WinRmConnectorConfig::new(
+                ep,
+                krb,
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                4,
+                SecretBytes::from_array([0x7A; 32]),
+            )?
+            .with_clock_uncertainty_secs(10)?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+            FakeClock::with_unix(Rc::clone(&clk_ok), Rc::clone(&unix_ok)),
+        )?;
+        let rpid = eng.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let cap_b64 = encode_server_psrp_b64(
+            1,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
+        )?;
+        let open_b64 = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        eng.transport.responses = vec![
+            http_raw_resp(401, Some(VALID_SERVER_SPNEGO_CONTINUE), None, &[]),
+            http_raw_resp(
+                200,
+                Some(VALID_SERVER_SPNEGO_COMPLETE_NO_TOKEN),
+                Some(WSMAN_SOAP_CONTENT_TYPE),
+                wrap_soap("<rsp:Shell><rsp:ShellId>sh-scope-1</rsp:ShellId></rsp:Shell>")
+                    .as_bytes(),
+            ),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_b64}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_b64}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("")),
+        ];
+        let mut sess = eng.acquire(&appraisal, &cred)?;
+        let envelopes_after_acquire = eng.transport.seen_envelopes.len();
+
+        // Scope mismatches on plan_digest, step_id, and target_id fail closed pre-dispatch with
+        // Integrity without poisoning the session or dispatching a WS-Man Command.
+        let wrong_plan = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-cred-scope"),
+            impact_class: ImpactClass::Observe,
+            plan_digest: Sha512Digest::from_bytes([0x99; 64]),
+            sealed_refs: None,
+        };
+        assert!(matches!(
+            eng.execute_step(&mut sess, &wrong_plan),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        let wrong_step = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-other"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+        assert!(matches!(
+            eng.verify_postcondition(&mut sess, &wrong_step),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        let wrong_target = AgentlessStepInput {
+            target_id: String::from("target-win-02"),
+            step_id: String::from("step-cred-scope"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+        assert!(matches!(
+            eng.probe_boot_identity(&mut sess, &wrong_target),
+            Err(ExecutionError::IntegrityMismatch(_))
+        ));
+        assert!(!sess.is_poisoned());
+        assert_eq!(eng.transport.seen_envelopes.len(), envelopes_after_acquire);
+
+        // Mid-session credential expiry (including uncertainty boundary) fails closed pre-dispatch
+        // with AuthDenied without dispatching a WS-Man Command.
+        unix_ok.set(1_700_000_290);
+        let matching_input = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-cred-scope"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+        assert!(matches!(
+            eng.execute_step(&mut sess, &matching_input),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert!(!sess.is_poisoned());
+        assert_eq!(eng.transport.seen_envelopes.len(), envelopes_after_acquire);
+        eng.release(sess);
 
         Ok(())
     }

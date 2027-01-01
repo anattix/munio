@@ -476,6 +476,10 @@ fn parse_rsassa_pss_signature_hash(
                 "RSASSA-PSS MGF1 hash algorithm does not match hashAlgorithm",
             ));
         }
+    } else if hash_alg != ServerCertSignatureHash::Sha1 {
+        return Err(WinRmError::Validation(
+            "RSASSA-PSS omitted maskGenAlgorithm defaults to MGF1-SHA1 and does not match hashAlgorithm",
+        ));
     }
 
     if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_2) {
@@ -706,6 +710,37 @@ impl TlsChannelBinding {
     }
 }
 
+/// Admitted TLS 1.2 cipher suites when a quorum-verified transport exception authorizes TLS 1.2.
+///
+/// Restricts legacy TLS 1.2 fallback strictly to forward-secret ECDHE key exchange paired with
+/// authenticated encryption (AES-GCM or ChaCha20-Poly1305).
+pub const ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES: &[&str] = &[
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+];
+
+fn strip_ip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn verified_host_matches(verified: &str, expected: &str) -> bool {
+    let v_ip_str = strip_ip_brackets(verified);
+    let e_ip_str = strip_ip_brackets(expected);
+    if let (Ok(v_ip), Ok(e_ip)) = (
+        v_ip_str.parse::<std::net::IpAddr>(),
+        e_ip_str.parse::<std::net::IpAddr>(),
+    ) {
+        return v_ip == e_ip;
+    }
+    verified.eq_ignore_ascii_case(expected)
+}
+
 /// Observed live TLS handshake properties reported by a [`WinRmTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinRmTransportObservation {
@@ -722,7 +757,8 @@ pub struct WinRmTransportObservation {
     /// MUST be `true` when no server certificate pin is configured.
     pub server_chain_verified: bool,
     /// Target hostname or IP literal verified against the server certificate's SAN/CN by the TLS
-    /// adapter. MUST match `endpoint.host()` (ASCII case-insensitive) when unpinned.
+    /// adapter. MUST match `endpoint.host()` (ASCII case-insensitive for DNS names, parsed
+    /// [`std::net::IpAddr`] equality for IP literals) when unpinned.
     pub server_hostname_verified_for: Option<String>,
     /// SHA-512 digest of the live client certificate presented during mTLS (if client-certificate
     /// authentication was negotiated).
@@ -737,6 +773,10 @@ pub struct WinRmTransportObservation {
     /// adapter negotiated RFC 7627 Extended Master Secret (`EMS`). MUST be `Some(true)` for
     /// TLS 1.2.
     pub tls12_extended_master_secret: Option<bool>,
+    /// When `tls_version == TlsVersion::Tls12` under an authorized exception, the negotiated IANA
+    /// TLS 1.2 cipher suite name. MUST be in [`ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES`] for TLS
+    /// 1.2.
+    pub tls12_cipher_suite: Option<String>,
 }
 
 impl WinRmTransportObservation {
@@ -870,7 +910,7 @@ impl WinRmTlsPolicy {
             let hostname_matches = obs
                 .server_hostname_verified_for
                 .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(self.endpoint.host()));
+                .is_some_and(|h| verified_host_matches(h, self.endpoint.host()));
             if !obs.server_chain_verified || !hostname_matches {
                 return Err(WinRmError::UnknownHostIdentity);
             }
@@ -890,6 +930,15 @@ impl WinRmTlsPolicy {
                 {
                     return Err(WinRmError::TransportFloorRefused(
                         "TLS 1.2 exception requires renegotiation disabled and RFC 7627 Extended Master Secret",
+                    ));
+                }
+                let cipher_admitted = obs
+                    .tls12_cipher_suite
+                    .as_deref()
+                    .is_some_and(|s| ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES.contains(&s));
+                if !cipher_admitted {
+                    return Err(WinRmError::TransportFloorRefused(
+                        "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite",
                     ));
                 }
             }
@@ -1916,6 +1965,7 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
             tls12_renegotiation_disabled: None,
             tls12_extended_master_secret: None,
+            tls12_cipher_suite: None,
         };
         let ctx = TransportAppraisalContext {
             tenant_id: &tenant_id,
@@ -2087,6 +2137,7 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
             tls12_renegotiation_disabled: None,
             tls12_extended_master_secret: None,
+            tls12_cipher_suite: None,
         };
         let unpinned_appraisal = appraise_transport_floor(
             &unpinned_profile,
@@ -2353,6 +2404,7 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
             tls12_renegotiation_disabled: Some(true),
             tls12_extended_master_secret: Some(true),
+            tls12_cipher_suite: Some(String::from("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")),
         };
         let _ = exc_policy.verify_observation(&tls12_obs, None)?;
         // TLS 1.2 exception MUST fail closed if renegotiation-disabled or RFC 7627 EMS is missing
@@ -2373,6 +2425,21 @@ pub(crate) mod tests {
                 ))
             );
         }
+        // TLS 1.2 exception MUST fail closed if cipher suite is missing or non-ECDHE/non-AEAD.
+        for bad_suite in [
+            None,
+            Some("TLS_RSA_WITH_AES_256_GCM_SHA384"),
+            Some("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"),
+        ] {
+            let mut bad_tls12 = tls12_obs.clone();
+            bad_tls12.tls12_cipher_suite = bad_suite.map(String::from);
+            assert_eq!(
+                exc_policy.verify_observation(&bad_tls12, None),
+                Err(WinRmError::TransportFloorRefused(
+                    "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite"
+                ))
+            );
+        }
         // Impossible TLS 1.2 + hybrid-PQ pairing MUST fail closed as adapter honesty failure,
         // while TLS 1.3 + classical under exception policy remains permitted.
         let tls12_pq_impossible = WinRmTransportObservation {
@@ -2388,6 +2455,7 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
             tls12_renegotiation_disabled: Some(true),
             tls12_extended_master_secret: Some(true),
+            tls12_cipher_suite: Some(String::from("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")),
         };
         assert!(matches!(
             exc_policy.verify_observation(&tls12_pq_impossible, None),
@@ -2406,6 +2474,7 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
             tls12_renegotiation_disabled: None,
             tls12_extended_master_secret: None,
+            tls12_cipher_suite: None,
         };
         let _ = exc_policy.verify_observation(&tls13_classical_exc, None)?;
         let tls11_obs = WinRmTransportObservation {
@@ -2421,6 +2490,7 @@ pub(crate) mod tests {
             client_issuer_sha512: None,
             tls12_renegotiation_disabled: None,
             tls12_extended_master_secret: None,
+            tls12_cipher_suite: None,
         };
         assert!(matches!(
             exc_policy.verify_observation(&tls11_obs, None),
@@ -2651,6 +2721,10 @@ pub(crate) mod tests {
         //    and trailing bytes after RSASSA-PSS-params SEQUENCE in AlgorithmIdentifier.
         let hash_alg_seq = der_tlv(DER_TAG_SEQUENCE, &der_tlv(DER_TAG_OID, OID_HASH_SHA256));
         let mgf1_inner_valid = [der_tlv(DER_TAG_OID, OID_MGF1), hash_alg_seq.clone()].concat();
+        let mgf1_ctx1_valid = der_tlv(
+            DER_TAG_CTX_EXPLICIT_1,
+            &der_tlv(DER_TAG_SEQUENCE, &mgf1_inner_valid),
+        );
         let wrap_pss = |pss_params_inner: &[u8]| {
             let mut alg_inner = der_tlv(DER_TAG_OID, OID_RSASSA_PSS);
             alg_inner.extend_from_slice(&der_tlv(DER_TAG_SEQUENCE, pss_params_inner));
@@ -2819,6 +2893,7 @@ pub(crate) mod tests {
         let valid_pss_zero_salt = wrap_pss(
             &[
                 der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                mgf1_ctx1_valid,
                 der_tlv(DER_TAG_CTX_EXPLICIT_2, &der_tlv(DER_TAG_INTEGER, &[0x00])),
             ]
             .concat(),
@@ -2915,6 +2990,60 @@ pub(crate) mod tests {
         let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let req = encode_http_soap_request(&ep, "/wsman", None, b"<s:Envelope/>")?;
         assert_eq!(req.bytes.capacity(), req.as_bytes().len());
+
+        // RSASSA-PSS with omitted maskGenAlgorithm ([1]) defaults to MGF1-SHA1 per RFC 4055:
+        // SHA-1 hashAlgorithm with omitted MGF1 is valid; SHA-384 with omitted MGF1 fails closed.
+        let pss_sha1_default_mgf =
+            der_tlv(DER_TAG_CTX_EXPLICIT_0, &alg_rsa_with_null(OID_HASH_SHA1));
+        assert_eq!(
+            parse_rsassa_pss_signature_hash(&pss_sha1_default_mgf)?,
+            ServerCertSignatureHash::Sha1
+        );
+        let pss_sha384_omitted_mgf =
+            der_tlv(DER_TAG_CTX_EXPLICIT_0, &alg_oid_only(OID_HASH_SHA384));
+        assert_eq!(
+            parse_rsassa_pss_signature_hash(&pss_sha384_omitted_mgf),
+            Err(WinRmError::Validation(
+                "RSASSA-PSS omitted maskGenAlgorithm defaults to MGF1-SHA1 and does not match hashAlgorithm"
+            ))
+        );
+
+        // Equivalent IPv6 literal forms match when verifying unpinned server observations, while
+        // distinct IPv6 addresses fail closed.
+        assert!(verified_host_matches(
+            "2001:0db8:0000:0000:0000:0000:0000:0001",
+            "2001:db8::1"
+        ));
+        assert!(verified_host_matches("[2001:db8::1]", "2001:0db8::1"));
+        assert!(!verified_host_matches("2001:db8::2", "2001:db8::1"));
+        assert!(verified_host_matches(
+            "WIN01.CORP.EXAMPLE",
+            "win01.corp.example"
+        ));
+
+        // Canonical non-negative DER INTEGER validation: accept minimal encodings including
+        // single-byte zero and 0x00-padded values with bit 7 set on byte 1; reject empty,
+        // negative, or redundant leading zero encodings.
+        for valid in [
+            &[0x00_u8][..],
+            &[0x01][..],
+            &[0x7F][..],
+            &[0x00, 0x80][..],
+            &[0x00, 0xFF][..],
+            &[0x01, 0x00][..],
+            &[0x01, 0x7F][..],
+        ] {
+            verify_canonical_non_negative_der_int(valid)?;
+        }
+        for invalid in [
+            &[][..],
+            &[0x80][..],
+            &[0xFF, 0x01][..],
+            &[0x00, 0x00][..],
+            &[0x00, 0x7F][..],
+        ] {
+            assert!(verify_canonical_non_negative_der_int(invalid).is_err());
+        }
 
         Ok(())
     }

@@ -108,6 +108,9 @@ pub struct XmlElement {
     pub children: Vec<Self>,
     /// Concatenated decoded character data directly inside this element.
     pub text: String,
+    /// Whether parsing this element's direct body encountered any XML comment (`<!-- ... -->`) or
+    /// entity/character reference (`&...;`).
+    has_comments_or_refs: bool,
 }
 
 impl XmlElement {
@@ -167,6 +170,28 @@ impl XmlElement {
         if !self.children.is_empty() {
             return Err(WinRmError::Xml(
                 "unexpected child element inside simple-content XML element",
+            ));
+        }
+        Ok(self.text.as_str())
+    }
+
+    /// Return this element's literal text content iff it contains no child elements, no embedded
+    /// XML comments (`<!-- ... -->`), and no entity or character references (`&...;`), preventing
+    /// multiple distinct XML wire forms from aliasing to the same identifier or Base64 payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Xml`] if this element contains child elements, comments, or
+    /// entity/character references.
+    pub fn strict_simple_text(&self) -> Result<&str, WinRmError> {
+        if !self.children.is_empty() {
+            return Err(WinRmError::Xml(
+                "unexpected child element inside simple-content XML element",
+            ));
+        }
+        if self.has_comments_or_refs {
+            return Err(WinRmError::Xml(
+                "unexpected XML comment or character/entity reference inside strict simple-content element",
             ));
         }
         Ok(self.text.as_str())
@@ -739,7 +764,13 @@ impl<'a> XmlParser<'a> {
         if body.windows(2).any(|w| w == b"--") || body.ends_with(b"-") {
             return Err(WinRmError::Xml("malformed XML comment containing `--`"));
         }
-        self.pos += end_rel + 3;
+        let end_offset = end_rel
+            .checked_add(3)
+            .ok_or(WinRmError::Xml("XML comment position overflow"))?;
+        self.pos = self
+            .pos
+            .checked_add(end_offset)
+            .ok_or(WinRmError::Xml("XML comment position overflow"))?;
         Ok(())
     }
 
@@ -1104,12 +1135,13 @@ impl<'a> XmlParser<'a> {
                 attributes,
                 children: Vec::new(),
                 text: String::new(),
+                has_comments_or_refs: false,
             });
         }
 
         let body_res = self.parse_element_body(depth, &name);
         self.pop_namespace_scope(undo);
-        let (children, text) = body_res?;
+        let (children, text, has_comments_or_refs) = body_res?;
         Ok(XmlElement {
             name,
             local_name,
@@ -1117,6 +1149,7 @@ impl<'a> XmlParser<'a> {
             attributes,
             children,
             text,
+            has_comments_or_refs,
         })
     }
 
@@ -1124,9 +1157,10 @@ impl<'a> XmlParser<'a> {
         &mut self,
         depth: usize,
         name: &str,
-    ) -> Result<(Vec<XmlElement>, String), WinRmError> {
+    ) -> Result<(Vec<XmlElement>, String, bool), WinRmError> {
         let mut children = Vec::new();
         let mut text = String::new();
+        let mut has_comments_or_refs = false;
         loop {
             let Some(b) = self.peek() else {
                 return Err(WinRmError::Xml("unclosed XML element"));
@@ -1143,11 +1177,12 @@ impl<'a> XmlParser<'a> {
                     if close_name != name {
                         return Err(WinRmError::Xml("mismatched XML closing tag"));
                     }
-                    return Ok((children, text));
+                    return Ok((children, text, has_comments_or_refs));
                 }
                 if self.starts_with(b"<!--") {
                     self.pos += 4;
                     self.skip_comment_body()?;
+                    has_comments_or_refs = true;
                     continue;
                 }
                 if self.starts_with(b"<!") {
@@ -1162,6 +1197,7 @@ impl<'a> XmlParser<'a> {
                 children.push(child);
             } else if b == b'&' {
                 let ch = self.parse_entity_ref()?;
+                has_comments_or_refs = true;
                 self.push_bounded_char(&mut text, ch)?;
             } else {
                 if self.starts_with(b"]]>") {
@@ -1934,6 +1970,35 @@ mod tests {
                 "unexpected leading UTF-8 BOM in XML document"
             ))
         );
+        // strict_simple_text accepts plain literal text and self-closing elements, but rejects
+        // child elements, embedded XML comments, and entity/character references.
+        assert_eq!(
+            parse_document(b"<r>plain-text</r>")?
+                .root
+                .strict_simple_text()?,
+            "plain-text"
+        );
+        assert_eq!(parse_document(b"<r/>")?.root.strict_simple_text()?, "");
+        assert_eq!(
+            parse_document(b"<r>a<c/>b</r>")?.root.strict_simple_text(),
+            Err(WinRmError::Xml(
+                "unexpected child element inside simple-content XML element"
+            ))
+        );
+        for non_literal in [
+            &b"<r>a<!--c-->b</r>"[..],
+            &b"<r>&#x41;B</r>"[..],
+            &b"<r>a&amp;b</r>"[..],
+        ] {
+            let elem = parse_document(non_literal)?.root;
+            assert!(elem.simple_text().is_ok());
+            assert_eq!(
+                elem.strict_simple_text(),
+                Err(WinRmError::Xml(
+                    "unexpected XML comment or character/entity reference inside strict simple-content element"
+                ))
+            );
+        }
         Ok(())
     }
 }

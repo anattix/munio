@@ -6,7 +6,7 @@
 //! probing, authoritative typed-result vs `ConnectionLost` semantics, and hostile peer attacks.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use munio_approver_verify::subject::ImpactClass;
 use munio_approver_verify::verifier::TrustedEpochFloors;
@@ -50,7 +50,7 @@ const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/
 const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
 
 const CLIENT_SPNEGO_TOKEN_HDR: &str = "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=";
-const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oQcwBaADCgEA";
+const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oQ4wDKADCgEAogUEA28BAA==";
 const SERVER_SPNEGO_CONTINUE_HDR: &str = "Negotiate oQcwBaADCgEB";
 
 fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
@@ -155,6 +155,7 @@ fn default_obs(cert_pin: Sha512Digest) -> WinRmTransportObservation {
         server_hostname_verified_for: Some(String::from("win01.corp.example")),
         client_cert_sha512: None,
         client_issuer_sha512: None,
+        tls12_cipher_suite: None,
         tls12_renegotiation_disabled: None,
         tls12_extended_master_secret: None,
     }
@@ -1086,6 +1087,10 @@ fn build_verified_appraisal_with_pin(
         ssh_kex_algorithm: None,
         presented_host_identity: Some(observed_cert),
     };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ExecutionError::Validation("system clock precedes Unix epoch"))?
+        .as_secs();
     let ctx = TransportAppraisalContext {
         tenant_id: &tenant,
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
@@ -1093,7 +1098,7 @@ fn build_verified_appraisal_with_pin(
         target_id: "target-win-01",
         plan_digest: Some(plan_digest),
         authorized_target_set: None,
-        now_unix: 1_700_000_100,
+        now_unix,
         transport_exception: None,
         legacy_mechanism_exception: None,
         min_epochs: TrustedEpochFloors {
@@ -1112,8 +1117,8 @@ fn build_verified_appraisal_with_pin(
         plan_digest,
         String::from("install-pkg"),
         String::from("target-win-01"),
-        1_700_000_000,
-        1_700_000_600,
+        now_unix.saturating_sub(60),
+        now_unix.saturating_add(600),
         Sha512Digest::from_bytes([0xCC; 64]),
     )?;
     let input = AgentlessStepInput {

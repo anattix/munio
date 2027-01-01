@@ -66,10 +66,11 @@ pub use auth::{
     validate_server_negotiate_token, validate_www_authenticate_challenge,
 };
 pub use connector::{
-    DEFAULT_MAX_RECEIVE_ROUNDS, DEFAULT_RECEIVE_WALL_BUDGET_SECS, EXCHANGE_RESPONSE_GRACE,
-    MAX_ORPHANED_SHELL_RECORDS, MAX_RECEIVE_ROUNDS_CEILING, MAX_RECEIVE_WALL_BUDGET_SECS,
-    OrphanedShellRecord, SystemWinRmClock, TypedWinRmCommand, WinRmClock, WinRmConnector,
-    WinRmConnectorConfig, WinRmSession,
+    DEFAULT_CLOCK_UNCERTAINTY_SECS, DEFAULT_MAX_RECEIVE_ROUNDS, DEFAULT_RECEIVE_WALL_BUDGET_SECS,
+    EXCHANGE_RESPONSE_GRACE, MAX_CLOCK_UNCERTAINTY_SECS, MAX_ORPHANED_SHELL_RECORDS,
+    MAX_RECEIVE_ROUNDS_CEILING, MAX_RECEIVE_WALL_BUDGET_SECS, OrphanedShellRecord,
+    SystemWinRmClock, TypedWinRmCommand, WinRmClock, WinRmConnector, WinRmConnectorConfig,
+    WinRmSession,
 };
 pub use error::WinRmError;
 pub use munio_custody::secret::{SecretBytes, SecretVec};
@@ -91,10 +92,11 @@ pub use psrp::{
     decode_psrp_string, decode_psrp_string_lossy, encode_psrp_string,
 };
 pub use transport::{
-    DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
-    MAX_HTTP_HEADER_COUNT, MAX_SERVER_CERT_DER_BYTES, ServerCertBindingMaterial,
-    ServerCertSignatureHash, TlsChannelBinding, WinRmEndpoint, WinRmHttpResponse, WinRmTlsPolicy,
-    WinRmTransport, WinRmTransportObservation, decode_http_soap_response, encode_http_soap_request,
+    ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES, DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest,
+    MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_COUNT, MAX_SERVER_CERT_DER_BYTES,
+    ServerCertBindingMaterial, ServerCertSignatureHash, TlsChannelBinding, WinRmEndpoint,
+    WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation,
+    decode_http_soap_response, encode_http_soap_request,
 };
 pub use wsman::{
     Base64Error, CommandState, DEFAULT_PSRP_RESOURCE_URI, DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,

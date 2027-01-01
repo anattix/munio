@@ -827,7 +827,7 @@ fn parse_soap_body_and_check_fault(
                 "SOAP response must contain exactly one RelatesTo",
             ));
         }
-        if relates_list[0].simple_text()?.trim() != expected {
+        if relates_list[0].strict_simple_text()?.trim() != expected {
             return Err(WinRmError::WsMan(
                 "SOAP response RelatesTo does not match request MessageID",
             ));
@@ -1021,7 +1021,7 @@ pub fn parse_create_response(
             ));
         }
         if let Some(sel) = selectors.first() {
-            let sid = sel.simple_text()?.trim().to_owned();
+            let sid = sel.strict_simple_text()?.trim().to_owned();
             validate_wsman_id(&sid, "invalid ShellId in Create response")?;
             shell_ids.push(sid);
         }
@@ -1040,7 +1040,7 @@ pub fn parse_create_response(
             ));
         }
         if let Some(sid_elem) = sid_children.first() {
-            let sid = sid_elem.simple_text()?.trim().to_owned();
+            let sid = sid_elem.strict_simple_text()?.trim().to_owned();
             validate_wsman_id(&sid, "invalid ShellId in Create response")?;
             shell_ids.push(sid);
         }
@@ -1070,7 +1070,7 @@ pub fn parse_create_response(
     }
 
     let creation_bytes = if let Some(elem) = creation_xml_elem {
-        let trimmed = elem.simple_text()?.trim();
+        let trimmed = elem.strict_simple_text()?.trim();
         if trimmed.is_empty() {
             None
         } else {
@@ -1113,7 +1113,7 @@ pub fn parse_command_response(
     let command_id_elem = resp
         .child_by_ns(RSP_NS, "CommandId")
         .ok_or(WinRmError::WsMan("CommandResponse missing CommandId"))?;
-    let command_id = command_id_elem.simple_text()?.trim().to_owned();
+    let command_id = command_id_elem.strict_simple_text()?.trim().to_owned();
     validate_wsman_id(&command_id, "invalid CommandId in CommandResponse")?;
     Ok(WsManCommandResponse { command_id })
 }
@@ -1180,7 +1180,7 @@ pub fn parse_receive_response(
                 }
                 None => None,
             };
-            let trimmed = child.simple_text()?.trim();
+            let trimmed = child.strict_simple_text()?.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -2260,6 +2260,77 @@ mod tests {
                 "invalid CommandId in ReceiveResponse Stream"
             ))
         );
+
+        // Comments or character references inside RelatesTo, ShellId, creationXml, CommandId, or
+        // Base64 Stream payloads must be rejected so distinct wire forms cannot alias.
+        let comment_relates = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:<!--x-->r5</a:RelatesTo></s:Header><s:Body>\
+            <rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_send_response(comment_relates.as_bytes(), "uuid:r5"),
+            Err(WinRmError::Xml(_))
+        ));
+        let ref_relates = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:&#x72;5</a:RelatesTo></s:Header><s:Body>\
+            <rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_send_response(ref_relates.as_bytes(), "uuid:r5"),
+            Err(WinRmError::Xml(_))
+        ));
+        let comment_shell_sel = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c1</a:RelatesTo></s:Header><s:Body>\
+            <x:ResourceCreated><w:Selector Name=\"ShellId\">sh<!--c-->1</w:Selector></x:ResourceCreated>\
+            </s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_create_response(comment_shell_sel.as_bytes(), "uuid:c1"),
+            Err(WinRmError::Xml(_))
+        ));
+        let comment_shell_elem = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c2</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh&#x32;</rsp:ShellId></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_create_response(comment_shell_elem.as_bytes(), "uuid:c2"),
+            Err(WinRmError::Xml(_))
+        ));
+        let comment_creation_xml = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:c3</a:RelatesTo></s:Header><s:Body>\
+            <rsp:Shell><rsp:ShellId>sh3</rsp:ShellId><p:creationXml>A<!--x-->A==</p:creationXml></rsp:Shell>\
+            </s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_create_response(comment_creation_xml.as_bytes(), "uuid:c3"),
+            Err(WinRmError::Xml(_))
+        ));
+        let comment_cmd_id = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:cmd1</a:RelatesTo></s:Header><s:Body>\
+            <rsp:CommandResponse><rsp:CommandId>cmd<!--x-->1</rsp:CommandId></rsp:CommandResponse>\
+            </s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_command_response(comment_cmd_id.as_bytes(), "uuid:cmd1"),
+            Err(WinRmError::Xml(_))
+        ));
+        let comment_stream_b64 = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:r6</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">A<!--x-->A==</rsp:Stream></rsp:ReceiveResponse>\
+            </s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_receive_response(comment_stream_b64.as_bytes(), "uuid:r6"),
+            Err(WinRmError::Xml(_))
+        ));
         Ok(())
     }
 }
