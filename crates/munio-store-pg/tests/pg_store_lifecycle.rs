@@ -2344,12 +2344,13 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     )?;
     let mu001_pid = mu001_conn.backend_pid();
     let bogus_digest = "0".repeat(64);
+    let mu001_salt = "0123456789abcdef0123456789abcdef";
     let _ = mu001_conn.query_simple("BEGIN")?;
     let mu001_select_res = mu001_conn.query_params(
         QueryTemplate::SelectTenantById.sql(),
         &[
             Some(bogus_digest.as_str()),
-            Some("live-mu001-salt"),
+            Some(mu001_salt),
             Some("1"),
             Some(bogus_digest.as_str()),
             Some("00000000000000000000000000000001"),
@@ -2359,10 +2360,11 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     assert!(
         matches!(
             mu001_select_res,
-            Err(PgStoreError::ServerError { ref sqlstate, .. })
+            Err(PgStoreError::ServerError { ref sqlstate, ref message, .. })
                 if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH
+                    && message.contains("munio_guc_guard context digest mismatch")
         ),
-        "expected live MU001 mismatch on 0-row SELECT, got {mu001_select_res:?}"
+        "expected live MU001 digest mismatch on 0-row SELECT, got {mu001_select_res:?}"
     );
     let _ = mu001_conn.query_simple("ROLLBACK");
 
@@ -2371,7 +2373,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         QueryTemplate::UpdateTenantLifecycle.sql(),
         &[
             Some(bogus_digest.as_str()),
-            Some("live-mu001-salt"),
+            Some(mu001_salt),
             Some("2"),
             Some(bogus_digest.as_str()),
             Some("00000000000000000000000000000002"),
@@ -2383,10 +2385,35 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     assert!(
         matches!(
             mu001_update_res,
-            Err(PgStoreError::ServerError { ref sqlstate, .. })
+            Err(PgStoreError::ServerError { ref sqlstate, ref message, .. })
                 if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH
+                    && message.contains("munio_guc_guard context digest mismatch")
         ),
-        "expected live MU001 mismatch on 0-row UPDATE, got {mu001_update_res:?}"
+        "expected live MU001 digest mismatch on 0-row UPDATE, got {mu001_update_res:?}"
+    );
+    let _ = mu001_conn.query_simple("ROLLBACK");
+
+    // Malformed non-hex guard salt must be rejected before RAISE LOG (so log count stays 2).
+    let _ = mu001_conn.query_simple("BEGIN")?;
+    let mu001_invalid_arg_res = mu001_conn.query_params(
+        QueryTemplate::SelectTenantById.sql(),
+        &[
+            Some(bogus_digest.as_str()),
+            Some("live-mu001-salt"),
+            Some("3"),
+            Some(bogus_digest.as_str()),
+            Some("00000000000000000000000000000003"),
+            Some(ta.as_str()),
+        ],
+    );
+    assert!(
+        matches!(
+            mu001_invalid_arg_res,
+            Err(PgStoreError::ServerError { ref sqlstate, ref message, .. })
+                if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH
+                    && message.contains("munio_guc_guard invalid canonical argument")
+        ),
+        "expected live MU001 invalid canonical argument rejection, got {mu001_invalid_arg_res:?}"
     );
     let _ = mu001_conn.query_simple("ROLLBACK");
 
