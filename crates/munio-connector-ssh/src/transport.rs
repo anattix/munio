@@ -187,27 +187,38 @@ impl SshOperationDeadline {
     }
 }
 
-/// Validated SSH target authority (`host` or `host:port` or `[ipv6]:port`).
+/// Maximum DNS hostname length permitted in [`SshEndpoint`] (`253` bytes per RFC 1035 / RFC 1123).
+pub const MAX_SSH_HOSTNAME_BYTES: usize = 253;
+
+/// Maximum raw authority length (`253`-byte hostname + `:` + `5`-digit port = `259` bytes).
+const MAX_SSH_ENDPOINT_RAW_BYTES: usize = MAX_SSH_HOSTNAME_BYTES + 6;
+
+/// Validated canonical SSH target authority (`host:port` or `[ipv6]:port`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SshEndpoint {
-    raw_authority: String,
+    canonical_authority: String,
     host: String,
     port: u16,
 }
 
 impl SshEndpoint {
-    /// Parse a canonical `host[:port]` or `[ipv6][:port]` SSH endpoint.
+    /// Parse and canonicalize a `host[:port]` or `[ipv6][:port]` SSH endpoint.
     ///
     /// Rejects URI schemes, embedded userinfo (`@`), paths/queries, whitespace, control bytes,
-    /// and port `0`. Defaults to port `22` when omitted.
+    /// leading-zero or zero ports, invalid DNS labels (`> 63` bytes, leading/trailing `-`,
+    /// hostnames `> 253` bytes, all-numeric top-level labels), and ambiguous numeric IPv4 forms
+    /// (`12345`, `127.1`, `010.0.0.1`, `999.1.1.1`, `1.2.3.4.5`). Defaults to port `22` when
+    /// omitted and normalizes DNS hostnames to ASCII lowercase, IPv4 addresses to canonical
+    /// dotted-quad form, IPv6 literals to RFC 5952 compressed form, and [`Self::authority`] to
+    /// `<host>:<port>` / `[<ipv6>]:<port>`.
     ///
     /// # Errors
     ///
     /// Returns [`SshError::Validation`] if the authority is malformed.
     pub fn parse(raw: &str) -> Result<Self, SshError> {
-        if raw.is_empty() || raw.len() > 256 {
+        if raw.is_empty() || raw.len() > MAX_SSH_ENDPOINT_RAW_BYTES {
             return Err(SshError::Validation(
-                "ssh endpoint authority must be 1..=256 ASCII bytes",
+                "ssh endpoint authority must be 1..=259 ASCII bytes",
             ));
         }
         if !raw
@@ -219,11 +230,12 @@ impl SshEndpoint {
             ));
         }
 
-        let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
-            let (ipv6, tail) = rest.split_once(']').ok_or(SshError::Validation(
+        let (host, port, is_ipv6) = if let Some(rest) = raw.strip_prefix('[') {
+            let (ipv6_str, tail) = rest.split_once(']').ok_or(SshError::Validation(
                 "unclosed IPv6 bracket in ssh endpoint",
             ))?;
-            ipv6.parse::<std::net::Ipv6Addr>()
+            let ipv6 = ipv6_str
+                .parse::<std::net::Ipv6Addr>()
                 .map_err(|_| SshError::Validation("invalid IPv6 literal in ssh endpoint"))?;
             let port = if tail.is_empty() {
                 DEFAULT_SSH_PORT
@@ -233,35 +245,42 @@ impl SshEndpoint {
                 ))?;
                 parse_nonzero_port(port_str)?
             };
-            (ipv6.to_owned(), port)
+            (ipv6.to_string(), port, true)
         } else if let Some((h, port_str)) = raw.rsplit_once(':') {
             if h.contains(':') {
                 return Err(SshError::Validation(
                     "unbracketed IPv6 literal is not permitted in ssh endpoint",
                 ));
             }
-            validate_hostname(h)?;
+            let canonical_host = canonicalize_hostname(h)?;
             let port = parse_nonzero_port(port_str)?;
-            (h.to_owned(), port)
+            (canonical_host, port, false)
         } else {
-            validate_hostname(raw)?;
-            (raw.to_owned(), DEFAULT_SSH_PORT)
+            let canonical_host = canonicalize_hostname(raw)?;
+            (canonical_host, DEFAULT_SSH_PORT, false)
+        };
+
+        let canonical_authority = if is_ipv6 {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
         };
 
         Ok(Self {
-            raw_authority: raw.to_owned(),
+            canonical_authority,
             host,
             port,
         })
     }
 
-    /// Original canonical `host[:port]` authority string matching `ConnectorProfile::host_endpoint`.
+    /// Canonical `<host>:<port>` or `[<ipv6>]:<port>` authority string.
     #[must_use]
     pub fn authority(&self) -> &str {
-        &self.raw_authority
+        &self.canonical_authority
     }
 
-    /// Parsed hostname or IPv6 address (without brackets).
+    /// Canonical lowercase hostname, dotted-quad IPv4 address, or RFC 5952 IPv6 address (without
+    /// brackets).
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
@@ -274,29 +293,42 @@ impl SshEndpoint {
     }
 }
 
-fn validate_hostname(host: &str) -> Result<(), SshError> {
+fn canonicalize_hostname(host: &str) -> Result<String, SshError> {
     if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.starts_with('-')
-        || host.ends_with('-')
-        || host.contains("..")
+        || host.len() > MAX_SSH_HOSTNAME_BYTES
         || host.contains('[')
         || host.contains(']')
     {
         return Err(SshError::Validation("invalid ssh hostname"));
     }
-    Ok(())
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let ipv4 = host
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| SshError::Validation("invalid IPv4 literal in ssh endpoint"))?;
+        return Ok(ipv4.to_string());
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return Err(SshError::Validation("invalid ssh hostname"));
+        }
+        last_label = label;
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SshError::Validation("invalid ssh hostname"));
+    }
+    Ok(host.to_ascii_lowercase())
 }
 
 fn parse_nonzero_port(port_str: &str) -> Result<u16, SshError> {
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| SshError::Validation("invalid ssh port"))?;
-    if port == 0 {
-        return Err(SshError::Validation("ssh port must be >= 1"));
+    if port_str.starts_with('0') {
+        return Err(SshError::Validation(
+            "ssh port must be >= 1 without leading zeros",
+        ));
     }
-    Ok(port)
+    port_str
+        .parse::<u16>()
+        .map_err(|_| SshError::Validation("invalid ssh port"))
 }
 
 /// Non-secret `SSH_MSG_KEXINIT` capability probe result (no credentials exchanged; cannot start
@@ -307,15 +339,6 @@ pub struct SshKexProbeResult {
     pub server_banner: SshBanner,
     /// Parsed peer `SSH_MSG_KEXINIT` algorithm offers.
     pub server_kexinit: SshKexInit,
-    /// Best offerable KEX advertised by the peer under default
-    /// [`CryptoProfile::HybridDefenseInDepth`] client preference order
-    /// (`mlkem768x25519-sha256` first, then [`ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX`] in canonical
-    /// client preference order, excluding signaling markers, `sntrup761x25519-sha512`, and
-    /// unadmitted classical algorithms), if any.
-    ///
-    /// Callers appraising under an explicit [`CryptoProfile`] (such as [`CryptoProfile::Cnsa2_0`])
-    /// should use [`Self::preferred_offered_kex_for_profile`] or [`Self::to_appraisal_input`].
-    pub preferred_offered_kex: Option<String>,
     /// Optional host key or Host CA identity digest observed during probing (never trusted
     /// without zero-TOFU verification).
     pub presented_host_identity: Option<Sha512Digest>,
@@ -358,14 +381,9 @@ impl SshKexProbeResult {
     ) -> Result<Self, SshError> {
         let server_banner = SshBanner::parse(server_banner_line)?;
         let server_kexinit = SshKexInit::decode(server_kexinit_bytes)?;
-        let preferred_offered_kex = select_probe_kex_for_profile(
-            &server_kexinit.kex_algorithms,
-            CryptoProfile::HybridDefenseInDepth,
-        );
         Ok(Self {
             server_banner,
             server_kexinit,
-            preferred_offered_kex,
             presented_host_identity,
         })
     }
@@ -437,7 +455,10 @@ impl SshTransportPolicy {
                 "ssh transport policy requires an SSH VerifiedTransportAppraisal",
             ));
         }
-        if appraisal.host_endpoint() != endpoint.authority() {
+        let appraisal_endpoint = SshEndpoint::parse(appraisal.host_endpoint()).map_err(|_| {
+            SshError::Validation("ssh VerifiedTransportAppraisal contains invalid endpoint")
+        })?;
+        if &appraisal_endpoint != endpoint {
             return Err(SshError::Validation(
                 "ssh VerifiedTransportAppraisal endpoint does not match connector endpoint",
             ));
@@ -1327,31 +1348,57 @@ mod tests {
     fn endpoint_parsing_covers_host_port_ipv6_and_rejects_malformed() {
         let e1 = SshEndpoint::parse("linux01.example");
         assert!(e1.is_ok());
-        if let Ok(e) = e1 {
-            assert_eq!(e.authority(), "linux01.example");
+        if let Ok(ref e) = e1 {
+            assert_eq!(e.authority(), "linux01.example:22");
             assert_eq!(e.host(), "linux01.example");
             assert_eq!(e.port(), DEFAULT_SSH_PORT);
         }
+
+        let e1_upper = SshEndpoint::parse("LINUX01.Example");
+        assert_eq!(e1_upper, e1);
 
         let e2 = SshEndpoint::parse("linux01.example:2222");
         assert!(e2.is_ok());
         if let Ok(e) = e2 {
+            assert_eq!(e.authority(), "linux01.example:2222");
             assert_eq!(e.host(), "linux01.example");
             assert_eq!(e.port(), 2222);
         }
 
-        let e3 = SshEndpoint::parse("[2001:db8::1]");
+        let e3 = SshEndpoint::parse("[2001:0DB8::0001]");
         assert!(e3.is_ok());
-        if let Ok(e) = e3 {
+        if let Ok(ref e) = e3 {
+            assert_eq!(e.authority(), "[2001:db8::1]:22");
             assert_eq!(e.host(), "2001:db8::1");
             assert_eq!(e.port(), DEFAULT_SSH_PORT);
         }
+        assert_eq!(SshEndpoint::parse("[2001:db8::1]:22"), e3);
 
         let e4 = SshEndpoint::parse("[2001:db8::1]:2200");
         assert!(e4.is_ok());
         if let Ok(e) = e4 {
+            assert_eq!(e.authority(), "[2001:db8::1]:2200");
             assert_eq!(e.host(), "2001:db8::1");
             assert_eq!(e.port(), 2200);
+        }
+
+        // Valid RFC 1123 numeric labels and canonical IPv4 literals are accepted.
+        for (input, exp_host, exp_auth) in [
+            ("3com.example", "3com.example", "3com.example:22"),
+            (
+                "node.123.example:2200",
+                "node.123.example",
+                "node.123.example:2200",
+            ),
+            ("198.51.100.10", "198.51.100.10", "198.51.100.10:22"),
+            ("198.51.100.10:2222", "198.51.100.10", "198.51.100.10:2222"),
+        ] {
+            let parsed = SshEndpoint::parse(input);
+            assert!(parsed.is_ok(), "must accept {input:?}");
+            if let Ok(ep) = parsed {
+                assert_eq!(ep.host(), exp_host);
+                assert_eq!(ep.authority(), exp_auth);
+            }
         }
 
         for bad in [
@@ -1360,7 +1407,13 @@ mod tests {
             "user@host",
             "host/path",
             "host:0",
+            "host:00",
+            "host:022",
+            "host:65536",
             "host:notaport",
+            "host:",
+            "[2001:db8::1]:0",
+            "[2001:db8::1]:022",
             "2001:db8::1",
             "[2001:db8::1",
             "[notipv6]:22",
@@ -1374,16 +1427,49 @@ mod tests {
             "trailing.",
             "-leading",
             "trailing-",
+            "a.-b.example",
+            "a.b-.example",
             "a..b",
             "a[b",
             "a]b",
+            "12345",
+            "127.1",
+            "010.0.0.1",
+            "999.1.1.1",
+            "1.2.3.4.5",
+            "host.123",
+            "host.123:22",
         ] {
             assert!(SshEndpoint::parse(bad).is_err(), "must reject {bad:?}");
         }
 
-        let exact = "a".repeat(256);
-        assert!(SshEndpoint::parse(&exact).is_ok());
-        assert!(SshEndpoint::parse(&format!("{exact}b")).is_err());
+        // RFC 1035 / RFC 1123 label (63-byte) and hostname (253-byte) + port (259-byte) ceilings.
+        let label_63 = "a".repeat(63);
+        let label_64 = "a".repeat(64);
+        assert!(SshEndpoint::parse(&label_63).is_ok());
+        assert!(SshEndpoint::parse(&label_64).is_err());
+        assert!(SshEndpoint::parse(&format!("{label_64}.example")).is_err());
+
+        // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 bytes.
+        let host_253 = format!("{label_63}.{label_63}.{label_63}.{}", "b".repeat(61));
+        assert_eq!(host_253.len(), MAX_SSH_HOSTNAME_BYTES);
+        assert!(SshEndpoint::parse(&host_253).is_ok());
+        assert!(SshEndpoint::parse(&format!("{host_253}:65535")).is_ok());
+        let host_254 = format!("{label_63}.{label_63}.{label_63}.{}", "b".repeat(62));
+        assert_eq!(host_254.len(), MAX_SSH_HOSTNAME_BYTES + 1);
+        assert!(SshEndpoint::parse(&host_254).is_err());
+        assert_eq!(
+            SshEndpoint::parse(""),
+            Err(SshError::Validation(
+                "ssh endpoint authority must be 1..=259 ASCII bytes",
+            ))
+        );
+        assert_eq!(
+            SshEndpoint::parse(&format!("{host_253}:655350")),
+            Err(SshError::Validation(
+                "ssh endpoint authority must be 1..=259 ASCII bytes",
+            ))
+        );
     }
 
     #[test]
@@ -1561,10 +1647,6 @@ mod tests {
                 assert!(probe.is_ok());
                 if let Ok(p) = probe {
                     assert_eq!(
-                        p.preferred_offered_kex.as_deref(),
-                        Some("curve25519-sha256")
-                    );
-                    assert_eq!(
                         p.preferred_offered_kex_for_profile(CryptoProfile::HybridDefenseInDepth)
                             .as_deref(),
                         Some("curve25519-sha256")
@@ -1636,7 +1718,10 @@ mod tests {
             let probe = SshKexProbeResult::from_wire_probe("SSH-2.0-OpenSSH_9.9", &bytes, None);
             assert!(probe.is_ok());
             if let Ok(p) = probe {
-                assert_eq!(p.preferred_offered_kex, None);
+                assert_eq!(
+                    p.preferred_offered_kex_for_profile(CryptoProfile::HybridDefenseInDepth),
+                    None
+                );
                 assert_eq!(
                     p.preferred_offered_kex_for_profile(CryptoProfile::Cnsa2_0),
                     None
@@ -1905,8 +1990,9 @@ mod tests {
         };
 
         use crate::host_identity::{
-            SshHostCaPolicy, SshHostPrincipalBinding, encode_ed25519_public_key_blob,
-            encode_ssh_signature_blob, encode_ssh_sk_signature_blob,
+            SshHostCaPolicy, SshHostCaRevocations, SshHostPrincipalBinding,
+            encode_ed25519_public_key_blob, encode_ssh_signature_blob,
+            encode_ssh_sk_signature_blob,
         };
         use crate::wire::SSH_STRICT_KEX_SERVER_EXT;
 
@@ -2036,6 +2122,62 @@ mod tests {
             SshTransportPolicy::from_appraisal(&wrong_ep, &ssh_appraisal, &host_policy),
             Err(SshError::Validation(_))
         ));
+        // Equivalent non-canonical endpoint forms (uppercase hostname or omitted default port)
+        // match canonical appraisal endpoints; malformed appraisal endpoints fail closed.
+        let non_canonical_profile = ConnectorProfile::new(
+            tenant.clone(),
+            "prof-ssh-noncanon".to_owned(),
+            "host-linux-01".to_owned(),
+            ConnectorTransport::Ssh,
+            ConnectorCryptoFloor::SshHybridPqKexOrAuthorizedException,
+            "LINUX01.EXAMPLE".to_owned(),
+            Some(host_pin),
+            None,
+            None,
+            2,
+            1,
+        )?;
+        let non_canonical_appraisal = appraise_transport_floor(
+            &non_canonical_profile,
+            &TransportAppraisalInput {
+                tls_version: None,
+                tls_named_group: None,
+                ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+                presented_host_identity: Some(host_pin),
+            },
+            &ctx,
+        )?;
+        assert!(
+            SshTransportPolicy::from_appraisal(&endpoint, &non_canonical_appraisal, &host_policy)
+                .is_ok()
+        );
+        let malformed_ep_profile = ConnectorProfile::new(
+            tenant.clone(),
+            "prof-ssh-bad-ep".to_owned(),
+            "host-linux-01".to_owned(),
+            ConnectorTransport::Ssh,
+            ConnectorCryptoFloor::SshHybridPqKexOrAuthorizedException,
+            "linux01.example:022".to_owned(),
+            Some(host_pin),
+            None,
+            None,
+            2,
+            1,
+        )?;
+        let malformed_ep_appraisal = appraise_transport_floor(
+            &malformed_ep_profile,
+            &TransportAppraisalInput {
+                tls_version: None,
+                tls_named_group: None,
+                ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+                presented_host_identity: Some(host_pin),
+            },
+            &ctx,
+        )?;
+        assert!(matches!(
+            SshTransportPolicy::from_appraisal(&endpoint, &malformed_ep_appraisal, &host_policy),
+            Err(SshError::Validation(_))
+        ));
         let wrong_pin_policy = SshHostIdentityPolicy::PinnedHostKey {
             wire_key_type: "ssh-ed25519".to_owned(),
             expected_sha512: other_pin,
@@ -2052,6 +2194,7 @@ mod tests {
             principal_binding: SshHostPrincipalBinding::MatchEndpoint,
             max_cert_validity_secs: 3_600,
             clock_uncertainty_secs: 30,
+            revocations: SshHostCaRevocations::default(),
         });
         assert!(matches!(
             SshTransportPolicy::from_appraisal(&endpoint, &ssh_appraisal, &mismatched_principal_ca),
@@ -3083,6 +3226,7 @@ mod tests {
             principal_binding: SshHostPrincipalBinding::MatchEndpoint,
             max_cert_validity_secs: 3_600,
             clock_uncertainty_secs: 30,
+            revocations: SshHostCaRevocations::default(),
         });
         let ca_profile = ConnectorProfile::new(
             tenant.clone(),

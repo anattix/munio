@@ -32,12 +32,12 @@ use munio_connector_ssh::{
     AdapterPlatform, ChannelLimits, ChannelOutput, ExitOutcome, FixedSignedAdapter,
     OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SSH_STRICT_KEX_CLIENT_EXT,
     SSH_STRICT_KEX_SERVER_EXT, SshAuthMechanism, SshAuthProvider, SshAuthToken, SshClock,
-    SshConnector, SshConnectorConfig, SshEndpoint, SshError, SshHostCaPolicy, SshHostCaVerifier,
-    SshHostIdentityPolicy, SshHostPrincipalBinding, SshHostSignatureVerifier, SshKexInit,
-    SshKexProbeResult, SshOperationDeadline, SshOperationTimeouts, SshPublicKeyAuth, SshSessionId,
-    SshSkSignatureMetadata, SshTransport, SshTransportObservation, SshTransportPolicy,
-    SshUserCaVerifier, SshUserCertificateAuth, SshWireWriter, TypedSshOperation,
-    UnverifiedExchangeHashSignature, build_rfc4252_publickey_signing_payload,
+    SshConnector, SshConnectorConfig, SshEndpoint, SshError, SshHostCaPolicy, SshHostCaRevocations,
+    SshHostCaVerifier, SshHostIdentityPolicy, SshHostPrincipalBinding, SshHostSignatureVerifier,
+    SshKexInit, SshKexProbeResult, SshOperationDeadline, SshOperationTimeouts, SshPublicKeyAuth,
+    SshSessionId, SshSkSignatureMetadata, SshTransport, SshTransportObservation,
+    SshTransportPolicy, SshUserCaVerifier, SshUserCertificateAuth, SshWireWriter,
+    TypedSshOperation, UnverifiedExchangeHashSignature, build_rfc4252_publickey_signing_payload,
     encode_ed25519_public_key_blob, encode_ssh_signature_blob, encode_ssh_sk_signature_blob,
     is_kex_signaling_marker,
 };
@@ -635,7 +635,9 @@ fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
     let probe = connector.probe_kexinit()?;
     assert_eq!(connector.auth_provider_ref().calls, 0);
     assert_eq!(
-        probe.preferred_offered_kex.as_deref(),
+        probe
+            .preferred_offered_kex_for_profile(CryptoProfile::HybridDefenseInDepth)
+            .as_deref(),
         Some(SSH_PQ_KEX_PREFERRED)
     );
 
@@ -851,7 +853,9 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
     // Probe skips sntrup761x25519-sha512 because the connector never offers it, surfacing the
     // offerable classical KEX so pre-dial appraisal fails closed (or matches an exception) cleanly.
     assert_eq!(
-        probe.preferred_offered_kex.as_deref(),
+        probe
+            .preferred_offered_kex_for_profile(CryptoProfile::HybridDefenseInDepth)
+            .as_deref(),
         Some("curve25519-sha256")
     );
     let profile = build_profile(&tenant, "sntrup01.example:22", host_pin)?;
@@ -907,7 +911,10 @@ fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
         FixedClock(1_700_000_100),
     );
     let only_probe = sntrup_only_connector.probe_kexinit()?;
-    assert_eq!(only_probe.preferred_offered_kex, None);
+    assert_eq!(
+        only_probe.preferred_offered_kex_for_profile(CryptoProfile::HybridDefenseInDepth),
+        None
+    );
     let only_profile = build_profile(&tenant, "sntrup-only.example:22", sntrup_only_pin)?;
     assert!(matches!(
         appraise_ssh(
@@ -1019,6 +1026,7 @@ fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
         principal_binding: SshHostPrincipalBinding::MatchEndpoint,
         max_cert_validity_secs: 86_400,
         clock_uncertainty_secs: 30,
+        revocations: SshHostCaRevocations::default(),
     };
     let user_cert = SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
         username: String::from("munio_win_svc"),
@@ -1514,6 +1522,7 @@ fn host_ca_principal_binding_and_exec_deadline_poisoning_fail_closed()
         principal_binding: SshHostPrincipalBinding::MatchEndpoint,
         max_cert_validity_secs: 86_400,
         clock_uncertainty_secs: 30,
+        revocations: SshHostCaRevocations::default(),
     };
     assert!(matches!(
         SshConnectorConfig::new(
@@ -1536,6 +1545,7 @@ fn host_ca_principal_binding_and_exec_deadline_poisoning_fail_closed()
         },
         max_cert_validity_secs: 86_400,
         clock_uncertainty_secs: 30,
+        revocations: SshHostCaRevocations::default(),
     };
     let cfg = SshConnectorConfig::new(
         endpoint,

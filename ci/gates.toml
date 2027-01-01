@@ -416,6 +416,7 @@ harnesses = [
     "munio_connector_ssh::adapter::kani_proofs::kani_unix_adapter_path_rejects_traversal_and_shell_metacharacters",
     "munio_connector_ssh::adapter::kani_proofs::kani_windows_adapter_path_rejects_traversal_reserved_and_shell_metacharacters",
     "munio_connector_ssh::channel::kani_proofs::kani_channel_accumulator_bounds_and_truncation_latch_monotonic",
+    "munio_connector_ssh::host_identity::kani_proofs::kani_host_ca_revocation_rejects_matching_serial_or_key",
     "munio_connector_ssh::host_identity::kani_proofs::kani_host_cert_time_window_with_uncertainty_fails_closed",
     "munio_connector_ssh::wire::kani_proofs::kani_ssh_kexinit_negotiation_never_selects_unadmitted_kex_or_none_cipher",
     "munio_connector_ssh::wire::kani_proofs::kani_ssh_wire_u32_and_namelist_roundtrip_no_panic",

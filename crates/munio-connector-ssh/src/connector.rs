@@ -127,8 +127,8 @@ impl SshConnectorConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
-    /// [`SshError::Wire`], or [`SshError::Validation`].
+    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Wire`], or
+    /// [`SshError::Validation`].
     pub fn new(
         endpoint: SshEndpoint,
         host_identity_policy: SshHostIdentityPolicy,
@@ -154,8 +154,8 @@ impl SshConnectorConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
-    /// [`SshError::Wire`], or [`SshError::Validation`].
+    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Wire`], or
+    /// [`SshError::Validation`].
     pub fn new_with_clock_uncertainty(
         endpoint: SshEndpoint,
         host_identity_policy: SshHostIdentityPolicy,
@@ -195,8 +195,8 @@ impl SshConnectorConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
-    /// [`SshError::Wire`], or [`SshError::Validation`].
+    /// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Wire`], or
+    /// [`SshError::Validation`].
     pub fn new_with_legacy_client_auth(
         endpoint: SshEndpoint,
         host_identity_policy: SshHostIdentityPolicy,
@@ -913,7 +913,8 @@ mod tests {
     use crate::auth::{SshAuthToken, SshPublicKeyAuth, SshUserCertificateAuth};
     use crate::host_identity::{
         OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SshHostCaPolicy,
-        SshHostPrincipalBinding, encode_ed25519_public_key_blob, encode_ssh_signature_blob,
+        SshHostCaRevocations, SshHostPrincipalBinding, encode_ed25519_public_key_blob,
+        encode_ssh_signature_blob,
     };
     use crate::transport::{
         SshSessionId, SshTransportObservation, UnverifiedExchangeHashSignature,
@@ -1789,6 +1790,7 @@ mod tests {
                 principal_binding: SshHostPrincipalBinding::MatchEndpoint,
                 max_cert_validity_secs: 3_600,
                 clock_uncertainty_secs: 30,
+                revocations: SshHostCaRevocations::default(),
             }),
             cfg.auth_mechanism().clone(),
             cfg.adapter().clone(),

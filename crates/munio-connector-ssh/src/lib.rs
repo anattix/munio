@@ -113,21 +113,22 @@ pub use channel::{
 pub use connector::{SshClock, SshConnector, SshConnectorConfig, SshSession, SystemSshClock};
 pub use error::SshError;
 pub use host_identity::{
-    MAX_CLOCK_UNCERTAINTY_SECS, MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS,
-    MAX_HOST_CERT_VALIDITY_SECS, OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER,
-    OpenSshCertificate, SSH_SK_FLAG_USER_PRESENCE, SSH_SK_FLAG_USER_VERIFICATION, SshHostCaPolicy,
-    SshHostCaVerifier, SshHostIdentityPolicy, SshHostPrincipalBinding, SshSkSignatureMetadata,
-    VerifiedHostIdentity, encode_ed25519_public_key_blob, encode_ssh_signature_blob,
-    encode_ssh_sk_signature_blob, extract_ssh_key_type, host_matches_principal,
-    verify_host_identity,
+    MAX_CLOCK_UNCERTAINTY_SECS, MAX_HOST_CA_REVOKED_KEY_DIGESTS, MAX_HOST_CA_REVOKED_SERIALS,
+    MAX_HOST_CERT_BYTES, MAX_HOST_CERT_PRINCIPALS, MAX_HOST_CERT_VALIDITY_SECS,
+    OPENSSH_CERT_TYPE_HOST, OPENSSH_CERT_TYPE_USER, OpenSshCertificate, SSH_SK_FLAG_USER_PRESENCE,
+    SSH_SK_FLAG_USER_VERIFICATION, SshHostCaPolicy, SshHostCaRevocations, SshHostCaVerifier,
+    SshHostIdentityPolicy, SshHostPrincipalBinding, SshSkSignatureMetadata, VerifiedHostIdentity,
+    encode_ed25519_public_key_blob, encode_ssh_signature_blob, encode_ssh_sk_signature_blob,
+    extract_ssh_key_type, host_matches_principal, verify_host_identity,
 };
 pub use transport::{
     DEFAULT_SSH_AUTH_TIMEOUT_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_EXEC_TIMEOUT_SECS,
     DEFAULT_SSH_PORT, DEFAULT_SSH_PROBE_TIMEOUT_SECS, MAX_SSH_AUTH_TIMEOUT_SECS,
-    MAX_SSH_CONNECT_TIMEOUT_SECS, MAX_SSH_EXEC_TIMEOUT_SECS, MAX_SSH_PROBE_TIMEOUT_SECS,
-    SshEndpoint, SshHostSignatureVerifier, SshKexProbeResult, SshOperationDeadline,
-    SshOperationTimeouts, SshSessionId, SshTransport, SshTransportObservation, SshTransportPolicy,
-    UnverifiedExchangeHashSignature, VerifiedExchangeHashSignature, VerifiedSshHandshake,
+    MAX_SSH_CONNECT_TIMEOUT_SECS, MAX_SSH_EXEC_TIMEOUT_SECS, MAX_SSH_HOSTNAME_BYTES,
+    MAX_SSH_PROBE_TIMEOUT_SECS, SshEndpoint, SshHostSignatureVerifier, SshKexProbeResult,
+    SshOperationDeadline, SshOperationTimeouts, SshSessionId, SshTransport,
+    SshTransportObservation, SshTransportPolicy, UnverifiedExchangeHashSignature,
+    VerifiedExchangeHashSignature, VerifiedSshHandshake,
 };
 pub use wire::{
     ADMITTED_SSH_AEAD_CIPHERS, ADMITTED_SSH_HOST_KEY_ALGORITHMS, ADMITTED_SSH_MAC_ALGORITHMS,

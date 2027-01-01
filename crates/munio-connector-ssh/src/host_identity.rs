@@ -1,6 +1,8 @@
 //! Zero-TOFU SSH host identity verification supporting pre-enrolled host public-key SHA-512 pins
 //! and pinned OpenSSH Host CA roots with clean-room OpenSSH certificate v01 wire parsing.
 
+use std::collections::BTreeSet;
+
 use munio_contracts::digest::Sha512Digest;
 use munio_crypto::digest::try_sha512;
 
@@ -21,6 +23,13 @@ pub const MAX_HOST_CERT_PRINCIPALS: usize = 32;
 
 /// Hard ceiling on configured OpenSSH host certificate validity window (`90` days).
 pub const MAX_HOST_CERT_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Maximum number of revoked OpenSSH host certificate serials in [`SshHostCaRevocations`] (`1024`).
+pub const MAX_HOST_CA_REVOKED_SERIALS: usize = 1024;
+
+/// Maximum number of revoked host subject public-key SHA-512 digests in [`SshHostCaRevocations`]
+/// (`1024`).
+pub const MAX_HOST_CA_REVOKED_KEY_DIGESTS: usize = 1024;
 
 /// Hard ceiling on conservative clock-uncertainty margin (`15` minutes / `900` seconds).
 ///
@@ -70,27 +79,19 @@ pub(crate) const MAX_RSA_MODULUS_BITS: usize = 8192;
 /// Rejects empty slices (zero), negative encodings (`raw[0] & 0x80 != 0`), and redundant leading
 /// `0x00` bytes (a leading `0x00` sign byte is permitted only when `raw.len() >= 2` and
 /// `raw[1] & 0x80 != 0`).
-pub(crate) fn validate_positive_mpint_bit_len(raw: &[u8]) -> Result<usize, SshError> {
+pub(crate) fn validate_positive_mpint_bit_len(raw: &[u8]) -> Result<usize, &'static str> {
     let Some(&first) = raw.first() else {
-        return Err(SshError::HostCertificateInvalid(
-            "rsa mpint parameter must not be empty",
-        ));
+        return Err("rsa mpint parameter must not be empty");
     };
     if first & 0x80 != 0 {
-        return Err(SshError::HostCertificateInvalid(
-            "rsa mpint parameter must be positive",
-        ));
+        return Err("rsa mpint parameter must be positive");
     }
     let magnitude = if first == 0x00 {
         let Some(&second) = raw.get(1) else {
-            return Err(SshError::HostCertificateInvalid(
-                "rsa mpint parameter has redundant leading zero byte",
-            ));
+            return Err("rsa mpint parameter has redundant leading zero byte");
         };
         if second & 0x80 == 0 {
-            return Err(SshError::HostCertificateInvalid(
-                "rsa mpint parameter has redundant leading zero byte",
-            ));
+            return Err("rsa mpint parameter has redundant leading zero byte");
         }
         &raw[1..]
     } else {
@@ -364,10 +365,8 @@ pub(crate) fn validate_plain_public_key_blob(blob: &[u8]) -> Result<&str, SshErr
             let n = r
                 .read_bytes_bounded(1025)
                 .map_err(|_| SshError::Wire("malformed rsa modulus"))?;
-            let e_bits = validate_positive_mpint_bit_len(e)
-                .map_err(|_| SshError::Wire("invalid rsa exponent mpint encoding"))?;
-            let n_bits = validate_positive_mpint_bit_len(n)
-                .map_err(|_| SshError::Wire("invalid rsa modulus mpint encoding"))?;
+            let e_bits = validate_positive_mpint_bit_len(e).map_err(SshError::Wire)?;
+            let n_bits = validate_positive_mpint_bit_len(n).map_err(SshError::Wire)?;
             if e_bits < 2 || e.last().is_none_or(|&last| last & 1 == 0) {
                 return Err(SshError::Wire(
                     "rsa public exponent must be an odd integer >= 3",
@@ -463,33 +462,33 @@ impl OpenSshCertificate {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::HostCertificateInvalid`] if the blob exceeds [`MAX_HOST_CERT_BYTES`],
-    /// uses an unsupported certificate type, has malformed fields, has non-empty reserved bytes,
-    /// or contains trailing data.
+    /// Returns role-neutral [`SshError::Wire`] if the blob exceeds [`MAX_HOST_CERT_BYTES`], uses
+    /// an unsupported certificate type, has malformed fields, has non-empty reserved bytes, or
+    /// contains trailing data. Callers enforcing host-certificate or user-certificate policy map
+    /// wire parse errors into [`SshError::HostCertificateInvalid`] or [`SshError::Validation`]
+    /// respectively.
     pub fn parse(raw: &[u8]) -> Result<Self, SshError> {
+        Self::parse_inner(raw).map_err(SshError::Wire)
+    }
+
+    pub(crate) fn parse_inner(raw: &[u8]) -> Result<Self, &'static str> {
         if raw.is_empty() || raw.len() > MAX_HOST_CERT_BYTES {
-            return Err(SshError::HostCertificateInvalid(
-                "host certificate blob is empty or exceeds 16 KiB ceiling",
-            ));
+            return Err("OpenSSH certificate blob is empty or exceeds 16 KiB ceiling");
         }
         let mut r = SshWireReader::new(raw);
         let cert_algorithm = r
             .read_utf8_bounded(64)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed cert algorithm"))?
+            .map_err(|_| "malformed cert algorithm")?
             .to_owned();
         if !ADMITTED_CERT_TYPES.contains(&cert_algorithm.as_str()) {
-            return Err(SshError::HostCertificateInvalid(
-                "unsupported OpenSSH certificate algorithm",
-            ));
+            return Err("unsupported OpenSSH certificate algorithm");
         }
         let nonce = r
             .read_bytes_bounded(256)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed cert nonce"))?
+            .map_err(|_| "malformed cert nonce")?
             .to_vec();
         if nonce.len() < 16 {
-            return Err(SshError::HostCertificateInvalid(
-                "host certificate nonce must be at least 16 bytes",
-            ));
+            return Err("OpenSSH certificate nonce must be at least 16 bytes");
         }
 
         // Consume algorithm-specific public key fields per OpenSSH PROTOCOL.certkeys and
@@ -499,41 +498,31 @@ impl OpenSshCertificate {
             "ssh-ed25519-cert-v01@openssh.com" => {
                 let pk = r
                     .read_bytes_bounded(64)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed ed25519 pubkey"))?;
+                    .map_err(|_| "malformed ed25519 pubkey")?;
                 if pk.len() != 32 {
-                    return Err(SshError::HostCertificateInvalid(
-                        "ed25519 certificate public key must be 32 bytes",
-                    ));
+                    return Err("ed25519 certificate public key must be 32 bytes");
                 }
                 subj.write_bytes(b"ssh-ed25519")
                     .and_then(|()| subj.write_bytes(pk))
-                    .map_err(|_| {
-                        SshError::HostCertificateInvalid("failed to encode ed25519 subject key")
-                    })?;
+                    .map_err(|_| "failed to encode ed25519 subject key")?;
             }
             "sk-ssh-ed25519-cert-v01@openssh.com" => {
                 let pk = r
                     .read_bytes_bounded(64)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed sk-ed25519 pubkey"))?;
+                    .map_err(|_| "malformed sk-ed25519 pubkey")?;
                 if pk.len() != 32 {
-                    return Err(SshError::HostCertificateInvalid(
-                        "sk-ed25519 certificate public key must be 32 bytes",
-                    ));
+                    return Err("sk-ed25519 certificate public key must be 32 bytes");
                 }
                 let app = r
                     .read_utf8_bounded(256)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed sk application"))?;
+                    .map_err(|_| "malformed sk application")?;
                 if app.is_empty() {
-                    return Err(SshError::HostCertificateInvalid(
-                        "sk-ed25519 certificate application string must not be empty",
-                    ));
+                    return Err("sk-ed25519 certificate application string must not be empty");
                 }
                 subj.write_bytes(b"sk-ssh-ed25519@openssh.com")
                     .and_then(|()| subj.write_bytes(pk))
                     .and_then(|()| subj.write_bytes(app.as_bytes()))
-                    .map_err(|_| {
-                        SshError::HostCertificateInvalid("failed to encode sk-ed25519 subject key")
-                    })?;
+                    .map_err(|_| "failed to encode sk-ed25519 subject key")?;
             }
             "ecdsa-sha2-nistp256-cert-v01@openssh.com"
             | "ecdsa-sha2-nistp384-cert-v01@openssh.com"
@@ -550,179 +539,139 @@ impl OpenSshCertificate {
                     };
                 let curve = r
                     .read_utf8_bounded(32)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed ecdsa curve"))?;
+                    .map_err(|_| "malformed ecdsa curve")?;
                 if curve != expected_curve {
-                    return Err(SshError::HostCertificateInvalid(
-                        "ecdsa certificate curve does not match key algorithm",
-                    ));
+                    return Err("ecdsa certificate curve does not match key algorithm");
                 }
                 let point = r
                     .read_bytes_bounded(256)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed ecdsa point"))?;
+                    .map_err(|_| "malformed ecdsa point")?;
                 // Enforce uncompressed SEC1 point encoding (`0x04 || X || Y`) matching the exact
                 // curve byte length; compressed SEC1 points (RFC 5656 §3.1) are rejected by
                 // structural policy.
                 if point.len() != expected_point_len || point[0] != 0x04 {
-                    return Err(SshError::HostCertificateInvalid(
+                    return Err(
                         "ecdsa certificate public point must be an uncompressed SEC1 point matching the curve size",
-                    ));
+                    );
                 }
                 subj.write_bytes(plain_type)
                     .and_then(|()| subj.write_bytes(curve.as_bytes()))
                     .and_then(|()| subj.write_bytes(point))
-                    .map_err(|_| {
-                        SshError::HostCertificateInvalid("failed to encode ecdsa subject key")
-                    })?;
+                    .map_err(|_| "failed to encode ecdsa subject key")?;
             }
             "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
                 let curve = r
                     .read_utf8_bounded(32)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed sk-ecdsa curve"))?;
+                    .map_err(|_| "malformed sk-ecdsa curve")?;
                 if curve != "nistp256" {
-                    return Err(SshError::HostCertificateInvalid(
-                        "sk-ecdsa-sha2-nistp256 certificate curve must be nistp256",
-                    ));
+                    return Err("sk-ecdsa-sha2-nistp256 certificate curve must be nistp256");
                 }
                 let point = r
                     .read_bytes_bounded(256)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed sk-ecdsa point"))?;
+                    .map_err(|_| "malformed sk-ecdsa point")?;
                 // Enforce uncompressed SEC1 nistp256 point encoding (`0x04 || X || Y`, 65 bytes).
                 if point.len() != 65 || point[0] != 0x04 {
-                    return Err(SshError::HostCertificateInvalid(
+                    return Err(
                         "sk-ecdsa certificate public point must be an uncompressed 65-byte SEC1 nistp256 point",
-                    ));
+                    );
                 }
                 let app = r
                     .read_utf8_bounded(256)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed sk application"))?;
+                    .map_err(|_| "malformed sk application")?;
                 if app.is_empty() {
-                    return Err(SshError::HostCertificateInvalid(
-                        "sk-ecdsa certificate application string must not be empty",
-                    ));
+                    return Err("sk-ecdsa certificate application string must not be empty");
                 }
                 subj.write_bytes(b"sk-ecdsa-sha2-nistp256@openssh.com")
                     .and_then(|()| subj.write_bytes(curve.as_bytes()))
                     .and_then(|()| subj.write_bytes(point))
                     .and_then(|()| subj.write_bytes(app.as_bytes()))
-                    .map_err(|_| {
-                        SshError::HostCertificateInvalid("failed to encode sk-ecdsa subject key")
-                    })?;
+                    .map_err(|_| "failed to encode sk-ecdsa subject key")?;
             }
             "ssh-rsa-cert-v01@openssh.com" => {
                 let e = r
                     .read_bytes_bounded(64)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed rsa exponent"))?;
+                    .map_err(|_| "malformed rsa exponent")?;
                 let n = r
                     .read_bytes_bounded(1025)
-                    .map_err(|_| SshError::HostCertificateInvalid("malformed rsa modulus"))?;
+                    .map_err(|_| "malformed rsa modulus")?;
                 let e_bits = validate_positive_mpint_bit_len(e)?;
                 let n_bits = validate_positive_mpint_bit_len(n)?;
                 if e_bits < 2 || e.last().is_none_or(|&last| last & 1 == 0) {
-                    return Err(SshError::HostCertificateInvalid(
-                        "rsa certificate public exponent must be an odd integer >= 3",
-                    ));
+                    return Err("rsa certificate public exponent must be an odd integer >= 3");
                 }
                 if n_bits < MIN_RSA_MODULUS_BITS {
-                    return Err(SshError::HostCertificateInvalid(
-                        "rsa certificate modulus is below 2048-bit minimum strength",
-                    ));
+                    return Err("rsa certificate modulus is below 2048-bit minimum strength");
                 }
                 if n_bits > MAX_RSA_MODULUS_BITS {
-                    return Err(SshError::HostCertificateInvalid(
-                        "rsa certificate modulus exceeds 8192-bit maximum strength",
-                    ));
+                    return Err("rsa certificate modulus exceeds 8192-bit maximum strength");
                 }
                 if n.last().is_none_or(|&last| last & 1 == 0) {
-                    return Err(SshError::HostCertificateInvalid(
-                        "rsa certificate modulus must be odd",
-                    ));
+                    return Err("rsa certificate modulus must be odd");
                 }
                 subj.write_bytes(b"ssh-rsa")
                     .and_then(|()| subj.write_bytes(e))
                     .and_then(|()| subj.write_bytes(n))
-                    .map_err(|_| {
-                        SshError::HostCertificateInvalid("failed to encode rsa subject key")
-                    })?;
+                    .map_err(|_| "failed to encode rsa subject key")?;
             }
             _ => {
-                return Err(SshError::HostCertificateInvalid(
-                    "unsupported OpenSSH certificate algorithm",
-                ));
+                return Err("unsupported OpenSSH certificate algorithm");
             }
         }
         let subject_public_key_blob = subj.into_bytes();
 
-        let serial = r
-            .read_u64()
-            .map_err(|_| SshError::HostCertificateInvalid("malformed cert serial"))?;
-        let cert_type = r
-            .read_u32()
-            .map_err(|_| SshError::HostCertificateInvalid("malformed cert type"))?;
+        let serial = r.read_u64().map_err(|_| "malformed cert serial")?;
+        let cert_type = r.read_u32().map_err(|_| "malformed cert type")?;
         let key_id = r
             .read_utf8_bounded(MAX_CERT_TEXT_BYTES)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed cert key_id"))?
+            .map_err(|_| "malformed cert key_id")?
             .to_owned();
 
         let principals_blob = r
             .read_bytes_bounded(4096)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed principals section"))?;
+            .map_err(|_| "malformed principals section")?;
         let valid_principals = parse_principals(principals_blob)?;
 
-        let valid_after = r
-            .read_u64()
-            .map_err(|_| SshError::HostCertificateInvalid("malformed valid_after"))?;
-        let valid_before = r
-            .read_u64()
-            .map_err(|_| SshError::HostCertificateInvalid("malformed valid_before"))?;
+        let valid_after = r.read_u64().map_err(|_| "malformed valid_after")?;
+        let valid_before = r.read_u64().map_err(|_| "malformed valid_before")?;
 
         let crit_blob = r
             .read_bytes_bounded(4096)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed critical options"))?;
+            .map_err(|_| "malformed critical options")?;
         let critical_options = parse_option_pairs(crit_blob)?;
 
         let ext_blob = r
             .read_bytes_bounded(4096)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed extensions"))?;
+            .map_err(|_| "malformed extensions")?;
         let extensions = parse_option_pairs(ext_blob)?;
 
         let reserved = r
             .read_bytes_bounded(64)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed reserved field"))?;
+            .map_err(|_| "malformed reserved field")?;
         if !reserved.is_empty() {
-            return Err(SshError::HostCertificateInvalid(
-                "OpenSSH certificate reserved field must be empty",
-            ));
+            return Err("OpenSSH certificate reserved field must be empty");
         }
 
         let signature_key = r
             .read_bytes_bounded(2048)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed signature_key"))?
+            .map_err(|_| "malformed signature_key")?
             .to_vec();
         if signature_key.is_empty() {
-            return Err(SshError::HostCertificateInvalid(
-                "OpenSSH certificate signature_key must not be empty",
-            ));
+            return Err("OpenSSH certificate signature_key must not be empty");
         }
-        let ca_key_type = validate_plain_public_key_blob(&signature_key).map_err(|_| {
-            SshError::HostCertificateInvalid(
-                "OpenSSH certificate signature_key must be a valid plain public key",
-            )
-        })?;
+        let ca_key_type = validate_plain_public_key_blob(&signature_key)
+            .map_err(|_| "OpenSSH certificate signature_key must be a valid plain public key")?;
         let signed_end = r.position();
         let signed_bytes = raw[..signed_end].to_vec();
 
         let signature = r
             .read_bytes_bounded(2048)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed cert signature"))?
+            .map_err(|_| "malformed cert signature")?
             .to_vec();
         if signature.is_empty() {
-            return Err(SshError::HostCertificateInvalid(
-                "OpenSSH certificate signature must not be empty",
-            ));
+            return Err("OpenSSH certificate signature must not be empty");
         }
-        let parsed_ca_sig = parse_ssh_signature_blob(&signature, 2048).map_err(|_| {
-            SshError::HostCertificateInvalid("malformed OpenSSH certificate signature blob")
-        })?;
+        let parsed_ca_sig = parse_ssh_signature_blob(&signature, 2048)
+            .map_err(|_| "malformed OpenSSH certificate signature blob")?;
         let ca_sig_alg = parsed_ca_sig.algorithm;
         let ca_sig_allowed = match ca_key_type {
             "ssh-ed25519" => ca_sig_alg == "ssh-ed25519",
@@ -731,16 +680,14 @@ impl OpenSshCertificate {
             _ => false,
         };
         if !ca_sig_allowed {
-            return Err(SshError::HostCertificateInvalid(
-                "unsupported OpenSSH CA key type or signature algorithm",
-            ));
+            return Err("unsupported OpenSSH CA key type or signature algorithm");
         }
         let signature_algorithm = ca_sig_alg.to_owned();
         r.finish()
-            .map_err(|_| SshError::HostCertificateInvalid("trailing bytes in host certificate"))?;
+            .map_err(|_| "trailing bytes in OpenSSH certificate")?;
 
-        let signature_key_sha512 = try_sha512(&signature_key)
-            .map_err(|_| SshError::HostCertificateInvalid("failed to hash CA signature key"))?;
+        let signature_key_sha512 =
+            try_sha512(&signature_key).map_err(|_| "failed to hash CA signature key")?;
 
         Ok(Self {
             cert_algorithm,
@@ -821,55 +768,47 @@ fn encode_option_pairs(pairs: &[(&str, &[u8])]) -> Result<Vec<u8>, SshError> {
     Ok(w.into_bytes())
 }
 
-fn parse_principals(blob: &[u8]) -> Result<Vec<String>, SshError> {
+fn parse_principals(blob: &[u8]) -> Result<Vec<String>, &'static str> {
     let mut r = SshWireReader::new(blob);
     let mut out = Vec::new();
     while r.remaining() > 0 {
         if out.len() == MAX_HOST_CERT_PRINCIPALS {
-            return Err(SshError::HostCertificateInvalid(
-                "host certificate exceeds maximum principal count",
-            ));
+            return Err("OpenSSH certificate exceeds maximum principal count");
         }
         let p = r
             .read_utf8_bounded(MAX_CERT_TEXT_BYTES)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed certificate principal"))?;
+            .map_err(|_| "malformed certificate principal")?;
         if p.is_empty() || p.contains('*') || !p.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
-            return Err(SshError::HostCertificateInvalid(
-                "certificate principal must be non-empty non-wildcard printable ASCII",
-            ));
+            return Err("certificate principal must be non-empty non-wildcard printable ASCII");
         }
         out.push(p.to_owned());
     }
     Ok(out)
 }
 
-fn parse_option_pairs(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SshError> {
+fn parse_option_pairs(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
     let mut r = SshWireReader::new(blob);
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     while r.remaining() > 0 {
         if out.len() == 32 {
-            return Err(SshError::HostCertificateInvalid(
-                "certificate exceeds maximum option count",
-            ));
+            return Err("certificate exceeds maximum option count");
         }
         let name = r
             .read_utf8_bounded(MAX_CERT_TEXT_BYTES)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed certificate option name"))?;
+            .map_err(|_| "malformed certificate option name")?;
         if name.is_empty() {
-            return Err(SshError::HostCertificateInvalid(
-                "certificate option name must not be empty",
-            ));
+            return Err("certificate option name must not be empty");
         }
         if let Some((prev_name, _)) = out.last()
             && name.as_bytes() <= prev_name.as_bytes()
         {
-            return Err(SshError::HostCertificateInvalid(
+            return Err(
                 "certificate option names must be unique and in strictly increasing lexical order",
-            ));
+            );
         }
         let data = r
             .read_bytes_bounded(1024)
-            .map_err(|_| SshError::HostCertificateInvalid("malformed certificate option data"))?;
+            .map_err(|_| "malformed certificate option data")?;
         out.push((name.to_owned(), data.to_vec()));
     }
     Ok(out)
@@ -933,6 +872,92 @@ pub fn host_matches_principal(endpoint_host: &str, principal: &str) -> bool {
     endpoint_host.eq_ignore_ascii_case(principal)
 }
 
+const ZERO_SHA512_DIGEST: Sha512Digest = Sha512Digest::from_bytes([0u8; 64]);
+
+/// Core revocation decision shared by [`SshHostCaRevocations::is_revoked`] and formal proofs.
+///
+/// Serial `0` is an unnumbered OpenSSH certificate sentinel (`PROTOCOL.certkeys`) and never
+/// matches a serial-revocation entry; subject-key SHA-512 revocation applies unconditionally
+/// (including serial `0`) for any non-all-zero digest.
+pub(crate) fn check_revocation_entries<S, K>(
+    serial: u64,
+    subject_key_sha512: &Sha512Digest,
+    mut revoked_serials: S,
+    mut revoked_subject_keys: K,
+) -> bool
+where
+    S: Iterator<Item = u64>,
+    K: Iterator<Item = Sha512Digest>,
+{
+    let serial_revoked = serial != 0 && revoked_serials.any(|rev| rev == serial);
+    let key_revoked = *subject_key_sha512 != ZERO_SHA512_DIGEST
+        && revoked_subject_keys.any(|rev| rev == *subject_key_sha512);
+    serial_revoked || key_revoked
+}
+
+/// Offline OpenSSH host-certificate revocation set enforced prior to invoking
+/// [`SshHostCaVerifier`].
+///
+/// Mirrors OpenSSH KRL revocation semantics: certificate serial `0` cannot be revoked by serial
+/// (use [`Self::revoked_subject_key_sha512`] to revoke certificates carrying serial `0` or to
+/// revoke every certificate issued for a compromised subject key).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SshHostCaRevocations {
+    /// Non-zero revoked OpenSSH certificate serial numbers issued by the pinned Host CA
+    /// (`<= MAX_HOST_CA_REVOKED_SERIALS`).
+    pub revoked_serials: BTreeSet<u64>,
+    /// Non-all-zero revoked plain subject public-key SHA-512 digests
+    /// (`<= MAX_HOST_CA_REVOKED_KEY_DIGESTS`).
+    pub revoked_subject_key_sha512: BTreeSet<Sha512Digest>,
+}
+
+impl SshHostCaRevocations {
+    /// Validate revocation-set bounds and invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Validation`] if either set exceeds its configured ceiling, contains
+    /// serial `0`, or contains an all-zero subject-key SHA-512 digest.
+    pub fn validate(&self) -> Result<(), SshError> {
+        if self.revoked_serials.len() > MAX_HOST_CA_REVOKED_SERIALS {
+            return Err(SshError::Validation(
+                "SSH Host CA revoked_serials exceeds MAX_HOST_CA_REVOKED_SERIALS",
+            ));
+        }
+        if self.revoked_serials.contains(&0) {
+            return Err(SshError::Validation(
+                "SSH Host CA revoked certificate serial must be non-zero",
+            ));
+        }
+        if self.revoked_subject_key_sha512.len() > MAX_HOST_CA_REVOKED_KEY_DIGESTS {
+            return Err(SshError::Validation(
+                "SSH Host CA revoked_subject_key_sha512 exceeds MAX_HOST_CA_REVOKED_KEY_DIGESTS",
+            ));
+        }
+        if self
+            .revoked_subject_key_sha512
+            .iter()
+            .any(|d| d.as_bytes().iter().all(|&b| b == 0))
+        {
+            return Err(SshError::Validation(
+                "SSH Host CA revoked subject-key digest must not be all-zero",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `serial` or `subject_key_sha512` is revoked by this set.
+    #[must_use]
+    pub fn is_revoked(&self, serial: u64, subject_key_sha512: &Sha512Digest) -> bool {
+        check_revocation_entries(
+            serial,
+            subject_key_sha512,
+            self.revoked_serials.iter().copied(),
+            self.revoked_subject_key_sha512.iter().copied(),
+        )
+    }
+}
+
 /// Pinned OpenSSH Host CA policy for host-certificate verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshHostCaPolicy {
@@ -949,6 +974,8 @@ pub struct SshHostCaPolicy {
     /// (`<= MAX_CLOCK_UNCERTAINTY_SECS` and strictly satisfying
     /// `2 * clock_uncertainty_secs < max_cert_validity_secs`).
     pub clock_uncertainty_secs: u64,
+    /// Explicit offline revocation entries checked before cryptographic CA signature verification.
+    pub revocations: SshHostCaRevocations,
 }
 
 impl SshHostCaPolicy {
@@ -1011,6 +1038,7 @@ impl SshHostCaPolicy {
                 "SSH Host CA 2 * clock_uncertainty_secs must be strictly less than max_cert_validity_secs",
             ));
         }
+        self.revocations.validate()?;
         Ok(())
     }
 
@@ -1308,7 +1336,8 @@ pub fn verify_host_identity<V: SshHostCaVerifier>(
             })
         }
         SshHostIdentityPolicy::PinnedHostCa(ca_policy) => {
-            let cert = OpenSshCertificate::parse(blob)?;
+            let cert =
+                OpenSshCertificate::parse_inner(blob).map_err(SshError::HostCertificateInvalid)?;
             if cert.cert_type != OPENSSH_CERT_TYPE_HOST {
                 return Err(SshError::HostCertificateInvalid(
                     "OpenSSH certificate must have SSH_CERT_TYPE_HOST (2)",
@@ -1338,6 +1367,19 @@ pub fn verify_host_identity<V: SshHostCaVerifier>(
                 now_unix,
                 ca_policy.clock_uncertainty_secs,
             )?;
+            let subject_key_sha512 = try_sha512(&cert.subject_public_key_blob).map_err(|_| {
+                SshError::HostCertificateInvalid(
+                    "failed to hash host certificate subject public key",
+                )
+            })?;
+            if ca_policy
+                .revocations
+                .is_revoked(cert.serial, &subject_key_sha512)
+            {
+                return Err(SshError::HostCertificateInvalid(
+                    "host certificate is revoked by Host CA policy",
+                ));
+            }
             ca_verifier.verify_host_cert_signature(
                 &cert.signature_key,
                 &cert.signature_algorithm,
@@ -1387,6 +1429,46 @@ mod kani_proofs {
                 assert!(l < valid_before);
             }
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(65)]
+    fn kani_host_ca_revocation_rejects_matching_serial_or_key() {
+        let rev_serial_0: u64 = kani::any();
+        let rev_serial_1: u64 = kani::any();
+        let cert_serial: u64 = kani::any();
+        let rev_key_byte_0: u8 = kani::any();
+        let rev_key_byte_1: u8 = kani::any();
+        let cert_key_byte: u8 = kani::any();
+
+        let rev_digest_0 = Sha512Digest::from_bytes([rev_key_byte_0; 64]);
+        let rev_digest_1 = Sha512Digest::from_bytes([rev_key_byte_1; 64]);
+        let cert_digest = Sha512Digest::from_bytes([cert_key_byte; 64]);
+
+        let revoked = check_revocation_entries(
+            cert_serial,
+            &cert_digest,
+            [rev_serial_0, rev_serial_1].into_iter(),
+            [rev_digest_0, rev_digest_1].into_iter(),
+        );
+        let serial_hit =
+            cert_serial != 0 && (cert_serial == rev_serial_0 || cert_serial == rev_serial_1);
+        let key_hit = cert_key_byte != 0
+            && (cert_key_byte == rev_key_byte_0 || cert_key_byte == rev_key_byte_1);
+        assert_eq!(revoked, serial_hit || key_hit);
+        kani::cover!(serial_hit && !key_hit, "non-zero matching serial revokes");
+        kani::cover!(
+            key_hit && cert_serial == 0,
+            "subject key revokes serial-0 certificate"
+        );
+        kani::cover!(
+            !revoked && cert_serial == 0 && rev_serial_0 == 0,
+            "serial-0 never matches serial revocation"
+        );
+        kani::cover!(
+            !revoked && cert_serial != 0 && cert_key_byte != 0,
+            "unrevoked certificate is permitted"
+        );
     }
 }
 
@@ -1631,6 +1713,7 @@ mod tests {
             principal_binding: SshHostPrincipalBinding::MatchEndpoint,
             max_cert_validity_secs: 3_600,
             clock_uncertainty_secs: 30,
+            revocations: SshHostCaRevocations::default(),
         };
         assert_eq!(ca_policy.validate(), Ok(()));
         assert_eq!(
@@ -1672,6 +1755,7 @@ mod tests {
             },
             max_cert_validity_secs: 3_600,
             clock_uncertainty_secs: 30,
+            revocations: SshHostCaRevocations::default(),
         };
         assert_eq!(
             alias_policy.validate_for_endpoint_host("2001:0db8::1"),
@@ -1745,7 +1829,7 @@ mod tests {
         // Exact boundary: latest == valid_before - 1 passes, latest == valid_before fails.
         assert_eq!(
             verify_host_identity(&policy, Some(&valid_cert), 4_569, &ok_verifier),
-            Ok(expected_verified)
+            Ok(expected_verified.clone())
         );
         assert!(matches!(
             verify_host_identity(&policy, Some(&valid_cert), 4_570, &ok_verifier),
@@ -1831,6 +1915,222 @@ mod tests {
         assert!(matches!(
             verify_host_identity(&policy, Some(&long_cert), 2_000, &ok_verifier),
             Err(SshError::HostCertificateInvalid(_))
+        ));
+
+        // Malformed host certificate blob presented to `verify_host_identity` maps role-neutral
+        // wire parse errors into `HostCertificateInvalid`.
+        assert!(matches!(
+            verify_host_identity(&policy, Some(b"not-a-valid-cert"), 2_000, &ok_verifier),
+            Err(SshError::HostCertificateInvalid(_))
+        ));
+
+        // Revocation policy checks run strictly before invoking `SshHostCaVerifier`.
+        struct CountingCaVerifier(std::cell::Cell<usize>);
+        impl SshHostCaVerifier for CountingCaVerifier {
+            fn verify_host_cert_signature(
+                &self,
+                _: &[u8],
+                _: &str,
+                _: &[u8],
+                _: &[u8],
+            ) -> Result<(), SshError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let subject_digest = try_sha512(&expected_verified.exchange_hash_signer_blob);
+        assert!(subject_digest.is_ok());
+        let Ok(subject_sha512) = subject_digest else {
+            return;
+        };
+
+        // 1. Revoked by certificate serial (build_host_cert encodes serial = 42).
+        let mut revoked_serial_policy = ca_policy.clone();
+        revoked_serial_policy.revocations.revoked_serials.insert(42);
+        let counting_serial = CountingCaVerifier(std::cell::Cell::new(0));
+        assert_eq!(
+            verify_host_identity(
+                &SshHostIdentityPolicy::PinnedHostCa(revoked_serial_policy),
+                Some(&valid_cert),
+                2_000,
+                &counting_serial,
+            ),
+            Err(SshError::HostCertificateInvalid(
+                "host certificate is revoked by Host CA policy",
+            ))
+        );
+        assert_eq!(counting_serial.0.get(), 0);
+
+        // 2. Revoked by subject public-key SHA-512 (even when serial differs or is 0).
+        let mut revoked_key_policy = ca_policy.clone();
+        revoked_key_policy
+            .revocations
+            .revoked_subject_key_sha512
+            .insert(subject_sha512);
+        let counting_key = CountingCaVerifier(std::cell::Cell::new(0));
+        assert_eq!(
+            verify_host_identity(
+                &SshHostIdentityPolicy::PinnedHostCa(revoked_key_policy.clone()),
+                Some(&valid_cert),
+                2_000,
+                &counting_key,
+            ),
+            Err(SshError::HostCertificateInvalid(
+                "host certificate is revoked by Host CA policy",
+            ))
+        );
+        assert_eq!(counting_key.0.get(), 0);
+
+        // Serial-0 cert revoked via subject-key digest is also rejected before CA verification.
+        let nonce_zero_serial = runtime_test_nonce(16);
+        let sig_zero_serial = test_ssh_sig("ssh-ed25519", b"sig");
+        let zero_serial_cert = OpenSshCertificate::encode_ed25519_cert_v01(
+            &nonce_zero_serial,
+            &[0x22u8; 32],
+            0,
+            OPENSSH_CERT_TYPE_HOST,
+            "zero-serial",
+            &["node01.example"],
+            1_000,
+            4_600,
+            &[],
+            &[],
+            ca_key,
+            &sig_zero_serial,
+        );
+        assert!(zero_serial_cert.is_ok());
+        if let Ok(z_cert) = zero_serial_cert {
+            let counting_zero = CountingCaVerifier(std::cell::Cell::new(0));
+            assert!(matches!(
+                verify_host_identity(
+                    &SshHostIdentityPolicy::PinnedHostCa(revoked_key_policy),
+                    Some(&z_cert),
+                    2_000,
+                    &counting_zero,
+                ),
+                Err(SshError::HostCertificateInvalid(_))
+            ));
+            assert_eq!(counting_zero.0.get(), 0);
+        }
+
+        // 3. Unrelated revocation entries allow valid certificates and invoke CA verifier once.
+        let mut non_matching_rev_policy = ca_policy.clone();
+        non_matching_rev_policy
+            .revocations
+            .revoked_serials
+            .insert(99);
+        non_matching_rev_policy
+            .revocations
+            .revoked_subject_key_sha512
+            .insert(Sha512Digest::from_bytes([0xEE; 64]));
+        let counting_ok = CountingCaVerifier(std::cell::Cell::new(0));
+        assert!(
+            verify_host_identity(
+                &SshHostIdentityPolicy::PinnedHostCa(non_matching_rev_policy),
+                Some(&valid_cert),
+                2_000,
+                &counting_ok,
+            )
+            .is_ok()
+        );
+        assert_eq!(counting_ok.0.get(), 1);
+
+        // 4. Deterministic property sweep: revoked serials and subject keys are never accepted,
+        //    while unvalidated sentinel 0 serials and all-zero digests never match.
+        let mut unvalidated_sentinels = SshHostCaRevocations::default();
+        unvalidated_sentinels.revoked_serials.insert(0);
+        unvalidated_sentinels
+            .revoked_subject_key_sha512
+            .insert(ZERO_SHA512_DIGEST);
+        assert!(!unvalidated_sentinels.is_revoked(0, &subject_sha512));
+        assert!(!unvalidated_sentinels.is_revoked(42, &ZERO_SHA512_DIGEST));
+
+        for serial in 1u64..=16 {
+            let mut p = ca_policy.clone();
+            p.revocations.revoked_serials.insert(serial);
+            assert!(p.revocations.is_revoked(serial, &subject_sha512));
+            assert!(!p.revocations.is_revoked(serial + 100, &subject_sha512));
+            let nonce = runtime_test_nonce(16);
+            let cert = OpenSshCertificate::encode_ed25519_cert_v01(
+                &nonce,
+                &[0x22u8; 32],
+                serial,
+                OPENSSH_CERT_TYPE_HOST,
+                "sweep",
+                &["node01.example"],
+                1_000,
+                4_600,
+                &[],
+                &[],
+                ca_key,
+                &sig_zero_serial,
+            );
+            assert!(cert.is_ok());
+            if let Ok(raw) = cert {
+                let cv = CountingCaVerifier(std::cell::Cell::new(0));
+                assert!(matches!(
+                    verify_host_identity(
+                        &SshHostIdentityPolicy::PinnedHostCa(p),
+                        Some(&raw),
+                        2_000,
+                        &cv,
+                    ),
+                    Err(SshError::HostCertificateInvalid(_))
+                ));
+                assert_eq!(cv.0.get(), 0);
+            }
+        }
+
+        // 5. Revocation-set validation boundaries (serial 0, all-zero digest, exact ceilings).
+        assert_eq!(MAX_HOST_CA_REVOKED_SERIALS, 1024);
+        assert_eq!(MAX_HOST_CA_REVOKED_KEY_DIGESTS, 1024);
+        let mut zero_serial_rev = ca_policy.clone();
+        zero_serial_rev.revocations.revoked_serials.insert(0);
+        assert!(matches!(
+            zero_serial_rev.validate(),
+            Err(SshError::Validation(_))
+        ));
+        let mut zero_digest_rev = ca_policy.clone();
+        zero_digest_rev
+            .revocations
+            .revoked_subject_key_sha512
+            .insert(Sha512Digest::from_bytes([0u8; 64]));
+        assert!(matches!(
+            zero_digest_rev.validate(),
+            Err(SshError::Validation(_))
+        ));
+        let mut max_serial_rev = ca_policy.clone();
+        for s in 1u64..=(MAX_HOST_CA_REVOKED_SERIALS as u64) {
+            max_serial_rev.revocations.revoked_serials.insert(s);
+        }
+        assert_eq!(max_serial_rev.validate(), Ok(()));
+        max_serial_rev
+            .revocations
+            .revoked_serials
+            .insert((MAX_HOST_CA_REVOKED_SERIALS as u64) + 1);
+        assert!(matches!(
+            max_serial_rev.validate(),
+            Err(SshError::Validation(_))
+        ));
+        let mut max_digest_rev = ca_policy.clone();
+        for i in 1u16..=(MAX_HOST_CA_REVOKED_KEY_DIGESTS as u16) {
+            let mut bytes = [0u8; 64];
+            bytes[0..2].copy_from_slice(&i.to_be_bytes());
+            max_digest_rev
+                .revocations
+                .revoked_subject_key_sha512
+                .insert(Sha512Digest::from_bytes(bytes));
+        }
+        assert_eq!(max_digest_rev.validate(), Ok(()));
+        let mut extra_digest = [0u8; 64];
+        extra_digest[0] = 0xFF;
+        max_digest_rev
+            .revocations
+            .revoked_subject_key_sha512
+            .insert(Sha512Digest::from_bytes(extra_digest));
+        assert!(matches!(
+            max_digest_rev.validate(),
+            Err(SshError::Validation(_))
         ));
 
         // Policy validation edge cases.
@@ -1946,28 +2246,26 @@ mod tests {
         assert_eq!(MAX_HOST_CERT_VALIDITY_SECS, 7_776_000);
         assert_eq!(
             OpenSshCertificate::parse(&[]),
-            Err(SshError::HostCertificateInvalid(
-                "host certificate blob is empty or exceeds 16 KiB ceiling",
+            Err(SshError::Wire(
+                "OpenSSH certificate blob is empty or exceeds 16 KiB ceiling",
             ))
         );
         assert_eq!(
             OpenSshCertificate::parse(&vec![0u8; MAX_HOST_CERT_BYTES + 1]),
-            Err(SshError::HostCertificateInvalid(
-                "host certificate blob is empty or exceeds 16 KiB ceiling",
+            Err(SshError::Wire(
+                "OpenSSH certificate blob is empty or exceeds 16 KiB ceiling",
             ))
         );
         assert_eq!(
             OpenSshCertificate::parse(&vec![0u8; MAX_HOST_CERT_BYTES + 2]),
-            Err(SshError::HostCertificateInvalid(
-                "host certificate blob is empty or exceeds 16 KiB ceiling",
+            Err(SshError::Wire(
+                "OpenSSH certificate blob is empty or exceeds 16 KiB ceiling",
             ))
         );
         // Exact ceiling passes the size gate and reaches inner wire parsing.
         assert_eq!(
             OpenSshCertificate::parse(&vec![0u8; MAX_HOST_CERT_BYTES]),
-            Err(SshError::HostCertificateInvalid(
-                "unsupported OpenSSH certificate algorithm",
-            ))
+            Err(SshError::Wire("unsupported OpenSSH certificate algorithm",))
         );
 
         // Exact 16-byte nonce passes; 15-byte nonce rejected.

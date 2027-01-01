@@ -243,7 +243,7 @@ fn parse_and_validate_user_cert(
             "ssh User CA digest must not be all-zero",
         ));
     }
-    let cert = OpenSshCertificate::parse(&uc.cert_blob)?;
+    let cert = OpenSshCertificate::parse_inner(&uc.cert_blob).map_err(SshError::Validation)?;
     if cert.cert_type != OPENSSH_CERT_TYPE_USER {
         return Err(SshError::Validation(
             "ssh user certificate must have SSH_CERT_TYPE_USER (1)",
@@ -323,10 +323,9 @@ pub(crate) fn validate_auth_mechanism_structural(
 /// # Errors
 ///
 /// Returns [`SshError::LegacyMechanismRefused`] for prohibited methods or legacy client
-/// algorithms requiring an exception, [`SshError::HostCertificateInvalid`] if a user certificate
-/// blob fails wire parsing, [`SshError::Wire`] if a public-key wire blob is malformed, or
-/// [`SshError::Validation`] if username, key/certificate binding, digest, CA pin, principals,
-/// critical options, or lifetime bounds are invalid.
+/// algorithms requiring an exception, [`SshError::Wire`] if a public-key wire blob is malformed,
+/// or [`SshError::Validation`] if username, key/certificate binding, user certificate wire
+/// parsing, digest, CA pin, principals, critical options, or lifetime bounds are invalid.
 pub fn validate_auth_mechanism(mechanism: &SshAuthMechanism) -> Result<(), SshError> {
     validate_auth_mechanism_with_legacy(mechanism, &[])
 }
@@ -343,8 +342,7 @@ pub(crate) fn validate_auth_mechanism_default_with_span(
 ///
 /// # Errors
 ///
-/// Returns [`SshError::LegacyMechanismRefused`], [`SshError::HostCertificateInvalid`],
-/// [`SshError::Wire`], or [`SshError::Validation`].
+/// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Wire`], or [`SshError::Validation`].
 pub fn validate_auth_mechanism_with_legacy(
     mechanism: &SshAuthMechanism,
     legacy_allowlist: &[String],
@@ -397,8 +395,7 @@ fn validate_auth_mechanism_with_legacy_inner(
 ///
 /// # Errors
 ///
-/// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Validation`],
-/// [`SshError::HostCertificateInvalid`], or [`SshError::Wire`].
+/// Returns [`SshError::LegacyMechanismRefused`], [`SshError::Validation`], or [`SshError::Wire`].
 pub fn build_rfc4252_publickey_signing_payload(
     session_id: &SshSessionId,
     mechanism: &SshAuthMechanism,
@@ -439,8 +436,7 @@ pub trait SshUserCaVerifier {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::AuthFailed`] or [`SshError::HostCertificateInvalid`] if signature
-    /// verification fails.
+    /// Returns [`SshError::AuthFailed`] if signature verification fails.
     fn verify_user_cert_signature(
         &self,
         ca_key_blob: &[u8],
@@ -1545,6 +1541,26 @@ mod tests {
             public_key_sha512: ed_sha512,
         });
         assert!(build_rfc4252_publickey_signing_payload(&sid, &bad_pk).is_err());
+
+        // 4. Malformed user certificate blobs surface `Validation` (never `HostCertificateInvalid`).
+        let malformed_uc = SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
+            username: "munio_svc".to_owned(),
+            cert_algorithm: "ssh-ed25519-cert-v01@openssh.com".to_owned(),
+            cert_blob: b"truncated-or-corrupt-user-cert".to_vec(),
+            ca_public_key_sha512: ca_digest,
+        });
+        assert!(matches!(
+            validate_auth_mechanism(&malformed_uc),
+            Err(SshError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_auth_mechanism_with_legacy(&malformed_uc, &[]),
+            Err(SshError::Validation(_))
+        ));
+        assert!(matches!(
+            build_rfc4252_publickey_signing_payload(&sid, &malformed_uc),
+            Err(SshError::Validation(_))
+        ));
         Ok(())
     }
 
