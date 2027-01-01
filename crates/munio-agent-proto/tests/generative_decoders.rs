@@ -16,6 +16,7 @@ use munio_agent_proto::framing::{
     GRPC_FRAME_HEADER_BYTES, GrpcFrameDecoder, decode_grpc_frame, encode_grpc_frame,
 };
 use munio_agent_proto::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
+use munio_agent_proto::rpc::AgentRpcMethod;
 use munio_agent_proto::wire::{
     CanonicalCarrier, DigestAlgorithm, ErrorCarrier, ErrorDetail, GoogleRpcStatus, ProtobufAny,
     ResponseCarrier, RetryClass, decode_varint_u64, encode_varint_u64,
@@ -244,10 +245,12 @@ fn generative_arbitrary_and_structured_bytes_never_panic_and_enforce_canonical_r
             _ => rng.gen_structured_json_bytes(),
         };
 
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
         for profile in PROFILES {
             if let Ok(carrier) = CanonicalCarrier::decode_and_verify(
                 &input,
                 MAX_BYTES,
+                &hello_rpc,
                 "AgentHello",
                 SUPPORTED_EXTS,
                 profile,
@@ -258,6 +261,7 @@ fn generative_arbitrary_and_structured_bytes_never_panic_and_enforce_canonical_r
             if let Ok(carrier) = CanonicalCarrier::decode_any_schema_and_verify(
                 &input,
                 MAX_BYTES,
+                &hello_rpc,
                 SUPPORTED_EXTS,
                 profile,
             ) {
@@ -267,7 +271,7 @@ fn generative_arbitrary_and_structured_bytes_never_panic_and_enforce_canonical_r
             if let Ok(resp) = ResponseCarrier::decode_and_verify(
                 &input,
                 MAX_BYTES,
-                "AgentHello",
+                &hello_rpc,
                 SUPPORTED_EXTS,
                 profile,
             ) {
@@ -362,14 +366,23 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
             rng.next_u64() % 1_000,
         );
 
-        let carrier =
-            CanonicalCarrier::build_verified("AgentHello", &raw_json, alg, &req_id, exts)?;
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
+        let watch_work_rpc = AgentRpcMethod::WatchWork.descriptor();
+        let carrier = CanonicalCarrier::build_verified(
+            &hello_rpc,
+            "AgentHello",
+            &raw_json,
+            alg,
+            &req_id,
+            exts,
+        )?;
         let wire = carrier.encode();
 
         // Admitted profile decodes byte-exact.
         let decoded_hybrid = CanonicalCarrier::decode_and_verify(
             &wire,
             MAX_BYTES,
+            &hello_rpc,
             "AgentHello",
             SUPPORTED_EXTS,
             CryptoProfile::HybridDefenseInDepth,
@@ -377,10 +390,24 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
         assert_eq!(decoded_hybrid, carrier);
         assert_eq!(decoded_hybrid.encode(), wire);
 
+        // Cross-method replay across RPCs sharing `AgentHello` always fails closed.
+        assert_eq!(
+            CanonicalCarrier::decode_and_verify(
+                &wire,
+                MAX_BYTES,
+                &watch_work_rpc,
+                "AgentHello",
+                SUPPORTED_EXTS,
+                CryptoProfile::HybridDefenseInDepth,
+            ),
+            Err(ProtoError::DigestMismatch)
+        );
+
         // CNSA 2.0 admits SHA-512 and rejects SHA-256 fail-closed.
         let cnsa_res = CanonicalCarrier::decode_and_verify(
             &wire,
             MAX_BYTES,
+            &hello_rpc,
             "AgentHello",
             SUPPORTED_EXTS,
             CryptoProfile::Cnsa2_0,
@@ -406,6 +433,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
                 CanonicalCarrier::decode_and_verify(
                     &flipped,
                     MAX_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     SUPPORTED_EXTS,
                     CryptoProfile::HybridDefenseInDepth,
@@ -421,6 +449,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
                 CanonicalCarrier::decode_and_verify(
                     &wire[..cut],
                     MAX_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     SUPPORTED_EXTS,
                     CryptoProfile::HybridDefenseInDepth,
@@ -450,6 +479,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
                 CanonicalCarrier::decode_and_verify(
                     &perm_wire,
                     MAX_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     SUPPORTED_EXTS,
                     CryptoProfile::HybridDefenseInDepth,
@@ -470,6 +500,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
                 CanonicalCarrier::decode_and_verify(
                     &ext_wire,
                     MAX_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     SUPPORTED_EXTS,
                     CryptoProfile::HybridDefenseInDepth,
@@ -487,6 +518,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
             CanonicalCarrier::decode_and_verify(
                 &with_unknown,
                 MAX_BYTES,
+                &hello_rpc,
                 "AgentHello",
                 SUPPORTED_EXTS,
                 CryptoProfile::HybridDefenseInDepth,
@@ -495,13 +527,21 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
         );
 
         // ResponseCarrier::Success roundtrip, bit-flip, profile, and unknown-tag checks.
-        let resp = ResponseCarrier::success(carrier.clone());
+        let resp_carrier = CanonicalCarrier::build_verified(
+            &hello_rpc,
+            "AgentNegotiation",
+            &raw_json,
+            alg,
+            &req_id,
+            exts,
+        )?;
+        let resp = ResponseCarrier::success(resp_carrier);
         let resp_wire = resp.encode();
         assert_eq!(
             ResponseCarrier::decode_and_verify(
                 &resp_wire,
                 MAX_BYTES,
-                "AgentHello",
+                &hello_rpc,
                 SUPPORTED_EXTS,
                 CryptoProfile::HybridDefenseInDepth,
             )?,
@@ -512,7 +552,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
                 ResponseCarrier::decode_and_verify(
                     &resp_wire,
                     MAX_BYTES,
-                    "AgentHello",
+                    &hello_rpc,
                     SUPPORTED_EXTS,
                     CryptoProfile::Cnsa2_0,
                 ),
@@ -525,7 +565,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
                 ResponseCarrier::decode_and_verify(
                     &resp_wire,
                     MAX_BYTES,
-                    "AgentHello",
+                    &hello_rpc,
                     SUPPORTED_EXTS,
                     CryptoProfile::Cnsa2_0,
                 )?,
@@ -537,7 +577,7 @@ fn generative_valid_carriers_reject_mutations_permutations_and_profile_downgrade
             ResponseCarrier::decode_and_verify(
                 &resp_flipped,
                 MAX_BYTES,
-                "AgentHello",
+                &hello_rpc,
                 SUPPORTED_EXTS,
                 CryptoProfile::HybridDefenseInDepth,
             )

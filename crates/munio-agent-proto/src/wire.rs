@@ -8,7 +8,10 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hint::black_box;
 
-use munio_contracts::digest::{DOMAIN_AGENT_CARRIER_SHA256_TAG, DOMAIN_AGENT_CARRIER_SHA512_TAG};
+use munio_contracts::digest::{
+    DOMAIN_AGENT_CARRIER_SHA256_TAG, DOMAIN_AGENT_CARRIER_SHA512_TAG,
+    DOMAIN_CAS_CARRIER_SHA256_TAG, DOMAIN_CAS_CARRIER_SHA512_TAG,
+};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT, canonicalize, parse};
 use munio_crypto::digest::{Sha256DomainHasher, Sha512StreamHasher};
 use munio_crypto::registry::CryptoProfile;
@@ -19,7 +22,7 @@ use crate::limits::{
     MAX_CRITICAL_EXTENSIONS, MAX_FIELD_STRING_BYTES, MAX_STATUS_DETAILS, MAX_UNKNOWN_FIELD_BYTES,
     MAX_UNKNOWN_FIELDS,
 };
-use crate::rpc::RpcPackage;
+use crate::rpc::{RpcDescriptor, RpcPackage};
 
 /// Maximum Proto3 field number (`2^29 - 1`).
 pub const MAX_PROTO_FIELD_NUMBER: u32 = 536_870_911;
@@ -423,19 +426,24 @@ impl DigestAlgorithm {
         }
     }
 
-    /// Compute the domain-separated, metadata-bound unkeyed structural integrity digest over
-    /// `(schema_id, request_id, critical_extensions, canonical_bytes)` using streaming hashing
-    /// without allocating a combined preimage buffer.
+    /// Compute the domain-separated, RPC- and metadata-bound unkeyed structural integrity digest
+    /// over `(rpc.package, rpc.path, schema_id, request_id, critical_extensions, canonical_bytes)`
+    /// using streaming hashing without allocating a combined preimage buffer.
     ///
-    /// This digest detects accidental corruption and binds carrier metadata to `canonical_bytes`,
-    /// but is an **unkeyed** hash and does **not** authenticate sender origin; origin
-    /// authentication must come from transport mTLS / authenticated peer identity or separately
-    /// verified outer hybrid signatures.
+    /// This digest detects accidental corruption and binds carrier metadata and target RPC method
+    /// to `canonical_bytes`, preventing cross-package and cross-method carrier substitution even
+    /// among RPCs that share a `schema_id` (such as `Hello` vs `WatchWork` or `GetManifest` vs
+    /// `GetChunk` vs `HasObjects`). It is an **unkeyed** hash and does **not** authenticate sender
+    /// origin; origin authentication must come from transport mTLS / authenticated peer identity
+    /// or separately verified outer hybrid signatures.
     ///
     /// The hashed preimage is:
-    /// `domain_tag || u32_be(schema_id.len()) || schema_id || u32_be(request_id.len()) || request_id || u32_be(critical_extensions.len()) || [u32_be(ext.len()) || ext]* || u64_be(canonical_bytes.len()) || canonical_bytes`
-    /// where `domain_tag` is [`DOMAIN_AGENT_CARRIER_SHA256_TAG`] for SHA-256 or
-    /// [`DOMAIN_AGENT_CARRIER_SHA512_TAG`] for SHA-512.
+    /// `domain_tag || u32_be(rpc.path.len()) || rpc.path || u32_be(schema_id.len()) || schema_id || u32_be(request_id.len()) || request_id || u32_be(critical_extensions.len()) || [u32_be(ext.len()) || ext]* || u64_be(canonical_bytes.len()) || canonical_bytes`
+    /// where `domain_tag` is selected by `(rpc.package, self)`:
+    /// - [`RpcPackage::MunioAgentV1`]: [`DOMAIN_AGENT_CARRIER_SHA256_TAG`] or
+    ///   [`DOMAIN_AGENT_CARRIER_SHA512_TAG`]
+    /// - [`RpcPackage::MunioCasV1`]: [`DOMAIN_CAS_CARRIER_SHA256_TAG`] or
+    ///   [`DOMAIN_CAS_CARRIER_SHA512_TAG`]
     ///
     /// # Errors
     ///
@@ -443,14 +451,16 @@ impl DigestAlgorithm {
     /// FIPS 180-4 length limits.
     pub fn compute_carrier_digest(
         self,
+        rpc: &RpcDescriptor,
         schema_id: &str,
         request_id: &str,
         critical_extensions: &[&str],
         canonical_bytes: &[u8],
     ) -> Result<Vec<u8>, ProtoError> {
-        let mut hasher = CarrierDigestHasher::try_new(self)?;
+        let mut hasher = CarrierDigestHasher::try_new(self, rpc.package)?;
         feed_carrier_preimage(
             &mut hasher,
+            rpc.path,
             schema_id,
             request_id,
             critical_extensions,
@@ -466,18 +476,28 @@ enum CarrierDigestHasher {
 }
 
 impl CarrierDigestHasher {
-    fn try_new(algorithm: DigestAlgorithm) -> Result<Self, ProtoError> {
+    fn try_new(algorithm: DigestAlgorithm, package: RpcPackage) -> Result<Self, ProtoError> {
         let map_err = |_| ProtoError::LimitExceeded {
             limit: "digest_input_bytes",
         };
-        match algorithm {
-            DigestAlgorithm::Sha256 => Ok(Self::Sha256(
+        match (algorithm, package) {
+            (DigestAlgorithm::Sha256, RpcPackage::MunioAgentV1) => Ok(Self::Sha256(
                 Sha256DomainHasher::try_new(DOMAIN_AGENT_CARRIER_SHA256_TAG).map_err(map_err)?,
             )),
-            DigestAlgorithm::Sha512 => {
+            (DigestAlgorithm::Sha256, RpcPackage::MunioCasV1) => Ok(Self::Sha256(
+                Sha256DomainHasher::try_new(DOMAIN_CAS_CARRIER_SHA256_TAG).map_err(map_err)?,
+            )),
+            (DigestAlgorithm::Sha512, RpcPackage::MunioAgentV1) => {
                 let mut hasher = Sha512StreamHasher::new();
                 hasher
                     .try_update(DOMAIN_AGENT_CARRIER_SHA512_TAG.as_bytes())
+                    .map_err(map_err)?;
+                Ok(Self::Sha512(hasher))
+            }
+            (DigestAlgorithm::Sha512, RpcPackage::MunioCasV1) => {
+                let mut hasher = Sha512StreamHasher::new();
+                hasher
+                    .try_update(DOMAIN_CAS_CARRIER_SHA512_TAG.as_bytes())
                     .map_err(map_err)?;
                 Ok(Self::Sha512(hasher))
             }
@@ -513,11 +533,15 @@ impl CarrierDigestHasher {
 
 fn feed_carrier_preimage(
     hasher: &mut CarrierDigestHasher,
+    rpc_path: &str,
     schema_id: &str,
     request_id: &str,
     critical_extensions: &[&str],
     canonical_bytes: &[u8],
 ) -> Result<(), ProtoError> {
+    let rpc_path_len = u32::try_from(rpc_path.len()).map_err(|_| ProtoError::LimitExceeded {
+        limit: "digest_input_bytes",
+    })?;
     let schema_len = u32::try_from(schema_id.len()).map_err(|_| ProtoError::LimitExceeded {
         limit: "digest_input_bytes",
     })?;
@@ -533,6 +557,8 @@ fn feed_carrier_preimage(
             limit: "digest_input_bytes",
         })?;
 
+    hasher.update(&rpc_path_len.to_be_bytes())?;
+    hasher.update(rpc_path.as_bytes())?;
     hasher.update(&schema_len.to_be_bytes())?;
     hasher.update(schema_id.as_bytes())?;
     hasher.update(&req_len.to_be_bytes())?;
@@ -586,15 +612,16 @@ pub struct CanonicalCarrier {
 }
 
 impl CanonicalCarrier {
-    /// Canonicalize `raw_json` under MCJ-1, compute its unkeyed structural integrity digest, and
-    /// build a [`CanonicalCarrier`].
+    /// Canonicalize `raw_json` under MCJ-1, compute its RPC- and metadata-bound unkeyed
+    /// structural integrity digest under `rpc`, and build a [`CanonicalCarrier`].
     ///
     /// `critical_extensions` has set semantics represented in strict ascending byte-lexicographic
     /// order so equivalent extension sets always yield identical canonical carrier representations
     /// and metadata-bound digests; duplicate or non-ascending entries are rejected fail-closed.
     ///
-    /// This digest does not authenticate sender origin; see [`CanonicalCarrier`] for the security
-    /// boundary.
+    /// This digest binds the carrier to `rpc.package` (via package-specific domain separation)
+    /// and `rpc.path`, preventing cross-package and cross-method substitution. It does not
+    /// authenticate sender origin; see [`CanonicalCarrier`] for the security boundary.
     ///
     /// # Errors
     ///
@@ -602,6 +629,7 @@ impl CanonicalCarrier {
     /// [`ProtoError::MalformedProtobuf`], or [`ProtoError::InvalidCanonicalJson`] when inputs
     /// violate carrier, extension-ordering, or MCJ-1 constraints.
     pub fn build_verified(
+        rpc: &RpcDescriptor,
         schema_id: &str,
         raw_json: &str,
         digest_algorithm: DigestAlgorithm,
@@ -664,6 +692,7 @@ impl CanonicalCarrier {
         })?;
         let canonical_bytes = canonical.into_bytes();
         let digest_bytes = digest_algorithm.compute_carrier_digest(
+            rpc,
             schema_id,
             request_id,
             critical_extensions,
@@ -702,9 +731,9 @@ impl CanonicalCarrier {
     }
 
     /// Decode a Proto3 `CanonicalCarrier` and verify its canonical ascending wire field order,
-    /// negotiated [`CryptoProfile`] digest admission, unkeyed structural integrity digest,
-    /// canonical MCJ-1 payload, exact `schema_id == expected_schema`, and admitted
-    /// `critical_extensions`.
+    /// negotiated [`CryptoProfile`] digest admission, RPC- and metadata-bound unkeyed structural
+    /// integrity digest under `rpc`, canonical MCJ-1 payload, exact `schema_id == expected_schema`,
+    /// and admitted `critical_extensions`.
     ///
     /// Because `digest_bytes` is an unkeyed hash, callers must enforce sender origin
     /// authentication separately (e.g., transport mTLS or verified outer hybrid signatures).
@@ -713,10 +742,11 @@ impl CanonicalCarrier {
     ///
     /// Returns [`ProtoError`] when size bounds, Proto3 structure, canonical field ordering,
     /// required fields, schema binding, critical extension support, cryptographic profile digest
-    /// policy, canonical MCJ-1 bytes, or digest verification fail.
+    /// policy, canonical MCJ-1 bytes, or RPC-bound digest verification fail.
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: u32,
+        rpc: &RpcDescriptor,
         expected_schema: &'static str,
         supported_critical_extensions: &[&str],
         profile: CryptoProfile,
@@ -724,6 +754,7 @@ impl CanonicalCarrier {
         let carrier = Self::decode_any_schema_and_verify(
             bytes,
             max_bytes,
+            rpc,
             supported_critical_extensions,
             profile,
         )?;
@@ -737,9 +768,9 @@ impl CanonicalCarrier {
     }
 
     /// Decode a Proto3 `CanonicalCarrier` and verify its canonical ascending wire field order,
-    /// negotiated [`CryptoProfile`] digest admission, unkeyed structural integrity digest,
-    /// canonical MCJ-1 payload, and admitted `critical_extensions` without constraining
-    /// `schema_id` to a single expected schema name.
+    /// negotiated [`CryptoProfile`] digest admission, RPC- and metadata-bound unkeyed structural
+    /// integrity digest under `rpc`, canonical MCJ-1 payload, and admitted `critical_extensions`
+    /// without constraining `schema_id` to a single expected schema name.
     ///
     /// Because `digest_bytes` is an unkeyed hash, callers must enforce sender origin
     /// authentication separately (e.g., transport mTLS or verified outer hybrid signatures).
@@ -748,10 +779,11 @@ impl CanonicalCarrier {
     ///
     /// Returns [`ProtoError`] when size bounds, Proto3 structure, canonical field ordering,
     /// critical extension support, cryptographic profile digest policy, canonical MCJ-1 bytes,
-    /// or digest verification fail.
+    /// or RPC-bound digest verification fail.
     pub fn decode_any_schema_and_verify(
         bytes: &[u8],
         max_bytes: u32,
+        rpc: &RpcDescriptor,
         supported_critical_extensions: &[&str],
         profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
@@ -922,6 +954,7 @@ impl CanonicalCarrier {
 
         let ext_refs: Vec<&str> = critical_extensions.iter().map(String::as_str).collect();
         let expected_digest = digest_algorithm.compute_carrier_digest(
+            rpc,
             &schema_id,
             &request_id,
             &ext_refs,
@@ -1410,9 +1443,10 @@ impl ResponseCarrier {
         out
     }
 
-    /// Decode and verify a Proto3 `ResponseCarrier`, rejecting empty outcomes, ambiguous outcomes
-    /// carrying both `success` and `error`, duplicate or unknown tags, digest algorithms
-    /// disallowed under `profile`, and invalid inner carriers.
+    /// Decode and verify a Proto3 `ResponseCarrier` for `rpc`, rejecting empty outcomes, ambiguous
+    /// outcomes carrying both `success` and `error`, duplicate or unknown tags, digest algorithms
+    /// disallowed under `profile`, and invalid inner carriers (enforcing `rpc.response_schema` and
+    /// RPC-bound digest verification).
     ///
     /// # Errors
     ///
@@ -1422,7 +1456,7 @@ impl ResponseCarrier {
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: u32,
-        expected_schema: &'static str,
+        rpc: &RpcDescriptor,
         supported_critical_extensions: &[&str],
         profile: CryptoProfile,
     ) -> Result<Self, ProtoError> {
@@ -1432,7 +1466,8 @@ impl ResponseCarrier {
                 let carrier = CanonicalCarrier::decode_and_verify(
                     raw,
                     max_bytes,
-                    expected_schema,
+                    rpc,
+                    rpc.response_schema,
                     supported_critical_extensions,
                     profile,
                 )?;
@@ -1852,6 +1887,7 @@ mod kani_proofs {
 mod tests {
     use super::*;
     use crate::limits::DEFAULT_MAX_MESSAGE_BYTES;
+    use crate::rpc::{AgentRpcMethod, CasRpcMethod};
 
     fn sample_error_detail() -> ErrorDetail {
         let mut details = BTreeMap::new();
@@ -1933,8 +1969,10 @@ mod tests {
 
     #[test]
     fn canonical_carrier_roundtrip_unknown_rejection_and_fail_closed_checks() {
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
         for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha512] {
             let carrier = CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "AgentHello",
                 r#"{ "z": 1, "a": true }"#,
                 alg,
@@ -1956,6 +1994,7 @@ mod tests {
                 let decoded = CanonicalCarrier::decode_and_verify(
                     &wire,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &["ext.a"],
                     CryptoProfile::HybridDefenseInDepth,
@@ -1983,6 +2022,7 @@ mod tests {
                         CanonicalCarrier::decode_and_verify(
                             &with_unknown,
                             DEFAULT_MAX_MESSAGE_BYTES,
+                            &hello_rpc,
                             "AgentHello",
                             &["ext.a"],
                             CryptoProfile::HybridDefenseInDepth,
@@ -1996,6 +2036,7 @@ mod tests {
                     CanonicalCarrier::decode_and_verify(
                         &wire,
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         "AgentHello",
                         &[],
                         CryptoProfile::HybridDefenseInDepth,
@@ -2008,6 +2049,7 @@ mod tests {
                     CanonicalCarrier::decode_and_verify(
                         &wire,
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         "WorkItem",
                         &["ext.a"],
                         CryptoProfile::HybridDefenseInDepth,
@@ -2023,6 +2065,7 @@ mod tests {
                     CanonicalCarrier::decode_and_verify(
                         &wire,
                         8,
+                        &hello_rpc,
                         "AgentHello",
                         &["ext.a"],
                         CryptoProfile::HybridDefenseInDepth,
@@ -2037,6 +2080,7 @@ mod tests {
 
         // Tampered digest rejected.
         if let Ok(c) = CanonicalCarrier::build_verified(
+            &hello_rpc,
             "AgentHello",
             r#"{"k":1}"#,
             DigestAlgorithm::Sha256,
@@ -2049,6 +2093,7 @@ mod tests {
                 CanonicalCarrier::decode_and_verify(
                     &tampered.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
@@ -2059,6 +2104,7 @@ mod tests {
             // Tampering metadata fields (`schema_id`, `request_id`, `critical_extensions`
             // order or membership) MUST fail digest verification fail-closed.
             if let Ok(ext_carrier) = CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "AgentHello",
                 r#"{"k":1}"#,
                 DigestAlgorithm::Sha256,
@@ -2071,6 +2117,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &swapped_schema.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &["ext.a", "ext.b"],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2083,6 +2130,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &swapped_req.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &["ext.a", "ext.b"],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2095,6 +2143,7 @@ mod tests {
                     alloc::vec!["ext.b".to_string(), "ext.a".to_string()];
                 reordered_ext.digest_bytes = DigestAlgorithm::Sha256
                     .compute_carrier_digest(
+                        &hello_rpc,
                         "AgentHello",
                         "req-1",
                         &["ext.b", "ext.a"],
@@ -2105,6 +2154,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &reordered_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &["ext.a", "ext.b"],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2121,6 +2171,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &swapped_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &["ext.a", "ext.b", "ext.c"],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2133,6 +2184,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &stripped_ext.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &["ext.a", "ext.b"],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2143,7 +2195,7 @@ mod tests {
             // Non-canonical JSON with recomputed matching metadata-bound digest still rejected!
             let non_canonical = b"{ \"k\": 1 }".to_vec();
             let matching_digest = DigestAlgorithm::Sha256
-                .compute_carrier_digest("AgentHello", "req-1", &[], &non_canonical)
+                .compute_carrier_digest(&hello_rpc, "AgentHello", "req-1", &[], &non_canonical)
                 .unwrap_or_default();
             let bad_json_carrier = CanonicalCarrier {
                 schema_id: "AgentHello".to_string(),
@@ -2157,6 +2209,7 @@ mod tests {
                 CanonicalCarrier::decode_and_verify(
                     &bad_json_carrier.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
@@ -2174,6 +2227,7 @@ mod tests {
                 CanonicalCarrier::decode_and_verify(
                     &dup,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
@@ -2188,6 +2242,7 @@ mod tests {
                 CanonicalCarrier::decode_and_verify(
                     &out_of_order,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
@@ -2200,17 +2255,32 @@ mod tests {
 
         // Build validation rejections.
         assert_eq!(
-            CanonicalCarrier::build_verified("", "{}", DigestAlgorithm::Sha256, "r", &[]),
+            CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "",
+                "{}",
+                DigestAlgorithm::Sha256,
+                "r",
+                &[]
+            ),
             Err(ProtoError::MissingRequiredField { field: "schema_id" })
         );
         assert_eq!(
-            CanonicalCarrier::build_verified("S", "{}", DigestAlgorithm::Sha256, "", &[]),
+            CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "S",
+                "{}",
+                DigestAlgorithm::Sha256,
+                "",
+                &[]
+            ),
             Err(ProtoError::MissingRequiredField {
                 field: "request_id"
             })
         );
         assert_eq!(
             CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "S",
                 "{}",
                 DigestAlgorithm::Sha256,
@@ -2257,7 +2327,9 @@ mod tests {
         }
 
         // ResponseCarrier success & error roundtrip + empty/ambiguous rejection.
+        let submit_rpc = AgentRpcMethod::SubmitReceipts.descriptor();
         if let Ok(carrier) = CanonicalCarrier::build_verified(
+            &submit_rpc,
             "DurableAck",
             r#"{"ack":1}"#,
             DigestAlgorithm::Sha256,
@@ -2269,7 +2341,7 @@ mod tests {
             let decoded = ResponseCarrier::decode_and_verify(
                 &wire,
                 DEFAULT_MAX_MESSAGE_BYTES,
-                "DurableAck",
+                &submit_rpc,
                 &[],
                 CryptoProfile::HybridDefenseInDepth,
             );
@@ -2280,7 +2352,7 @@ mod tests {
                 let decoded_err = ResponseCarrier::decode_and_verify(
                     &err_wire,
                     DEFAULT_MAX_MESSAGE_BYTES,
-                    "DurableAck",
+                    &submit_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 );
@@ -2293,7 +2365,7 @@ mod tests {
                     ResponseCarrier::decode_and_verify(
                         &both,
                         DEFAULT_MAX_MESSAGE_BYTES,
-                        "DurableAck",
+                        &submit_rpc,
                         &[],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2306,7 +2378,7 @@ mod tests {
             ResponseCarrier::decode_and_verify(
                 &[],
                 DEFAULT_MAX_MESSAGE_BYTES,
-                "DurableAck",
+                &submit_rpc,
                 &[],
                 CryptoProfile::HybridDefenseInDepth,
             ),
@@ -2588,12 +2660,27 @@ mod tests {
         }
 
         // build_verified bounds & errors.
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
         assert_eq!(
-            CanonicalCarrier::build_verified(&oversized, "{}", DigestAlgorithm::Sha256, "r", &[]),
+            CanonicalCarrier::build_verified(
+                &hello_rpc,
+                &oversized,
+                "{}",
+                DigestAlgorithm::Sha256,
+                "r",
+                &[]
+            ),
             Err(ProtoError::LimitExceeded { limit: "schema_id" })
         );
         assert_eq!(
-            CanonicalCarrier::build_verified("S", "{}", DigestAlgorithm::Sha256, &oversized, &[]),
+            CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "S",
+                "{}",
+                DigestAlgorithm::Sha256,
+                &oversized,
+                &[]
+            ),
             Err(ProtoError::LimitExceeded {
                 limit: "request_id"
             })
@@ -2601,6 +2688,7 @@ mod tests {
         let too_many_exts: Vec<&str> = (0..=MAX_CRITICAL_EXTENSIONS).map(|_| "e").collect();
         assert_eq!(
             CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "S",
                 "{}",
                 DigestAlgorithm::Sha256,
@@ -2612,13 +2700,21 @@ mod tests {
             })
         );
         assert_eq!(
-            CanonicalCarrier::build_verified("S", "{}", DigestAlgorithm::Sha256, "r", &[""]),
+            CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "S",
+                "{}",
+                DigestAlgorithm::Sha256,
+                "r",
+                &[""]
+            ),
             Err(ProtoError::MissingRequiredField {
                 field: "critical_extensions"
             })
         );
         assert_eq!(
             CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "S",
                 "{}",
                 DigestAlgorithm::Sha256,
@@ -2631,6 +2727,7 @@ mod tests {
         );
         assert_eq!(
             CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "S",
                 "{}",
                 DigestAlgorithm::Sha256,
@@ -2643,6 +2740,7 @@ mod tests {
         );
         assert_eq!(
             CanonicalCarrier::build_verified(
+                &hello_rpc,
                 "S",
                 "{}",
                 DigestAlgorithm::Sha256,
@@ -2654,7 +2752,14 @@ mod tests {
             })
         );
         assert_eq!(
-            CanonicalCarrier::build_verified("S", "{bad", DigestAlgorithm::Sha256, "r", &[]),
+            CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "S",
+                "{bad",
+                DigestAlgorithm::Sha256,
+                "r",
+                &[]
+            ),
             Err(ProtoError::InvalidCanonicalJson {
                 reason: "mcj1_parse_failed"
             })
@@ -2669,6 +2774,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &bad_wt,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -2685,6 +2791,7 @@ mod tests {
             CanonicalCarrier::decode_any_schema_and_verify(
                 &bad_utf8,
                 DEFAULT_MAX_MESSAGE_BYTES,
+                &hello_rpc,
                 &[],
                 CryptoProfile::HybridDefenseInDepth,
             ),
@@ -2696,6 +2803,7 @@ mod tests {
             CanonicalCarrier::decode_any_schema_and_verify(
                 &big_str,
                 DEFAULT_MAX_MESSAGE_BYTES,
+                &hello_rpc,
                 &[],
                 CryptoProfile::HybridDefenseInDepth,
             ),
@@ -2703,9 +2811,14 @@ mod tests {
         );
 
         // Adjacent duplicate singular tags 2, 3, 4, 5 rejected with DuplicateCarrierField.
-        if let Ok(base) =
-            CanonicalCarrier::build_verified("S", "{}", DigestAlgorithm::Sha256, "r", &[])
-        {
+        if let Ok(base) = CanonicalCarrier::build_verified(
+            &hello_rpc,
+            "S",
+            "{}",
+            DigestAlgorithm::Sha256,
+            "r",
+            &[],
+        ) {
             for tag in [2u32, 3, 4, 5] {
                 let mut dup = Vec::new();
                 encode_bytes_field(tag, b"x", &mut dup);
@@ -2714,6 +2827,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &dup,
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &[],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2728,6 +2842,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &empty_ext,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -2742,6 +2857,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &dup_ext,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &["ext.1"],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -2757,6 +2873,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &too_many_ext_wire,
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -2790,6 +2907,7 @@ mod tests {
                     CanonicalCarrier::decode_any_schema_and_verify(
                         &buf,
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         &[],
                         CryptoProfile::HybridDefenseInDepth,
                     ),
@@ -2806,6 +2924,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &wrong_len.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -2815,7 +2934,7 @@ mod tests {
             // Non-UTF-8 canonical bytes with matching metadata-bound digest rejected.
             let raw_bad_utf8 = alloc::vec![0xffu8, 0xfe];
             let raw_bad_digest = DigestAlgorithm::Sha256
-                .compute_carrier_digest("S", "r", &[], &raw_bad_utf8)
+                .compute_carrier_digest(&hello_rpc, "S", "r", &[], &raw_bad_utf8)
                 .unwrap_or_default();
             let bad_utf8_carrier = CanonicalCarrier {
                 schema_id: "S".to_string(),
@@ -2829,6 +2948,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &bad_utf8_carrier.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -2838,7 +2958,7 @@ mod tests {
             // Invalid JSON canonical bytes with matching metadata-bound digest rejected.
             let raw_bad_json = b"{not-json".to_vec();
             let raw_bad_json_digest = DigestAlgorithm::Sha256
-                .compute_carrier_digest("S", "r", &[], &raw_bad_json)
+                .compute_carrier_digest(&hello_rpc, "S", "r", &[], &raw_bad_json)
                 .unwrap_or_default();
             let bad_json_carrier = CanonicalCarrier {
                 schema_id: "S".to_string(),
@@ -2852,6 +2972,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &bad_json_carrier.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -3039,7 +3160,9 @@ mod tests {
         );
 
         // ResponseCarrier size limit, wire types, duplicates, unknown-tag rejection & accessors.
+        let submit_rpc = AgentRpcMethod::SubmitReceipts.descriptor();
         if let Ok(carrier) = CanonicalCarrier::build_verified(
+            &submit_rpc,
             "DurableAck",
             r#"{"ack":1}"#,
             DigestAlgorithm::Sha256,
@@ -3053,7 +3176,7 @@ mod tests {
                 ResponseCarrier::decode_and_verify(
                     &wire,
                     4,
-                    "DurableAck",
+                    &submit_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -3069,7 +3192,7 @@ mod tests {
                 ResponseCarrier::decode_and_verify(
                     &with_unknown,
                     DEFAULT_MAX_MESSAGE_BYTES,
-                    "DurableAck",
+                    &submit_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -3081,7 +3204,7 @@ mod tests {
                 ResponseCarrier::decode_and_verify(
                     &dup1,
                     DEFAULT_MAX_MESSAGE_BYTES,
-                    "DurableAck",
+                    &submit_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -3095,7 +3218,7 @@ mod tests {
                 ResponseCarrier::decode_and_verify(
                     &dup2,
                     DEFAULT_MAX_MESSAGE_BYTES,
-                    "DurableAck",
+                    &submit_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -3110,7 +3233,7 @@ mod tests {
                 ResponseCarrier::decode_and_verify(
                     &bad,
                     DEFAULT_MAX_MESSAGE_BYTES,
-                    "DurableAck",
+                    &submit_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 ),
@@ -3438,8 +3561,10 @@ mod tests {
                 }
             })
             .collect();
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
         let max_ext_refs: Vec<&str> = max_exts_owned.iter().map(String::as_str).collect();
         let carrier = CanonicalCarrier::build_verified(
+            &hello_rpc,
             &max_str,
             r#"{"k":1}"#,
             DigestAlgorithm::Sha256,
@@ -3455,6 +3580,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &enc,
                     enc_len,
+                    &hello_rpc,
                     &max_ext_refs,
                     CryptoProfile::HybridDefenseInDepth,
                 )
@@ -3503,7 +3629,7 @@ mod tests {
                 ResponseCarrier::decode_and_verify(
                     &resp_bytes,
                     resp_len,
-                    "s",
+                    &hello_rpc,
                     &[],
                     CryptoProfile::HybridDefenseInDepth,
                 )
@@ -3716,7 +3842,9 @@ mod tests {
             assert!(alloc::format!("{retry_err:?}").len() < long_multibyte.len());
         }
 
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
         let schema_carrier_res = CanonicalCarrier::build_verified(
+            &hello_rpc,
             &long_multibyte,
             r#"{"k":1}"#,
             DigestAlgorithm::Sha256,
@@ -3728,6 +3856,7 @@ mod tests {
             let schema_err = CanonicalCarrier::decode_and_verify(
                 &long_schema_carrier.encode(),
                 DEFAULT_MAX_MESSAGE_BYTES,
+                &hello_rpc,
                 "ExpectedSchema",
                 &[],
                 CryptoProfile::HybridDefenseInDepth,
@@ -3744,6 +3873,7 @@ mod tests {
         }
 
         let ext_carrier_res = CanonicalCarrier::build_verified(
+            &hello_rpc,
             "ExpectedSchema",
             r#"{"k":1}"#,
             DigestAlgorithm::Sha256,
@@ -3755,6 +3885,7 @@ mod tests {
             let ext_err = CanonicalCarrier::decode_any_schema_and_verify(
                 &long_ext_carrier.encode(),
                 DEFAULT_MAX_MESSAGE_BYTES,
+                &hello_rpc,
                 &[],
                 CryptoProfile::HybridDefenseInDepth,
             );
@@ -3781,7 +3912,9 @@ mod tests {
             out
         };
 
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
         let d256 = DigestAlgorithm::Sha256.compute_carrier_digest(
+            &hello_rpc,
             "AgentHello",
             "req-kat-1",
             &["ext.a", "ext.b"],
@@ -3791,11 +3924,12 @@ mod tests {
         if let Ok(bytes) = d256 {
             assert_eq!(
                 to_hex(&bytes),
-                "6c39c84c8fa6427b42553e44e02b2b6cfa6d91837bd03535c08346ff813cb7c6"
+                "386fe084c9ff57e87293ec070b92997d30499f1a968681b4167bcc89c80d5237"
             );
         }
 
         let d512 = DigestAlgorithm::Sha512.compute_carrier_digest(
+            &hello_rpc,
             "AgentHello",
             "req-kat-1",
             &["ext.a", "ext.b"],
@@ -3805,7 +3939,229 @@ mod tests {
         if let Ok(bytes) = d512 {
             assert_eq!(
                 to_hex(&bytes),
-                "3b83a4c5da2b62c1c9edcfb2dc7be8ada9938982b32138b45d2607b1efabecf4657da12afe2bea53dcd1c7b0b9abd7c5f930aba0ff29c8066795a2f741419098"
+                "a2fb097e4d05bf1b3cc1fdb7a6a8625035dc64965d7f6c2153e8f9438dce5c59e8bae090ad782179a11f799e6db6e77d88d504f545117823d85804419f3479a3"
+            );
+        }
+
+        let get_manifest_rpc = CasRpcMethod::GetManifest.descriptor();
+        let cas_d256 = DigestAlgorithm::Sha256.compute_carrier_digest(
+            &get_manifest_rpc,
+            "CasRequest",
+            "req-kat-1",
+            &["ext.a", "ext.b"],
+            br#"{"a":1,"b":2}"#,
+        );
+        assert!(cas_d256.is_ok());
+        if let Ok(bytes) = cas_d256 {
+            assert_eq!(
+                to_hex(&bytes),
+                "3dcb301cfe4c684c3962d247a944c4ecb0ad02a8eb93d6073b96f70fcfc2a4b8"
+            );
+        }
+
+        let cas_d512 = DigestAlgorithm::Sha512.compute_carrier_digest(
+            &get_manifest_rpc,
+            "CasRequest",
+            "req-kat-1",
+            &["ext.a", "ext.b"],
+            br#"{"a":1,"b":2}"#,
+        );
+        assert!(cas_d512.is_ok());
+        if let Ok(bytes) = cas_d512 {
+            assert_eq!(
+                to_hex(&bytes),
+                "d5c47fb2aa1fa8df45bcf2c37d4e2392130abc7dbcec1ae4fff44cd5ad169c16cf35aaed581ffbf9f223ae5a3719bfa15a41c5ab92ca6ddce9585b0e83e4d437"
+            );
+        }
+    }
+
+    #[test]
+    fn carrier_rejects_cross_method_and_cross_package_substitution() {
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
+        let watch_work_rpc = AgentRpcMethod::WatchWork.descriptor();
+        let submit_receipts_rpc = AgentRpcMethod::SubmitReceipts.descriptor();
+        let submit_sealed_rpc = AgentRpcMethod::SubmitSealed.descriptor();
+        let confirm_keys_rpc = AgentRpcMethod::ConfirmKeys.descriptor();
+        let get_manifest_rpc = CasRpcMethod::GetManifest.descriptor();
+        let has_objects_rpc = CasRpcMethod::HasObjects.descriptor();
+        let get_chunk_rpc = CasRpcMethod::GetChunk.descriptor();
+
+        for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha512] {
+            // Same package + identical request schema (`AgentHello`): Hello vs WatchWork.
+            let hello_carrier = CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "AgentHello",
+                r#"{"agent":"a1"}"#,
+                alg,
+                "req-xm-1",
+                &[],
+            );
+            assert!(hello_carrier.is_ok());
+            if let Ok(carrier) = hello_carrier {
+                let wire = carrier.encode();
+                assert_eq!(
+                    CanonicalCarrier::decode_and_verify(
+                        &wire,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &watch_work_rpc,
+                        "AgentHello",
+                        &[],
+                        CryptoProfile::HybridDefenseInDepth,
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &wire,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &watch_work_rpc,
+                        &[],
+                        CryptoProfile::HybridDefenseInDepth,
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+                // Cross-package replay (Agent -> CAS) with identical schema fails closed.
+                assert_eq!(
+                    CanonicalCarrier::decode_any_schema_and_verify(
+                        &wire,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &get_manifest_rpc,
+                        &[],
+                        CryptoProfile::HybridDefenseInDepth,
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+            }
+
+            // Same CAS package + identical request schema (`CasRequest`): GetManifest vs HasObjects vs GetChunk.
+            let cas_req = CanonicalCarrier::build_verified(
+                &get_manifest_rpc,
+                "CasRequest",
+                r#"{"digest":"abc"}"#,
+                alg,
+                "req-xm-2",
+                &[],
+            );
+            assert!(cas_req.is_ok());
+            if let Ok(carrier) = cas_req {
+                let wire = carrier.encode();
+                assert_eq!(
+                    CanonicalCarrier::decode_and_verify(
+                        &wire,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &get_manifest_rpc,
+                        "CasRequest",
+                        &[],
+                        CryptoProfile::HybridDefenseInDepth,
+                    ),
+                    Ok(carrier)
+                );
+                for other_rpc in [&has_objects_rpc, &get_chunk_rpc] {
+                    assert_eq!(
+                        CanonicalCarrier::decode_and_verify(
+                            &wire,
+                            DEFAULT_MAX_MESSAGE_BYTES,
+                            other_rpc,
+                            "CasRequest",
+                            &[],
+                            CryptoProfile::HybridDefenseInDepth,
+                        ),
+                        Err(ProtoError::DigestMismatch)
+                    );
+                }
+                // Cross-package replay (CAS -> Agent) with identical schema fails closed.
+                assert_eq!(
+                    CanonicalCarrier::decode_and_verify(
+                        &wire,
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
+                        "CasRequest",
+                        &[],
+                        CryptoProfile::HybridDefenseInDepth,
+                    ),
+                    Err(ProtoError::DigestMismatch)
+                );
+            }
+
+            // Same response schema (`DurableAck`): SubmitReceipts vs SubmitSealed vs ConfirmKeys.
+            let ack = CanonicalCarrier::build_verified(
+                &submit_receipts_rpc,
+                "DurableAck",
+                r#"{"ack":1}"#,
+                alg,
+                "req-xm-3",
+                &[],
+            );
+            assert!(ack.is_ok());
+            if let Ok(carrier) = ack {
+                let resp_wire = ResponseCarrier::success(carrier).encode();
+                for other_rpc in [&submit_sealed_rpc, &confirm_keys_rpc] {
+                    assert_eq!(
+                        ResponseCarrier::decode_and_verify(
+                            &resp_wire,
+                            DEFAULT_MAX_MESSAGE_BYTES,
+                            other_rpc,
+                            &[],
+                            CryptoProfile::HybridDefenseInDepth,
+                        ),
+                        Err(ProtoError::DigestMismatch)
+                    );
+                }
+            }
+        }
+
+        // Cross-package domain separation even when `rpc.path` were identical:
+        // constructing a synthetic `RpcDescriptor` with identical `path` under both packages
+        // proves `DOMAIN_AGENT_CARRIER_*` vs `DOMAIN_CAS_CARRIER_*` are cryptographically disjoint.
+        let synthetic_agent = RpcDescriptor {
+            path: "/munio.shared.v1.Test/SamePath",
+            package: RpcPackage::MunioAgentV1,
+            request_schema: "Same",
+            response_schema: "Same",
+            response_carrier: crate::rpc::RpcResponseCarrier::ResponseCarrier,
+            stream_mode: crate::rpc::RpcStreamMode::Unary,
+            control_record: false,
+        };
+        let synthetic_cas = RpcDescriptor {
+            package: RpcPackage::MunioCasV1,
+            ..synthetic_agent
+        };
+        for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Sha512] {
+            let d_agent = alg.compute_carrier_digest(
+                &synthetic_agent,
+                "Same",
+                "req-dom-1",
+                &[],
+                br#"{"x":1}"#,
+            );
+            let d_cas =
+                alg.compute_carrier_digest(&synthetic_cas, "Same", "req-dom-1", &[], br#"{"x":1}"#);
+            assert!(d_agent.is_ok() && d_cas.is_ok());
+            assert_ne!(d_agent, d_cas);
+        }
+
+        // Splicing an agent-domain `CasChunk` carrier into `CasChunkCarrier` fails closed.
+        let forged_meta = CanonicalCarrier::build_verified(
+            &hello_rpc,
+            "CasChunk",
+            r#"{"chunk_index":0,"chunk_sha256":"0000000000000000000000000000000000000000000000000000000000000000","manifest_digest":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":4}"#,
+            DigestAlgorithm::Sha256,
+            "req-splice",
+            &[],
+        );
+        assert!(forged_meta.is_ok());
+        if let Ok(meta_carrier) = forged_meta {
+            let mut spliced = Vec::new();
+            encode_bytes_field(1, &meta_carrier.encode(), &mut spliced);
+            encode_bytes_field(2, b"data", &mut spliced);
+            assert_eq!(
+                crate::cas::CasChunkCarrier::decode_unbound(
+                    &spliced,
+                    DEFAULT_MAX_MESSAGE_BYTES,
+                    &[],
+                    CryptoProfile::HybridDefenseInDepth,
+                ),
+                Err(ProtoError::DigestMismatch)
             );
         }
     }
@@ -3852,8 +4208,11 @@ mod tests {
             })
         );
 
+        let hello_rpc = AgentRpcMethod::Hello.descriptor();
+
         // CNSA 2.0 rejects SHA-256 carriers fail-closed and admits SHA-512 carriers.
         let sha256_carrier = CanonicalCarrier::build_verified(
+            &hello_rpc,
             "AgentHello",
             r#"{"k":1}"#,
             DigestAlgorithm::Sha256,
@@ -3861,6 +4220,7 @@ mod tests {
             &["ext.a"],
         );
         let sha512_carrier = CanonicalCarrier::build_verified(
+            &hello_rpc,
             "AgentHello",
             r#"{"k":1}"#,
             DigestAlgorithm::Sha512,
@@ -3873,6 +4233,7 @@ mod tests {
                 CanonicalCarrier::decode_and_verify(
                     &c256.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &["ext.a"],
                     CryptoProfile::Cnsa2_0,
@@ -3885,6 +4246,7 @@ mod tests {
                 CanonicalCarrier::decode_any_schema_and_verify(
                     &c256.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     &["ext.a"],
                     CryptoProfile::Cnsa2_0,
                 ),
@@ -3896,6 +4258,7 @@ mod tests {
                 CanonicalCarrier::decode_and_verify(
                     &c512.encode(),
                     DEFAULT_MAX_MESSAGE_BYTES,
+                    &hello_rpc,
                     "AgentHello",
                     &["ext.a"],
                     CryptoProfile::Cnsa2_0,
@@ -3903,31 +4266,51 @@ mod tests {
                 Ok(c512.clone())
             );
 
-            // ResponseCarrier propagates CryptoProfile to inner CanonicalCarrier.
-            let resp256 = ResponseCarrier::success(c256);
-            assert_eq!(
-                ResponseCarrier::decode_and_verify(
-                    &resp256.encode(),
-                    DEFAULT_MAX_MESSAGE_BYTES,
-                    "AgentHello",
-                    &["ext.a"],
-                    CryptoProfile::Cnsa2_0,
-                ),
-                Err(ProtoError::CryptoPolicyViolation {
-                    reason: "digest_algorithm_not_admitted_for_profile"
-                })
+            // ResponseCarrier propagates CryptoProfile and enforces `rpc.response_schema`
+            // (`AgentNegotiation` for `Hello`).
+            let resp_c256 = CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "AgentNegotiation",
+                r#"{"k":1}"#,
+                DigestAlgorithm::Sha256,
+                "req-cnsa-resp-256",
+                &["ext.a"],
             );
-            let resp512 = ResponseCarrier::success(c512.clone());
-            assert_eq!(
-                ResponseCarrier::decode_and_verify(
-                    &resp512.encode(),
-                    DEFAULT_MAX_MESSAGE_BYTES,
-                    "AgentHello",
-                    &["ext.a"],
-                    CryptoProfile::Cnsa2_0,
-                ),
-                Ok(resp512)
+            let resp_c512 = CanonicalCarrier::build_verified(
+                &hello_rpc,
+                "AgentNegotiation",
+                r#"{"k":1}"#,
+                DigestAlgorithm::Sha512,
+                "req-cnsa-resp-512",
+                &["ext.a"],
             );
+            assert!(resp_c256.is_ok() && resp_c512.is_ok());
+            if let (Ok(rc256), Ok(rc512)) = (resp_c256, resp_c512) {
+                let resp256 = ResponseCarrier::success(rc256);
+                assert_eq!(
+                    ResponseCarrier::decode_and_verify(
+                        &resp256.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
+                        &["ext.a"],
+                        CryptoProfile::Cnsa2_0,
+                    ),
+                    Err(ProtoError::CryptoPolicyViolation {
+                        reason: "digest_algorithm_not_admitted_for_profile"
+                    })
+                );
+                let resp512 = ResponseCarrier::success(rc512);
+                assert_eq!(
+                    ResponseCarrier::decode_and_verify(
+                        &resp512.encode(),
+                        DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
+                        &["ext.a"],
+                        CryptoProfile::Cnsa2_0,
+                    ),
+                    Ok(resp512)
+                );
+            }
 
             // Error responses remain valid under CNSA 2.0.
             if let Ok(err_resp) = ResponseCarrier::error(sample_error_detail()) {
@@ -3935,7 +4318,7 @@ mod tests {
                     ResponseCarrier::decode_and_verify(
                         &err_resp.encode(),
                         DEFAULT_MAX_MESSAGE_BYTES,
-                        "AgentHello",
+                        &hello_rpc,
                         &[],
                         CryptoProfile::Cnsa2_0,
                     ),
@@ -3971,6 +4354,7 @@ mod tests {
                     CanonicalCarrier::decode_and_verify(
                         &reordered,
                         DEFAULT_MAX_MESSAGE_BYTES,
+                        &hello_rpc,
                         "AgentHello",
                         &["ext.a"],
                         CryptoProfile::Cnsa2_0,
@@ -3985,6 +4369,7 @@ mod tests {
             let mut valid_with_exts = Vec::new();
             let ext_digest = DigestAlgorithm::Sha512
                 .compute_carrier_digest(
+                    &hello_rpc,
                     "AgentHello",
                     "req-cnsa-512",
                     &["ext.a", "ext.b"],
@@ -4001,6 +4386,7 @@ mod tests {
             let roundtrip = CanonicalCarrier::decode_and_verify(
                 &valid_with_exts,
                 DEFAULT_MAX_MESSAGE_BYTES,
+                &hello_rpc,
                 "AgentHello",
                 &["ext.a", "ext.b"],
                 CryptoProfile::Cnsa2_0,

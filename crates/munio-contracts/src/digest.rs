@@ -460,17 +460,37 @@ pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512: &[u8] =
 /// (domain tag without trailing NUL).
 pub const AGENT_CARRIER_DIGEST_SHA256_PROFILE: &str = "munio:agent:carrier:sha256:v1";
 
-/// Domain-separation prefix for `munio-agent-proto` `CanonicalCarrier` SHA-256 digests binding
-/// `schema_id`, `request_id`, `critical_extensions`, and `canonical_bytes`.
+/// Domain-separation prefix for `munio-agent-proto` `munio.agent.v1` `CanonicalCarrier` SHA-256
+/// digests binding RPC method path, `schema_id`, `request_id`, `critical_extensions`, and
+/// `canonical_bytes`.
 pub const DOMAIN_AGENT_CARRIER_SHA256: &[u8] = b"munio:agent:carrier:sha256:v1\0";
 
-/// Canonical profile identifier for `munio-agent-proto` `CanonicalCarrier` SHA-512 digests
-/// (domain tag without trailing NUL).
+/// Canonical profile identifier for `munio-agent-proto` `munio.agent.v1` `CanonicalCarrier`
+/// SHA-512 digests (domain tag without trailing NUL).
 pub const AGENT_CARRIER_DIGEST_SHA512_PROFILE: &str = "munio:agent:carrier:sha512:v1";
 
-/// Domain-separation prefix for `munio-agent-proto` `CanonicalCarrier` SHA-512 digests binding
-/// `schema_id`, `request_id`, `critical_extensions`, and `canonical_bytes`.
+/// Domain-separation prefix for `munio-agent-proto` `munio.agent.v1` `CanonicalCarrier` SHA-512
+/// digests binding RPC method path, `schema_id`, `request_id`, `critical_extensions`, and
+/// `canonical_bytes`.
 pub const DOMAIN_AGENT_CARRIER_SHA512: &[u8] = b"munio:agent:carrier:sha512:v1\0";
+
+/// Canonical profile identifier for `munio-agent-proto` `munio.cas.v1` `CanonicalCarrier` SHA-256
+/// digests (domain tag without trailing NUL).
+pub const CAS_CARRIER_DIGEST_SHA256_PROFILE: &str = "munio:cas:carrier:sha256:v1";
+
+/// Domain-separation prefix for `munio-agent-proto` `munio.cas.v1` `CanonicalCarrier` SHA-256
+/// digests binding RPC method path, `schema_id`, `request_id`, `critical_extensions`, and
+/// `canonical_bytes`.
+pub const DOMAIN_CAS_CARRIER_SHA256: &[u8] = b"munio:cas:carrier:sha256:v1\0";
+
+/// Canonical profile identifier for `munio-agent-proto` `munio.cas.v1` `CanonicalCarrier` SHA-512
+/// digests (domain tag without trailing NUL).
+pub const CAS_CARRIER_DIGEST_SHA512_PROFILE: &str = "munio:cas:carrier:sha512:v1";
+
+/// Domain-separation prefix for `munio-agent-proto` `munio.cas.v1` `CanonicalCarrier` SHA-512
+/// digests binding RPC method path, `schema_id`, `request_id`, `critical_extensions`, and
+/// `canonical_bytes`.
+pub const DOMAIN_CAS_CARRIER_SHA512: &[u8] = b"munio:cas:carrier:sha512:v1\0";
 
 /// Canonical profile identifier for chunked CAS protocol chunk SHA-256 digests (domain tag
 /// without trailing NUL).
@@ -881,13 +901,23 @@ pub const DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG: DomainTag<'static> =
 pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_HIGHWATER_RESET_AUDIT_SHA512);
 
-/// Validated [`DomainTag`] for `munio-agent-proto` `CanonicalCarrier` SHA-256 digests.
+/// Validated [`DomainTag`] for `munio-agent-proto` `munio.agent.v1` `CanonicalCarrier` SHA-256
+/// digests.
 pub const DOMAIN_AGENT_CARRIER_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_AGENT_CARRIER_SHA256);
 
-/// Validated [`DomainTag`] for `munio-agent-proto` `CanonicalCarrier` SHA-512 digests.
+/// Validated [`DomainTag`] for `munio-agent-proto` `munio.agent.v1` `CanonicalCarrier` SHA-512
+/// digests.
 pub const DOMAIN_AGENT_CARRIER_SHA512_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_AGENT_CARRIER_SHA512);
+
+/// Validated [`DomainTag`] for `munio-agent-proto` `munio.cas.v1` `CanonicalCarrier` SHA-256
+/// digests.
+pub const DOMAIN_CAS_CARRIER_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_CARRIER_SHA256);
+
+/// Validated [`DomainTag`] for `munio-agent-proto` `munio.cas.v1` `CanonicalCarrier` SHA-512
+/// digests.
+pub const DOMAIN_CAS_CARRIER_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_CARRIER_SHA512);
 
 /// Validated [`DomainTag`] for chunked CAS protocol chunk SHA-256 digests.
 pub const DOMAIN_CAS_CHUNK_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_CHUNK_SHA256);
@@ -1002,6 +1032,8 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG,
     DOMAIN_AGENT_CARRIER_SHA256_TAG,
     DOMAIN_AGENT_CARRIER_SHA512_TAG,
+    DOMAIN_CAS_CARRIER_SHA256_TAG,
+    DOMAIN_CAS_CARRIER_SHA512_TAG,
     DOMAIN_CAS_CHUNK_SHA256_TAG,
     DOMAIN_CAS_FILE_SHA256_TAG,
     DOMAIN_CAS_NODE_SHA256_TAG,
@@ -1828,6 +1860,22 @@ mod tests {
                 profile: AGENT_CARRIER_DIGEST_SHA512_PROFILE,
                 prefix: DOMAIN_AGENT_CARRIER_SHA512,
                 tag: DOMAIN_AGENT_CARRIER_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "CAS_CARRIER_DIGEST_SHA256_PROFILE",
+                prefix_name: "DOMAIN_CAS_CARRIER_SHA256",
+                tag_name: "DOMAIN_CAS_CARRIER_SHA256_TAG",
+                profile: CAS_CARRIER_DIGEST_SHA256_PROFILE,
+                prefix: DOMAIN_CAS_CARRIER_SHA256,
+                tag: DOMAIN_CAS_CARRIER_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "CAS_CARRIER_DIGEST_SHA512_PROFILE",
+                prefix_name: "DOMAIN_CAS_CARRIER_SHA512",
+                tag_name: "DOMAIN_CAS_CARRIER_SHA512_TAG",
+                profile: CAS_CARRIER_DIGEST_SHA512_PROFILE,
+                prefix: DOMAIN_CAS_CARRIER_SHA512,
+                tag: DOMAIN_CAS_CARRIER_SHA512_TAG,
             },
             RegisteredDomain {
                 profile_name: "CAS_CHUNK_DIGEST_PROFILE",

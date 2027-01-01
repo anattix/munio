@@ -11,11 +11,14 @@
 //! ```
 //! use munio_agent_proto::framing::{decode_grpc_frame, encode_grpc_frame};
 //! use munio_agent_proto::limits::DEFAULT_MAX_MESSAGE_BYTES;
+//! use munio_agent_proto::rpc::AgentRpcMethod;
 //! use munio_agent_proto::wire::{CanonicalCarrier, DigestAlgorithm};
 //! use munio_crypto::registry::CryptoProfile;
 //!
+//! let hello_rpc = AgentRpcMethod::Hello.descriptor();
 //! let carrier = CanonicalCarrier::build_verified(
-//!     "AgentHello",
+//!     &hello_rpc,
+//!     hello_rpc.request_schema,
 //!     r#"{"b":2,"a":1}"#,
 //!     DigestAlgorithm::Sha256,
 //!     "req-001",
@@ -28,7 +31,8 @@
 //! let decoded = CanonicalCarrier::decode_and_verify(
 //!     payload,
 //!     DEFAULT_MAX_MESSAGE_BYTES,
-//!     "AgentHello",
+//!     &hello_rpc,
+//!     hello_rpc.request_schema,
 //!     &[],
 //!     CryptoProfile::HybridDefenseInDepth,
 //! )

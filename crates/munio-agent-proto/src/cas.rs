@@ -21,6 +21,7 @@ use munio_crypto::registry::CryptoProfile;
 
 use crate::error::ProtoError;
 use crate::limits::{CAS_CHUNK_BYTES, MAX_FIELD_STRING_BYTES};
+use crate::rpc::CasRpcMethod;
 use crate::session::AuthenticatedPeerIdentity;
 use crate::wire::{
     CanonicalCarrier, DigestAlgorithm, ErrorCarrier, ErrorDetail, ProtoFieldCursor,
@@ -1286,12 +1287,22 @@ impl VerifiedCasChunk {
 /// );
 /// let _bytes = unbound.data();
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnboundCasChunkPayload {
     manifest_digest: CasDigest,
     chunk_index: u32,
     data: Vec<u8>,
     verified_chunk_digest: Option<CasDigest>,
+}
+
+impl fmt::Debug for UnboundCasChunkPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnboundCasChunkPayload")
+            .field("manifest_digest", &self.manifest_digest)
+            .field("chunk_index", &self.chunk_index)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
 }
 
 impl UnboundCasChunkPayload {
@@ -1486,12 +1497,22 @@ fn encode_chunk_carrier_fields(metadata_carrier: &CanonicalCarrier, chunk_data: 
 ///     carrier.chunk_data()
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnboundCasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
     computed_chunk_digest: CasDigest,
+}
+
+impl fmt::Debug for UnboundCasChunkCarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnboundCasChunkCarrier")
+            .field("manifest_digest", &self.metadata.manifest_digest)
+            .field("chunk_index", &self.metadata.chunk_index)
+            .field("chunk_data_len", &self.chunk_data.len())
+            .finish()
+    }
 }
 
 impl UnboundCasChunkCarrier {
@@ -1549,12 +1570,22 @@ impl UnboundCasChunkCarrier {
 /// Decoding untrusted wire bytes via [`Self::decode_unbound`] produces an
 /// [`UnboundCasChunkCarrier`] whose raw bytes remain inaccessible until bound to an authenticated
 /// [`VerifiedCasManifest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CasChunkCarrier {
     metadata_carrier: CanonicalCarrier,
     metadata: CasChunkMetadata,
     chunk_data: Vec<u8>,
     computed_chunk_digest: CasDigest,
+}
+
+impl fmt::Debug for CasChunkCarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CasChunkCarrier")
+            .field("manifest_digest", &self.metadata.manifest_digest)
+            .field("chunk_index", &self.metadata.chunk_index)
+            .field("chunk_data_len", &self.chunk_data.len())
+            .finish()
+    }
 }
 
 impl CasChunkCarrier {
@@ -1591,7 +1622,9 @@ impl CasChunkCarrier {
         let canonical_bytes = metadata.to_canonical_json_bytes()?;
         let canonical_str =
             core::str::from_utf8(&canonical_bytes).map_err(|_| ProtoError::InvalidUtf8)?;
+        let get_chunk_rpc = CasRpcMethod::GetChunk.descriptor();
         let metadata_carrier = CanonicalCarrier::build_verified(
+            &get_chunk_rpc,
             CAS_CHUNK_SCHEMA_ID,
             canonical_str,
             digest_algorithm,
@@ -1693,9 +1726,11 @@ impl CasChunkCarrier {
                     field: "chunk_data",
                 })?;
 
+        let get_chunk_rpc = CasRpcMethod::GetChunk.descriptor();
         let metadata_carrier = CanonicalCarrier::decode_and_verify(
             metadata_raw,
             max_bytes,
+            &get_chunk_rpc,
             CAS_CHUNK_SCHEMA_ID,
             supported_critical_extensions,
             profile,
@@ -1765,7 +1800,7 @@ impl CasChunkCarrier {
 
 /// Verified outcome carried inside [`CasChunkResponseCarrier`] (`oneof outcome { 1=success,
 /// 2=error }`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CasChunkResponseOutcome {
     /// Successful full-size CAS chunk payload (`tag 1`) awaiting manifest binding via
     /// [`UnboundCasChunkCarrier::bind_to_manifest`].
@@ -1777,6 +1812,24 @@ pub enum CasChunkResponseOutcome {
         /// Verified parsed `ErrorDetail`.
         detail: ErrorDetail,
     },
+}
+
+impl fmt::Debug for CasChunkResponseOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Success(carrier) => f
+                .debug_struct("CasChunkResponseOutcome::Success")
+                .field("manifest_digest", &carrier.metadata.manifest_digest)
+                .field("chunk_index", &carrier.metadata.chunk_index)
+                .field("chunk_data_len", &carrier.chunk_data.len())
+                .finish(),
+            Self::Error { carrier, detail } => f
+                .debug_struct("CasChunkResponseOutcome::Error")
+                .field("carrier", carrier)
+                .field("detail", detail)
+                .finish(),
+        }
+    }
 }
 
 /// Decoded `munio.cas.v1.CasChunkResponseCarrier` carrying an exclusive
@@ -1933,6 +1986,21 @@ pub trait CasCapabilityVerifier {
 /// an explicit `admitted_issuers` allowlist via [`Self::verify_token`]. Issuer admission is
 /// enforced both at verification time and on every [`Self::authorize`] / [`Self::authorize_peer`]
 /// call so issuer revocation takes effect immediately.
+///
+/// # Capability Granularity (Single Manifest vs Composed Merkle Tree)
+///
+/// - **Single-manifest objects (`<= 4 GiB`):** `object_digest` is the leaf [`CasManifest`] file
+///   digest (`munio:cas:file:sha{256,512}:v1\0`), authorized directly via [`Self::authorize`] or
+///   [`Self::authorize_peer`].
+/// - **Composed Merkle-tree objects (`> 4 GiB`):** `object_digest` is the root [`CasMerkleNode`]
+///   digest (`munio:cas:node:sha{256,512}:v1\0`). Direct [`Self::authorize`] /
+///   [`Self::authorize_peer`] admits only the root node itself; descendant leaf manifests MUST be
+///   authorized via [`Self::authorize_descendant`] or [`Self::authorize_peer_descendant`], which
+///   verify a [`VerifiedCasMerkleNode`] ancestor chain rooted at `self.object_digest` down to a
+///   level-`1` node and authenticate the target leaf [`CasManifest`] via
+///   [`VerifiedCasMerkleNode::verify_leaf_manifest`]. Once a leaf [`VerifiedCasManifest`] is
+///   returned, chunks belonging to that manifest are bound cryptographically via
+///   [`UnboundCasChunkCarrier::bind_to_manifest`] / [`UnboundCasChunkPayload::bind_to_manifest`].
 ///
 /// # Security Boundary
 ///
@@ -2220,6 +2288,116 @@ impl CasCapabilityScope {
             &authenticated_peer.agent_id,
             serving_audience,
             requested_object,
+            now_unix_secs,
+        )
+    }
+
+    /// Authorize a descendant leaf [`CasManifest`] under a composed Merkle-tree capability rooted
+    /// at `self.object_digest`.
+    ///
+    /// `ancestor_chain` MUST be a non-empty top-down sequence of `(verified_node, child_index)`
+    /// pairs starting at the granted root [`VerifiedCasMerkleNode`] and ending at the level-`1`
+    /// parent of `leaf_manifest`. Every hop is verified in strict descending level order under a
+    /// uniform [`CryptoProfile`] with constant-time child digest equality, and the target leaf is
+    /// authenticated via [`VerifiedCasMerkleNode::verify_leaf_manifest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::CasLayoutViolation`] if `ancestor_chain` is empty or violates level
+    /// or child-index bounds, [`ProtoError::CasCapabilityDenied`] if capability authorization
+    /// against the root node fails, [`ProtoError::CryptoPolicyViolation`] if nodes in the chain
+    /// disagree on [`CryptoProfile`] or profile admission fails, or
+    /// [`ProtoError::CasIntegrityFailure`] if any Merkle link or leaf manifest digest mismatches.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors authorize() parameters plus explicit Merkle chain and leaf manifest"
+    )]
+    pub fn authorize_descendant(
+        &self,
+        admitted_issuers: &[&str],
+        requested_tenant: &str,
+        requested_holder: &str,
+        serving_audience: &str,
+        ancestor_chain: &[(&VerifiedCasMerkleNode, usize)],
+        leaf_manifest: CasManifest,
+        now_unix_secs: u64,
+    ) -> Result<VerifiedCasManifest, ProtoError> {
+        let Some((&(root_node, root_child_index), rest)) = ancestor_chain.split_first() else {
+            return Err(ProtoError::CasLayoutViolation {
+                reason: "empty_merkle_chain",
+            });
+        };
+        self.authorize(
+            admitted_issuers,
+            requested_tenant,
+            requested_holder,
+            serving_audience,
+            root_node.node_digest(),
+            now_unix_secs,
+        )?;
+
+        let mut parent = root_node;
+        let mut child_index = root_child_index;
+        for &(child, next_child_index) in rest {
+            if parent.level() < 2 {
+                return Err(ProtoError::CasLayoutViolation {
+                    reason: "merkle_level_one_requires_manifest_children",
+                });
+            }
+            if child.level() != parent.level() - 1 {
+                return Err(ProtoError::CasLayoutViolation {
+                    reason: "merkle_child_level_mismatch",
+                });
+            }
+            if child.crypto_profile() != parent.crypto_profile() {
+                return Err(ProtoError::CryptoPolicyViolation {
+                    reason: "merkle_chain_crypto_profile_mismatch",
+                });
+            }
+            let Some(expected_child_digest) = parent.children().get(child_index) else {
+                return Err(ProtoError::CasLayoutViolation {
+                    reason: "merkle_child_index_out_of_range",
+                });
+            };
+            if !ct_eq_bytes(
+                child.node_digest().as_bytes(),
+                expected_child_digest.as_bytes(),
+            ) {
+                return Err(ProtoError::CasIntegrityFailure {
+                    reason: "merkle_node_digest_mismatch",
+                });
+            }
+            parent = child;
+            child_index = next_child_index;
+        }
+
+        parent.verify_leaf_manifest(child_index, leaf_manifest)
+    }
+
+    /// Authorize a descendant leaf [`CasManifest`] using a validated transport-authenticated
+    /// [`AuthenticatedPeerIdentity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] if `authenticated_peer` fails validation or
+    /// [`Self::authorize_descendant`] denies or fails to verify the Merkle descendant chain.
+    pub fn authorize_peer_descendant(
+        &self,
+        admitted_issuers: &[&str],
+        authenticated_peer: &AuthenticatedPeerIdentity,
+        serving_audience: &str,
+        ancestor_chain: &[(&VerifiedCasMerkleNode, usize)],
+        leaf_manifest: CasManifest,
+        now_unix_secs: u64,
+    ) -> Result<VerifiedCasManifest, ProtoError> {
+        authenticated_peer.validate()?;
+        self.authorize_descendant(
+            admitted_issuers,
+            &authenticated_peer.tenant_id,
+            &authenticated_peer.agent_id,
+            serving_audience,
+            ancestor_chain,
+            leaf_manifest,
             now_unix_secs,
         )
     }
@@ -4081,7 +4259,9 @@ mod tests {
                 assert!(bytes.len() <= MCJ1_MAX_STRING_BYTES);
                 assert!(bytes.len() <= DEFAULT_MAX_MESSAGE_BYTES as usize);
                 let json_str = core::str::from_utf8(&bytes).unwrap_or("");
+                let get_manifest_rpc = CasRpcMethod::GetManifest.descriptor();
                 let carrier = CanonicalCarrier::build_verified(
+                    &get_manifest_rpc,
                     "CasManifest",
                     json_str,
                     alg,
@@ -4094,6 +4274,7 @@ mod tests {
                         CanonicalCarrier::decode_and_verify(
                             &c.encode(),
                             DEFAULT_MAX_MESSAGE_BYTES,
+                            &get_manifest_rpc,
                             "CasManifest",
                             &[],
                             profile,
@@ -4147,8 +4328,10 @@ mod tests {
         if let Ok(node_json) = full_node.to_canonical_json_bytes() {
             assert!(node_json.len() <= MCJ1_MAX_STRING_BYTES);
             let json_str = core::str::from_utf8(&node_json).unwrap_or("");
+            let get_manifest_rpc = CasRpcMethod::GetManifest.descriptor();
             assert!(
                 CanonicalCarrier::build_verified(
+                    &get_manifest_rpc,
                     "CasMerkleNode",
                     json_str,
                     DigestAlgorithm::Sha256,
@@ -5251,7 +5434,9 @@ mod tests {
         );
 
         // Wrong inner schema_id fails SchemaMismatch; unknown critical extension fails closed.
+        let get_chunk_rpc = CasRpcMethod::GetChunk.descriptor();
         let wrong_schema_cc = CanonicalCarrier::build_verified(
+            &get_chunk_rpc,
             "WrongSchema",
             r#"{"a":1}"#,
             DigestAlgorithm::Sha256,
@@ -5775,6 +5960,350 @@ mod tests {
                 reason: "mixed_cas_digest_algorithms"
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_cas_chunk_debug_redacts_raw_payload_bytes() -> Result<(), ProtoError> {
+        let sentinel = vec![0xDEu8, 0xAD, 0xBE, 0xEF, 0x42, 0x99, 0x77, 0x13];
+        let chunk_digest = digest_cas_chunk(&sentinel, DigestAlgorithm::Sha256)?;
+        let manifest = CasManifest {
+            chunk_size: CAS_CHUNK_BYTES,
+            total_bytes: sentinel.len() as u64,
+            chunks: alloc::vec![CasChunkEntry {
+                index: 0,
+                length: sentinel.len() as u32,
+                digest: chunk_digest,
+            }],
+        };
+        let manifest_digest = manifest.file_digest(DigestAlgorithm::Sha256)?;
+
+        let unbound_payload = UnboundCasChunkPayload::new(manifest_digest, 0, sentinel.clone());
+        let payload_dbg = alloc::format!("{unbound_payload:?}");
+        assert!(payload_dbg.contains("UnboundCasChunkPayload"));
+        assert!(payload_dbg.contains("manifest_digest"));
+        assert!(payload_dbg.contains("chunk_index: 0"));
+        assert!(payload_dbg.contains("data_len: 8"));
+        assert!(!payload_dbg.contains("222, 173"));
+        assert!(!payload_dbg.contains("190, 239"));
+
+        let producer = CasChunkCarrier::build_verified(
+            manifest_digest,
+            0,
+            sentinel,
+            DigestAlgorithm::Sha256,
+            "req-debug-redact",
+            &[],
+        )?;
+        let producer_dbg = alloc::format!("{producer:?}");
+        assert!(producer_dbg.contains("CasChunkCarrier"));
+        assert!(producer_dbg.contains("chunk_index: 0"));
+        assert!(producer_dbg.contains("chunk_data_len: 8"));
+        assert!(!producer_dbg.contains("222, 173"));
+
+        let wire = producer.encode();
+        let unbound_carrier =
+            CasChunkCarrier::decode_unbound(&wire, DEFAULT_MAX_MESSAGE_BYTES, &[], HYBRID)?;
+        let carrier_dbg = alloc::format!("{unbound_carrier:?}");
+        assert!(carrier_dbg.contains("UnboundCasChunkCarrier"));
+        assert!(carrier_dbg.contains("chunk_index: 0"));
+        assert!(carrier_dbg.contains("chunk_data_len: 8"));
+        assert!(!carrier_dbg.contains("222, 173"));
+
+        let resp_carrier = CasChunkResponseCarrier::success(producer);
+        let resp_dbg = alloc::format!("{resp_carrier:?}");
+        assert!(resp_dbg.contains("CasChunkResponseOutcome::Success"));
+        assert!(resp_dbg.contains("chunk_index: 0"));
+        assert!(resp_dbg.contains("chunk_data_len: 8"));
+        assert!(!resp_dbg.contains("222, 173"));
+
+        let err_resp = CasChunkResponseCarrier::error(ErrorDetail {
+            code: "cas_denied".to_string(),
+            message_key: "err.cas_denied".to_string(),
+            details: BTreeMap::new(),
+            correlation_id: "corr-dbg".to_string(),
+            retry_class: RetryClass::Never,
+            retry_after_ms: None,
+        })?;
+        let err_dbg = alloc::format!("{err_resp:?}");
+        assert!(err_dbg.contains("CasChunkResponseOutcome::Error"));
+        assert!(err_dbg.contains("cas_denied"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn cas_capability_authorize_descendant_merkle_tree_in_tree_and_out_of_tree()
+    -> Result<(), ProtoError> {
+        let make_leaf =
+            |byte: u8, alg: DigestAlgorithm| -> Result<(CasManifest, CasDigest), ProtoError> {
+                let chunk = alloc::vec![byte; 16];
+                let chunk_digest = digest_cas_chunk(&chunk, alg)?;
+                let manifest = CasManifest {
+                    chunk_size: CAS_CHUNK_BYTES,
+                    total_bytes: chunk.len() as u64,
+                    chunks: alloc::vec![CasChunkEntry {
+                        index: 0,
+                        length: chunk.len() as u32,
+                        digest: chunk_digest,
+                    }],
+                };
+                let fd = manifest.file_digest(alg)?;
+                Ok((manifest, fd))
+            };
+
+        let (leaf_a, leaf_a_digest) = make_leaf(0x11, DigestAlgorithm::Sha512)?;
+        let (leaf_b, leaf_b_digest) = make_leaf(0x22, DigestAlgorithm::Sha512)?;
+        let (out_of_tree_leaf, out_of_tree_digest) = make_leaf(0x33, DigestAlgorithm::Sha512)?;
+
+        let lvl1_left = CasMerkleNode {
+            level: 1,
+            children: alloc::vec![leaf_a_digest, leaf_b_digest],
+        };
+        let lvl1_left_digest = lvl1_left.node_digest()?;
+        let verified_lvl1_left = lvl1_left.clone().verify_into(&lvl1_left_digest, CNSA)?;
+
+        let lvl1_unrelated = CasMerkleNode {
+            level: 1,
+            children: alloc::vec![out_of_tree_digest],
+        };
+        let lvl1_unrelated_digest = lvl1_unrelated.node_digest()?;
+        let verified_lvl1_unrelated = lvl1_unrelated.verify_into(&lvl1_unrelated_digest, CNSA)?;
+
+        let lvl2_root = CasMerkleNode {
+            level: 2,
+            children: alloc::vec![lvl1_left_digest],
+        };
+        let lvl2_root_digest = lvl2_root.node_digest()?;
+        let verified_lvl2_root = lvl2_root.clone().verify_into(&lvl2_root_digest, CNSA)?;
+
+        let verified_lvl1_left_hybrid = lvl1_left.verify_into(&lvl1_left_digest, HYBRID)?;
+
+        let token = b"signed-merkle-root-cap".to_vec();
+        let verifier = StubCapabilityVerifier {
+            expected_token: token.clone(),
+            claims: VerifiedCasCapabilityClaims {
+                issuer_key_id: "issuer-1".to_string(),
+                tenant_id: "tenant-alpha".to_string(),
+                holder_agent_id: "agent-01".to_string(),
+                audience_peer_id: "cas-peer-1".to_string(),
+                object_digest: lvl2_root_digest,
+                not_before_unix_secs: 1_000,
+                expires_at_unix_secs: 2_000,
+            },
+        };
+        let cap = CasCapabilityScope::verify_token(&verifier, &token, &["issuer-1"], CNSA)?;
+        let peer = AuthenticatedPeerIdentity {
+            tenant_id: "tenant-alpha".to_string(),
+            agent_id: "agent-01".to_string(),
+        };
+
+        // Direct authorize accepts the granted root digest, not an unchained descendant leaf.
+        assert_eq!(
+            cap.authorize_peer(&["issuer-1"], &peer, "cas-peer-1", &lvl2_root_digest, 1_500),
+            Ok(())
+        );
+        assert_eq!(
+            cap.authorize_peer(&["issuer-1"], &peer, "cas-peer-1", &leaf_a_digest, 1_500),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "scope_mismatch"
+            })
+        );
+
+        // In-tree leaves (index 0 and index 1) verify and return VerifiedCasManifest.
+        let verified_leaf_a = cap.authorize_peer_descendant(
+            &["issuer-1"],
+            &peer,
+            "cas-peer-1",
+            &[(&verified_lvl2_root, 0), (&verified_lvl1_left, 0)],
+            leaf_a.clone(),
+            1_500,
+        )?;
+        assert_eq!(verified_leaf_a.file_digest(), &leaf_a_digest);
+        let verified_leaf_b = cap.authorize_descendant(
+            &["issuer-1"],
+            "tenant-alpha",
+            "agent-01",
+            "cas-peer-1",
+            &[(&verified_lvl2_root, 0), (&verified_lvl1_left, 1)],
+            leaf_b,
+            1_500,
+        )?;
+        assert_eq!(verified_leaf_b.file_digest(), &leaf_b_digest);
+
+        // Depth-1 capability rooted directly at level-1 node authorizes its in-tree leaf.
+        let lvl1_verifier = StubCapabilityVerifier {
+            expected_token: token.clone(),
+            claims: VerifiedCasCapabilityClaims {
+                object_digest: lvl1_left_digest,
+                ..verifier.claims.clone()
+            },
+        };
+        let lvl1_cap =
+            CasCapabilityScope::verify_token(&lvl1_verifier, &token, &["issuer-1"], CNSA)?;
+        let verified_direct_leaf = lvl1_cap.authorize_descendant(
+            &["issuer-1"],
+            "tenant-alpha",
+            "agent-01",
+            "cas-peer-1",
+            &[(&verified_lvl1_left, 0)],
+            leaf_a.clone(),
+            1_500,
+        )?;
+        assert_eq!(verified_direct_leaf.file_digest(), &leaf_a_digest);
+
+        // Out-of-tree leaf manifest fails fail-closed even with a valid ancestor chain.
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 0), (&verified_lvl1_left, 0)],
+                out_of_tree_leaf.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "manifest_digest_mismatch"
+            })
+        );
+
+        // Unrelated level-1 node (validly self-verified, but not linked by granted root) fails.
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 0), (&verified_lvl1_unrelated, 0)],
+                out_of_tree_leaf,
+                1_500,
+            ),
+            Err(ProtoError::CasIntegrityFailure {
+                reason: "merkle_node_digest_mismatch"
+            })
+        );
+
+        // Unrelated root node fails opaque scope_mismatch.
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl1_left, 0)],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasCapabilityDenied {
+                reason: "scope_mismatch"
+            })
+        );
+
+        // Empty chain, truncated chain (stopping at level 2), over-deep chain (level 1 -> child),
+        // skipped/equal level, out-of-range child index, and mixed CryptoProfile all fail closed.
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "empty_merkle_chain"
+            })
+        );
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 0)],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_interior_node_requires_node_children"
+            })
+        );
+        assert_eq!(
+            lvl1_cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl1_left, 0), (&verified_lvl1_unrelated, 0)],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_level_one_requires_manifest_children"
+            })
+        );
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 0), (&verified_lvl2_root, 0)],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_level_mismatch"
+            })
+        );
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 5), (&verified_lvl1_left, 0)],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CasLayoutViolation {
+                reason: "merkle_child_index_out_of_range"
+            })
+        );
+        assert_eq!(
+            cap.authorize_descendant(
+                &["issuer-1"],
+                "tenant-alpha",
+                "agent-01",
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 0), (&verified_lvl1_left_hybrid, 0)],
+                leaf_a.clone(),
+                1_500,
+            ),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "merkle_chain_crypto_profile_mismatch"
+            })
+        );
+
+        // Invalid AuthenticatedPeerIdentity rejected before authorization.
+        let invalid_peer = AuthenticatedPeerIdentity {
+            tenant_id: String::new(),
+            agent_id: "agent-01".to_string(),
+        };
+        assert_eq!(
+            cap.authorize_peer_descendant(
+                &["issuer-1"],
+                &invalid_peer,
+                "cas-peer-1",
+                &[(&verified_lvl2_root, 0), (&verified_lvl1_left, 0)],
+                leaf_a,
+                1_500,
+            ),
+            Err(ProtoError::MissingRequiredField { field: "tenant_id" })
+        );
+
         Ok(())
     }
 }
