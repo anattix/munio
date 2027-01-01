@@ -926,6 +926,39 @@ pub(crate) fn read_git_file_at_rev_optional(
     })
 }
 
+fn parse_git_ls_tree_regular_blob_oid(stdout: &[u8], rel_path: &str) -> Result<String, String> {
+    let raw = std::str::from_utf8(stdout).map_err(|_| "invalid-git-tree-entry".to_owned())?;
+    let entry = raw
+        .strip_suffix('\0')
+        .ok_or_else(|| "invalid-git-tree-entry".to_owned())?;
+    if entry.contains('\0') {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    let (meta, entry_path) = entry
+        .split_once('\t')
+        .ok_or_else(|| "invalid-git-tree-entry".to_owned())?;
+    if entry_path != rel_path {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    let mut fields = meta.split(' ');
+    let (Some(mode), Some(obj_type), Some(blob_oid), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err("invalid-git-tree-entry".to_owned());
+    };
+    if obj_type != "blob" || !matches!(mode, "100644" | "100755") {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    let valid_oid = matches!(blob_oid.len(), 40 | 64)
+        && blob_oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+    if !valid_oid {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    Ok(blob_oid.to_owned())
+}
+
 fn read_git_file_at_rev_optional_with_runner<F>(
     rel_path: &str,
     rev: &str,
@@ -936,7 +969,7 @@ where
     F: FnMut(&[&str], usize) -> Result<BoundedCommandOutput, String>,
 {
     if !is_safe_git_tree_rel_path(rel_path) {
-        return Err("invalid-maturity-base-rev".to_owned());
+        return Err("invalid-git-tree-path".to_owned());
     }
     let spec = format!("{rev}^{{commit}}");
     let rev_out = run_git(
@@ -955,7 +988,7 @@ where
     }
 
     let ls_out = run_git(
-        &["ls-tree", "--name-only", "-z", &commit_oid, "--", rel_path],
+        &["ls-tree", "-z", &commit_oid, "--", rel_path],
         MAX_GIT_STDERR_BYTES,
     )?;
     if !ls_out.success {
@@ -967,21 +1000,20 @@ where
     if ls_out.stdout.is_empty() {
         return Ok(None);
     }
-    let expected = format!("{rel_path}\0");
-    if ls_out.stdout != expected.as_bytes() {
-        return Err("invalid-maturity-base-rev".to_owned());
-    }
+    let blob_oid = parse_git_ls_tree_regular_blob_oid(&ls_out.stdout, rel_path)?;
 
-    let blob_spec = format!("{commit_oid}:{rel_path}");
-    let show_out = run_git(&["show", "--end-of-options", &blob_spec], max_bytes)?;
-    if !show_out.success {
+    let cat_out = run_git(
+        &["cat-file", "--end-of-options", "blob", &blob_oid],
+        max_bytes,
+    )?;
+    if !cat_out.success {
         return Err(classify_git_command_failure(
-            &show_out.stderr,
+            &cat_out.stderr,
             "invalid-maturity-base-rev",
         ));
     }
     let text =
-        String::from_utf8(show_out.stdout).map_err(|_| "maturity-base-unreadable".to_owned())?;
+        String::from_utf8(cat_out.stdout).map_err(|_| "maturity-base-unreadable".to_owned())?;
     Ok(Some(text))
 }
 
@@ -2186,9 +2218,12 @@ mod tests {
     #[test]
     fn read_git_file_at_rev_optional_covers_every_branch_and_fail_closed_path() {
         let rel = "docs/crate-registry.toml";
-        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let commit_oid = "0123456789abcdef0123456789abcdef01234567";
+        let blob_oid = "fedcba9876543210fedcba9876543210fedcba98";
+        let blob_oid_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let valid_ls_entry = format!("100644 blob {blob_oid}\t{rel}\0");
 
-        // 1. Unsafe path fails before invoking runner
+        // 1. Unsafe path fails before invoking runner with distinct invalid-git-tree-path error
         let mut called = false;
         assert_eq!(
             read_git_file_at_rev_optional_with_runner("../escape.toml", "HEAD", 1024, |_, _| {
@@ -2199,7 +2234,7 @@ mod tests {
                     stderr: Vec::new(),
                 })
             }),
-            Err("invalid-maturity-base-rev".to_owned())
+            Err("invalid-git-tree-path".to_owned())
         );
         assert!(!called);
 
@@ -2235,7 +2270,7 @@ mod tests {
                 if call == 1 {
                     Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{oid}\n").into_bytes(),
+                        stdout: format!("{commit_oid}\n").into_bytes(),
                         stderr: Vec::new(),
                     })
                 } else {
@@ -2257,7 +2292,7 @@ mod tests {
                 if call == 1 {
                     Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{oid}\n").into_bytes(),
+                        stdout: format!("{commit_oid}\n").into_bytes(),
                         stderr: Vec::new(),
                     })
                 } else {
@@ -2271,29 +2306,56 @@ mod tests {
             Ok(None)
         );
 
-        // 6. ls-tree unexpected entry -> invalid-maturity-base-rev
-        call = 0;
-        assert_eq!(
-            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
-                call = call.saturating_add(1);
-                if call == 1 {
-                    Ok(BoundedCommandOutput {
-                        success: true,
-                        stdout: format!("{oid}\n").into_bytes(),
-                        stderr: Vec::new(),
-                    })
-                } else {
-                    Ok(BoundedCommandOutput {
-                        success: true,
-                        stdout: b"docs/other.toml\0".to_vec(),
-                        stderr: Vec::new(),
-                    })
-                }
-            }),
-            Err("invalid-maturity-base-rev".to_owned())
-        );
+        // 6. ls-tree rejects non-regular-blob entries (tree, gitlink, symlink), wrong path,
+        //    extra entries, malformed metadata, and non-hex/wrong-length object IDs.
+        for bad_ls in [
+            // Tree entry
+            format!("040000 tree {blob_oid}\t{rel}\0").into_bytes(),
+            // Submodule / gitlink entry
+            format!("160000 commit {blob_oid}\t{rel}\0").into_bytes(),
+            // Symlink entry (mode 120000 blob)
+            format!("120000 blob {blob_oid}\t{rel}\0").into_bytes(),
+            // Wrong path
+            format!("100644 blob {blob_oid}\tdocs/other.toml\0").into_bytes(),
+            // Missing trailing NUL
+            format!("100644 blob {blob_oid}\t{rel}").into_bytes(),
+            // Multiple NUL-terminated entries
+            format!("100644 blob {blob_oid}\t{rel}\0100644 blob {blob_oid}\t{rel}\0").into_bytes(),
+            // Missing tab separator
+            format!("100644 blob {blob_oid} {rel}\0").into_bytes(),
+            // Extra metadata field
+            format!("100644 blob {blob_oid} extra\t{rel}\0").into_bytes(),
+            // Invalid OID length
+            format!("100644 blob 0123456789\t{rel}\0").into_bytes(),
+            // Non-lowercase-hex OID
+            format!("100644 blob {}\t{rel}\0", "G".repeat(40)).into_bytes(),
+            // Non-UTF-8 stdout
+            vec![0xff, 0x00],
+        ] {
+            call = 0;
+            assert_eq!(
+                read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                    call = call.saturating_add(1);
+                    if call == 1 {
+                        Ok(BoundedCommandOutput {
+                            success: true,
+                            stdout: format!("{commit_oid}\n").into_bytes(),
+                            stderr: Vec::new(),
+                        })
+                    } else {
+                        Ok(BoundedCommandOutput {
+                            success: true,
+                            stdout: bad_ls.clone(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                }),
+                Err("invalid-git-tree-entry".to_owned()),
+                "expected invalid-git-tree-entry for {bad_ls:?}"
+            );
+        }
 
-        // 7. show failure -> classified error ("missing-git-object" for bad object)
+        // 7. cat-file failure -> classified error ("missing-git-object" for bad object)
         call = 0;
         assert_eq!(
             read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
@@ -2301,12 +2363,12 @@ mod tests {
                 match call {
                     1 => Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{oid}\n").into_bytes(),
+                        stdout: format!("{commit_oid}\n").into_bytes(),
                         stderr: Vec::new(),
                     }),
                     2 => Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{rel}\0").into_bytes(),
+                        stdout: valid_ls_entry.as_bytes().to_vec(),
                         stderr: Vec::new(),
                     }),
                     _ => Ok(BoundedCommandOutput {
@@ -2319,7 +2381,7 @@ mod tests {
             Err("missing-git-object".to_owned())
         );
 
-        // 8. show non-UTF-8 blob -> maturity-base-unreadable
+        // 8. cat-file non-UTF-8 blob -> maturity-base-unreadable
         call = 0;
         assert_eq!(
             read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
@@ -2327,12 +2389,12 @@ mod tests {
                 match call {
                     1 => Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{oid}\n").into_bytes(),
+                        stdout: format!("{commit_oid}\n").into_bytes(),
                         stderr: Vec::new(),
                     }),
                     2 => Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{rel}\0").into_bytes(),
+                        stdout: valid_ls_entry.as_bytes().to_vec(),
                         stderr: Vec::new(),
                     }),
                     _ => Ok(BoundedCommandOutput {
@@ -2345,7 +2407,7 @@ mod tests {
             Err("maturity-base-unreadable".to_owned())
         );
 
-        // 9. Happy path -> returns Ok(Some(text)) with verified command arguments
+        // 9. Happy path -> returns Ok(Some(text)) with verified command arguments (100644 + 100755/SHA-256)
         call = 0;
         let mut seen_cmds: Vec<Vec<String>> = Vec::new();
         assert_eq!(
@@ -2355,12 +2417,12 @@ mod tests {
                 match call {
                     1 => Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{oid}\n").into_bytes(),
+                        stdout: format!("{commit_oid}\n").into_bytes(),
                         stderr: Vec::new(),
                     }),
                     2 => Ok(BoundedCommandOutput {
                         success: true,
-                        stdout: format!("{rel}\0").into_bytes(),
+                        stdout: valid_ls_entry.as_bytes().to_vec(),
                         stderr: Vec::new(),
                     }),
                     _ => {
@@ -2380,13 +2442,19 @@ mod tests {
             seen_cmds[0],
             vec!["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]
         );
-        assert_eq!(
-            seen_cmds[1],
-            vec!["ls-tree", "--name-only", "-z", oid, "--", rel]
-        );
+        assert_eq!(seen_cmds[1], vec!["ls-tree", "-z", commit_oid, "--", rel]);
         assert_eq!(
             seen_cmds[2],
-            vec!["show", "--end-of-options", &format!("{oid}:{rel}")]
+            vec!["cat-file", "--end-of-options", "blob", blob_oid]
+        );
+
+        // Executable regular blob (100755) with 64-hex SHA-256 OID also succeeds
+        assert_eq!(
+            parse_git_ls_tree_regular_blob_oid(
+                format!("100755 blob {blob_oid_sha256}\t{rel}\0").as_bytes(),
+                rel
+            ),
+            Ok(blob_oid_sha256.to_owned())
         );
 
         // 10. Outer subprocess wrapper fails closed outside a Git repository

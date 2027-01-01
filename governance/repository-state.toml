@@ -1,4 +1,5 @@
-# Declared repository feature state checked offline during documentation link validation.
-# Keep this file synchronized with live GitHub repository settings.
+# Declared repository-feature snapshot checked offline during documentation link validation.
+# Maintainers keep this snapshot synchronized with live GitHub repository settings;
+# offline checks validate the declared file without querying GitHub or requiring Git metadata.
 has_discussions = false
 private_vulnerability_reporting = true

@@ -19,19 +19,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`governance/crates.toml`, `governance/repository-state.toml`, `governance/inventory.toml`,
   `README.md`, `.github/workflows/ci.yml`, `xtask`):**
   - Added `governance/crates.toml` indexing every workspace crate in `Cargo.toml` member order with
-    its area, role, maturity, release baseline, summary, and limitations, and tracked
-    `governance/repository-state.toml` (`has_discussions`, `private_vulnerability_reporting`) as
-    fail-closed evidence for repository-feature documentation links.
+    its area, role, maturity, release baseline, summary, and limitations, and added a declared
+    `governance/repository-state.toml` snapshot (`has_discussions`,
+    `private_vulnerability_reporting`, maintained in sync with repository settings) checked
+    fail-closed offline for repository-feature documentation links.
   - Replaced `README.md` with an evidence-gated layout whose badges, release status, crate table,
     assurance bullets, and release verification blocks are deterministically rendered and validated
-    from tracked repository configuration (`Cargo.toml`, `rust-toolchain.toml`, `ci/gates.toml`,
+    from repository configuration files (`Cargo.toml`, `rust-toolchain.toml`, `ci/gates.toml`,
     `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `deny.toml`,
     `supply-chain/config.toml`, `governance/exceptions.toml`, and `CHANGELOG.md`).
-  - Added `cargo xtask docs-status --check|--write` (with optional `--maturity-base <path>` or
-    `--maturity-base-rev <rev>` backed by a confined Git blob reader
-    `read_git_file_at_rev_optional`), wired the pull-request maturity-transition check in
-    `.github/workflows/ci.yml`, broadened policy file confinement through `read_text`, and wired
-    `policy-check` enforcement for workspace registry parity, generated block parity, atomic
+  - Added `cargo xtask docs-status --check|--write` (with optional repository-relative
+    `--maturity-base <path>` or `--maturity-base-rev <rev>` verifying crate maturity transitions
+    against the pull-request base revision), wired the pull-request maturity-transition check in
+    `.github/workflows/ci.yml`, extended path confinement across policy configuration reads, and
+    wired `policy-check` enforcement for workspace registry parity, generated block parity, atomic
     permission-preserving `README.md` synchronization, maturity/removal/release-baseline changelog
     records, relative and repository-feature link integrity across community docs, decision-record
     inventory parity in `governance/inventory.toml`, and product-name isolation outside generated

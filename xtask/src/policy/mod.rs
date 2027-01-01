@@ -44,7 +44,7 @@ pub(crate) use matrix::{validate_ci_matrix_bindings, validate_provision_cargo_to
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
 use workflow::strip_comment_outside_quotes;
 pub(crate) use workflow::{
-    JobParseMode, WorkflowJob, is_failure_suppressed_flag, parse_workflow_jobs_raw,
+    JobParseMode, WorkflowJob, WorkflowStep, is_failure_suppressed_flag, parse_workflow_jobs_raw,
     parse_workflow_top_level, validate_ci_workflow_bindings, validate_gatekeeper_ci_admission,
     validate_scheduled_workflow_bindings,
 };

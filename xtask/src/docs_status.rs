@@ -16,11 +16,11 @@ use crate::hygiene::{
 };
 use crate::policy::{
     CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, JobParseMode, WorkflowJob,
-    current_utc_date, extract_toml_array, extract_toml_string, is_failure_suppressed_flag,
-    parse_iso_date_ymd, parse_workflow_jobs_raw, parse_workflow_top_level,
-    read_confined_optional_bytes, read_text, resolve_confined_existing_path,
-    validate_governance_exceptions, validate_labels_catalog, validate_rust_toolchain_configs,
-    validate_supply_chain_vet_exemptions,
+    WorkflowStep, current_utc_date, extract_toml_array, extract_toml_string,
+    is_failure_suppressed_flag, parse_iso_date_ymd, parse_workflow_jobs_raw,
+    parse_workflow_top_level, read_confined_optional_bytes, read_text,
+    resolve_confined_existing_path, validate_governance_exceptions, validate_labels_catalog,
+    validate_rust_toolchain_configs, validate_supply_chain_vet_exemptions,
 };
 
 const MAX_SUMMARY_CHARS: usize = 80;
@@ -635,6 +635,76 @@ enum CrateTransition<'a> {
     },
 }
 
+fn contains_ascii_phrase_case_insensitive(haystack: &str, phrase: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    lower.match_indices(phrase).any(|(start, _)| {
+        let end = start + phrase.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
+}
+
+fn contains_since_key_delimiter(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    lower.match_indices("since").any(|(start, _)| {
+        let end = start + 5;
+        let before_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric()
+                && bytes[start - 1] != b'-'
+                && bytes[start - 1] != b'_');
+        before_ok && matches!(bytes.get(end), Some(b':' | b'='))
+    })
+}
+
+fn contains_since_field_marker(bullet: &str) -> bool {
+    bullet.contains("`since`")
+        || contains_since_key_delimiter(bullet)
+        || contains_ascii_phrase_case_insensitive(bullet, "release baseline")
+}
+
+fn extract_unreleased_bullets(unreleased: &str) -> Vec<String> {
+    let mut bullets = Vec::new();
+    let mut current: Option<String> = None;
+    let mut fence_state: Option<CodeFenceState> = None;
+
+    for raw_line in unreleased.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if update_code_fence_state(&mut fence_state, line) {
+            if let Some(done) = current.take() {
+                bullets.push(done);
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if let Some(done) = current.take() {
+                bullets.push(done);
+            }
+            continue;
+        }
+        if let Some(item_body) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            if let Some(done) = current.take() {
+                bullets.push(done);
+            }
+            current = Some(item_body.to_owned());
+        } else if let Some(active) = current.as_mut() {
+            active.push(' ');
+            active.push_str(trimmed);
+        }
+    }
+    if let Some(done) = current {
+        bullets.push(done);
+    }
+    bullets
+}
+
 fn bullet_documents_transition(bullet: &str, transition: CrateTransition<'_>) -> bool {
     match transition {
         CrateTransition::MaturityChanged { package, from, to } => {
@@ -644,7 +714,7 @@ fn bullet_documents_transition(bullet: &str, transition: CrateTransition<'_>) ->
         }
         CrateTransition::SinceChanged { package, from, to } => {
             contains_token_delimited(bullet, package)
-                && contains_ascii_word_case_insensitive(bullet, "since")
+                && contains_since_field_marker(bullet)
                 && contains_ordered_token_pair(bullet, from, to)
         }
         CrateTransition::AddedElevatedMaturity { package, to } => {
@@ -654,7 +724,7 @@ fn bullet_documents_transition(bullet: &str, transition: CrateTransition<'_>) ->
         }
         CrateTransition::AddedReleasedSince { package, to } => {
             contains_token_delimited(bullet, package)
-                && contains_ascii_word_case_insensitive(bullet, "since")
+                && contains_since_field_marker(bullet)
                 && contains_token_delimited(bullet, to)
         }
         CrateTransition::Removed { package } => {
@@ -731,11 +801,7 @@ pub(crate) fn validate_maturity_transitions(
     let Some(unreleased) = extract_unreleased_changelog_section(changelog) else {
         return Err("changelog-transition-missing".to_owned());
     };
-    let bullets: Vec<&str> = unreleased
-        .lines()
-        .map(str::trim_start)
-        .filter(|line| line.starts_with("- ") || line.starts_with("* "))
-        .collect();
+    let bullets = extract_unreleased_bullets(&unreleased);
     for transition in transitions {
         let documented = bullets
             .iter()
@@ -979,12 +1045,91 @@ pub(crate) fn ruleset_has_required_context(ruleset_json: &str, context: &str) ->
     false
 }
 
-fn deny_allows_apache_2(deny_toml: &str) -> bool {
-    let Ok(Some(array_body)) = extract_toml_array(deny_toml, "licenses", "allow") else {
+fn step_runs_enforced_command(step: &WorkflowStep, expected_command: &str) -> bool {
+    !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.if_expr.is_none()
+        && step.run.as_deref().is_some_and(|script| {
+            script
+                .lines()
+                .map(str::trim)
+                .any(|line| line == expected_command)
+        })
+}
+
+fn job_runs_enforced_command(job: &WorkflowJob, expected_command: &str) -> bool {
+    job.steps
+        .iter()
+        .any(|step| step_runs_enforced_command(step, expected_command))
+}
+
+/// Return true when `.github/workflows/ci.yml` actively enforces `coverage-check`
+/// (`cargo xtask verify-coverage`) aggregated by `coverage-and-mutants`
+/// (`Coverage & Mutation Gates`) and `.github/rulesets/branches.json` requires that context.
+pub(crate) fn ci_enforces_coverage(ci_yml: &str, ruleset_json: &str) -> bool {
+    if !ruleset_has_required_context(ruleset_json, "Coverage & Mutation Gates") {
+        return false;
+    }
+    let Some(jobs) = parse_ci_jobs_map(ci_yml) else {
         return false;
     };
-    parse_strict_toml_string_array(&array_body, "invalid")
-        .is_ok_and(|items| items.iter().any(|item| item == "Apache-2.0"))
+    let Some(cov_job) = jobs.get("coverage-check") else {
+        return false;
+    };
+    let Some(gate_job) = jobs.get("coverage-and-mutants") else {
+        return false;
+    };
+    job_is_actively_enforced(cov_job, None)
+        && job_runs_enforced_command(cov_job, "cargo xtask verify-coverage")
+        && job_is_actively_enforced(gate_job, Some("always()"))
+        && gate_job.name.as_deref() == Some("Coverage & Mutation Gates")
+        && gate_job.needs.iter().any(|dep| dep == "coverage-check")
+}
+
+/// Return true when `.github/workflows/ci.yml` actively enforces `supply-chain`
+/// (`Supply-Chain Gates`) running both `cargo deny --locked --offline --all-features check` and
+/// `cargo vet --locked`, and `.github/rulesets/branches.json` requires that context.
+pub(crate) fn ci_enforces_supply_chain(ci_yml: &str, ruleset_json: &str) -> bool {
+    if !ruleset_has_required_context(ruleset_json, "Supply-Chain Gates") {
+        return false;
+    }
+    let Some(jobs) = parse_ci_jobs_map(ci_yml) else {
+        return false;
+    };
+    let Some(sc_job) = jobs.get("supply-chain") else {
+        return false;
+    };
+    job_is_actively_enforced(sc_job, None)
+        && sc_job.name.as_deref() == Some("Supply-Chain Gates")
+        && job_runs_enforced_command(sc_job, "cargo deny --locked --offline --all-features check")
+        && job_runs_enforced_command(sc_job, "cargo vet --locked")
+}
+
+fn deny_enforces_apache_2_only(deny_toml: &str) -> bool {
+    for raw_line in deny_toml.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        let section = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+            .map(str::trim);
+        if section == Some("licenses.exceptions") {
+            return false;
+        }
+    }
+    let Ok(Some(allow_body)) = extract_toml_array(deny_toml, "licenses", "allow") else {
+        return false;
+    };
+    let Ok(allow_items) = parse_strict_toml_string_array(&allow_body, "invalid") else {
+        return false;
+    };
+    if allow_items.as_slice() != ["Apache-2.0"] {
+        return false;
+    }
+    match extract_toml_array(deny_toml, "licenses", "exceptions") {
+        Ok(None) => true,
+        Ok(Some(exc_body)) => exc_body.trim().is_empty(),
+        Err(_) => false,
+    }
 }
 
 fn has_zero_survivor_mutation_policy(gates_toml: &str) -> bool {
@@ -1402,29 +1547,448 @@ pub(crate) fn validate_readme_name_isolation(
         .map_err(|_| "readme-name-isolation".to_owned())
 }
 
-/// Extract GitHub-style heading anchors from a Markdown document.
+struct ScannedMarkdown {
+    prose_doc: String,
+    ref_defs: BTreeMap<String, String>,
+    headings: Vec<String>,
+}
+
+fn skip_yaml_front_matter(lines: &[&str]) -> usize {
+    if lines
+        .first()
+        .is_some_and(|line| line.trim_end_matches([' ', '\t']) == "---")
+    {
+        for (idx, line) in lines.iter().enumerate().skip(1) {
+            let trimmed = line.trim_end_matches([' ', '\t']);
+            if trimmed == "---" || trimmed == "..." {
+                return idx + 1;
+            }
+        }
+    }
+    0
+}
+
+fn leading_indent_columns(s: &str, start_col: usize) -> (usize, &str) {
+    let mut col = start_col;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => return (col - start_col, &s[idx..]),
+        }
+    }
+    (col - start_col, "")
+}
+
+fn strip_blockquote_prefixes(mut line: &str) -> (usize, usize, &str) {
+    let mut depth = 0usize;
+    let mut extra_cols = 0usize;
+    loop {
+        let (indent, rest) = leading_indent_columns(line, extra_cols);
+        let total_indent = extra_cols + indent;
+        if total_indent > 3 {
+            return (depth, total_indent, rest);
+        }
+        let Some(after_gt) = rest.strip_prefix('>') else {
+            return (depth, total_indent, rest);
+        };
+        depth += 1;
+        let col_after_gt = total_indent + 1;
+        if let Some(after_sp) = after_gt.strip_prefix(' ') {
+            extra_cols = 0;
+            line = after_sp;
+        } else if let Some(after_tab) = after_gt.strip_prefix('\t') {
+            extra_cols = (4 - (col_after_gt % 4)) - 1;
+            line = after_tab;
+        } else {
+            extra_cols = 0;
+            line = after_gt;
+        }
+    }
+}
+
+fn is_thematic_break(rest: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for b in rest.bytes() {
+        match b {
+            b' ' | b'\t' => {}
+            b'-' | b'*' | b'_' => {
+                if let Some(m) = marker {
+                    if m != b {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn is_setext_underline(rest: &str) -> bool {
+    let trimmed = rest.trim_end_matches([' ', '\t']);
+    !trimmed.is_empty()
+        && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+}
+
+fn parse_atx_heading(rest: &str) -> Option<&str> {
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let after = &rest[hashes..];
+    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    let trimmed = after.trim_matches([' ', '\t']);
+    let without_closing = trimmed.trim_end_matches('#');
+    let title = if without_closing.len() == trimmed.len() {
+        trimmed
+    } else if without_closing.is_empty()
+        || without_closing.ends_with(' ')
+        || without_closing.ends_with('\t')
+    {
+        without_closing.trim_end_matches([' ', '\t'])
+    } else {
+        trimmed
+    };
+    Some(title)
+}
+
+fn parse_list_marker(rest: &str, marker_col: usize) -> Option<(usize, usize, &str)> {
+    let bytes = rest.as_bytes();
+    let marker_len = match *bytes.first()? {
+        b'-' | b'*' | b'+' => 1usize,
+        b if b.is_ascii_digit() => {
+            let digits = bytes.iter().take_while(|&&c| c.is_ascii_digit()).count();
+            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    let after_marker = &rest[marker_len..];
+    if !after_marker.is_empty() && !after_marker.starts_with(' ') && !after_marker.starts_with('\t')
+    {
+        return None;
+    }
+    let (ws_cols, content_rest) = leading_indent_columns(after_marker, marker_col + marker_len);
+    let (content_col, rel_indent) = if content_rest.is_empty() || ws_cols > 4 {
+        (marker_col + marker_len + 1, ws_cols.saturating_sub(1))
+    } else {
+        (marker_col + marker_len + ws_cols, 0)
+    };
+    Some((content_col, rel_indent, content_rest))
+}
+
+fn scan_markdown_blocks(markdown: &str) -> ScannedMarkdown {
+    let raw_lines: Vec<&str> = markdown.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let start_idx = skip_yaml_front_matter(&raw_lines);
+
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut ref_defs: BTreeMap<String, String> = BTreeMap::new();
+    let mut headings: Vec<String> = Vec::new();
+
+    let mut fence_state: Option<(usize, CodeFenceState)> = None;
+    let mut list_stack: Vec<usize> = Vec::new();
+    let mut para_lines: Vec<&str> = Vec::new();
+    let mut prev_bq_depth = 0usize;
+
+    for &line in &raw_lines[start_idx..] {
+        let (bq_depth, total_indent, rest) = strip_blockquote_prefixes(line);
+        if bq_depth != prev_bq_depth {
+            para_lines.clear();
+            list_stack.clear();
+            if let Some((fence_bq, _)) = fence_state
+                && bq_depth < fence_bq
+            {
+                fence_state = None;
+            }
+            prev_bq_depth = bq_depth;
+        }
+
+        if rest.is_empty() {
+            para_lines.clear();
+            prose_lines.push("");
+            continue;
+        }
+
+        while let Some(&top_indent) = list_stack.last() {
+            if total_indent < top_indent {
+                list_stack.pop();
+            } else {
+                break;
+            }
+        }
+        let mut base_indent = list_stack.last().copied().unwrap_or(0);
+        let mut rel_indent = total_indent.saturating_sub(base_indent);
+        let mut content = rest;
+
+        if let Some((_, open)) = fence_state {
+            if rel_indent <= 3 && is_code_fence_close(content, open) {
+                fence_state = None;
+            }
+            prose_lines.push("");
+            continue;
+        }
+
+        // CommonMark §4.4: an indented code block starts/continues at 4+ columns when not
+        // interrupting an open paragraph.
+        if para_lines.is_empty() && rel_indent >= 4 {
+            prose_lines.push("");
+            continue;
+        }
+
+        // CommonMark §4.3: setext heading underline directly below an open paragraph.
+        if !para_lines.is_empty() && rel_indent <= 3 && is_setext_underline(content) {
+            headings.push(para_lines.join(" "));
+            para_lines.clear();
+            prose_lines.push("");
+            continue;
+        }
+
+        // Unwrap nested list item markers at indent <= 3 (unless thematic break).
+        while rel_indent <= 3 && !is_thematic_break(content) {
+            let Some((next_base, next_rel, next_content)) =
+                parse_list_marker(content, base_indent + rel_indent)
+            else {
+                break;
+            };
+            para_lines.clear();
+            list_stack.push(next_base);
+            base_indent = next_base;
+            rel_indent = next_rel;
+            content = next_content;
+            if content.is_empty() {
+                break;
+            }
+        }
+
+        if content.is_empty() {
+            prose_lines.push("");
+            continue;
+        }
+
+        if para_lines.is_empty() && rel_indent >= 4 {
+            prose_lines.push("");
+            continue;
+        }
+
+        if rel_indent <= 3 {
+            if let Some(open) = parse_code_fence_open(content) {
+                para_lines.clear();
+                fence_state = Some((bq_depth, open));
+                prose_lines.push("");
+                continue;
+            }
+            if is_thematic_break(content) {
+                para_lines.clear();
+                prose_lines.push("");
+                continue;
+            }
+            if let Some(atx_title) = parse_atx_heading(content) {
+                para_lines.clear();
+                headings.push(atx_title.to_owned());
+                prose_lines.push(content);
+                continue;
+            }
+            if para_lines.is_empty()
+                && let Some((label, dest)) = parse_markdown_reference_definition(content)
+            {
+                ref_defs.entry(label).or_insert(dest);
+                prose_lines.push("");
+                continue;
+            }
+        }
+
+        para_lines.push(content);
+        prose_lines.push(content);
+    }
+
+    ScannedMarkdown {
+        prose_doc: prose_lines.join("\n"),
+        ref_defs,
+        headings,
+    }
+}
+
+fn find_matching_bracket(s: &str, open_bracket_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 1usize;
+    let mut skip_until = 0usize;
+    for (scan, &b) in bytes.iter().enumerate().skip(open_bracket_idx + 1) {
+        if scan < skip_until {
+            continue;
+        }
+        if b == b'\\' {
+            skip_until = scan + 2;
+            continue;
+        }
+        if b == b'`' {
+            let tail = bytes[scan + 1..].iter().take_while(|&&c| c == b'`').count();
+            let run_len = tail + 1;
+            skip_until = find_matching_backtick_run(bytes, scan + run_len, run_len)
+                .unwrap_or(scan + run_len);
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(scan);
+            }
+        }
+    }
+    None
+}
+
+fn parse_inline_html_tag_end(s: &str, lt_idx: usize) -> Option<usize> {
+    let rest = &s[lt_idx..];
+    if let Some(after_comment) = rest.strip_prefix("<!--") {
+        let end = after_comment.find("-->")?;
+        return Some(lt_idx + 4 + end + 3);
+    }
+    let after_lt = &rest[1..];
+    let after_slash = after_lt.strip_prefix('/').unwrap_or(after_lt);
+    let first = *after_slash.as_bytes().first()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let close = rest.find('>')?;
+    Some(lt_idx + close + 1)
+}
+
+fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut skip_until = 0usize;
+
+    for (idx, ch) in raw.char_indices() {
+        if idx < skip_until {
+            continue;
+        }
+        let b = bytes[idx];
+        if b == b'\\' && bytes.get(idx + 1).is_some_and(u8::is_ascii_punctuation) {
+            out.push(bytes[idx + 1] as char);
+            skip_until = idx + 2;
+            continue;
+        }
+        if b == b'`' {
+            let tail = bytes[idx + 1..].iter().take_while(|&&c| c == b'`').count();
+            let run_len = tail + 1;
+            if let Some(after) = find_matching_backtick_run(bytes, idx + run_len, run_len) {
+                let mut inner = &raw[idx + run_len..after - run_len];
+                if inner.len() >= 2
+                    && inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                    && inner.bytes().any(|c| c != b' ')
+                {
+                    inner = &inner[1..inner.len() - 1];
+                }
+                out.push_str(inner);
+                skip_until = after;
+            } else {
+                out.push_str(&raw[idx..idx + run_len]);
+                skip_until = idx + run_len;
+            }
+            continue;
+        }
+        if b == b'<' {
+            if let Some(rel_close) = raw[idx + 1..].find('>') {
+                let candidate = &raw[idx + 1..idx + 1 + rel_close];
+                if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+                    && !candidate
+                        .bytes()
+                        .any(|c| c.is_ascii_whitespace() || c == b'<')
+                {
+                    out.push_str(candidate);
+                    skip_until = idx + rel_close + 2;
+                    continue;
+                }
+            }
+            if let Some(after_tag) = parse_inline_html_tag_end(raw, idx) {
+                skip_until = after_tag;
+                continue;
+            }
+            out.push('<');
+            continue;
+        }
+        if (b == b'!' && bytes.get(idx + 1) == Some(&b'[')) || b == b'[' {
+            let open_bracket = if b == b'!' { idx + 1 } else { idx };
+            if let Some(close_bracket) = find_matching_bracket(raw, open_bracket) {
+                let span = &raw[open_bracket + 1..close_bracket];
+                if bytes.get(close_bracket + 1) == Some(&b'(')
+                    && let Some((_, next_idx)) = parse_inline_link_tail(raw, close_bracket + 1)
+                {
+                    out.push_str(&markdown_inline_visible_text(span, ref_defs));
+                    skip_until = next_idx;
+                    continue;
+                }
+                if bytes.get(close_bracket + 1) == Some(&b'[')
+                    && let Some((raw_ref, next_idx)) = parse_ref_label_tail(raw, close_bracket + 1)
+                {
+                    let lookup = if raw_ref.trim().is_empty() {
+                        normalize_markdown_ref_label(span)
+                    } else {
+                        normalize_markdown_ref_label(raw_ref)
+                    };
+                    if ref_defs.contains_key(&lookup) {
+                        out.push_str(&markdown_inline_visible_text(span, ref_defs));
+                        skip_until = next_idx;
+                        continue;
+                    }
+                }
+                let shortcut_key = normalize_markdown_ref_label(span);
+                if ref_defs.contains_key(&shortcut_key) {
+                    out.push_str(&markdown_inline_visible_text(span, ref_defs));
+                    skip_until = close_bracket + 1;
+                    continue;
+                }
+            }
+            out.push(ch);
+            continue;
+        }
+        if b == b'_' {
+            let run_len = bytes[idx..].iter().take_while(|&&c| c == b'_').count();
+            let prev_is_alnum = raw[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let next_is_alnum = raw[idx + run_len..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+            if prev_is_alnum && next_is_alnum {
+                out.push_str(&raw[idx..idx + run_len]);
+            }
+            continue;
+        }
+        if b == b'*' || b == b'~' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Extract GitHub-style heading anchors from a Markdown document (ATX and setext headings,
+/// rendering visible inline text while excluding YAML front-matter and fenced/indented code
+/// blocks).
 pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String> {
+    let scanned = scan_markdown_blocks(markdown);
     let mut slugs = BTreeSet::new();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut fence_state: Option<CodeFenceState> = None;
 
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if update_code_fence_state(&mut fence_state, line) {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if hashes == 0 || hashes > 6 {
-            continue;
-        }
-        let rest = &trimmed[hashes..];
-        let Some(title) = rest.strip_prefix(' ') else {
-            continue;
-        };
-        let title = title.trim().trim_end_matches('#').trim();
+    for raw_heading in &scanned.headings {
+        let visible = markdown_inline_visible_text(raw_heading, &scanned.ref_defs);
         let mut base = String::new();
-        for ch in title.chars() {
+        for ch in visible.trim().chars() {
             if ch.is_alphanumeric() {
                 for lower in ch.to_lowercase() {
                     base.push(lower);
@@ -1683,27 +2247,12 @@ fn parse_ref_label_tail(doc: &str, open_bracket_idx: usize) -> Option<(&str, usi
 
 /// Extract all Markdown inline links (`[...](target)` and `![...](target)`), reference links
 /// (`[text][label]`, `[label][]`, `[label]`), and HTTP(S) autolinks (`<https://...>`) outside
-/// CommonMark fenced code blocks and equal-length backtick inline code spans.
+/// YAML front-matter, CommonMark fenced and indented code blocks, and equal-length backtick inline
+/// code spans.
 pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
-    let mut ref_defs: BTreeMap<String, String> = BTreeMap::new();
-    let mut fence_state: Option<CodeFenceState> = None;
-    let mut doc_lines: Vec<&str> = Vec::new();
-
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if update_code_fence_state(&mut fence_state, line) {
-            doc_lines.push("");
-            continue;
-        }
-        if let Some((label, dest)) = parse_markdown_reference_definition(line) {
-            ref_defs.entry(label).or_insert(dest);
-            doc_lines.push("");
-            continue;
-        }
-        doc_lines.push(line);
-    }
-
-    let doc = doc_lines.join("\n");
+    let scanned = scan_markdown_blocks(markdown);
+    let doc = scanned.prose_doc;
+    let ref_defs = scanned.ref_defs;
     let bytes = doc.as_bytes();
     let mut links = Vec::new();
     let mut bracket_starts: Vec<usize> = Vec::new();
@@ -1986,20 +2535,10 @@ fn load_repo_state_snapshot(repo_root: &Path) -> Result<RepoStateSnapshot, Strin
 }
 
 fn read_maturity_base_file(repo_root: &Path, raw_path: &str) -> Result<String, String> {
-    let candidate = Path::new(raw_path);
-    let resolved = if candidate.is_relative() {
-        resolve_confined_existing_path(repo_root, candidate, true, false).map_err(|_| {
+    let resolved = resolve_confined_existing_path(repo_root, Path::new(raw_path), true, false)
+        .map_err(|_| {
             "maturity-base-unreadable: path must be a regular file inside repository".to_owned()
-        })?
-    } else {
-        let meta = fs::symlink_metadata(candidate)
-            .map_err(|_| "maturity-base-unreadable: path not accessible".to_owned())?;
-        // `symlink_metadata` reports symlinks, directories, and special files as `!is_file()`.
-        if !meta.file_type().is_file() {
-            return Err("maturity-base-unreadable: path must be a regular file".to_owned());
-        }
-        candidate.to_path_buf()
-    };
+        })?;
     fs::read_to_string(&resolved)
         .map_err(|_| "maturity-base-unreadable: failed to read file".to_owned())
 }
@@ -2144,26 +2683,30 @@ fn build_rendered_blocks(
     });
 
     let (decision_coverage_floor, cli_coverage_floor) =
-        parse_coverage_rules(&gates_toml).map_or((None, None), |rules| {
-            let mut xtask_floor = None;
-            let mut core_floor = None;
-            let mut cli_floor = None;
-            for rule in rules {
-                if rule.section == "coverage.xtask_decisions" {
-                    xtask_floor = Some(rule.min_line_percent);
-                } else if rule.section == "coverage.core_decisions" {
-                    core_floor = Some(rule.min_line_percent);
-                } else if rule.section == "coverage.cli_surface" {
-                    cli_floor = Some(rule.min_line_percent);
+        if ci_enforces_coverage(&ci_yml, &ruleset_json) {
+            parse_coverage_rules(&gates_toml).map_or((None, None), |rules| {
+                let mut xtask_floor = None;
+                let mut core_floor = None;
+                let mut cli_floor = None;
+                for rule in rules {
+                    if rule.section == "coverage.xtask_decisions" {
+                        xtask_floor = Some(rule.min_line_percent);
+                    } else if rule.section == "coverage.core_decisions" {
+                        core_floor = Some(rule.min_line_percent);
+                    } else if rule.section == "coverage.cli_surface" {
+                        cli_floor = Some(rule.min_line_percent);
+                    }
                 }
-            }
-            let decision = match (xtask_floor, core_floor) {
-                (Some(a), Some(b)) if a == b && a > 0 => Some(a),
-                _ => None,
-            };
-            let cli = cli_floor.filter(|&v| v > 0);
-            (decision, cli)
-        });
+                let decision = match (xtask_floor, core_floor) {
+                    (Some(a), Some(b)) if a == b && a > 0 => Some(a),
+                    _ => None,
+                };
+                let cli = cli_floor.filter(|&v| v > 0);
+                (decision, cli)
+            })
+        } else {
+            (None, None)
+        };
 
     let zero_survivor_mutation = has_zero_survivor_mutation_policy(&gates_toml)
         && ci_has_push_and_schedule_triggers(&ci_yml);
@@ -2175,8 +2718,9 @@ fn build_rendered_blocks(
             Vec::new()
         };
 
-    let validated_vet_exemption_count =
-        deny_allows_apache_2(&deny_toml).then_some(vet_exemption_count);
+    let validated_vet_exemption_count = (deny_enforces_apache_2_only(&deny_toml)
+        && ci_enforces_supply_chain(&ci_yml, &ruleset_json))
+    .then_some(vet_exemption_count);
 
     let assurance = render_assurance_block(&AssuranceEvidence {
         kani_harness_count,
@@ -2697,10 +3241,19 @@ mod tests {
             Err("changelog-transition-missing".to_owned())
         );
         let added_since_changelog =
-            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` baseline since `0.1.0`.\n";
+            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` `since` `0.1.0`.\n";
         assert_eq!(
             validate_maturity_transitions(&empty_base, &base, added_since_changelog),
             Ok(())
+        );
+        // Incidental English "since" without structured marker must fail closed
+        assert_eq!(
+            validate_maturity_transitions(
+                &empty_base,
+                &base,
+                "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` at `0.1.0` since it shipped.\n"
+            ),
+            Err("changelog-transition-missing".to_owned())
         );
         assert_eq!(
             validate_maturity_transitions(
@@ -2710,6 +3263,18 @@ mod tests {
             ),
             Err("changelog-transition-missing".to_owned())
         );
+        // Structured `since:`, `since=`, and `release baseline` markers pass
+        for structured_added in [
+            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` since: `0.1.0`.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` since=0.1.0.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Record `xtask` release baseline `0.1.0`.\n",
+        ] {
+            assert_eq!(
+                validate_maturity_transitions(&empty_base, &base, structured_added),
+                Ok(()),
+                "expected Ok for {structured_added}"
+            );
+        }
         let mut promoted_unreleased = unreleased_base.clone();
         promoted_unreleased.crates[0].maturity = "preview".to_owned();
         assert_eq!(
@@ -2727,25 +3292,90 @@ mod tests {
             Err("changelog-transition-missing".to_owned())
         );
 
-        // Changing `since` on an existing crate requires `since` keyword + ordered `from -> to`.
+        // Changing `since` on an existing crate requires structured `since` marker + ordered `from -> to`.
         let mut since_bumped = base.clone();
         since_bumped.crates[0].since = "0.1.0".to_owned();
         assert_eq!(
             validate_maturity_transitions(&base, &since_bumped, changelog),
             Err("changelog-transition-missing".to_owned())
         );
-        let since_changelog = "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` since from `unreleased` to `0.1.0`.\n";
+        let since_changelog = "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` `since` from `unreleased` to `0.1.0`.\n";
         assert_eq!(
             validate_maturity_transitions(&base, &since_bumped, since_changelog),
+            Ok(())
+        );
+        // Wrapped continuation line within the same bullet passes; separate bullets fail
+        let wrapped_since_changelog = concat!(
+            "# Changelog\n\n## [Unreleased]\n\n",
+            "+ Update `demo-core` `since` from `unreleased`\n",
+            "  to `0.1.0`.\n",
+        );
+        assert_eq!(
+            validate_maturity_transitions(&base, &since_bumped, wrapped_since_changelog),
+            Ok(())
+        );
+        let split_bullets_changelog = concat!(
+            "# Changelog\n\n## [Unreleased]\n\n",
+            "- Update `demo-core` `since` from `unreleased`.\n",
+            "- Target `0.1.0`.\n",
+        );
+        assert_eq!(
+            validate_maturity_transitions(&base, &since_bumped, split_bullets_changelog),
+            Err("changelog-transition-missing".to_owned())
+        );
+        let fenced_in_unreleased = concat!(
+            "# Changelog\n\n## [Unreleased]\n\n",
+            "- Update `demo-core` `since` from `unreleased`\n",
+            "```md\n",
+            "to `0.1.0`\n",
+            "```\n",
+        );
+        assert_eq!(
+            validate_maturity_transitions(&base, &since_bumped, fenced_in_unreleased),
+            Err("changelog-transition-missing".to_owned())
+        );
+        let heading_splits_bullet = concat!(
+            "# Changelog\n\n## [Unreleased]\n\n",
+            "- Update `demo-core` `since` from `unreleased`\n",
+            "### Changed\n",
+            "to `0.1.0`\n",
+        );
+        assert_eq!(
+            validate_maturity_transitions(&base, &since_bumped, heading_splits_bullet),
+            Err("changelog-transition-missing".to_owned())
+        );
+        // Incidental English "since" or identifier prefix `mysince:` must fail closed
+        for bad_since in [
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` from `unreleased` to `0.1.0` since it stabilized.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` mysince: `unreleased` to `0.1.0`.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` my-since: `unreleased` to `0.1.0`.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` my_since: `unreleased` to `0.1.0`.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` prerelease baseline from `unreleased` to `0.1.0`.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` release baselines from `unreleased` to `0.1.0`.\n",
+            "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` `since` `0.1.0` (was `unreleased`).\n",
+        ] {
+            assert_eq!(
+                validate_maturity_transitions(&base, &since_bumped, bad_since),
+                Err("changelog-transition-missing".to_owned()),
+                "expected Err for {bad_since}"
+            );
+        }
+        // Prefix false match followed by real structured marker still succeeds
+        assert_eq!(
+            validate_maturity_transitions(
+                &base,
+                &since_bumped,
+                "# Changelog\n\n## [Unreleased]\n\n- Note mysince and prerelease baseline; update `demo-core` since: `unreleased` -> `0.1.0`.\n"
+            ),
             Ok(())
         );
         assert_eq!(
             validate_maturity_transitions(
                 &base,
                 &since_bumped,
-                "# Changelog\n\n## [Unreleased]\n\n- Update `demo-core` since `0.1.0` (was `unreleased`).\n"
+                "# Changelog\n\n## [Unreleased]\n\n- Note prerelease baselines; update `demo-core` release baseline `unreleased` -> `0.1.0`.\n"
             ),
-            Err("changelog-transition-missing".to_owned())
+            Ok(())
         );
 
         // Removing a crate requires an [Unreleased] bullet naming package + remove/removed.
@@ -3478,14 +4108,37 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "Kani"
         ));
 
-        // deny_allows_apache_2
-        assert!(!deny_allows_apache_2("[advisories]\n"));
-        assert!(!deny_allows_apache_2("[licenses]\nallow = [\"MIT\"]\n"));
-        assert!(!deny_allows_apache_2(
+        // deny_enforces_apache_2_only
+        assert!(!deny_enforces_apache_2_only("[advisories]\n"));
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"MIT\"]\n"
+        ));
+        assert!(!deny_enforces_apache_2_only(
             "[licenses]\nallow = [\"Apache-2.0\"\n"
         ));
-        assert!(deny_allows_apache_2(
-            "[licenses]\nallow = [\"MIT\", \"Apache-2.0\"]\n"
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\", \"MIT\"]\n"
+        ));
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\", \"GPL-3.0-only\"]\n"
+        ));
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\"]\nexceptions = [{ allow = [\"MIT\"], crate = \"foo\" }]\n"
+        ));
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\"]\nexceptions = \"invalid\"\n"
+        ));
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\"]\n[[licenses.exceptions]]\ncrate = \"foo\"\n"
+        ));
+        assert!(!deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\"]\n[licenses.exceptions]\ncrate = \"foo\"\n"
+        ));
+        assert!(deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\"]\n"
+        ));
+        assert!(deny_enforces_apache_2_only(
+            "[licenses]\nallow = [\"Apache-2.0\"]\nexceptions = []\n[licenses.private]\nignore = false\n"
         ));
 
         // has_zero_survivor_mutation_policy & format_natural_list
@@ -3947,6 +4600,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             ),
             Ok(())
         );
+        // Absolute maturity_base paths must fail closed (confined repository-relative paths only)
         let abs_base = base_crates.to_string_lossy().into_owned();
         assert_eq!(
             execute_docs_status_with_inputs(
@@ -3959,7 +4613,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 Some(&abs_base),
                 None,
             ),
-            Ok(())
+            Err(
+                "maturity-base-unreadable: path must be a regular file inside repository"
+                    .to_owned()
+            )
         );
         // Escaping or missing maturity_base file fails
         assert_eq!(
@@ -4053,10 +4710,28 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 let sym_base_abs = sym_base.to_string_lossy().into_owned();
                 assert_eq!(
                     read_maturity_base_file(&tmp, &sym_base_abs),
-                    Err("maturity-base-unreadable: path must be a regular file".to_owned())
+                    Err(
+                        "maturity-base-unreadable: path must be a regular file inside repository"
+                            .to_owned()
+                    )
                 );
                 let _ = fs::remove_file(&sym_base);
             }
+            let outside_dir = base.join(format!("munio-outside-dir-{}", std::process::id()));
+            let _ = fs::create_dir_all(&outside_dir);
+            let _ = fs::write(outside_dir.join("base.toml"), crates_toml);
+            let sym_dir = tmp.join("sym-dir");
+            if symlink(&outside_dir, &sym_dir).is_ok() {
+                assert_eq!(
+                    read_maturity_base_file(&tmp, "sym-dir/base.toml"),
+                    Err(
+                        "maturity-base-unreadable: path must be a regular file inside repository"
+                            .to_owned()
+                    )
+                );
+                let _ = fs::remove_file(&sym_dir);
+            }
+            let _ = fs::remove_dir_all(&outside_dir);
             let _ = fs::remove_file(&outside_file);
         }
 
@@ -4443,6 +5118,72 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         );
         assert!(built_non_zero_mut.is_ok());
         if let Ok((_, blocks)) = built_non_zero_mut {
+            // Without active CI coverage-check + ruleset enforcement, coverage claims are omitted.
+            assert!(!blocks.assurance.contains("line coverage"));
+            assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
+            assert!(!blocks.assurance.contains("cargo-deny"));
+        }
+
+        // Now add active coverage + supply-chain CI jobs and ruleset contexts -> both rendered.
+        assert!(
+            fs::write(
+                tmp.join("deny.toml"),
+                "[licenses]\nallow = [\"Apache-2.0\"]\nexceptions = []\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                tmp.join(".github/rulesets/branches.json"),
+                r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"},{"context":"Supply-Chain Gates"}]}}]}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                tmp.join(".github/workflows/ci.yml"),
+                concat!(
+                    "on:\n",
+                    "  push:\n",
+                    "  schedule:\n",
+                    "    - cron: '0 3 * * *'\n",
+                    "jobs:\n",
+                    "  coverage-check:\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    steps:\n",
+                    "      - name: Enforce coverage\n",
+                    "        run: |\n",
+                    "          set -euo pipefail\n",
+                    "          cargo xtask verify-coverage\n",
+                    "  mutation-plan:\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "  mutation-shards:\n",
+                    "    needs: [mutation-plan]\n",
+                    "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+                    "  coverage-and-mutants:\n",
+                    "    name: Coverage & Mutation Gates\n",
+                    "    needs: [coverage-check, mutation-plan, mutation-shards]\n",
+                    "    if: always()\n",
+                    "  supply-chain:\n",
+                    "    name: Supply-Chain Gates\n",
+                    "    runs-on: ubuntu-24.04\n",
+                    "    steps:\n",
+                    "      - run: cargo deny --locked --offline --all-features check\n",
+                    "      - run: cargo vet --locked\n",
+                )
+            )
+            .is_ok()
+        );
+        let built_enforced = build_rendered_blocks(
+            &tmp,
+            cargo_toml,
+            &exact_bounds,
+            "# Changelog\n",
+            "1.100.1",
+            0,
+        );
+        assert!(built_enforced.is_ok());
+        if let Ok((_, blocks)) = built_enforced {
             assert!(
                 blocks
                     .assurance
@@ -4453,11 +5194,58 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                     .assurance
                     .contains("at least 95 % for the CLI surface")
             );
+            assert!(blocks.assurance.contains("cargo-deny"));
             assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
+        }
+
+        // Coverage floors of 0%, mismatched decision floors, and non-Apache deny.toml while
+        // CI supply-chain gate is active must all omit their corresponding assurance claims.
+        assert!(fs::write(tmp.join("ci/gates.toml"), gates_zero_cov).is_ok());
+        assert!(fs::write(tmp.join("deny.toml"), "[licenses]\nallow = [\"MIT\"]\n").is_ok());
+        if let Ok((_, blocks)) = build_rendered_blocks(
+            &tmp,
+            cargo_toml,
+            &exact_bounds,
+            "# Changelog\n",
+            "1.100.1",
+            0,
+        ) {
+            assert!(!blocks.assurance.contains("line coverage"));
+            assert!(!blocks.assurance.contains("for declared decision files"));
+            assert!(!blocks.assurance.contains("for the CLI surface"));
+            assert!(!blocks.assurance.contains("cargo-deny"));
+        }
+        let mismatched_gates = gates_non_zero_mut.replacen(
+            "minimum_line_percent_per_file = 95",
+            "minimum_line_percent_per_file = 90",
+            1,
+        );
+        assert!(fs::write(tmp.join("ci/gates.toml"), &mismatched_gates).is_ok());
+        if let Ok((_, blocks)) = build_rendered_blocks(
+            &tmp,
+            cargo_toml,
+            &exact_bounds,
+            "# Changelog\n",
+            "1.100.1",
+            0,
+        ) {
+            assert!(!blocks.assurance.contains("for declared decision files"));
+            assert!(
+                blocks
+                    .assurance
+                    .contains("at least 95 % for the CLI surface")
+            );
         }
 
         // Now use real ci/gates.toml with empty ruleset -> Kani omitted; with Kani ruleset but
         // ci.yml lacking PR/main+Kani job -> Kani STILL omitted; with both ruleset + ci.yml -> included
+        assert!(
+            fs::write(
+                tmp.join(".github/rulesets/branches.json"),
+                r#"{"rules":[]}"#
+            )
+            .is_ok()
+        );
         let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .map(Path::to_path_buf)
@@ -4837,5 +5625,340 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         assert_eq!(parse_stable_train_patch("0.1.+1"), None);
         assert_eq!(parse_stable_train_patch("0.2.0"), None);
         assert_eq!(parse_stable_train_patch("0.1."), None);
+
+        // 7. CommonMark indented code blocks, list continuations, blockquotes, front-matter,
+        //    thematic breaks, setext/ATX headings, and inline visible heading text.
+        let indented_and_containers = concat!(
+            "---\n",
+            "title: Front Matter\n",
+            "link: [ignored-fm](missing-fm.md)\n",
+            "---\n\n",
+            "Top-level intro.\n\n",
+            "    [top-4sp](missing-1.md)\n\n",
+            "    [after-blank-4sp](missing-2.md)\n\n",
+            "\t[tab-code](missing-3.md)\n\n",
+            "Paragraph continues\n",
+            "    [para-cont](docs/para-cont.md)\n\n",
+            "- List item [list-inline](docs/list-inline.md)\n",
+            "  continuation [list-cont](docs/list-cont.md)\n\n",
+            "      [list-indented-code](missing-4.md)\n\n",
+            "    [list-second-para](docs/list-second-para.md)\n",
+            "  - Nested item [nested](docs/nested.md)\n",
+            "  -     [nested-5sp-code](missing-5.md)\n",
+            "1. Ordered item [ordered](docs/ordered.md)\n",
+            "12) Ordered paren [ordered-paren](docs/ordered-paren.md)\n\n",
+            "> Quoted intro [quoted](docs/quoted.md)\n",
+            ">\n",
+            ">     [quoted-indented-code](missing-6.md)\n",
+            ">\t\t[quoted-tab-code](missing-7.md)\n",
+            "> > Nested quote [nested-q](docs/nested-q.md)\n",
+            "> ```sh\n",
+            "> [fenced-in-quote](missing-8.md)\n",
+            "After unclosed quoted fence [after-q](docs/after-q.md)\n",
+            "***\n",
+            "- - -\n",
+            "___\n",
+            "- \n",
+            "    [after-empty-list-prose](docs/after-empty-list-prose.md)\n",
+            "- \n",
+            "      [after-empty-list-code](missing-9.md)\n",
+        );
+        assert_eq!(
+            extract_markdown_links(indented_and_containers),
+            vec![
+                "docs/para-cont.md".to_owned(),
+                "docs/list-inline.md".to_owned(),
+                "docs/list-cont.md".to_owned(),
+                "docs/list-second-para.md".to_owned(),
+                "docs/nested.md".to_owned(),
+                "docs/ordered.md".to_owned(),
+                "docs/ordered-paren.md".to_owned(),
+                "docs/quoted.md".to_owned(),
+                "docs/nested-q.md".to_owned(),
+                "docs/after-q.md".to_owned(),
+                "docs/after-empty-list-prose.md".to_owned(),
+            ]
+        );
+
+        // YAML front-matter closed with `...`, immediate close (`idx == 1`), vs unclosed `---`
+        assert_eq!(
+            extract_markdown_links("---\n[fm](missing.md)\n...\n[real](ok.md)\n"),
+            vec!["ok.md".to_owned()]
+        );
+        assert_eq!(
+            extract_markdown_links("---\n---\n[after-empty-fm](ok.md)\n"),
+            vec!["ok.md".to_owned()]
+        );
+        assert_eq!(skip_yaml_front_matter(&["---", "---", "body"]), 2);
+        assert_eq!(
+            extract_markdown_links("---\n\n[after-hr](ok.md)\n"),
+            vec!["ok.md".to_owned()]
+        );
+        // Column-aware tab expansion (4-column tab stops at various starting columns)
+        assert_eq!(leading_indent_columns("\tfoo", 0), (4, "foo"));
+        assert_eq!(leading_indent_columns("\tfoo", 1), (3, "foo"));
+        assert_eq!(leading_indent_columns("\tfoo", 2), (2, "foo"));
+        assert_eq!(leading_indent_columns("\tfoo", 3), (1, "foo"));
+        assert_eq!(leading_indent_columns("  \tfoo", 0), (4, "foo"));
+        assert_eq!(leading_indent_columns("   ", 1), (3, ""));
+
+        // Setext headings, ATX headings (including C#, tab after #, closing #), and inline visible text
+        let rich_headings_md = concat!(
+            "---\n",
+            "# Front Matter Heading\n",
+            "---\n\n",
+            "Setext Title\n",
+            "============\n\n",
+            "Multi-Line\n",
+            "Setext Sub\n",
+            "----------\n\n",
+            "## [Audit Heading](https://www.rust-lang.org/)\n",
+            "## [Audit Heading][audit-ref]\n",
+            "## [Collapsed Heading][]\n",
+            "## [Shortcut Heading]\n",
+            "## ![Image Alt](https://example.com/a.png) Heading\n",
+            "## [![Nested Badge](https://example.com/b.svg)](https://example.com/)\n",
+            "## **Bold** _Italic_ __Double__ ~~Strike~~ ` code_span ` ``unclosed\n",
+            "## C# and Keep_Me-1 and a__b and \\_Escaped\\_\n",
+            "## HTML <span>Tag</span> <!-- hidden --> <https://example.com/auto> a < b\n",
+            "##\tTab Heading ##\n",
+            "## ###\n",
+            "## [Unreleased]\n\n",
+            "    ## Indented Code Heading\n\n",
+            "    Not Setext\n",
+            "    ----------\n\n",
+            "---\n\n",
+            "> Quoted Setext\n",
+            "> -------------\n\n",
+            "- List Setext\n",
+            "  ===========\n\n",
+            "[audit-ref]: https://www.rust-lang.org/\n",
+            "[collapsed heading]: https://example.com/collapsed\n",
+            "[shortcut heading]: https://example.com/shortcut\n",
+            "====\n",
+        );
+        let rich_slugs = extract_markdown_heading_slugs(rich_headings_md);
+        for expected in [
+            "setext-title",
+            "multi-line-setext-sub",
+            "audit-heading",
+            "audit-heading-1",
+            "collapsed-heading",
+            "shortcut-heading",
+            "image-alt-heading",
+            "nested-badge",
+            "bold-italic-double-strike-code_span-unclosed",
+            "c-and-keep_me-1-and-a__b-and-_escaped_",
+            "html-tag--httpsexamplecomauto-a--b",
+            "tab-heading",
+            "unreleased",
+            "quoted-setext",
+            "list-setext",
+        ] {
+            assert!(
+                rich_slugs.contains(expected),
+                "missing expected slug `{expected}` in {rich_slugs:?}"
+            );
+        }
+        for unexpected in [
+            "front-matter-heading",
+            "indented-code-heading",
+            "not-setext",
+            "audit-headinghttpswwwrust-langorg",
+            "audit-headingaudit-ref",
+            "hidden",
+        ] {
+            assert!(
+                !rich_slugs.contains(unexpected),
+                "unexpected slug `{unexpected}` in {rich_slugs:?}"
+            );
+        }
+
+        // Direct unit assertions for markdown block/inline helpers
+        assert!(is_thematic_break(" * * * "));
+        assert!(!is_thematic_break("--"));
+        assert!(!is_thematic_break("- * -"));
+        assert!(!is_thematic_break("---x"));
+        assert!(is_setext_underline("==="));
+        assert!(is_setext_underline("---  "));
+        assert!(!is_setext_underline("= ="));
+        assert!(!is_setext_underline(""));
+        assert_eq!(parse_atx_heading("## C#"), Some("C#"));
+        assert_eq!(parse_atx_heading("## Title\t##"), Some("Title"));
+        assert_eq!(parse_atx_heading("## ###"), Some(""));
+        assert_eq!(parse_atx_heading("####### Seven"), None);
+        assert_eq!(parse_atx_heading("#NoSpace"), None);
+        assert_eq!(parse_list_marker("1234567890. too long", 0), None);
+        assert_eq!(
+            parse_list_marker("123456789. item", 0),
+            Some((11, 0, "item"))
+        );
+        assert_eq!(parse_list_marker("1. item", 0), Some((3, 0, "item")));
+        assert_eq!(parse_list_marker("12. item", 0), Some((4, 0, "item")));
+        assert_eq!(parse_list_marker("12x item", 0), None);
+        assert_eq!(parse_list_marker("1.nospace", 0), None);
+        assert_eq!(parse_list_marker("-nospace", 0), None);
+        assert_eq!(parse_list_marker("plain", 0), None);
+        assert_eq!(parse_list_marker("-\titem", 2), Some((4, 0, "item")));
+        assert_eq!(parse_list_marker("-    item", 0), Some((5, 0, "item")));
+        assert_eq!(parse_list_marker("12.     item", 2), Some((6, 4, "item")));
+        assert_eq!(parse_list_marker("12.   item", 2), Some((8, 0, "item")));
+        assert_eq!(strip_blockquote_prefixes("   > foo"), (1, 0, "foo"));
+        assert_eq!(strip_blockquote_prefixes("    > foo"), (0, 4, "> foo"));
+        assert_eq!(strip_blockquote_prefixes("     > foo"), (0, 5, "> foo"));
+        assert_eq!(strip_blockquote_prefixes(">\tfoo"), (1, 2, "foo"));
+        assert_eq!(strip_blockquote_prefixes(" >\tfoo"), (1, 1, "foo"));
+        assert_eq!(strip_blockquote_prefixes("  >\tfoo"), (1, 0, "foo"));
+        assert_eq!(strip_blockquote_prefixes("   >\tfoo"), (1, 3, "foo"));
+        assert_eq!(
+            extract_markdown_links(
+                "> ```\n> > [deep](m1.md)\n> [still-fenced](m2.md)\n> ```\n[after](ok.md)\n"
+            ),
+            vec!["ok.md".to_owned()]
+        );
+        assert!(
+            extract_markdown_heading_slugs("Para\n    - still para\n---\n")
+                .contains("para---still-para")
+        );
+        assert_eq!(
+            extract_markdown_links("- outer\n   - nested\n\n        [prose](docs/p.md)\n"),
+            vec!["docs/p.md".to_owned()]
+        );
+        assert_eq!(find_matching_bracket("ab[cd]", 2), Some(5));
+        assert_eq!(find_matching_bracket("ab[\\]]", 2), Some(5));
+        assert_eq!(find_matching_bracket("ab[``]`]``c]", 2), Some(11));
+        assert_eq!(find_matching_bracket("ab[``]`]", 2), Some(5));
+        assert_eq!(
+            find_matching_bracket("[a \\[b\\] `]` [c]] rest", 0),
+            Some(16)
+        );
+        assert_eq!(find_matching_bracket("[unclosed `a", 0), None);
+        assert_eq!(parse_inline_html_tag_end("<!-- c -->x", 0), Some(10));
+        assert_eq!(parse_inline_html_tag_end("<!-- unclosed", 0), None);
+        assert_eq!(parse_inline_html_tag_end("</span>x", 0), Some(7));
+        assert_eq!(parse_inline_html_tag_end("<1bad>", 0), None);
+        assert_eq!(parse_inline_html_tag_end("<unclosed", 0), None);
+        let inline_refs: BTreeMap<String, String> =
+            [("s".to_owned(), "https://example.com/s".to_owned())]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            markdown_inline_visible_text("`   ` and ` a `", &BTreeMap::new()),
+            "    and a"
+        );
+        assert_eq!(
+            markdown_inline_visible_text("ab\\c ab\\[cd a ``unclosed b", &BTreeMap::new()),
+            "ab\\c ab[cd a ``unclosed b"
+        );
+        assert_eq!(
+            markdown_inline_visible_text(
+                "<https://example.com/a> <http://example.com/b> <https://example.com/a b>",
+                &BTreeMap::new()
+            ),
+            "https://example.com/a http://example.com/b "
+        );
+        assert_eq!(
+            markdown_inline_visible_text("x ![Alt](u) !a](u) !plain [Link](u) [S] y", &inline_refs),
+            "x Alt !a](u) !plain Link S y"
+        );
+        assert_eq!(
+            markdown_inline_visible_text("**Bold** ~~Strike~~ a__b __c__", &BTreeMap::new()),
+            "Bold Strike a__b c"
+        );
+
+        // 8. ci_enforces_coverage & ci_enforces_supply_chain active-enforcement predicates
+        let cov_ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"}]}}]}"#;
+        let sc_ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Supply-Chain Gates"}]}}]}"#;
+        let valid_cov_ci = concat!(
+            "jobs:\n",
+            "  coverage-check:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    steps:\n",
+            "      - run: |\n",
+            "          set -euo pipefail\n",
+            "          cargo xtask verify-coverage\n",
+            "  coverage-and-mutants:\n",
+            "    name: Coverage & Mutation Gates\n",
+            "    needs: [coverage-check]\n",
+            "    if: always()\n",
+        );
+        assert!(ci_enforces_coverage(valid_cov_ci, cov_ruleset));
+        assert!(!ci_enforces_coverage(valid_cov_ci, r#"{"rules":[]}"#));
+        for bad_cov_ci in [
+            // Commented-out command
+            valid_cov_ci.replace(
+                "cargo xtask verify-coverage",
+                "# cargo xtask verify-coverage",
+            ),
+            // Error-suppressed shell command
+            valid_cov_ci.replace(
+                "cargo xtask verify-coverage",
+                "cargo xtask verify-coverage || true",
+            ),
+            // Step skipped via if:
+            valid_cov_ci.replace(
+                "      - run: |",
+                "      - if: false\n        run: |",
+            ),
+            // Step continue-on-error: true
+            valid_cov_ci.replace(
+                "      - run: |",
+                "      - continue-on-error: true\n        run: |",
+            ),
+            // Job disabled
+            valid_cov_ci.replace(
+                "  coverage-check:\n",
+                "  coverage-check:\n    if: false\n",
+            ),
+            // Gate wrong name
+            valid_cov_ci.replace("Coverage & Mutation Gates", "Other Gate"),
+            // Gate wrong needs
+            valid_cov_ci.replace("needs: [coverage-check]", "needs: [other]"),
+            // Gate wrong if
+            valid_cov_ci.replace("if: always()", "if: false"),
+            // Missing coverage-check job
+            "jobs:\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [coverage-check]\n    if: always()\n".to_owned(),
+            // Missing gate job
+            "jobs:\n  coverage-check:\n    steps:\n      - run: cargo xtask verify-coverage\n".to_owned(),
+        ] {
+            assert!(
+                !ci_enforces_coverage(&bad_cov_ci, cov_ruleset),
+                "expected ci_enforces_coverage=false for:\n{bad_cov_ci}"
+            );
+        }
+
+        let valid_sc_ci = concat!(
+            "jobs:\n",
+            "  supply-chain:\n",
+            "    name: Supply-Chain Gates\n",
+            "    runs-on: ubuntu-24.04\n",
+            "    steps:\n",
+            "      - run: cargo deny --locked --offline --all-features check\n",
+            "      - run: cargo vet --locked\n",
+        );
+        assert!(ci_enforces_supply_chain(valid_sc_ci, sc_ruleset));
+        assert!(!ci_enforces_supply_chain(valid_sc_ci, r#"{"rules":[]}"#));
+        for bad_sc_ci in [
+            // Missing cargo vet
+            valid_sc_ci.replace("cargo vet --locked", "echo skip"),
+            // Missing cargo deny
+            valid_sc_ci.replace(
+                "cargo deny --locked --offline --all-features check",
+                "echo skip",
+            ),
+            // Suppressed with || true
+            valid_sc_ci.replace("cargo vet --locked", "cargo vet --locked || true"),
+            // Job disabled
+            valid_sc_ci.replace("  supply-chain:\n", "  supply-chain:\n    if: false\n"),
+            // Wrong job name
+            valid_sc_ci.replace("Supply-Chain Gates", "Other"),
+            // Missing supply-chain job
+            "jobs:\n  other:\n    runs-on: ubuntu-24.04\n".to_owned(),
+        ] {
+            assert!(
+                !ci_enforces_supply_chain(&bad_sc_ci, sc_ruleset),
+                "expected ci_enforces_supply_chain=false for:\n{bad_sc_ci}"
+            );
+        }
     }
 }

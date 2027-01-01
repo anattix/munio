@@ -13757,6 +13757,16 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
         .ok_or_else(|| "non-utf8-base-path".to_owned())?;
     assert_eq!(
         run_docs_status_clean_env(&["--root", seed_str, "--check", "--maturity-base", base_str]),
+        Err("invalid-maturity-base-path".to_owned())
+    );
+    assert_eq!(
+        run_docs_status_clean_env(&[
+            "--root",
+            seed_str,
+            "--check",
+            "--maturity-base",
+            "base-crates.toml",
+        ]),
         Err("changelog-transition-missing".to_owned())
     );
     let changelog_path = seed.join("CHANGELOG.md");
@@ -13769,7 +13779,13 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
     );
     fs::write(&changelog_path, &noted_changelog)
         .map_err(|e| format!("write noted CHANGELOG: {e}"))?;
-    run_docs_status_clean_env(&["--root", seed_str, "--check", "--maturity-base", base_str])?;
+    run_docs_status_clean_env(&[
+        "--root",
+        seed_str,
+        "--check",
+        "--maturity-base",
+        "base-crates.toml",
+    ])?;
     fs::write(&changelog_path, &orig_changelog).map_err(|e| format!("restore CHANGELOG: {e}"))?;
     fs::remove_file(&base_path).map_err(|e| format!("remove base crates: {e}"))?;
 

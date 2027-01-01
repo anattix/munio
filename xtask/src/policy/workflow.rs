@@ -533,16 +533,16 @@ pub(crate) fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, S
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct WorkflowStep {
+pub(crate) struct WorkflowStep {
     pub(super) id: Option<String>,
-    pub(super) if_expr: Option<String>,
-    pub(super) continue_on_error: Option<String>,
+    pub(crate) if_expr: Option<String>,
+    pub(crate) continue_on_error: Option<String>,
     pub(super) shell: Option<String>,
     pub(super) uses: Option<String>,
     pub(super) has_with: bool,
     pub(super) with: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
-    pub(super) run: Option<String>,
+    pub(crate) run: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -566,7 +566,7 @@ pub(crate) struct WorkflowJob {
     pub(super) outputs: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) container_images: Vec<String>,
-    pub(super) steps: Vec<WorkflowStep>,
+    pub(crate) steps: Vec<WorkflowStep>,
 }
 
 const MUTATION_SHARDS_MAX_PARALLEL_JOB_ID: &str = "mutation-shards";

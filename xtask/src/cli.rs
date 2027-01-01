@@ -870,6 +870,21 @@ pub(crate) fn parse_notice_args(
     })
 }
 
+fn validate_relative_maturity_base_arg(raw: &str) -> Result<(), String> {
+    if raw.contains('\\')
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+    {
+        return Err("invalid-maturity-base-path".to_owned());
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("invalid-maturity-base-path".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Parse arguments for `xtask policy-check` (`--root <dir>`, optional `--maturity-base <path>`,
 /// or optional `--maturity-base-rev <rev>`).
 pub(crate) fn parse_policy_check_args<'a>(
@@ -896,7 +911,9 @@ pub(crate) fn parse_policy_check_args<'a>(
                 if maturity_base.is_some() {
                     return Err("duplicate-policy-check-flag".to_owned());
                 }
-                maturity_base = Some(next_non_flag(&mut iter, "missing-maturity-base-argument")?);
+                let path = next_non_flag(&mut iter, "missing-maturity-base-argument")?;
+                validate_relative_maturity_base_arg(path)?;
+                maturity_base = Some(path);
             }
             "--maturity-base-rev" => {
                 if maturity_base_rev.is_some() {
@@ -962,7 +979,9 @@ pub(crate) fn parse_docs_status_args<'a>(
                 if maturity_base.is_some() {
                     return Err("duplicate-docs-status-flag".to_owned());
                 }
-                maturity_base = Some(next_non_flag(&mut iter, "missing-maturity-base-argument")?);
+                let path = next_non_flag(&mut iter, "missing-maturity-base-argument")?;
+                validate_relative_maturity_base_arg(path)?;
+                maturity_base = Some(path);
             }
             "--maturity-base-rev" => {
                 if maturity_base_rev.is_some() {
@@ -2104,6 +2123,18 @@ mod tests {
                 vec_s(&["--maturity-base", "a.toml", "--maturity-base-rev", "HEAD"]),
                 "conflicting-maturity-base-flags",
             ),
+            (
+                vec_s(&["--maturity-base", "/abs/crates.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--maturity-base", "../escape.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--maturity-base", "C:crates.toml"]),
+                "invalid-maturity-base-path",
+            ),
             (vec_s(&["--bogus"]), "unknown-flag"),
         ] {
             assert_eq!(
@@ -2234,6 +2265,42 @@ mod tests {
             (
                 vec_s(&["--check", "--maturity-base-rev", "a..b"]),
                 "invalid-maturity-base-rev",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", ""]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "/etc/passwd"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a\\b.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a\nb.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "C:crates.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a//b.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "./a.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "../a.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a/"]),
+                "invalid-maturity-base-path",
             ),
             (vec_s(&["--bogus"]), "unknown-docs-status-flag"),
         ] {
