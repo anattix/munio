@@ -532,13 +532,71 @@ pub(crate) fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, S
     Ok(top)
 }
 
+/// Parse top-level `permissions:` entries from a workflow YAML file without constraining trigger
+/// schemas (such as `push.tags` or `workflow_dispatch.inputs` in a release workflow). Fails
+/// closed on YAML hazards, duplicate top-level `permissions:` keys, or malformed/duplicate scopes.
+pub(crate) fn parse_workflow_top_level_permissions(
+    yaml: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut seen_permissions = false;
+    let mut in_permissions = false;
+    let mut perms = BTreeMap::new();
+
+    for raw_line in yaml.lines() {
+        reject_yaml_line_hazards(raw_line)?;
+        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if indent == 0 {
+            in_permissions = false;
+            let Some((key, val)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if key == "permissions" {
+                if seen_permissions {
+                    return Err("duplicate-workflow-yaml-key".to_owned());
+                }
+                seen_permissions = true;
+                if is_empty_yaml_flow_mapping(val) {
+                    continue;
+                }
+                if !val.is_empty() {
+                    let _ = unquote_yaml_scalar_strict(val)?;
+                    continue;
+                }
+                in_permissions = true;
+            }
+            continue;
+        }
+        if in_permissions {
+            if indent != 2 {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            let Some((perm_key, perm_val)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            let perm_level = unquote_yaml_scalar_strict(perm_val)?;
+            if perm_level.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            if perms.insert(perm_key, perm_level).is_some() {
+                return Err("duplicate-workflow-yaml-key".to_owned());
+            }
+        }
+    }
+    Ok(perms)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkflowStep {
     pub(super) id: Option<String>,
     pub(crate) if_expr: Option<String>,
     pub(crate) continue_on_error: Option<String>,
     pub(super) shell: Option<String>,
-    pub(super) uses: Option<String>,
+    pub(crate) uses: Option<String>,
     pub(super) has_with: bool,
     pub(super) with: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
@@ -550,10 +608,10 @@ pub(crate) struct WorkflowJob {
     pub(crate) name: Option<String>,
     pub(super) runs_on: Option<String>,
     pub(super) timeout_minutes: Option<u32>,
-    pub(super) has_permissions: bool,
+    pub(crate) has_permissions: bool,
     pub(super) permissions_empty_map: bool,
     pub(super) permissions_scalar: Option<String>,
-    pub(super) permissions: BTreeMap<String, String>,
+    pub(crate) permissions: BTreeMap<String, String>,
     pub(super) cache_mode: Option<String>,
     pub(crate) if_expr: Option<String>,
     pub(crate) continue_on_error: Option<String>,

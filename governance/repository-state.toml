@@ -1,5 +1,6 @@
 # Declared repository-feature snapshot checked offline during documentation link validation.
-# Maintainers keep this snapshot synchronized with live GitHub repository settings;
-# offline checks validate the declared file without querying GitHub or requiring Git metadata.
+# Offline `xtask docs-status` and `xtask policy-check` validate this snapshot without querying
+# GitHub or requiring Git metadata; maintainers reconcile these booleans against live GitHub
+# repository settings during read-only repository audits (alongside `xtask ruleset-drift`).
 has_discussions = false
 private_vulnerability_reporting = true

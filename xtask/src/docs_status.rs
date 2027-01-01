@@ -13,14 +13,15 @@ use crate::evidence::{
 use crate::hygiene::{
     MAX_HYGIENE_FILE_BYTES, TextHygienePolicy, load_pinned_text_hygiene_rules,
     read_git_file_at_rev_optional, try_sha256_hex, validate_text_neutrality_with_policy,
+    verify_git_annotated_tag_exists,
 };
 use crate::policy::{
     CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, JobParseMode, WorkflowJob,
     WorkflowStep, current_utc_date, extract_toml_array, extract_toml_string,
     is_failure_suppressed_flag, parse_iso_date_ymd, parse_workflow_jobs_raw,
-    parse_workflow_top_level, read_confined_optional_bytes, read_text,
-    resolve_confined_existing_path, validate_governance_exceptions, validate_labels_catalog,
-    validate_rust_toolchain_configs, validate_supply_chain_vet_exemptions,
+    parse_workflow_top_level, parse_workflow_top_level_permissions, read_confined_optional_bytes,
+    read_text, resolve_confined_existing_path, validate_governance_exceptions,
+    validate_labels_catalog, validate_rust_toolchain_configs, validate_supply_chain_vet_exemptions,
 };
 
 const MAX_SUMMARY_CHARS: usize = 80;
@@ -1104,6 +1105,59 @@ pub(crate) fn ci_enforces_supply_chain(ci_yml: &str, ruleset_json: &str) -> bool
         && job_runs_enforced_command(sc_job, "cargo vet --locked")
 }
 
+fn effective_job_permission<'a>(
+    top_perms: &'a BTreeMap<String, String>,
+    job: &'a WorkflowJob,
+    scope: &str,
+) -> Option<&'a str> {
+    if job.has_permissions {
+        job.permissions.get(scope).map(String::as_str)
+    } else {
+        top_perms.get(scope).map(String::as_str)
+    }
+}
+
+fn is_pinned_attest_build_provenance_step(step: &WorkflowStep) -> bool {
+    !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.if_expr.is_none()
+        && step
+            .uses
+            .as_deref()
+            .and_then(|u| u.strip_prefix("actions/attest-build-provenance@"))
+            .is_some_and(|sha| {
+                sha.len() == 40
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })
+}
+
+/// Return true when `.github/workflows/release.yml` parses cleanly and contains an actively
+/// enforced job granting `id-token: write` and `attestations: write` with a SHA-pinned
+/// `actions/attest-build-provenance` step.
+pub(crate) fn release_workflow_produces_provenance(release_yml: &str) -> bool {
+    let Ok(top_perms) = parse_workflow_top_level_permissions(release_yml) else {
+        return false;
+    };
+    let Some(jobs) = parse_ci_jobs_map(release_yml) else {
+        return false;
+    };
+    jobs.values().any(|job| {
+        job_is_actively_enforced(job, None)
+            && effective_job_permission(&top_perms, job, "id-token") == Some("write")
+            && effective_job_permission(&top_perms, job, "attestations") == Some("write")
+            && job.steps.iter().any(is_pinned_attest_build_provenance_step)
+    })
+}
+
+fn map_maturity_base_git_error(err: String) -> String {
+    match err.as_str() {
+        "invalid-git-rev" => "invalid-maturity-base-rev".to_owned(),
+        "git-blob-not-utf8" => "maturity-base-unreadable".to_owned(),
+        _ => err,
+    }
+}
+
 fn deny_enforces_apache_2_only(deny_toml: &str) -> bool {
     for raw_line in deny_toml.lines() {
         let trimmed = strip_toml_comment(raw_line).trim();
@@ -1287,16 +1341,19 @@ pub(crate) fn render_releases_block(
     match latest_release {
         None => "No releases yet.".to_owned(),
         Some(release) => format!(
-            "Latest release: [`v{ver}`](https://github.com/{repo_slug}/releases/tag/v{ver}) ({date}).\n\
-             \n\
-             Verify release archives against the signed workflow provenance:\n\
-             \n\
-             ```sh\n\
-             gh attestation verify <archive> --repo {repo_slug} \\\n\
-               --signer-workflow {repo_slug}/.github/workflows/release.yml\n\
-             ```",
+            concat!(
+                "Latest release: [`v{ver}`](https://github.com/{repo_slug}/releases/tag/v{ver}) ({date}).\n",
+                "\n",
+                "Verify release archives against the signed workflow provenance:\n",
+                "\n",
+                "```sh\n",
+                "gh attestation verify <archive> --repo {repo_slug} \\\n",
+                "  --signer-workflow {repo_slug}/.github/workflows/release.yml\n",
+                "```",
+            ),
             ver = release.version,
-            date = release.date
+            date = release.date,
+            repo_slug = repo_slug,
         ),
     }
 }
@@ -1983,7 +2040,6 @@ fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) 
 pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String> {
     let scanned = scan_markdown_blocks(markdown);
     let mut slugs = BTreeSet::new();
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for raw_heading in &scanned.headings {
         let visible = markdown_inline_visible_text(raw_heading, &scanned.ref_defs);
@@ -2002,13 +2058,14 @@ pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String>
         if base.is_empty() {
             continue;
         }
-        let count = counts.entry(base.clone()).or_insert(0);
-        let slug = if *count == 0 {
-            base
+        let slug = if slugs.contains(&base) {
+            (1..=slugs.len())
+                .map(|suffix| format!("{base}-{suffix}"))
+                .find(|candidate| !slugs.contains(candidate))
+                .unwrap_or(base)
         } else {
-            format!("{base}-{}", *count)
+            base
         };
-        *count += 1;
         slugs.insert(slug);
     }
     slugs
@@ -2643,6 +2700,29 @@ fn build_rendered_blocks(
     toolchain_channel: &str,
     vet_exemption_count: usize,
 ) -> Result<(String, RenderedBlocks), String> {
+    build_rendered_blocks_with_tag_verifier(
+        repo_root,
+        root_cargo_toml,
+        registry,
+        changelog,
+        toolchain_channel,
+        vet_exemption_count,
+        verify_git_annotated_tag_exists,
+    )
+}
+
+fn build_rendered_blocks_with_tag_verifier<F>(
+    repo_root: &Path,
+    root_cargo_toml: &str,
+    registry: &CrateRegistry,
+    changelog: &str,
+    toolchain_channel: &str,
+    vet_exemption_count: usize,
+    tag_verifier: F,
+) -> Result<(String, RenderedBlocks), String>
+where
+    F: Fn(&Path, &str) -> Result<bool, String>,
+{
     let repo_slug = extract_repo_slug(root_cargo_toml)?;
     let ci_yml_bytes =
         read_confined_optional_bytes(repo_root, Path::new(".github/workflows/ci.yml"))?;
@@ -2668,6 +2748,17 @@ fn build_rendered_blocks(
 
     let releases_list = parse_changelog_releases(changelog);
     let latest_release = latest_stable_train_release(&releases_list);
+    if let Some(release) = latest_release {
+        let has_provenance_workflow =
+            read_confined_optional_bytes(repo_root, Path::new(".github/workflows/release.yml"))?
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .is_some_and(|yml| release_workflow_produces_provenance(&yml));
+        let tag_name = format!("v{}", release.version);
+        let has_published_tag = matches!(tag_verifier(repo_root, &tag_name), Ok(true));
+        if !has_provenance_workflow || !has_published_tag {
+            return Err("release-evidence-missing".to_owned());
+        }
+    }
     let release_status = render_release_status_block(&repo_slug, latest_release);
     let crate_table = render_crate_table_block(registry);
     let releases = render_releases_block(&repo_slug, latest_release);
@@ -2797,7 +2888,9 @@ fn execute_docs_status_with_inputs(
             base_rev,
             "governance/crates.toml",
             MAX_HYGIENE_FILE_BYTES,
-        )? {
+        )
+        .map_err(map_maturity_base_git_error)?
+        {
             Some(base_toml) => parse_crate_registry(&base_toml)?,
             None => CrateRegistry { crates: Vec::new() },
         };
@@ -3439,10 +3532,23 @@ mod tests {
             version: "0.1.0".to_owned(),
             date: "2026-12-27".to_owned(),
         };
-        assert!(render_release_status_block("org/repo", Some(&rel)).contains("v0.1.0"));
-        let rel_block = render_releases_block("org/repo", Some(&rel));
-        assert!(rel_block.contains("gh attestation verify"));
-        assert!(rel_block.contains("org/repo/.github/workflows/release.yml"));
+        assert_eq!(
+            render_release_status_block("org/repo", Some(&rel)),
+            "**Status: released.** Latest version: [`v0.1.0`](https://github.com/org/repo/releases/tag/v0.1.0) (2026-12-27)."
+        );
+        assert_eq!(
+            render_releases_block("org/repo", Some(&rel)),
+            concat!(
+                "Latest release: [`v0.1.0`](https://github.com/org/repo/releases/tag/v0.1.0) (2026-12-27).\n",
+                "\n",
+                "Verify release archives against the signed workflow provenance:\n",
+                "\n",
+                "```sh\n",
+                "gh attestation verify <archive> --repo org/repo \\\n",
+                "  --signer-workflow org/repo/.github/workflows/release.yml\n",
+                "```",
+            )
+        );
 
         let full_assurance = render_assurance_block(&AssuranceEvidence {
             kani_harness_count: Some(161),
@@ -5960,5 +6066,293 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "expected ci_enforces_supply_chain=false for:\n{bad_sc_ci}"
             );
         }
+    }
+
+    #[test]
+    fn heading_slug_collisions_match_github_slugger_orderings() {
+        let order_a = "# Item\n\n## Item-1\n\n## Item\n";
+        let expected_a: BTreeSet<String> = ["item", "item-1", "item-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(extract_markdown_heading_slugs(order_a), expected_a);
+
+        let order_b = "# Item\n\n## Item\n\n## Item-1\n";
+        let expected_b: BTreeSet<String> = ["item", "item-1", "item-1-1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(extract_markdown_heading_slugs(order_b), expected_b);
+
+        let order_c = "# Item\n\n## Item\n\n## Item-1\n\n## Item-1\n";
+        let expected_c: BTreeSet<String> = ["item", "item-1", "item-1-1", "item-1-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(extract_markdown_heading_slugs(order_c), expected_c);
+    }
+
+    #[test]
+    fn release_provenance_and_evidence_gate_fail_closed_and_map_git_errors() {
+        assert_eq!(
+            map_maturity_base_git_error("invalid-git-rev".to_owned()),
+            "invalid-maturity-base-rev"
+        );
+        assert_eq!(
+            map_maturity_base_git_error("git-blob-not-utf8".to_owned()),
+            "maturity-base-unreadable"
+        );
+        assert_eq!(
+            map_maturity_base_git_error("git-repository-not-found".to_owned()),
+            "git-repository-not-found"
+        );
+
+        let valid_sha = "0123456789abcdef0123456789abcdef01234567";
+        let valid_job_perms = format!(
+            concat!(
+                "on:\n",
+                "  push:\n",
+                "    tags: ['v*']\n",
+                "permissions:\n",
+                "  contents: read\n",
+                "jobs:\n",
+                "  release:\n",
+                "    runs-on: ubuntu-24.04\n",
+                "    permissions:\n",
+                "      id-token: write\n",
+                "      attestations: write\n",
+                "    steps:\n",
+                "      - uses: actions/attest-build-provenance@{sha}\n",
+            ),
+            sha = valid_sha,
+        );
+        assert!(release_workflow_produces_provenance(&valid_job_perms));
+
+        let valid_inherited_perms = format!(
+            concat!(
+                "on:\n",
+                "  push:\n",
+                "    tags: ['v*']\n",
+                "permissions:\n",
+                "  id-token: write\n",
+                "  attestations: write\n",
+                "jobs:\n",
+                "  release:\n",
+                "    runs-on: ubuntu-24.04\n",
+                "    steps:\n",
+                "      - uses: actions/attest-build-provenance@{sha}\n",
+            ),
+            sha = valid_sha,
+        );
+        assert!(release_workflow_produces_provenance(&valid_inherited_perms));
+
+        for bad_wf in [
+            // Job overrides top-level permissions without attestations: write
+            valid_inherited_perms.replace(
+                "    runs-on: ubuntu-24.04\n",
+                "    runs-on: ubuntu-24.04\n    permissions:\n      id-token: write\n",
+            ),
+            // Missing id-token: write
+            valid_job_perms.replace("id-token: write", "id-token: read"),
+            // Missing attestations: write
+            valid_job_perms.replace("attestations: write", "attestations: read"),
+            // Unpinned tag instead of 40-hex SHA
+            valid_job_perms.replace(valid_sha, "v2"),
+            // Short all-hex SHA (< 40 chars)
+            valid_job_perms.replace(valid_sha, "0123456789abcdef"),
+            // Oversized all-hex SHA (> 40 chars)
+            valid_job_perms.replace(valid_sha, &format!("{valid_sha}aa")),
+            // Non-hex 40-char SHA
+            valid_job_perms.replace(valid_sha, &"g".repeat(40)),
+            // Step continue-on-error: true
+            valid_job_perms.replace(
+                "      - uses:",
+                "      - continue-on-error: true\n        uses:",
+            ),
+            // Step conditional if
+            valid_job_perms.replace("      - uses:", "      - if: false\n        uses:"),
+            // Job disabled
+            valid_job_perms.replace("  release:\n", "  release:\n    if: false\n"),
+            // Malformed YAML (tab indent)
+            "\ton:\n  push:\n".to_owned(),
+            // Top-level permissions: {} without job-level permissions
+            valid_inherited_perms.replace(
+                "permissions:\n  id-token: write\n  attestations: write\n",
+                "permissions: {}\n",
+            ),
+            // Top-level permissions scalar (read-all / invalid anchor) without job permissions
+            valid_inherited_perms.replace(
+                "permissions:\n  id-token: write\n  attestations: write\n",
+                "permissions: read-all\n",
+            ),
+            valid_job_perms.replace("permissions:\n  contents: read\n", "permissions: &anchor\n"),
+            // Duplicate top-level permissions key
+            format!("permissions:\n  contents: read\n{valid_job_perms}"),
+            // Duplicate permission scope under top-level permissions
+            valid_inherited_perms.replace(
+                "  attestations: write\n",
+                "  attestations: write\n  id-token: write\n",
+            ),
+            // Wrong indent under top-level permissions
+            valid_inherited_perms.replace("  id-token: write\n", "    id-token: write\n"),
+            // Empty permission value under top-level permissions
+            valid_inherited_perms.replace("  id-token: write\n", "  id-token:\n"),
+            // Non-KV line at top-level or under permissions
+            format!("bare-top-level-token\n{valid_job_perms}"),
+            valid_inherited_perms.replace("  id-token: write\n", "  bare-perm-line\n"),
+            // Missing provenance action
+            valid_job_perms.replace("actions/attest-build-provenance@", "actions/checkout@"),
+        ] {
+            assert!(
+                !release_workflow_produces_provenance(&bad_wf),
+                "expected release_workflow_produces_provenance=false for:\n{bad_wf}"
+            );
+        }
+
+        // Top-level empty map / scalar permissions with valid job-level permissions still passes.
+        assert!(release_workflow_produces_provenance(
+            &valid_job_perms.replace("permissions:\n  contents: read\n", "permissions: {}\n")
+        ));
+        assert!(release_workflow_produces_provenance(
+            &valid_job_perms.replace(
+                "permissions:\n  contents: read\n",
+                "permissions: read-all\n"
+            )
+        ));
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let unique = format!(
+            "munio-release-evidence-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = DirGuard(base.join(unique));
+        let root = dir.0.as_path();
+        let _ = fs::remove_dir_all(root);
+        assert!(fs::create_dir_all(root).is_ok());
+        let write_ok = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                assert!(fs::create_dir_all(parent).is_ok());
+            }
+            assert!(fs::write(path, body).is_ok());
+        };
+        write_ok("ci/gates.toml", "schema_version = 1\n");
+        write_ok(".github/rulesets/branches.json", r#"{"rules":[]}"#);
+        write_ok("deny.toml", "[licenses]\nallow = [\"Apache-2.0\"]\n");
+        let root_cargo = "[workspace.package]\nrepository = \"https://github.com/org/repo\"\n";
+        let registry = CrateRegistry { crates: Vec::new() };
+        let released_changelog = "# Changelog\n\n## [0.1.0] - 2026-12-27\n";
+
+        // 1. Missing `.github/workflows/release.yml` fails closed even if tag exists.
+        assert_eq!(
+            build_rendered_blocks_with_tag_verifier(
+                root,
+                root_cargo,
+                &registry,
+                released_changelog,
+                "1.100.1",
+                0,
+                |_, tag| {
+                    assert_eq!(tag, "v0.1.0");
+                    Ok(true)
+                },
+            ),
+            Err("release-evidence-missing".to_owned())
+        );
+
+        // 2. Valid `.github/workflows/release.yml` alone without published tag still fails closed.
+        write_ok(".github/workflows/release.yml", &valid_job_perms);
+        assert_eq!(
+            build_rendered_blocks_with_tag_verifier(
+                root,
+                root_cargo,
+                &registry,
+                released_changelog,
+                "1.100.1",
+                0,
+                |_, _| Ok(false),
+            ),
+            Err("release-evidence-missing".to_owned())
+        );
+        assert_eq!(
+            build_rendered_blocks_with_tag_verifier(
+                root,
+                root_cargo,
+                &registry,
+                released_changelog,
+                "1.100.1",
+                0,
+                |_, _| Err("git-repository-not-found".to_owned()),
+            ),
+            Err("release-evidence-missing".to_owned())
+        );
+
+        // 3. Invalid `.github/workflows/release.yml` fails closed even with verified tag.
+        write_ok(
+            ".github/workflows/release.yml",
+            &valid_job_perms.replace("attestations: write", "attestations: read"),
+        );
+        assert_eq!(
+            build_rendered_blocks_with_tag_verifier(
+                root,
+                root_cargo,
+                &registry,
+                released_changelog,
+                "1.100.1",
+                0,
+                |_, _| Ok(true),
+            ),
+            Err("release-evidence-missing".to_owned())
+        );
+
+        // 4. Valid `.github/workflows/release.yml` + verified published tag succeeds with exact output.
+        write_ok(".github/workflows/release.yml", &valid_job_perms);
+        let rendered = match build_rendered_blocks_with_tag_verifier(
+            root,
+            root_cargo,
+            &registry,
+            released_changelog,
+            "1.100.1",
+            0,
+            |_, tag| {
+                assert_eq!(tag, "v0.1.0");
+                Ok(true)
+            },
+        ) {
+            Ok((_slug, blocks)) => blocks,
+            Err(err) => {
+                assert_eq!(err, "");
+                return;
+            }
+        };
+        assert_eq!(
+            rendered.release_status,
+            "**Status: released.** Latest version: [`v0.1.0`](https://github.com/org/repo/releases/tag/v0.1.0) (2026-12-27)."
+        );
+        assert_eq!(
+            rendered.releases,
+            concat!(
+                "Latest release: [`v0.1.0`](https://github.com/org/repo/releases/tag/v0.1.0) (2026-12-27).\n",
+                "\n",
+                "Verify release archives against the signed workflow provenance:\n",
+                "\n",
+                "```sh\n",
+                "gh attestation verify <archive> --repo org/repo \\\n",
+                "  --signer-workflow org/repo/.github/workflows/release.yml\n",
+                "```",
+            )
+        );
     }
 }

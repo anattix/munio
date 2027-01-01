@@ -46,7 +46,7 @@ pub(crate) use budget::{
 };
 pub(crate) use git::{
     collect_commit_range_identities, read_git_file_at_rev_optional,
-    validate_git_commit_range_with_policy,
+    validate_git_commit_range_with_policy, verify_git_annotated_tag_exists,
 };
 pub(crate) use matching::validate_text_neutrality_with_policy;
 pub(crate) use policy::{

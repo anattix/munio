@@ -956,7 +956,7 @@ pub(crate) fn parse_docs_status_args<'a>(
         match flag {
             "--root" => {
                 if root.is_some() {
-                    return Err("duplicate-docs-status-flag".to_owned());
+                    return Err("duplicate-root-flag".to_owned());
                 }
                 root = Some(PathBuf::from(next_non_flag(
                     &mut iter,
@@ -991,7 +991,7 @@ pub(crate) fn parse_docs_status_args<'a>(
                 validate_git_rev_arg_with_error(rev, "invalid-maturity-base-rev")?;
                 maturity_base_rev = Some(rev);
             }
-            _ => return Err("unknown-docs-status-flag".to_owned()),
+            _ => return Err("unknown-flag".to_owned()),
         }
     }
 
@@ -2222,7 +2222,7 @@ mod tests {
             (vec_s(&["--write", "--write"]), "duplicate-docs-status-flag"),
             (
                 vec_s(&["--root", "/a", "--root", "/b", "--check"]),
-                "duplicate-docs-status-flag",
+                "duplicate-root-flag",
             ),
             (
                 vec_s(&[
@@ -2302,7 +2302,7 @@ mod tests {
                 vec_s(&["--check", "--maturity-base", "a/"]),
                 "invalid-maturity-base-path",
             ),
-            (vec_s(&["--bogus"]), "unknown-docs-status-flag"),
+            (vec_s(&["--bogus"]), "unknown-flag"),
         ] {
             assert_eq!(
                 parse_docs_status_args(&args, def),

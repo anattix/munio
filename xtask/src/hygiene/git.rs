@@ -926,6 +926,71 @@ pub(crate) fn read_git_file_at_rev_optional(
     })
 }
 
+fn is_valid_git_object_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn is_valid_git_tag_name(tag_name: &str) -> bool {
+    !tag_name.is_empty()
+        && !tag_name.starts_with('-')
+        && !tag_name.starts_with('.')
+        && !tag_name.ends_with('.')
+        && !tag_name.contains("..")
+        && tag_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Verify whether an annotated Git tag `refs/tags/<tag_name>` exists and resolves to a commit.
+///
+/// Returns `Ok(true)` strictly when `refs/tags/<tag_name>` resolves as both an annotated tag
+/// object (`^{tag}`) and a commit (`^{commit}`), `Ok(false)` when the tag is absent or
+/// non-annotated, and `Err(...)` on invalid tag names or Git repository/execution failures.
+pub(crate) fn verify_git_annotated_tag_exists(
+    repo_root: &Path,
+    tag_name: &str,
+) -> Result<bool, String> {
+    verify_git_annotated_tag_exists_with_runner(tag_name, |args, max_stdout| {
+        let mut cmd = git_command(repo_root)?;
+        cmd.args(args);
+        run_git_command_bounded(&mut cmd, max_stdout, MAX_GIT_STDERR_BYTES)
+    })
+}
+
+fn verify_git_annotated_tag_exists_with_runner<F>(
+    tag_name: &str,
+    mut run_git: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&[&str], usize) -> Result<BoundedCommandOutput, String>,
+{
+    if !is_valid_git_tag_name(tag_name) {
+        return Err("invalid-git-tag".to_owned());
+    }
+    for suffix in ["^{tag}", "^{commit}"] {
+        let spec = format!("refs/tags/{tag_name}{suffix}");
+        let out = run_git(
+            &["rev-parse", "--verify", "--end-of-options", &spec],
+            MAX_GIT_STDERR_BYTES,
+        )?;
+        if !out.success {
+            let code = classify_git_command_failure(&out.stderr, "missing-git-tag");
+            if code == "missing-git-tag" {
+                return Ok(false);
+            }
+            return Err(code);
+        }
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !is_valid_git_object_id(&oid) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn parse_git_ls_tree_regular_blob_oid(stdout: &[u8], rel_path: &str) -> Result<String, String> {
     let raw = std::str::from_utf8(stdout).map_err(|_| "invalid-git-tree-entry".to_owned())?;
     let entry = raw
@@ -949,11 +1014,7 @@ fn parse_git_ls_tree_regular_blob_oid(stdout: &[u8], rel_path: &str) -> Result<S
     if obj_type != "blob" || !matches!(mode, "100644" | "100755") {
         return Err("invalid-git-tree-entry".to_owned());
     }
-    let valid_oid = matches!(blob_oid.len(), 40 | 64)
-        && blob_oid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
-    if !valid_oid {
+    if !is_valid_git_object_id(blob_oid) {
         return Err("invalid-git-tree-entry".to_owned());
     }
     Ok(blob_oid.to_owned())
@@ -979,12 +1040,12 @@ where
     if !rev_out.success {
         return Err(classify_git_command_failure(
             &rev_out.stderr,
-            "invalid-maturity-base-rev",
+            "invalid-git-rev",
         ));
     }
     let commit_oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_owned();
     if commit_oid.is_empty() {
-        return Err("invalid-maturity-base-rev".to_owned());
+        return Err("invalid-git-rev".to_owned());
     }
 
     let ls_out = run_git(
@@ -994,7 +1055,7 @@ where
     if !ls_out.success {
         return Err(classify_git_command_failure(
             &ls_out.stderr,
-            "invalid-maturity-base-rev",
+            "invalid-git-rev",
         ));
     }
     if ls_out.stdout.is_empty() {
@@ -1009,11 +1070,10 @@ where
     if !cat_out.success {
         return Err(classify_git_command_failure(
             &cat_out.stderr,
-            "invalid-maturity-base-rev",
+            "invalid-git-rev",
         ));
     }
-    let text =
-        String::from_utf8(cat_out.stdout).map_err(|_| "maturity-base-unreadable".to_owned())?;
+    let text = String::from_utf8(cat_out.stdout).map_err(|_| "git-blob-not-utf8".to_owned())?;
     Ok(Some(text))
 }
 
@@ -2250,7 +2310,7 @@ mod tests {
             Err("git-repository-not-found".to_owned())
         );
 
-        // 3. rev-parse empty stdout -> invalid-maturity-base-rev
+        // 3. rev-parse empty stdout -> invalid-git-rev
         assert_eq!(
             read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
                 Ok(BoundedCommandOutput {
@@ -2259,10 +2319,10 @@ mod tests {
                     stderr: Vec::new(),
                 })
             }),
-            Err("invalid-maturity-base-rev".to_owned())
+            Err("invalid-git-rev".to_owned())
         );
 
-        // 4. ls-tree failure -> invalid-maturity-base-rev
+        // 4. ls-tree failure -> invalid-git-rev
         let mut call = 0usize;
         assert_eq!(
             read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
@@ -2281,7 +2341,7 @@ mod tests {
                     })
                 }
             }),
-            Err("invalid-maturity-base-rev".to_owned())
+            Err("invalid-git-rev".to_owned())
         );
 
         // 5. ls-tree empty stdout -> Ok(None)
@@ -2381,7 +2441,7 @@ mod tests {
             Err("missing-git-object".to_owned())
         );
 
-        // 8. cat-file non-UTF-8 blob -> maturity-base-unreadable
+        // 8. cat-file non-UTF-8 blob -> git-blob-not-utf8
         call = 0;
         assert_eq!(
             read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
@@ -2404,7 +2464,7 @@ mod tests {
                     }),
                 }
             }),
-            Err("maturity-base-unreadable".to_owned())
+            Err("git-blob-not-utf8".to_owned())
         );
 
         // 9. Happy path -> returns Ok(Some(text)) with verified command arguments (100644 + 100755/SHA-256)
@@ -2461,6 +2521,131 @@ mod tests {
         let non_git = unique_non_git_temp_dir("no-repo");
         assert_eq!(
             read_git_file_at_rev_optional(&non_git, "HEAD", rel, 1024),
+            Err("git-repository-not-found".to_owned())
+        );
+        let _ = fs::remove_dir_all(&non_git);
+    }
+
+    #[test]
+    fn verify_git_annotated_tag_exists_covers_every_branch_and_fail_closed_path() {
+        let tag_oid = "0123456789abcdef0123456789abcdef01234567";
+        let commit_oid = "fedcba9876543210fedcba9876543210fedcba98";
+
+        assert!(is_valid_git_tag_name("v0.1.0"));
+        assert!(is_valid_git_tag_name("v0.1.0_rc-1"));
+        for bad in ["", "-v0.1.0", ".v0.1.0", "v0.1.0.", "v0..1", "v0/1", "v0 1"] {
+            assert!(!is_valid_git_tag_name(bad), "expected invalid tag {bad:?}");
+            let mut called = false;
+            assert_eq!(
+                verify_git_annotated_tag_exists_with_runner(bad, |_, _| {
+                    called = true;
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }),
+                Err("invalid-git-tag".to_owned())
+            );
+            assert!(!called);
+        }
+
+        // Absent or lightweight tag -> Ok(false)
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"fatal: Needed a single revision".to_vec(),
+                })
+            }),
+            Ok(false)
+        );
+
+        // Non-git repository error propagates
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"fatal: not a git repository".to_vec(),
+                })
+            }),
+            Err("git-repository-not-found".to_owned())
+        );
+
+        // Invalid OID output -> Ok(false)
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: b"not-an-oid\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Ok(false)
+        );
+
+        // Tag resolves as ^{tag} but fails ^{commit} -> Ok(false)
+        let mut call = 0usize;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: Needed a single revision".to_vec(),
+                    })
+                }
+            }),
+            Ok(false)
+        );
+
+        // Happy path: annotated tag resolves both ^{tag} and ^{commit}
+        call = 0;
+        let mut seen_cmds: Vec<Vec<String>> = Vec::new();
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |args, _| {
+                call = call.saturating_add(1);
+                seen_cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
+                let oid = if call == 1 { tag_oid } else { commit_oid };
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: format!("{oid}\n").into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            seen_cmds,
+            vec![
+                vec![
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "refs/tags/v0.1.0^{tag}",
+                ],
+                vec![
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "refs/tags/v0.1.0^{commit}",
+                ],
+            ]
+        );
+
+        // Outer subprocess wrapper fails closed outside a Git repository
+        let non_git = unique_non_git_temp_dir("no-repo-tag");
+        assert_eq!(
+            verify_git_annotated_tag_exists(&non_git, "v0.1.0"),
             Err("git-repository-not-found".to_owned())
         );
         let _ = fs::remove_dir_all(&non_git);

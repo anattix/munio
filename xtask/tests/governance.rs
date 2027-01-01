@@ -13821,6 +13821,85 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
     );
     fs::remove_file(&extra_adr).map_err(|e| format!("remove extra adr: {e}"))?;
 
+    // Release heading without provenance workflow or published tag fails closed on both commands.
+    let released_changelog = orig_changelog.replacen(
+        "## [Unreleased]\n",
+        "## [Unreleased]\n\n## [0.1.0] - 2026-12-27\n",
+        1,
+    );
+    assert_ne!(released_changelog, orig_changelog);
+    fs::write(&changelog_path, &released_changelog)
+        .map_err(|e| format!("write released CHANGELOG: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("release-evidence-missing".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("release-evidence-missing".to_owned())
+    );
+    // Provenance workflow presence alone without published tag still fails closed.
+    let release_wf_path = seed.join(".github/workflows/release.yml");
+    let release_wf = concat!(
+        "on:\n",
+        "  push:\n",
+        "    tags: ['v*']\n",
+        "permissions:\n",
+        "  contents: read\n",
+        "jobs:\n",
+        "  release:\n",
+        "    runs-on: ubuntu-24.04\n",
+        "    permissions:\n",
+        "      id-token: write\n",
+        "      attestations: write\n",
+        "    steps:\n",
+        "      - uses: actions/attest-build-provenance@0123456789abcdef0123456789abcdef01234567\n",
+    );
+    fs::write(&release_wf_path, release_wf).map_err(|e| format!("write release.yml: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("release-evidence-missing".to_owned())
+    );
+    fs::remove_file(&release_wf_path).map_err(|e| format!("remove release.yml: {e}"))?;
+    fs::write(&changelog_path, &orig_changelog).map_err(|e| format!("restore CHANGELOG: {e}"))?;
+
+    // Colliding Markdown heading anchors pass both `docs-status --check` and `policy-check`
+    // for both `Item, Item-1, Item` -> `#item-2` and `Item, Item, Item-1` -> `#item-1-1`.
+    let support_path = seed.join("SUPPORT.md");
+    let slug_doc_a = concat!(
+        "# Support\n\n",
+        "## Item\n\n## Item-1\n\n## Item\n\n",
+        "See [first](#item), [second](#item-1), and [third](#item-2).\n",
+    );
+    fs::write(&support_path, slug_doc_a).map_err(|e| format!("write SUPPORT.md (A): {e}"))?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let slug_doc_b = concat!(
+        "# Support\n\n",
+        "## Item\n\n## Item\n\n## Item-1\n\n",
+        "See [first](#item), [second](#item-1), and [third](#item-1-1).\n",
+    );
+    fs::write(&support_path, slug_doc_b).map_err(|e| format!("write SUPPORT.md (B): {e}"))?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let bad_slug_doc = concat!(
+        "# Support\n\n",
+        "## Item\n\n## Item\n\n## Item-1\n\n",
+        "See [invalid](#item-2).\n",
+    );
+    fs::write(&support_path, bad_slug_doc).map_err(|e| format!("write SUPPORT.md (bad): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("doc-link-broken".to_owned())
+    );
+    fs::remove_file(&support_path).map_err(|e| format!("remove SUPPORT.md: {e}"))?;
+
     run_policy_check_clean_env(seed_str)?;
     Ok(())
 }
