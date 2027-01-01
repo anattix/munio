@@ -238,6 +238,21 @@ pub fn hmac_sha256_into(key: &[u8], data: &[u8], out: &mut [u8; 32]) -> Result<(
 /// returning the error; on upfront parameter validation errors ([`KdfError::ZeroIterations`],
 /// [`KdfError::EmptyOutput`], [`KdfError::OutputTooLong`]), `out` is left unmodified.
 ///
+/// # Security
+///
+/// This function implements the low-level RFC 8018 §5.2 primitive and intentionally accepts any
+/// `iterations >= 1`, any `password` slice, and any `salt` slice (including short or empty inputs)
+/// so protocol KDFs (such as RFC 7677 SCRAM-SHA-256) and standard test vectors work without
+/// policy coupling. It does **not** enforce password-storage policy:
+///
+/// - For password-based storage applications, callers must enforce at least a 128-bit (16-byte)
+///   random salt per NIST SP 800-132 and select a modern work factor well above NIST SP 800-132's
+///   historical 1,000-iteration floor (for example, current OWASP guidance recommends at least
+///   600,000 iterations for `PBKDF2-HMAC-SHA-256`, or a memory-hard KDF where policy permits).
+/// - When `iterations` or `out.len()` is influenced by untrusted peer input (such as a server
+///   SCRAM challenge), callers must enforce strict upper bounds on both before calling this
+///   function to prevent CPU denial of service.
+///
 /// # Errors
 ///
 /// - Returns [`KdfError::ZeroIterations`] if `iterations == 0`.
@@ -261,6 +276,27 @@ pub fn pbkdf2_hmac_sha256_into(
     )
 }
 
+fn validate_pbkdf2_params(
+    iterations: u32,
+    out_len: usize,
+    max_blocks: u32,
+) -> Result<u32, KdfError> {
+    if iterations == 0 {
+        return Err(KdfError::ZeroIterations);
+    }
+    if out_len == 0 {
+        return Err(KdfError::EmptyOutput);
+    }
+    let blocks_usize = out_len.div_ceil(SHA256_DIGEST_LEN);
+    let Ok(blocks) = u32::try_from(blocks_usize) else {
+        return Err(KdfError::OutputTooLong);
+    };
+    if blocks > max_blocks {
+        return Err(KdfError::OutputTooLong);
+    }
+    Ok(blocks)
+}
+
 fn pbkdf2_hmac_sha256_into_with_limits(
     password: &[u8],
     salt: &[u8],
@@ -269,19 +305,7 @@ fn pbkdf2_hmac_sha256_into_with_limits(
     max_blocks: u32,
     max_hash_bytes: u64,
 ) -> Result<(), KdfError> {
-    if iterations == 0 {
-        return Err(KdfError::ZeroIterations);
-    }
-    if out.is_empty() {
-        return Err(KdfError::EmptyOutput);
-    }
-    let blocks_usize = out.len().div_ceil(SHA256_DIGEST_LEN);
-    let Ok(blocks) = u32::try_from(blocks_usize) else {
-        return Err(KdfError::OutputTooLong);
-    };
-    if blocks > max_blocks {
-        return Err(KdfError::OutputTooLong);
-    }
+    let blocks = validate_pbkdf2_params(iterations, out.len(), max_blocks)?;
 
     let prf = match HmacSha256Key::try_new_with_max_bytes(password, max_hash_bytes) {
         Ok(key) => key,
@@ -295,8 +319,7 @@ fn pbkdf2_hmac_sha256_into_with_limits(
     let mut next_u = ScrubBuf::<SHA256_DIGEST_LEN>::zeroed();
     let mut t = ScrubBuf::<SHA256_DIGEST_LEN>::zeroed();
 
-    for (chunk_idx, chunk) in out.chunks_mut(SHA256_DIGEST_LEN).enumerate() {
-        let block_index = u32::try_from(chunk_idx + 1).map_err(|_| KdfError::OutputTooLong)?;
+    for (block_index, chunk) in (1..=blocks).zip(out.chunks_mut(SHA256_DIGEST_LEN)) {
         let counter_be = block_index.to_be_bytes();
         if let Err(err) = prf.mac_parts_into(&[salt, &counter_be], &mut u.0) {
             scrub_bytes(out);
@@ -319,6 +342,87 @@ fn pbkdf2_hmac_sha256_into_with_limits(
     }
 
     Ok(())
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    #[kani::solver(cadical)]
+    fn kani_pbkdf2_block_count_and_output_limit_enforced() {
+        // 1. Prove exact RFC 8018 §5.2 block-count and limit specification across the full
+        //    64-bit `usize` and 32-bit `u32` domains (including `u32::MAX * 32` and overflow).
+        let any_iterations: u32 = kani::any();
+        let any_out_len: usize = kani::any();
+        let any_max_blocks: u32 = kani::any();
+        let validated = validate_pbkdf2_params(any_iterations, any_out_len, any_max_blocks);
+        if any_iterations == 0 {
+            assert_eq!(validated, Err(KdfError::ZeroIterations));
+            kani::cover!(any_out_len > 0);
+        } else if any_out_len == 0 {
+            assert_eq!(validated, Err(KdfError::EmptyOutput));
+            kani::cover!(any_max_blocks > 0);
+        } else {
+            let max_allowed_bytes = u128::from(any_max_blocks) * (SHA256_DIGEST_LEN as u128);
+            if (any_out_len as u128) > max_allowed_bytes {
+                assert_eq!(validated, Err(KdfError::OutputTooLong));
+                kani::cover!(any_max_blocks == MAX_PBKDF2_SHA256_BLOCKS);
+                kani::cover!(any_max_blocks == 2 && any_out_len == 65);
+            } else {
+                let expected_blocks = any_out_len.div_ceil(SHA256_DIGEST_LEN);
+                assert_eq!(validated, Ok(expected_blocks as u32));
+                assert!(expected_blocks >= 1);
+                assert!(
+                    (expected_blocks as u128) * (SHA256_DIGEST_LEN as u128) >= any_out_len as u128
+                );
+                assert!(
+                    ((expected_blocks - 1) as u128) * (SHA256_DIGEST_LEN as u128)
+                        < any_out_len as u128
+                );
+                kani::cover!(any_max_blocks == 2 && any_out_len == 64);
+                kani::cover!(any_max_blocks == MAX_PBKDF2_SHA256_BLOCKS && any_out_len == 32);
+            }
+        }
+
+        // 2. Prove `pbkdf2_hmac_sha256_into_with_limits` fails closed before PRF execution and
+        //    leaves every byte of `out` unmodified on every upfront validation rejection.
+        let out_len: usize = kani::any();
+        let max_blocks: u32 = kani::any();
+        let iterations: u32 = kani::any();
+        kani::assume(out_len <= 65);
+        kani::assume(max_blocks <= 2);
+        kani::assume(
+            iterations == 0
+                || out_len == 0
+                || out_len.div_ceil(SHA256_DIGEST_LEN) > (max_blocks as usize),
+        );
+
+        let mut buf = [0xAAu8; 65];
+        let out = &mut buf[..out_len];
+        let res = pbkdf2_hmac_sha256_into_with_limits(
+            b"p",
+            b"s",
+            iterations,
+            out,
+            max_blocks,
+            MAX_SHA256_BYTES,
+        );
+        if iterations == 0 {
+            assert_eq!(res, Err(KdfError::ZeroIterations));
+        } else if out_len == 0 {
+            assert_eq!(res, Err(KdfError::EmptyOutput));
+        } else {
+            assert_eq!(res, Err(KdfError::OutputTooLong));
+        }
+        if out_len > 0 {
+            let probe: usize = kani::any();
+            kani::assume(probe < out_len);
+            assert_eq!(out[probe], 0xAA);
+        }
+        kani::cover!(res == Err(KdfError::OutputTooLong) && out_len == 65 && max_blocks == 2);
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use munio_contracts::envelope_frame::MAX_LP_LEN;
+use munio_crypto::scrub::ct_eq_slices;
 
 #[cfg(any(test, feature = "scrub-observer"))]
 std::thread_local! {
@@ -45,15 +46,6 @@ pub fn scrub_bytes(bytes: &mut [u8]) {
         let (calls, total_bytes) = stats.get();
         stats.set((calls + 1, total_bytes + bytes.len()));
     });
-}
-
-/// Compare two byte slices in constant time with respect to their contents when lengths match.
-///
-/// Returns `false` if lengths differ; otherwise XOR-accumulates every byte pair without
-/// short-circuiting on the first mismatch.
-#[must_use]
-pub fn ct_eq_slices(a: &[u8], b: &[u8]) -> bool {
-    munio_crypto::scrub::ct_eq_slices(a, b)
 }
 
 /// Fixed-size secret byte array that redacts `Debug` output, forbids implicit `Copy`/`Clone`, and
@@ -320,39 +312,6 @@ impl Drop for SecretVec {
     }
 }
 
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(10)]
-    #[kani::solver(cadical)]
-    fn kani_ct_eq_matches_byte_equality() {
-        let len_a: usize = kani::any();
-        let len_b: usize = kani::any();
-        kani::assume(len_a <= 8 && len_b <= 8);
-        let mut a = [0u8; 8];
-        let mut b = [0u8; 8];
-        let mut i = 0;
-        while i < len_a {
-            a[i] = kani::any();
-            i += 1;
-        }
-        let mut j = 0;
-        while j < len_b {
-            b[j] = kani::any();
-            j += 1;
-        }
-        let sa = &a[..len_a];
-        let sb = &b[..len_b];
-        let eq = ct_eq_slices(sa, sb);
-        assert_eq!(eq, sa == sb);
-        kani::cover!(eq && len_a > 0);
-        kani::cover!(!eq && len_a == len_b);
-        kani::cover!(!eq && len_a != len_b);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -388,11 +347,6 @@ mod tests {
         assert!(!v1.ct_eq(&v3));
         assert!(!v1.ct_eq(&v4));
         assert_eq!(format!("{v1:?}"), "SecretVec([REDACTED; 3])");
-
-        assert!(ct_eq_slices(b"", b""));
-        assert!(ct_eq_slices(b"abc", b"abc"));
-        assert!(!ct_eq_slices(b"abc", b"abd"));
-        assert!(!ct_eq_slices(b"abc", b"ab"));
 
         TEST_SCRUB_STATS.with(|stats| stats.set((0, 0)));
         {

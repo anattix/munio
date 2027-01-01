@@ -1,7 +1,8 @@
 //! External Known Answer Tests (KATs) for `munio_crypto::kdf`.
 //!
-//! Vectors are loaded from `tests/fixtures/pbkdf2_hmac_sha256_kat.tsv` so standardized public
-//! RFC 6070 / OpenSSL / RFC 7677 test data stays cleanly separated from source code.
+//! Vectors are loaded from `tests/fixtures/pbkdf2_hmac_sha256_kat.tsv`, covering OpenSSL
+//! PBKDF2-HMAC-SHA-256 vectors (RFC 6070 inputs, HMAC-SHA-256 PRF), the RFC 7677 §3 SCRAM-SHA-256
+//! example, and edge-case extension vectors (empty inputs and >64-byte password/salt).
 
 use std::fmt::Write as _;
 use std::fs;

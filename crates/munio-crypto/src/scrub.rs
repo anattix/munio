@@ -55,6 +55,39 @@ pub fn ct_eq_slices(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::ct_eq_slices;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::solver(cadical)]
+    fn kani_ct_eq_matches_byte_equality() {
+        let len_a: usize = kani::any();
+        let len_b: usize = kani::any();
+        kani::assume(len_a <= 8 && len_b <= 8);
+        let mut a = [0u8; 8];
+        let mut b = [0u8; 8];
+        let mut i = 0;
+        while i < len_a {
+            a[i] = kani::any();
+            i += 1;
+        }
+        let mut j = 0;
+        while j < len_b {
+            b[j] = kani::any();
+            j += 1;
+        }
+        let sa = &a[..len_a];
+        let sb = &b[..len_b];
+        let eq = ct_eq_slices(sa, sb);
+        assert_eq!(eq, sa == sb);
+        kani::cover!(eq && len_a > 0);
+        kani::cover!(!eq && len_a == len_b);
+        kani::cover!(!eq && len_a != len_b);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ct_eq_slices, scrub_bytes};
