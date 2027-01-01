@@ -56,6 +56,7 @@ mod tests {
         StopGateLimitation,
     };
     use munio_crypto::roles::SignatureVerifier;
+    use munio_crypto::scrub::ct_eq_slices;
     use munio_crypto::verify::{
         GovernanceTrustRootEntry, GovernanceTrustRootRegister, TrustedComponentKey,
     };
@@ -74,7 +75,7 @@ mod tests {
         encode_protected_envelope_attestation_subject, encode_protected_envelope_header,
         verify_custody_attested_protected_envelope,
     };
-    use munio_custody::secret::{SecretBytes, SecretVec, ct_eq_slices};
+    use munio_custody::secret::{SecretBytes, SecretVec};
     use munio_custody::sign::{
         CustodySignError, SignatureSigner, SigningComponentKey, sign_cosignature_envelope,
     };

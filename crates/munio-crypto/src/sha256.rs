@@ -100,6 +100,11 @@ pub(crate) fn checked_sha256_length_within(
 }
 
 /// Streaming FIPS 180-4 SHA-256 hasher.
+///
+/// Clears completed staging blocks immediately after compression and performs best-effort
+/// safe-Rust scrubbing of its internal chaining state and staging buffer on drop (`fill(0)` +
+/// [`core::hint::black_box`], without volatile guarantees against compiler optimization or stack
+/// copies under `#![forbid(unsafe_code)]`).
 #[derive(Clone)]
 pub(crate) struct Sha256Hasher {
     state: [u32; 8],
@@ -108,6 +113,21 @@ pub(crate) struct Sha256Hasher {
     total_bytes: u64,
     max_bytes: u64,
     overflowed: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SHA256_DROP_SCRUBS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_sha256_drop_scrubs() {
+    TEST_SHA256_DROP_SCRUBS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_sha256_drop_scrubs() -> usize {
+    TEST_SHA256_DROP_SCRUBS.with(core::cell::Cell::get)
 }
 
 impl core::fmt::Debug for Sha256Hasher {
@@ -135,6 +155,16 @@ impl Sha256Hasher {
         }
     }
 
+    fn scrub(&mut self) {
+        self.state.fill(0);
+        self.buffer.fill(0);
+        self.buffer_len = 0;
+        self.total_bytes = 0;
+        let _ = core::hint::black_box((&self.state, &self.buffer));
+        #[cfg(test)]
+        TEST_SHA256_DROP_SCRUBS.with(|count| count.set(count.get() + 1));
+    }
+
     pub(crate) fn try_update(&mut self, mut data: &[u8]) -> Result<(), DigestError> {
         if self.overflowed {
             return Err(DigestError::InputTooLong);
@@ -154,28 +184,25 @@ impl Sha256Hasher {
             data = &data[take..];
 
             if self.buffer_len == 64 {
-                let block = self.buffer;
-                compress(&mut self.state, &block);
+                compress(&mut self.state, &self.buffer);
                 self.buffer.fill(0);
                 self.buffer_len = 0;
             }
         }
 
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            compress(&mut self.state, &block);
-            data = &data[64..];
+        let (blocks, remainder) = data.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut self.state, block);
         }
 
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffer_len = data.len();
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
         }
         Ok(())
     }
 
-    pub(crate) fn try_finalize(mut self) -> Result<[u8; 32], DigestError> {
+    pub(crate) fn try_finalize_into(mut self, out: &mut [u8; 32]) -> Result<(), DigestError> {
         if self.overflowed {
             return Err(DigestError::InputTooLong);
         }
@@ -189,8 +216,7 @@ impl Sha256Hasher {
 
         if self.buffer_len > 56 {
             self.buffer[self.buffer_len..64].fill(0);
-            let block = self.buffer;
-            compress(&mut self.state, &block);
+            compress(&mut self.state, &self.buffer);
             self.buffer.fill(0);
             self.buffer_len = 0;
         } else {
@@ -198,16 +224,24 @@ impl Sha256Hasher {
         }
 
         self.buffer[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let block = self.buffer;
-        compress(&mut self.state, &block);
-        self.buffer.fill(0);
-        self.buffer_len = 0;
+        compress(&mut self.state, &self.buffer);
 
-        let mut out = [0u8; 32];
         for (idx, word) in self.state.iter().enumerate() {
             out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
+        Ok(())
+    }
+
+    pub(crate) fn try_finalize(self) -> Result<[u8; 32], DigestError> {
+        let mut out = [0u8; 32];
+        self.try_finalize_into(&mut out)?;
         Ok(out)
+    }
+}
+
+impl Drop for Sha256Hasher {
+    fn drop(&mut self) {
+        self.scrub();
     }
 }
 
@@ -257,6 +291,8 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+    w.fill(0);
+    let _ = core::hint::black_box(&w);
 }
 
 #[cfg(test)]
@@ -314,6 +350,41 @@ mod tests {
         assert_eq!(hasher.buffer_len, 5);
         assert_eq!(&hasher.buffer[..5], &[0x5Au8; 5]);
         assert_eq!(&hasher.buffer[5..], &[0u8; 59]);
+        Ok(())
+    }
+
+    #[test]
+    fn sha256_scrubs_state_on_drop_and_finalize_into() -> Result<(), DigestError> {
+        let mut hasher = Sha256Hasher::new();
+        hasher.try_update(b"secret-material")?;
+        assert_ne!(hasher.buffer_len, 0);
+        assert_ne!(hasher.total_bytes, 0);
+        hasher.scrub();
+        assert_eq!(hasher.state, [0u32; 8]);
+        assert_eq!(hasher.buffer, [0u8; 64]);
+        assert_eq!(hasher.buffer_len, 0);
+        assert_eq!(hasher.total_bytes, 0);
+
+        reset_test_sha256_drop_scrubs();
+        {
+            let mut h256 = Sha256Hasher::new();
+            h256.try_update(b"abc")?;
+            let mut out256 = [0u8; 32];
+            h256.try_finalize_into(&mut out256)?;
+            let mut h256_ref = Sha256Hasher::new();
+            h256_ref.try_update(b"abc")?;
+            assert_eq!(out256, h256_ref.try_finalize()?);
+        }
+        assert_eq!(test_sha256_drop_scrubs(), 2);
+
+        let mut failing = Sha256Hasher::with_max_bytes(2);
+        assert_eq!(failing.try_update(b"abc"), Err(DigestError::InputTooLong));
+        let mut untouched = [0xAAu8; 32];
+        assert_eq!(
+            failing.try_finalize_into(&mut untouched),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(untouched, [0xAAu8; 32]);
         Ok(())
     }
 }
