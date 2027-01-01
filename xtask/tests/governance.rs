@@ -799,6 +799,8 @@ fn is_process_alive(pid: &str) -> Result<bool, String> {
 #[cfg(unix)]
 const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/cli.rs",
+    "xtask/src/deps_age.rs",
+    "xtask/src/toml_doc.rs",
     "xtask/src/policy/mod.rs",
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/matrix.rs",

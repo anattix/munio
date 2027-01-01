@@ -2,7 +2,7 @@
 //!
 //! This crate root is thin dispatch glue (`ADR-0006`); all CLI parsing and validation decisions
 //! live in the mutation- and coverage-gated decision modules
-//! (`cli`, `policy`, `hygiene`, `evidence`, `mutants`, `supervisor`).
+//! (`cli`, `deps_age`, `policy`, `hygiene`, `evidence`, `mutants`, `supervisor`, `toml_doc`).
 //!
 //! # Example
 //!
@@ -24,12 +24,14 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod cli;
+pub(crate) mod deps_age;
 pub(crate) mod evidence;
 pub(crate) mod hygiene;
 pub(crate) mod mutants;
 pub(crate) mod policy;
 pub(crate) mod quality;
 pub(crate) mod supervisor;
+pub(crate) mod toml_doc;
 
 /// Typed error returned by [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +185,31 @@ fn run_deps_update(args: &[String]) -> Result<(), XtaskError> {
     Ok(())
 }
 
+fn run_deps_age(args: &[String]) -> Result<(), XtaskError> {
+    let default_root = default_repo_root();
+    let parsed = cli::parse_deps_age_args(args, &default_root).map_err(XtaskError::new)?;
+    match parsed.mode {
+        cli::DepsAgeMode::Provision { pubtimes_out } => {
+            let out_path = cli::resolve_input_path(&parsed.root, pubtimes_out);
+            deps_age::run_deps_age_provision(&parsed.root, parsed.diff_base, &out_path)
+                .map_err(XtaskError::new)
+        }
+        cli::DepsAgeMode::Check {
+            offline,
+            pubtimes_file,
+        } => {
+            let resolved_pubtimes = pubtimes_file.map(|p| cli::resolve_input_path(&parsed.root, p));
+            deps_age::run_deps_age_check(
+                &parsed.root,
+                parsed.diff_base,
+                offline,
+                resolved_pubtimes.as_deref(),
+            )
+            .map_err(XtaskError::new)
+        }
+    }
+}
+
 fn run_hygiene_cmd(args: &[String]) -> Result<(), XtaskError> {
     let default_root = default_repo_root();
     let parsed = cli::parse_hygiene_args(args, &default_root).map_err(XtaskError::new)?;
@@ -252,6 +279,7 @@ where
         "evidence-check" => run_evidence_check(rest),
         "ruleset-drift" => run_ruleset_drift(rest),
         "deps-update" => run_deps_update(rest),
+        "deps-age" => run_deps_age(rest),
         "ci" => {
             let parsed = cli::parse_ci_args(rest, &default_root).map_err(XtaskError::new)?;
             quality::run_ci(&parsed.root, parsed.tier, parsed.bootstrap_tree_digest)

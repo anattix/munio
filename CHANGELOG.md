@@ -15,6 +15,23 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Dependency minimum publish-age gate (`xtask deps-age`) and shared strict TOML parser
+  (`xtask/src/toml_doc.rs`, `xtask/src/deps_age.rs`, `xtask/src/policy/mod.rs`):**
+  - Added a strict pure-Rust TOML v1.0 document parser (`xtask/src/toml_doc.rs`) supporting
+    basic/literal/multiline strings, arrays, inline tables, nested and dotted keys, tables, and
+    arrays of tables, alongside UTC civil-date and RFC 3339 timestamp conversion helpers.
+  - Added the decoupled `cargo xtask deps-age` subcommand supporting
+    `--provision --diff-base <rev> --pubtimes-out <path>` and
+    `--check --diff-base <rev> [--offline] [--pubtimes-file <path>]` so CI can separate online
+    publish-time resolution from offline (`network = "none"`) gate evaluation. Both phases diff
+    `Cargo.lock` first and short-circuit with zero network or governance reads when no crates.io
+    registry package is added or version-changed, while rejecting git and alternate-registry
+    sources fail-closed.
+  - Extended `governance/exceptions.toml` validation to support time-bounded (`<= 14` days),
+    RustSec-backed `kind = "dependency-age"` exceptions authorized by registered security
+    authorizers with independent two-person renewal enforcement, reading thresholds and active
+    exceptions strictly from `--diff-base` during `deps-age --check` without evaluating candidate
+    filesystem paths or unrelated `review_by` deadlines.
 - **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
   confinement (`xtask`, `.github/workflows/ci.yml`):**
   - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured

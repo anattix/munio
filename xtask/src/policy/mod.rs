@@ -1509,7 +1509,7 @@ pub(crate) fn validate_gate_network_declarations(gates_toml: &str) -> Result<(),
     Ok(())
 }
 
-fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
+pub(crate) fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1568,9 +1568,12 @@ pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
     Ok((year, month, day))
 }
 
+const MAX_DEPENDENCY_AGE_EXCEPTION_DAYS: u64 = 14;
+
 #[derive(Default)]
 struct GovernanceExceptionDraft {
     id: Option<String>,
+    kind: Option<String>,
     status: Option<String>,
     owner: Option<String>,
     scope: Option<Vec<String>>,
@@ -1578,6 +1581,29 @@ struct GovernanceExceptionDraft {
     risk: Option<String>,
     compensating_controls: Option<Vec<String>>,
     review_by: Option<String>,
+    package: Option<String>,
+    version: Option<String>,
+    advisory: Option<String>,
+    approved_by: Option<String>,
+    issued_at: Option<String>,
+    expires: Option<String>,
+    renewed_from: Option<String>,
+    renewal_approved_by: Option<String>,
+}
+
+/// Validated `kind = "dependency-age"` governance exception granting a bounded, RustSec-backed
+/// minimum-publish-age exemption for an exact `(package, version)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedDependencyAgeException {
+    pub(crate) id: String,
+    pub(crate) package: String,
+    pub(crate) version: String,
+    pub(crate) advisory: String,
+    pub(crate) approved_by: String,
+    pub(crate) issued_at: (u32, u32, u32),
+    pub(crate) expires: (u32, u32, u32),
+    pub(crate) renewed_from: Option<String>,
+    pub(crate) renewal_approved_by: Option<String>,
 }
 
 /// Validated governance exception record parsed once by [`validate_governance_exceptions`] and
@@ -1588,6 +1614,151 @@ pub(crate) struct ValidatedGovernanceException {
     pub(crate) status: String,
     pub(crate) scope: Vec<String>,
     pub(crate) vet_exemptions: Vec<(String, String)>,
+    pub(crate) dependency_age: Option<ValidatedDependencyAgeException>,
+}
+
+fn is_valid_rustsec_advisory(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("RUSTSEC-") else {
+        return false;
+    };
+    let Some((year, num)) = rest.split_once('-') else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && num.len() == 4
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_dependency_age_package(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_dependency_age_version(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_digit()
+        && !raw.contains("..")
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+fn resolve_security_authorizer(
+    raw: &str,
+    identities: &crate::evidence::IdentityRegistry,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("unregistered-dependency-age-approver".to_owned());
+    }
+    if let Some(canonical) = identities
+        .registered_security_authorizers
+        .iter()
+        .find(|id| id.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(canonical.clone());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    for canonical in &identities.registered_security_authorizers {
+        if identities
+            .identity_aliases
+            .get(canonical)
+            .is_some_and(|aliases| aliases.contains(&lowered))
+        {
+            return Ok(canonical.clone());
+        }
+    }
+    Err("unregistered-dependency-age-approver".to_owned())
+}
+
+fn validate_dependency_age_fields(
+    id: String,
+    draft: GovernanceExceptionDraft,
+    identities: &crate::evidence::IdentityRegistry,
+    today_utc: (u32, u32, u32),
+    allow_expired_as_inactive: bool,
+) -> Result<Option<ValidatedDependencyAgeException>, String> {
+    if draft.status.is_some()
+        || draft.owner.is_some()
+        || draft.scope.is_some()
+        || draft.vet_exemptions.is_some()
+        || draft.risk.is_some()
+        || draft.compensating_controls.is_some()
+        || draft.review_by.is_some()
+    {
+        return Err("malformed-governance-exception".to_owned());
+    }
+    let package = draft
+        .package
+        .filter(|s| is_valid_dependency_age_package(s))
+        .ok_or_else(|| "invalid-dependency-age-package".to_owned())?;
+    let version = draft
+        .version
+        .filter(|s| is_valid_dependency_age_version(s))
+        .ok_or_else(|| "invalid-dependency-age-version".to_owned())?;
+    let advisory = draft
+        .advisory
+        .filter(|s| is_valid_rustsec_advisory(s))
+        .ok_or_else(|| "invalid-dependency-age-advisory".to_owned())?;
+    let raw_approved_by = draft
+        .approved_by
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    let approved_by = resolve_security_authorizer(&raw_approved_by, identities)?;
+    let issued_raw = draft
+        .issued_at
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    let expires_raw = draft
+        .expires
+        .ok_or_else(|| "malformed-governance-exception".to_owned())?;
+    let issued_at = parse_iso_date_ymd(&issued_raw)?;
+    let expires = parse_iso_date_ymd(&expires_raw)?;
+    let issued_days = crate::toml_doc::days_from_civil_utc(issued_at.0, issued_at.1, issued_at.2)
+        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+    let expires_days = crate::toml_doc::days_from_civil_utc(expires.0, expires.1, expires.2)
+        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+    if expires_days <= issued_days
+        || (expires_days - issued_days) > MAX_DEPENDENCY_AGE_EXCEPTION_DAYS
+    {
+        return Err("invalid-dependency-age-exception-window".to_owned());
+    }
+    let (renewed_from, renewal_approved_by) = match (draft.renewed_from, draft.renewal_approved_by)
+    {
+        (None, None) => (None, None),
+        (Some(prev_id), Some(raw_renewer)) => {
+            if prev_id.trim().is_empty() || prev_id == id {
+                return Err("invalid-dependency-age-renewal".to_owned());
+            }
+            let renewer = resolve_security_authorizer(&raw_renewer, identities)?;
+            if renewer == approved_by {
+                return Err("dependency-age-renewal-same-approver".to_owned());
+            }
+            (Some(prev_id), Some(renewer))
+        }
+        _ => return Err("incomplete-dependency-age-renewal".to_owned()),
+    };
+    if expires < today_utc {
+        if allow_expired_as_inactive {
+            return Ok(None);
+        }
+        return Err("expired-dependency-age-exception".to_owned());
+    }
+    Ok(Some(ValidatedDependencyAgeException {
+        id,
+        package,
+        version,
+        advisory,
+        approved_by,
+        issued_at,
+        expires,
+        renewed_from,
+        renewal_approved_by,
+    }))
 }
 
 fn parse_vet_exemption_spec(raw: &str) -> Result<(String, String), String> {
@@ -1608,15 +1779,51 @@ fn finalize_governance_exception(
     draft: GovernanceExceptionDraft,
     repo_root: &Path,
     registered_roles: &BTreeSet<String>,
+    identities_toml: &str,
+    cached_identities: &mut Option<crate::evidence::IdentityRegistry>,
     seen_ids: &mut BTreeSet<String>,
     today_utc: (u32, u32, u32),
 ) -> Result<ValidatedGovernanceException, String> {
     let id = draft
         .id
+        .clone()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "malformed-governance-exception".to_owned())?;
     if !seen_ids.insert(id.clone()) {
         return Err("duplicate-governance-exception-id".to_owned());
+    }
+    if let Some(kind) = draft.kind.as_deref() {
+        if kind != "dependency-age" {
+            return Err("invalid-governance-exception-kind".to_owned());
+        }
+        let identities = match cached_identities {
+            Some(existing) => existing,
+            None => {
+                let parsed = crate::evidence::parse_identity_registry(identities_toml)?;
+                cached_identities.insert(parsed)
+            }
+        };
+        let dep_age =
+            validate_dependency_age_fields(id.clone(), draft, identities, today_utc, false)?
+                .ok_or_else(|| "expired-dependency-age-exception".to_owned())?;
+        return Ok(ValidatedGovernanceException {
+            id,
+            status: "accepted".to_owned(),
+            scope: Vec::new(),
+            vet_exemptions: Vec::new(),
+            dependency_age: Some(dep_age),
+        });
+    }
+    if draft.package.is_some()
+        || draft.version.is_some()
+        || draft.advisory.is_some()
+        || draft.approved_by.is_some()
+        || draft.issued_at.is_some()
+        || draft.expires.is_some()
+        || draft.renewed_from.is_some()
+        || draft.renewal_approved_by.is_some()
+    {
+        return Err("malformed-governance-exception".to_owned());
     }
     let status = draft
         .status
@@ -1684,7 +1891,94 @@ fn finalize_governance_exception(
         status,
         scope,
         vet_exemptions: parsed_vet_exemptions,
+        dependency_age: None,
     })
+}
+
+/// Extract and validate active `kind = "dependency-age"` exceptions from a base-revision
+/// `governance/exceptions.toml` document without inspecting candidate filesystem `scope` paths or
+/// unrelated standard exception `review_by` deadlines.
+///
+/// Expired `dependency-age` exceptions in the base document are omitted as inactive so stale
+/// entries do not break unrelated pull requests, whereas malformed entries, unknown `kind` values,
+/// duplicate IDs, unregistered approvers, invalid windows, or malformed renewal pairs fail closed.
+pub(crate) fn extract_active_dependency_age_exceptions(
+    exceptions_toml: &str,
+    identities_toml: &str,
+    today_utc: (u32, u32, u32),
+) -> Result<Vec<ValidatedDependencyAgeException>, String> {
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let root = parse_toml_document(exceptions_toml)
+        .map_err(|_| "malformed-governance-exception".to_owned())?;
+    let Some(TomlValue::Integer(1)) = root.get("schema_version") else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    for key in root.keys() {
+        if key != "schema_version" && key != "exceptions" {
+            return Err("malformed-governance-exception".to_owned());
+        }
+    }
+    let Some(raw_entries) = root.get("exceptions") else {
+        return Ok(Vec::new());
+    };
+    let TomlValue::Array(entries) = raw_entries else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
+    let mut seen_ids = BTreeSet::new();
+    let mut active = Vec::new();
+    for entry_val in entries {
+        let TomlValue::Table(table) = entry_val else {
+            return Err("malformed-governance-exception".to_owned());
+        };
+        let id = match table.get("id") {
+            Some(TomlValue::String(s)) if !s.trim().is_empty() => s.clone(),
+            _ => return Err("malformed-governance-exception".to_owned()),
+        };
+        if !seen_ids.insert(id.clone()) {
+            return Err("duplicate-governance-exception-id".to_owned());
+        }
+        match table.get("kind") {
+            None => continue,
+            Some(TomlValue::String(kind)) if kind == "dependency-age" => {}
+            Some(TomlValue::String(_)) => {
+                return Err("invalid-governance-exception-kind".to_owned());
+            }
+            Some(_) => return Err("malformed-governance-exception".to_owned()),
+        }
+        let mut draft = GovernanceExceptionDraft::default();
+        for (k, v) in table {
+            if k == "id" || k == "kind" {
+                continue;
+            }
+            let TomlValue::String(s) = v else {
+                return Err("malformed-governance-exception".to_owned());
+            };
+            match k.as_str() {
+                "package" => draft.package = Some(s.clone()),
+                "version" => draft.version = Some(s.clone()),
+                "advisory" => draft.advisory = Some(s.clone()),
+                "approved_by" => draft.approved_by = Some(s.clone()),
+                "issued_at" => draft.issued_at = Some(s.clone()),
+                "expires" => draft.expires = Some(s.clone()),
+                "renewed_from" => draft.renewed_from = Some(s.clone()),
+                "renewal_approved_by" => draft.renewal_approved_by = Some(s.clone()),
+                _ => return Err("malformed-governance-exception".to_owned()),
+            }
+        }
+        let identities = match &cached_identities {
+            Some(existing) => existing,
+            None => {
+                let parsed = crate::evidence::parse_identity_registry(identities_toml)?;
+                cached_identities.insert(parsed)
+            }
+        };
+        if let Some(exc) = validate_dependency_age_fields(id, draft, identities, today_utc, true)? {
+            active.push(exc);
+        }
+    }
+    Ok(active)
 }
 
 #[derive(Clone, Copy)]
@@ -1709,6 +2003,7 @@ pub(crate) fn validate_governance_exceptions(
         .collect();
     let mut schema_version_ok = false;
     let mut current: Option<GovernanceExceptionDraft> = None;
+    let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
     let mut seen_ids = BTreeSet::new();
     let mut validated = Vec::new();
     let mut active_array_field: Option<ExceptionArrayField> = None;
@@ -1746,6 +2041,8 @@ pub(crate) fn validate_governance_exceptions(
                     prev,
                     repo_root,
                     &registered_roles,
+                    identities_toml,
+                    &mut cached_identities,
                     &mut seen_ids,
                     today_utc,
                 )?);
@@ -1772,16 +2069,38 @@ pub(crate) fn validate_governance_exceptions(
             return Err("malformed-governance-exception".to_owned());
         };
         match key {
-            "id" | "status" | "owner" | "risk" | "review_by" => {
+            "id"
+            | "kind"
+            | "status"
+            | "owner"
+            | "risk"
+            | "review_by"
+            | "package"
+            | "version"
+            | "advisory"
+            | "approved_by"
+            | "issued_at"
+            | "expires"
+            | "renewed_from"
+            | "renewal_approved_by" => {
                 let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
                     return Err("malformed-governance-exception".to_owned());
                 };
                 let slot = match key {
                     "id" => &mut draft.id,
+                    "kind" => &mut draft.kind,
                     "status" => &mut draft.status,
                     "owner" => &mut draft.owner,
                     "risk" => &mut draft.risk,
                     "review_by" => &mut draft.review_by,
+                    "package" => &mut draft.package,
+                    "version" => &mut draft.version,
+                    "advisory" => &mut draft.advisory,
+                    "approved_by" => &mut draft.approved_by,
+                    "issued_at" => &mut draft.issued_at,
+                    "expires" => &mut draft.expires,
+                    "renewed_from" => &mut draft.renewed_from,
+                    "renewal_approved_by" => &mut draft.renewal_approved_by,
                     _ => return Err("malformed-governance-exception".to_owned()),
                 };
                 if slot.is_some() {
@@ -1826,6 +2145,8 @@ pub(crate) fn validate_governance_exceptions(
             last,
             repo_root,
             &registered_roles,
+            identities_toml,
+            &mut cached_identities,
             &mut seen_ids,
             today_utc,
         )?);
@@ -6957,5 +7278,270 @@ notes = "Delta review completed."
             validate_identity_separation(&dup_perms),
             Err("duplicate-metadata-publisher-permission".to_owned())
         );
+    }
+
+    #[test]
+    fn dependency_age_governance_exceptions_validate_and_extract_strictly() -> Result<(), String> {
+        let identities = "\
+schema_version = 1
+
+[roles]
+registered = [\"lead\", \"security\"]
+
+[security_authorizers]
+registered = [\"sec_01\", \"sec_02\"]
+
+[security_authorizers.aliases]
+sec_01 = [\"sec1@example.org\"]
+sec_02 = [\"sec2@example.org\"]
+";
+        let valid_dep = "\
+schema_version = 1
+
+[[exceptions]]
+id = \"dep-age-1\"
+kind = \"dependency-age\"
+package = \"bitflags\"
+version = \"2.13.2-rc.1+build\"
+advisory = \"RUSTSEC-2026-0042\"
+approved_by = \"sec1@example.org\"
+issued_at = \"2026-09-01\"
+expires = \"2026-09-15\"
+";
+        let validated =
+            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 15))?;
+        assert_eq!(validated.len(), 1);
+        assert_eq!(
+            validated[0].dependency_age,
+            Some(ValidatedDependencyAgeException {
+                id: "dep-age-1".to_owned(),
+                package: "bitflags".to_owned(),
+                version: "2.13.2-rc.1+build".to_owned(),
+                advisory: "RUSTSEC-2026-0042".to_owned(),
+                approved_by: "sec_01".to_owned(),
+                issued_at: (2026, 9, 1),
+                expires: (2026, 9, 15),
+                renewed_from: None,
+                renewal_approved_by: None,
+            })
+        );
+
+        let renewed = "\
+schema_version = 1
+
+[[exceptions]]
+id = \"dep-age-2\"
+kind = \"dependency-age\"
+package = \"bitflags\"
+version = \"2.13.2\"
+advisory = \"RUSTSEC-2026-0042\"
+approved_by = \"SEC_01\"
+issued_at = \"2026-09-15\"
+expires = \"2026-09-29\"
+renewed_from = \"dep-age-1\"
+renewal_approved_by = \"sec2@example.org\"
+";
+        let extracted_renewed =
+            extract_active_dependency_age_exceptions(renewed, identities, (2026, 9, 20))?;
+        assert_eq!(extracted_renewed.len(), 1);
+        assert_eq!(extracted_renewed[0].approved_by, "sec_01");
+        assert_eq!(
+            extracted_renewed[0].renewed_from.as_deref(),
+            Some("dep-age-1")
+        );
+        assert_eq!(
+            extracted_renewed[0].renewal_approved_by.as_deref(),
+            Some("sec_02")
+        );
+
+        // Expired entry fails `validate_governance_exceptions` (policy-check) but is omitted as
+        // inactive by `extract_active_dependency_age_exceptions`.
+        assert_eq!(
+            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 16)),
+            Err("expired-dependency-age-exception".to_owned())
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 16)),
+            Ok(Vec::new())
+        );
+
+        // Empty exceptions table succeeds in extractor.
+        assert_eq!(
+            extract_active_dependency_age_exceptions(
+                "schema_version = 1\n",
+                identities,
+                (2026, 9, 10)
+            ),
+            Ok(Vec::new())
+        );
+
+        // Standard exception with deleted path and overdue review_by is skipped by extractor
+        // while active dependency-age exception is returned.
+        let mixed = "\
+schema_version = 1
+
+[[exceptions]]
+id = \"std-overdue-deleted\"
+status = \"accepted\"
+owner = \"lead\"
+scope = [\"nonexistent/path/removed.rs\"]
+risk = \"low\"
+compensating_controls = [\"ctrl\"]
+review_by = \"2024-01-01\"
+
+[[exceptions]]
+id = \"dep-age-active\"
+kind = \"dependency-age\"
+package = \"errno\"
+version = \"0.3.15\"
+advisory = \"RUSTSEC-2026-0099\"
+approved_by = \"sec_02\"
+issued_at = \"2026-09-01\"
+expires = \"2026-09-10\"
+";
+        let extracted_mixed =
+            extract_active_dependency_age_exceptions(mixed, identities, (2026, 9, 5))?;
+        assert_eq!(extracted_mixed.len(), 1);
+        assert_eq!(extracted_mixed[0].id, "dep-age-active");
+
+        // Error branches across both validators.
+        for (doc, expected) in [
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"bad-kind\"\nkind = \"other\"\n",
+                "invalid-governance-exception-kind",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\nstatus = \"accepted\"\npackage = \"a\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "malformed-governance-exception",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"1bad\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "invalid-dependency-age-package",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"v1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "invalid-dependency-age-version",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1..0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "invalid-dependency-age-version",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"CVE-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "invalid-dependency-age-advisory",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "invalid-dependency-age-advisory",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"unknown\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "unregistered-dependency-age-approver",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+                "unregistered-dependency-age-approver",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-10\"\nexpires = \"2026-09-10\"\n",
+                "invalid-dependency-age-exception-window",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-16\"\n",
+                "invalid-dependency-age-exception-window",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-0\"\n",
+                "incomplete-dependency-age-renewal",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewal_approved_by = \"sec_02\"\n",
+                "incomplete-dependency-age-renewal",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-0\"\nrenewal_approved_by = \"sec1@example.org\"\n",
+                "dependency-age-renewal-same-approver",
+            ),
+        ] {
+            assert_eq!(
+                validate_governance_exceptions(Path::new("."), doc, identities, (2026, 9, 5)),
+                Err(expected.to_owned()),
+                "validate_governance_exceptions({doc:?})"
+            );
+            assert_eq!(
+                extract_active_dependency_age_exceptions(doc, identities, (2026, 9, 5)),
+                Err(expected.to_owned()),
+                "extract_active_dependency_age_exceptions({doc:?})"
+            );
+        }
+
+        // Package name validation distinguishes `_` from other punctuation.
+        assert!(is_valid_dependency_age_package("my_crate-1"));
+        assert!(!is_valid_dependency_age_package("my.crate"));
+        assert!(!is_valid_dependency_age_package(""));
+
+        // Every standard-exception-only field is forbidden on a `dependency-age` exception.
+        for extra_field in [
+            "status = \"accepted\"",
+            "owner = \"lead\"",
+            "scope = [\"Cargo.toml\"]",
+            "vet_exemptions = [\"foo:1.0.0\"]",
+            "risk = \"low\"",
+            "compensating_controls = [\"ctrl\"]",
+            "review_by = \"2027-01-01\"",
+        ] {
+            let doc = format!(
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-x\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n{extra_field}\n"
+            );
+            assert_eq!(
+                validate_governance_exceptions(Path::new("."), &doc, identities, (2026, 9, 5)),
+                Err("malformed-governance-exception".to_owned()),
+                "expected malformed for dependency-age with {extra_field}"
+            );
+        }
+
+        // Every dependency-age-only field is forbidden on a standard exception.
+        for extra_field in [
+            "package = \"foo\"",
+            "version = \"1.0.0\"",
+            "advisory = \"RUSTSEC-2026-0001\"",
+            "approved_by = \"sec_01\"",
+            "issued_at = \"2026-09-01\"",
+            "expires = \"2026-09-10\"",
+            "renewed_from = \"dep-0\"",
+            "renewal_approved_by = \"sec_02\"",
+        ] {
+            let doc = format!(
+                "schema_version = 1\n[[exceptions]]\nid = \"std-1\"\nstatus = \"accepted\"\nowner = \"lead\"\nscope = [\"Cargo.toml\"]\nrisk = \"low\"\ncompensating_controls = [\"ctrl\"]\nreview_by = \"2027-01-01\"\n{extra_field}\n"
+            );
+            assert_eq!(
+                validate_governance_exceptions(Path::new("."), &doc, identities, (2026, 9, 5)),
+                Err("malformed-governance-exception".to_owned()),
+                "expected malformed for standard exception with {extra_field}"
+            );
+        }
+
+        // Extractor structural errors.
+        for bad in [
+            "schema_version = 2\n",
+            "schema_version = 1\nextra = 1\n",
+            "schema_version = 1\nexceptions = \"nope\"\n",
+            "schema_version = 1\nexceptions = [1]\n",
+            "schema_version = 1\n[[exceptions]]\nkind = \"dependency-age\"\n",
+            "schema_version = 1\n[[exceptions]]\nid = \"   \"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+            "schema_version = 1\n[[exceptions]]\nid = \"dup\"\nkind = \"dependency-age\"\npackage = \"a\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n[[exceptions]]\nid = \"dup\"\nkind = \"dependency-age\"\npackage = \"b\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n",
+            "schema_version = 1\n[[exceptions]]\nid = \"x\"\nkind = 1\n",
+            "schema_version = 1\n[[exceptions]]\nid = \"x\"\nkind = \"dependency-age\"\npackage = 123\n",
+        ] {
+            assert!(
+                extract_active_dependency_age_exceptions(bad, identities, (2026, 9, 5)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        Ok(())
     }
 }

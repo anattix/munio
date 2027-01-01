@@ -102,6 +102,26 @@ pub(crate) struct NoticeArgs {
     pub(crate) mode: NoticeMode,
 }
 
+/// Operating mode for `xtask deps-age`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DepsAgeMode<'a> {
+    Provision {
+        pubtimes_out: &'a str,
+    },
+    Check {
+        offline: bool,
+        pubtimes_file: Option<&'a str>,
+    },
+}
+
+/// Parsed arguments for `xtask deps-age`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DepsAgeArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) diff_base: &'a str,
+    pub(crate) mode: DepsAgeMode<'a>,
+}
+
 /// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
 pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
     if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -838,6 +858,107 @@ pub(crate) fn parse_notice_args(
 
     Ok(NoticeArgs {
         root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        mode,
+    })
+}
+
+/// Parse arguments for `xtask deps-age` (`--root <dir>`, required `--diff-base <rev>`, and
+/// mutually exclusive `--provision --pubtimes-out <path>` vs
+/// `--check [--offline] [--pubtimes-file <path>]`).
+pub(crate) fn parse_deps_age_args<'a>(
+    args: &'a [String],
+    default_root: &Path,
+) -> Result<DepsAgeArgs<'a>, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut diff_base: Option<&'a str> = None;
+    let mut check = false;
+    let mut provision = false;
+    let mut offline = false;
+    let mut pubtimes_file: Option<&'a str> = None;
+    let mut pubtimes_out: Option<&'a str> = None;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--diff-base" => {
+                if diff_base.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-diff-base-argument")?;
+                validate_git_rev_arg(val)?;
+                diff_base = Some(val);
+            }
+            "--check" => {
+                if check {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                check = true;
+            }
+            "--provision" => {
+                if provision {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                provision = true;
+            }
+            "--offline" => {
+                if offline {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                offline = true;
+            }
+            "--pubtimes-file" => {
+                if pubtimes_file.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                pubtimes_file = Some(next_non_flag(&mut iter, "missing-pubtimes-file-argument")?);
+            }
+            "--pubtimes-out" => {
+                if pubtimes_out.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                pubtimes_out = Some(next_non_flag(&mut iter, "missing-pubtimes-out-argument")?);
+            }
+            _ => return Err("unknown-deps-age-flag".to_owned()),
+        }
+    }
+
+    let mode = match (check, provision) {
+        (true, false) => {
+            if pubtimes_out.is_some() {
+                return Err("pubtimes-out-requires-provision-mode".to_owned());
+            }
+            DepsAgeMode::Check {
+                offline,
+                pubtimes_file,
+            }
+        }
+        (false, true) => {
+            if offline {
+                return Err("offline-requires-check-mode".to_owned());
+            }
+            if pubtimes_file.is_some() {
+                return Err("pubtimes-file-requires-check-mode".to_owned());
+            }
+            let out = pubtimes_out.ok_or_else(|| "missing-pubtimes-out-argument".to_owned())?;
+            DepsAgeMode::Provision { pubtimes_out: out }
+        }
+        (true, true) => return Err("conflicting-deps-age-modes".to_owned()),
+        (false, false) => return Err("missing-deps-age-mode".to_owned()),
+    };
+
+    let diff_base = diff_base.ok_or_else(|| "missing-diff-base-argument".to_owned())?;
+    Ok(DepsAgeArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        diff_base,
         mode,
     })
 }
@@ -1879,6 +2000,209 @@ mod tests {
                 parse_notice_args(&args, def),
                 Err(expected.to_owned()),
                 "notice({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_deps_age_args_enforces_decoupled_modes_and_flags() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_deps_age_args(&vec_s(&["--check", "--diff-base", "origin/main"]), def),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/default"),
+                diff_base: "origin/main",
+                mode: DepsAgeMode::Check {
+                    offline: false,
+                    pubtimes_file: None,
+                },
+            })
+        );
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--root",
+                    "/repo",
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "abcdef1234",
+                    "--pubtimes-file",
+                    "/tmp/pubtimes.json",
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/repo"),
+                diff_base: "abcdef1234",
+                mode: DepsAgeMode::Check {
+                    offline: true,
+                    pubtimes_file: Some("/tmp/pubtimes.json"),
+                },
+            })
+        );
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "origin/main",
+                    "--pubtimes-out",
+                    "/tmp/out.json",
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/default"),
+                diff_base: "origin/main",
+                mode: DepsAgeMode::Provision {
+                    pubtimes_out: "/tmp/out.json",
+                },
+            })
+        );
+
+        for (args, expected) in [
+            (vec_s(&[]), "missing-deps-age-mode"),
+            (vec_s(&["--diff-base", "HEAD"]), "missing-deps-age-mode"),
+            (
+                vec_s(&[
+                    "--check",
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "conflicting-deps-age-modes",
+            ),
+            (vec_s(&["--check"]), "missing-diff-base-argument"),
+            (
+                vec_s(&["--provision", "--pubtimes-out", "/tmp/o.json"]),
+                "missing-diff-base-argument",
+            ),
+            (
+                vec_s(&["--provision", "--diff-base", "HEAD"]),
+                "missing-pubtimes-out-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "pubtimes-out-requires-provision-mode",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "offline-requires-check-mode",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "pubtimes-file-requires-check-mode",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "a..b"]),
+                "invalid-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "-bad"]),
+                "invalid-diff-base-argument",
+            ),
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (vec_s(&["--diff-base"]), "missing-diff-base-argument"),
+            (
+                vec_s(&["--check", "--diff-base", "HEAD", "--pubtimes-file"]),
+                "missing-pubtimes-file-argument",
+            ),
+            (
+                vec_s(&["--provision", "--diff-base", "HEAD", "--pubtimes-out"]),
+                "missing-pubtimes-out-argument",
+            ),
+            (
+                vec_s(&[
+                    "--root",
+                    "/a",
+                    "--root",
+                    "/b",
+                    "--check",
+                    "--diff-base",
+                    "HEAD",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "a", "--diff-base", "b"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--check", "--diff-base", "HEAD"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--offline", "--diff-base", "HEAD"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/a",
+                    "--pubtimes-file",
+                    "/b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/a",
+                    "--pubtimes-out",
+                    "/b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--diff-base", "HEAD", "--bogus"]),
+                "unknown-deps-age-flag",
+            ),
+        ] {
+            assert_eq!(
+                parse_deps_age_args(&args, def),
+                Err(expected.to_owned()),
+                "deps-age({args:?})"
             );
         }
     }
