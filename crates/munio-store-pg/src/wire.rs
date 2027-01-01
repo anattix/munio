@@ -1047,64 +1047,40 @@ impl PgTimeoutStream for TcpStream {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-))]
-const fn is_bsd_peer_closed_timeout_einval(
+/// Normalize a Unix `SO_RCVTIMEO` error when the remote peer has already closed its end.
+///
+/// BSD/Darwin kernels return `EINVAL` from `setsockopt(SO_RCVTIMEO)` on `AF_UNIX` sockets once the
+/// peer has closed its end, even while unread response frames (such as a server `ErrorResponse` or
+/// `ReadyForQuery`) remain buffered. Because the peer is already disconnected, subsequent `read()`
+/// calls cannot block, so normalizing that specific `InvalidInput` error to `Ok(())` is sound on
+/// every Unix target while preserving rejection of zero timeouts and unrelated I/O errors.
+#[cfg(unix)]
+fn normalize_unix_read_timeout_result(
+    result: std::io::Result<()>,
     timeout: Option<Duration>,
-    kind: ErrorKind,
     peer_disconnected: bool,
-) -> bool {
+) -> std::io::Result<()> {
+    let Err(err) = result else {
+        return Ok(());
+    };
     let non_zero = match timeout {
         Some(d) => !d.is_zero(),
         None => true,
     };
-    non_zero && matches!(kind, ErrorKind::InvalidInput) && peer_disconnected
+    if non_zero && err.kind() == ErrorKind::InvalidInput && peer_disconnected {
+        return Ok(());
+    }
+    Err(err)
 }
 
 #[cfg(unix)]
 impl PgTimeoutStream for UnixStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-        ))]
-        {
-            match UnixStream::set_read_timeout(self, timeout) {
-                Ok(()) => Ok(()),
-                Err(err)
-                    if is_bsd_peer_closed_timeout_einval(
-                        timeout,
-                        err.kind(),
-                        self.peer_addr().is_err(),
-                    ) =>
-                {
-                    // BSD/Darwin kernels return EINVAL from setsockopt(SO_RCVTIMEO) on AF_UNIX
-                    // sockets once the peer has closed its end, even while unread response frames
-                    // (such as a server ErrorResponse or ReadyForQuery) remain buffered. Because
-                    // the peer is already disconnected, subsequent read() calls cannot block.
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
-        }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-        )))]
-        {
-            UnixStream::set_read_timeout(self, timeout)
-        }
+        normalize_unix_read_timeout_result(
+            UnixStream::set_read_timeout(self, timeout),
+            timeout,
+            self.peer_addr().is_err(),
+        )
     }
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
@@ -4239,41 +4215,6 @@ mod tests {
                 .read_exact(&mut drained)
                 .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
             assert_eq!(&drained, b"Z");
-
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly",
-            ))]
-            {
-                assert!(is_bsd_peer_closed_timeout_einval(
-                    Some(Duration::from_secs(1)),
-                    ErrorKind::InvalidInput,
-                    true,
-                ));
-                assert!(is_bsd_peer_closed_timeout_einval(
-                    None,
-                    ErrorKind::InvalidInput,
-                    true,
-                ));
-                assert!(!is_bsd_peer_closed_timeout_einval(
-                    Some(Duration::ZERO),
-                    ErrorKind::InvalidInput,
-                    true,
-                ));
-                assert!(!is_bsd_peer_closed_timeout_einval(
-                    Some(Duration::from_secs(1)),
-                    ErrorKind::Other,
-                    true,
-                ));
-                assert!(!is_bsd_peer_closed_timeout_einval(
-                    Some(Duration::from_secs(1)),
-                    ErrorKind::InvalidInput,
-                    false,
-                ));
-            }
         }
 
         // Additional wire protocol boundary error paths (version overflow, truncated DataRow cell,
@@ -4891,6 +4832,66 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_read_timeout_normalization_enforces_all_guards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let non_zero = Some(Duration::from_millis(25));
+        let zero = Some(Duration::ZERO);
+        let einval = || std::io::Error::new(ErrorKind::InvalidInput, "einval");
+        let other = || std::io::Error::new(ErrorKind::PermissionDenied, "eperm");
+
+        // Ok passes through regardless of peer state or timeout value.
+        assert!(normalize_unix_read_timeout_result(Ok(()), non_zero, false).is_ok());
+        assert!(normalize_unix_read_timeout_result(Ok(()), zero, true).is_ok());
+
+        // Non-zero or None timeout + InvalidInput + disconnected peer normalizes to Ok(()).
+        assert!(normalize_unix_read_timeout_result(Err(einval()), non_zero, true).is_ok());
+        assert!(normalize_unix_read_timeout_result(Err(einval()), None, true).is_ok());
+
+        // Zero timeout is always rejected, even when the peer has disconnected.
+        assert_eq!(
+            normalize_unix_read_timeout_result(Err(einval()), zero, true)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+        // Connected peer + InvalidInput stays an error.
+        assert_eq!(
+            normalize_unix_read_timeout_result(Err(einval()), non_zero, false)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+        // Unrelated error kinds stay errors even when peer is disconnected.
+        assert_eq!(
+            normalize_unix_read_timeout_result(Err(other()), non_zero, true)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::PermissionDenied)
+        );
+
+        // Live UnixStream trait path rejects zero timeouts and accepts non-zero / None timeouts.
+        let (mut client, server) = UnixStream::pair()?;
+        assert!(PgTimeoutStream::set_read_timeout(&mut client, non_zero).is_ok());
+        assert!(PgTimeoutStream::set_read_timeout(&mut client, None).is_ok());
+        assert_eq!(
+            PgTimeoutStream::set_read_timeout(&mut client, zero)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+        drop(server);
+        assert!(PgTimeoutStream::set_read_timeout(&mut client, non_zero).is_ok());
+        assert_eq!(
+            PgTimeoutStream::set_read_timeout(&mut client, zero)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
         Ok(())
     }
 }
