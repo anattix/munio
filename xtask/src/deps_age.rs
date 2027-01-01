@@ -2686,4 +2686,37 @@ expires = \"2026-09-06\"
         )));
         Ok(())
     }
+
+    #[test]
+    fn crate_name_and_version_validators_cover_all_character_classes() {
+        for valid_name in ["a", "serde", "my-crate", "my_crate", "my-crate_2", "A_9-z"] {
+            assert!(
+                is_valid_crate_name(valid_name),
+                "expected valid crate name {valid_name:?}"
+            );
+        }
+        for invalid_name in [
+            "", "1abc", "-abc", "_abc", "my.crate", "my/crate", "my crate", "my+crate", "crate\n",
+        ] {
+            assert!(
+                !is_valid_crate_name(invalid_name),
+                "expected invalid crate name {invalid_name:?}"
+            );
+        }
+
+        for valid_ver in ["0.1.0", "1.2.3-alpha.1", "1.2.3+build.42", "2.0.0-rc.1+sha"] {
+            assert!(
+                is_valid_crate_version(valid_ver),
+                "expected valid crate version {valid_ver:?}"
+            );
+        }
+        for invalid_ver in [
+            "", "v1.0.0", ".1.0", "-1.0", "+1.0", "1.0_0", "1.0/0", "1.0 0",
+        ] {
+            assert!(
+                !is_valid_crate_version(invalid_ver),
+                "expected invalid crate version {invalid_ver:?}"
+            );
+        }
+    }
 }
