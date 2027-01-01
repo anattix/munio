@@ -189,14 +189,25 @@ fn run_deps_age(args: &[String]) -> Result<(), XtaskError> {
     let default_root = default_repo_root();
     let parsed = cli::parse_deps_age_args(args, &default_root).map_err(XtaskError::new)?;
     match parsed.mode {
-        cli::DepsAgeMode::Provision { pubtimes_out } => {
+        cli::DepsAgeMode::Provision {
+            pubtimes_out,
+            pubtimes_sha256_out,
+        } => {
             let out_path = cli::resolve_input_path(&parsed.root, pubtimes_out);
-            deps_age::run_deps_age_provision(&parsed.root, parsed.diff_base, &out_path)
-                .map_err(XtaskError::new)
+            let sha_out_path =
+                pubtimes_sha256_out.map(|p| cli::resolve_input_path(&parsed.root, p));
+            deps_age::run_deps_age_provision(
+                &parsed.root,
+                parsed.diff_base,
+                &out_path,
+                sha_out_path.as_deref(),
+            )
+            .map_err(XtaskError::new)
         }
         cli::DepsAgeMode::Check {
             offline,
             pubtimes_file,
+            pubtimes_sha256,
         } => {
             let resolved_pubtimes = pubtimes_file.map(|p| cli::resolve_input_path(&parsed.root, p));
             deps_age::run_deps_age_check(
@@ -204,6 +215,7 @@ fn run_deps_age(args: &[String]) -> Result<(), XtaskError> {
                 parsed.diff_base,
                 offline,
                 resolved_pubtimes.as_deref(),
+                pubtimes_sha256,
             )
             .map_err(XtaskError::new)
         }

@@ -1,25 +1,68 @@
-//! Shared strict TOML parser and UTC date/timestamp helpers for `xtask`.
+//! Shared strict TOML v1.0 parser and UTC date/timestamp helpers for `xtask`.
 //!
-//! Provides a dependency-free, fail-closed TOML parser supporting strings (basic, literal, and
-//! multiline), integers, booleans, ISO-8601 dates/RFC 3339 UTC timestamps, arrays, inline tables,
-//! dotted keys, standard `[table]` headers, and `[[array.of.tables]]` headers.
+//! Provides a dependency-free, fail-closed TOML v1.0 document parser supporting basic, literal, and
+//! multiline strings, decimal and radix integers (`0x`, `0o`, `0b`), IEEE-754 floats (including
+//! `inf`/`nan`), booleans, offset and local date-times/dates/times with Gregorian calendar
+//! validation, static arrays, inline tables, dotted keys, standard `[table]` headers, and
+//! `[[array.of.tables]]` headers. Tracks table provenance and array-of-tables identity per concrete
+//! node and enforces a unified nesting depth bound (`MAX_TOML_DEPTH`) across headers, dotted keys,
+//! arrays, and inline tables.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Number of seconds in one UTC calendar day.
 pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
+/// Maximum container/table nesting depth permitted in a TOML document (root table = depth `0`).
+pub(crate) const MAX_TOML_DEPTH: usize = 64;
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if is_leap_year(year) => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
+fn validate_calendar_date(year: u32, month: u32, day: u32) -> bool {
+    days_in_month(year, month).is_some_and(|max_day| day >= 1 && day <= max_day)
+}
+
+fn parse_ascii_u32(slice: &str) -> Option<u32> {
+    if !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse::<u32>().ok()
+}
+
+/// Parse an ISO-8601 calendar date (`YYYY-MM-DD`) and require `year >= min_year`.
+pub(crate) fn parse_iso_date_ymd(
+    raw: &str,
+    min_year: u32,
+    err_code: &str,
+) -> Result<(u32, u32, u32), String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(err_code.to_owned());
+    }
+    let year = parse_ascii_u32(&raw[0..4]).ok_or_else(|| err_code.to_owned())?;
+    let month = parse_ascii_u32(&raw[5..7]).ok_or_else(|| err_code.to_owned())?;
+    let day = parse_ascii_u32(&raw[8..10]).ok_or_else(|| err_code.to_owned())?;
+    if year < min_year || !validate_calendar_date(year, month, day) {
+        return Err(err_code.to_owned());
+    }
+    Ok((year, month, day))
+}
+
 /// Compute Unix days since `1970-01-01` from a validated Gregorian calendar date.
 pub(crate) fn days_from_civil_utc(year: u32, month: u32, day: u32) -> Result<u64, String> {
-    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap => 29,
-        2 => 28,
-        _ => return Err("invalid-rfc3339-timestamp".to_owned()),
-    };
-    if year < 1970 || day == 0 || day > max_day {
+    if !validate_calendar_date(year, month, day) {
         return Err("invalid-rfc3339-timestamp".to_owned());
     }
     let y = i64::from(year) - i64::from(month <= 2);
@@ -31,6 +74,25 @@ pub(crate) fn days_from_civil_utc(year: u32, month: u32, day: u32) -> Result<u64
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let unix_days = era * 146_097 + doe - 719_468;
     u64::try_from(unix_days).map_err(|_| "invalid-rfc3339-timestamp".to_owned())
+}
+
+/// Convert signed Unix days since `1970-01-01` into a Gregorian `(year, month, day)` UTC date.
+pub(crate) fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        u32::try_from(year).unwrap_or(1970),
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
 }
 
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|+00:00|-00:00)`) into whole
@@ -56,35 +118,12 @@ pub(crate) fn parse_rfc3339_utc_unix(raw: &str) -> Result<u64, String> {
         None => without_tz,
     };
     let bytes = core.as_bytes();
-    if bytes.len() != 19
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
+    if bytes.len() != 19 || bytes[10] != b'T' {
         return Err("invalid-rfc3339-timestamp".to_owned());
     }
-    let parse_u32 = |range: std::ops::Range<usize>| -> Result<u32, String> {
-        let slice = core
-            .get(range)
-            .ok_or_else(|| "invalid-rfc3339-timestamp".to_owned())?;
-        if !slice.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid-rfc3339-timestamp".to_owned());
-        }
-        slice
-            .parse::<u32>()
-            .map_err(|_| "invalid-rfc3339-timestamp".to_owned())
-    };
-    let year = parse_u32(0..4)?;
-    let month = parse_u32(5..7)?;
-    let day = parse_u32(8..10)?;
-    let hour = parse_u32(11..13)?;
-    let minute = parse_u32(14..16)?;
-    let second = parse_u32(17..19)?;
-    if hour > 23 || minute > 59 || second > 59 {
-        return Err("invalid-rfc3339-timestamp".to_owned());
-    }
+    let (year, month, day) = parse_iso_date_ymd(&core[0..10], 1970, "invalid-rfc3339-timestamp")?;
+    let (hour, minute, second) =
+        parse_hms(&core[11..19]).ok_or_else(|| "invalid-rfc3339-timestamp".to_owned())?;
     let days = days_from_civil_utc(year, month, day)?;
     let day_secs = days
         .checked_mul(SECONDS_PER_DAY)
@@ -95,15 +134,150 @@ pub(crate) fn parse_rfc3339_utc_unix(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| "invalid-rfc3339-timestamp".to_owned())
 }
 
-/// Strictly parsed TOML value produced by [`parse_toml_document`].
+fn parse_hms(raw: &str) -> Option<(u32, u32, u32)> {
+    let b = raw.as_bytes();
+    if b.len() != 8 || b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let hour = parse_ascii_u32(&raw[0..2])?;
+    let minute = parse_ascii_u32(&raw[3..5])?;
+    let second = parse_ascii_u32(&raw[6..8])?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn is_valid_local_time(raw: &str) -> bool {
+    let core = match raw.split_once('.') {
+        Some((head, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            head
+        }
+        None => raw,
+    };
+    parse_hms(core).is_some()
+}
+
+fn is_valid_tz_offset(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 6 || !matches!(b[0], b'+' | b'-') || b[3] != b':' {
+        return false;
+    }
+    let Some(hour) = parse_ascii_u32(&raw[1..3]) else {
+        return false;
+    };
+    let Some(minute) = parse_ascii_u32(&raw[4..6]) else {
+        return false;
+    };
+    hour <= 23 && minute <= 59
+}
+
+fn is_valid_toml_datetime_or_time(token: &str) -> bool {
+    if is_valid_local_time(token) {
+        return true;
+    }
+    if token.len() == 10 {
+        return parse_iso_date_ymd(token, 0, "invalid").is_ok();
+    }
+    let b = token.as_bytes();
+    if b.len() < 19 || !matches!(b[10], b'T' | b't' | b' ') {
+        return false;
+    }
+    if parse_iso_date_ymd(&token[0..10], 0, "invalid").is_err() {
+        return false;
+    }
+    let rest = &token[11..];
+    if is_valid_local_time(rest) {
+        return true;
+    }
+    if let Some(time_part) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        return is_valid_local_time(time_part);
+    }
+    if rest.len() >= 14 {
+        let split_at = rest.len() - 6;
+        if rest.is_char_boundary(split_at) {
+            let (time_part, tz_part) = rest.split_at(split_at);
+            return is_valid_local_time(time_part) && is_valid_tz_offset(tz_part);
+        }
+    }
+    false
+}
+
+/// Strictly parsed TOML v1.0 value produced by [`parse_toml_document`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TomlValue {
     String(String),
     Integer(i64),
+    Float(String),
     Bool(bool),
     DateTime(String),
     Array(Vec<TomlValue>),
     Table(BTreeMap<String, TomlValue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableOrigin {
+    Root,
+    ExplicitHeader,
+    ImplicitSuper,
+    DottedKey,
+    InlineSealed,
+}
+
+struct AstTable {
+    origin: TableOrigin,
+    entries: BTreeMap<String, AstValue>,
+}
+
+impl AstTable {
+    fn new(origin: TableOrigin) -> Self {
+        Self {
+            origin,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+enum AstValue {
+    String(String),
+    Integer(i64),
+    Float(String),
+    Bool(bool),
+    DateTime(String),
+    StaticArray(Vec<AstValue>),
+    ArrayOfTables(Vec<AstTable>),
+    Table(AstTable),
+}
+
+fn materialize_table(table: AstTable) -> BTreeMap<String, TomlValue> {
+    table
+        .entries
+        .into_iter()
+        .map(|(k, v)| (k, materialize_value(v)))
+        .collect()
+}
+
+fn materialize_value(val: AstValue) -> TomlValue {
+    match val {
+        AstValue::String(s) => TomlValue::String(s),
+        AstValue::Integer(i) => TomlValue::Integer(i),
+        AstValue::Float(f) => TomlValue::Float(f),
+        AstValue::Bool(b) => TomlValue::Bool(b),
+        AstValue::DateTime(dt) => TomlValue::DateTime(dt),
+        AstValue::StaticArray(items) => {
+            TomlValue::Array(items.into_iter().map(materialize_value).collect())
+        }
+        AstValue::ArrayOfTables(tables) => TomlValue::Array(
+            tables
+                .into_iter()
+                .map(|t| TomlValue::Table(materialize_table(t)))
+                .collect(),
+        ),
+        AstValue::Table(table) => TomlValue::Table(materialize_table(table)),
+    }
 }
 
 struct TomlParser<'a> {
@@ -415,11 +589,17 @@ impl<'a> TomlParser<'a> {
         }
     }
 
-    fn parse_key_path(&mut self) -> Result<Vec<String>, String> {
+    fn parse_key_path(&mut self, max_segments: usize) -> Result<Vec<String>, String> {
+        if max_segments == 0 {
+            return Err("malformed-toml".to_owned());
+        }
         let mut path = vec![self.parse_key_segment()?];
         loop {
             self.skip_inline_ws();
             if self.peek() == Some(b'.') {
+                if path.len() >= max_segments {
+                    return Err("malformed-toml".to_owned());
+                }
                 self.pos = self.pos.saturating_add(1);
                 path.push(self.parse_key_segment()?);
             } else {
@@ -429,8 +609,9 @@ impl<'a> TomlParser<'a> {
         Ok(path)
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<TomlValue, String> {
-        if depth > 64 {
+    fn parse_array(&mut self, parent_depth: usize) -> Result<AstValue, String> {
+        let array_depth = parent_depth.saturating_add(1);
+        if array_depth > MAX_TOML_DEPTH {
             return Err("malformed-toml".to_owned());
         }
         self.pos = self.pos.saturating_add(1);
@@ -439,9 +620,9 @@ impl<'a> TomlParser<'a> {
             self.skip_ws_and_comments()?;
             if self.peek() == Some(b']') {
                 self.pos = self.pos.saturating_add(1);
-                return Ok(TomlValue::Array(items));
+                return Ok(AstValue::StaticArray(items));
             }
-            items.push(self.parse_value(depth.saturating_add(1))?);
+            items.push(self.parse_value(array_depth)?);
             self.skip_ws_and_comments()?;
             match self.peek() {
                 Some(b',') => {
@@ -449,33 +630,37 @@ impl<'a> TomlParser<'a> {
                 }
                 Some(b']') => {
                     self.pos = self.pos.saturating_add(1);
-                    return Ok(TomlValue::Array(items));
+                    return Ok(AstValue::StaticArray(items));
                 }
                 _ => return Err("malformed-toml".to_owned()),
             }
         }
     }
 
-    fn parse_inline_table(&mut self, depth: usize) -> Result<TomlValue, String> {
-        if depth > 64 {
+    fn parse_inline_table(&mut self, parent_depth: usize) -> Result<AstValue, String> {
+        let table_depth = parent_depth.saturating_add(1);
+        if table_depth > MAX_TOML_DEPTH {
             return Err("malformed-toml".to_owned());
         }
         self.pos = self.pos.saturating_add(1);
-        let mut table = BTreeMap::new();
+        let mut table = AstTable::new(TableOrigin::Root);
         self.skip_inline_ws();
         if self.peek() == Some(b'}') {
             self.pos = self.pos.saturating_add(1);
-            return Ok(TomlValue::Table(table));
+            table.origin = TableOrigin::InlineSealed;
+            return Ok(AstValue::Table(table));
         }
+        let max_key_segments = MAX_TOML_DEPTH.saturating_sub(table_depth).saturating_add(1);
         loop {
-            let key_path = self.parse_key_path()?;
+            let key_path = self.parse_key_path(max_key_segments)?;
+            let val_depth = table_depth.saturating_add(key_path.len().saturating_sub(1));
             self.skip_inline_ws();
             if self.peek() != Some(b'=') {
                 return Err("malformed-toml".to_owned());
             }
             self.pos = self.pos.saturating_add(1);
             self.skip_inline_ws();
-            let val = self.parse_value(depth.saturating_add(1))?;
+            let val = self.parse_value(val_depth)?;
             insert_dotted_value(&mut table, &key_path, val)?;
             self.skip_inline_ws();
             match self.peek() {
@@ -485,14 +670,15 @@ impl<'a> TomlParser<'a> {
                 }
                 Some(b'}') => {
                     self.pos = self.pos.saturating_add(1);
-                    return Ok(TomlValue::Table(table));
+                    table.origin = TableOrigin::InlineSealed;
+                    return Ok(AstValue::Table(table));
                 }
                 _ => return Err("malformed-toml".to_owned()),
             }
         }
     }
 
-    fn parse_bare_scalar(&mut self) -> Result<TomlValue, String> {
+    fn parse_bare_scalar(&mut self) -> Result<AstValue, String> {
         let start = self.pos;
         while let Some(b) = self.peek() {
             if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}') {
@@ -500,50 +686,61 @@ impl<'a> TomlParser<'a> {
             }
             self.pos = self.pos.saturating_add(1);
         }
+        // TOML v1.0 allows a single ASCII space between date and time in date-time literals
+        // (e.g. `1979-05-27 07:32:00Z`).
+        if self.pos.saturating_sub(start) == 10
+            && self.peek() == Some(b' ')
+            && self
+                .bytes
+                .get(self.pos.saturating_add(1)..self.pos.saturating_add(4))
+                .is_some_and(|w| w[0].is_ascii_digit() && w[1].is_ascii_digit() && w[2] == b':')
+            && parse_iso_date_ymd(&self.src[start..self.pos], 0, "invalid").is_ok()
+        {
+            self.pos = self.pos.saturating_add(1);
+            while let Some(b) = self.peek() {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}') {
+                    break;
+                }
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
         let token = &self.src[start..self.pos];
         if token.is_empty() {
             return Err("malformed-toml".to_owned());
         }
         if token == "true" {
-            return Ok(TomlValue::Bool(true));
+            return Ok(AstValue::Bool(true));
         }
         if token == "false" {
-            return Ok(TomlValue::Bool(false));
+            return Ok(AstValue::Bool(false));
         }
-        if is_toml_date_or_datetime(token) {
-            return Ok(TomlValue::DateTime(token.to_owned()));
+        if is_valid_toml_datetime_or_time(token) {
+            return Ok(AstValue::DateTime(token.to_owned()));
         }
-        let cleaned = strip_integer_underscores(token)?;
-        let parsed = cleaned
-            .parse::<i64>()
-            .map_err(|_| "malformed-toml".to_owned())?;
-        Ok(TomlValue::Integer(parsed))
+        parse_toml_number(token)
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<TomlValue, String> {
+    fn parse_value(&mut self, parent_depth: usize) -> Result<AstValue, String> {
         self.skip_inline_ws();
         match self.peek() {
-            Some(b'"') => self.parse_basic_string().map(TomlValue::String),
-            Some(b'\'') => self.parse_literal_string().map(TomlValue::String),
-            Some(b'[') => self.parse_array(depth),
-            Some(b'{') => self.parse_inline_table(depth),
+            Some(b'"') => self.parse_basic_string().map(AstValue::String),
+            Some(b'\'') => self.parse_literal_string().map(AstValue::String),
+            Some(b'[') => self.parse_array(parent_depth),
+            Some(b'{') => self.parse_inline_table(parent_depth),
             Some(_) => self.parse_bare_scalar(),
             None => Err("malformed-toml".to_owned()),
         }
     }
 }
 
-fn strip_integer_underscores(token: &str) -> Result<String, String> {
-    let bytes = token.as_bytes();
-    let (sign, digits) = match bytes.first() {
-        Some(b'+' | b'-') => (&token[..1], &token[1..]),
-        _ => ("", token),
-    };
+fn strip_underscores_with_predicate<F>(digits: &str, is_digit: F) -> Result<String, String>
+where
+    F: Fn(u8) -> bool,
+{
     if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
         return Err("malformed-toml".to_owned());
     }
-    let mut out = String::with_capacity(token.len());
-    out.push_str(sign);
+    let mut out = String::with_capacity(digits.len());
     let mut prev_underscore = false;
     for b in digits.bytes() {
         if b == b'_' {
@@ -551,7 +748,7 @@ fn strip_integer_underscores(token: &str) -> Result<String, String> {
                 return Err("malformed-toml".to_owned());
             }
             prev_underscore = true;
-        } else if b.is_ascii_digit() {
+        } else if is_digit(b) {
             out.push(char::from(b));
             prev_underscore = false;
         } else {
@@ -561,100 +758,205 @@ fn strip_integer_underscores(token: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn is_toml_date_or_datetime(token: &str) -> bool {
-    let b = token.as_bytes();
-    if b.len() < 10 {
-        return false;
+fn validate_decimal_int_part(digits: &str) -> Result<String, String> {
+    let cleaned = strip_underscores_with_predicate(digits, |b| b.is_ascii_digit())?;
+    if cleaned.len() > 1 && cleaned.starts_with('0') {
+        return Err("malformed-toml".to_owned());
     }
-    let valid_date = b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit);
-    if !valid_date {
-        return false;
+    Ok(cleaned)
+}
+
+fn parse_toml_number(token: &str) -> Result<AstValue, String> {
+    if matches!(token, "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan") {
+        return Ok(AstValue::Float(token.to_owned()));
     }
-    if b.len() == 10 {
-        return true;
+    if let Some(hex) = token.strip_prefix("0x") {
+        let cleaned = strip_underscores_with_predicate(hex, |b| b.is_ascii_hexdigit())?;
+        let val = i64::from_str_radix(&cleaned, 16).map_err(|_| "malformed-toml".to_owned())?;
+        return Ok(AstValue::Integer(val));
     }
-    parse_rfc3339_utc_unix(token).is_ok()
+    if let Some(oct) = token.strip_prefix("0o") {
+        let cleaned = strip_underscores_with_predicate(oct, |b| matches!(b, b'0'..=b'7'))?;
+        let val = i64::from_str_radix(&cleaned, 8).map_err(|_| "malformed-toml".to_owned())?;
+        return Ok(AstValue::Integer(val));
+    }
+    if let Some(bin) = token.strip_prefix("0b") {
+        let cleaned = strip_underscores_with_predicate(bin, |b| matches!(b, b'0' | b'1'))?;
+        let val = i64::from_str_radix(&cleaned, 2).map_err(|_| "malformed-toml".to_owned())?;
+        return Ok(AstValue::Integer(val));
+    }
+
+    let (sign, rest) = match token.as_bytes().first() {
+        Some(b'+' | b'-') => (&token[..1], &token[1..]),
+        _ => ("", token),
+    };
+    if rest.contains('.') || rest.contains('e') || rest.contains('E') {
+        return parse_toml_float(sign, rest).map(|()| AstValue::Float(token.to_owned()));
+    }
+    let cleaned = validate_decimal_int_part(rest)?;
+    let mut full = String::with_capacity(sign.len() + cleaned.len());
+    full.push_str(sign);
+    full.push_str(&cleaned);
+    let parsed = full
+        .parse::<i64>()
+        .map_err(|_| "malformed-toml".to_owned())?;
+    Ok(AstValue::Integer(parsed))
+}
+
+fn parse_toml_float(sign: &str, rest: &str) -> Result<(), String> {
+    let (mantissa, exp_opt) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    let (int_part, frac_opt) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    let cleaned_int = validate_decimal_int_part(int_part)?;
+    let mut normalized = String::with_capacity(sign.len() + rest.len());
+    normalized.push_str(sign);
+    normalized.push_str(&cleaned_int);
+    if let Some(frac) = frac_opt {
+        let cleaned_frac = strip_underscores_with_predicate(frac, |b| b.is_ascii_digit())?;
+        normalized.push('.');
+        normalized.push_str(&cleaned_frac);
+    }
+    if let Some(exp) = exp_opt {
+        let (exp_sign, exp_digits) = match exp.as_bytes().first() {
+            Some(b'+' | b'-') => (&exp[..1], &exp[1..]),
+            _ => ("", exp),
+        };
+        let cleaned_exp = strip_underscores_with_predicate(exp_digits, |b| b.is_ascii_digit())?;
+        normalized.push('e');
+        normalized.push_str(exp_sign);
+        normalized.push_str(&cleaned_exp);
+    }
+    let _ = normalized
+        .parse::<f64>()
+        .map_err(|_| "malformed-toml".to_owned())?;
+    Ok(())
 }
 
 fn insert_dotted_value(
-    mut table: &mut BTreeMap<String, TomlValue>,
+    mut table: &mut AstTable,
     path: &[String],
-    val: TomlValue,
+    val: AstValue,
 ) -> Result<(), String> {
     let Some((last, prefix)) = path.split_last() else {
         return Err("malformed-toml".to_owned());
     };
     for seg in prefix {
         let entry = table
+            .entries
             .entry(seg.clone())
-            .or_insert_with(|| TomlValue::Table(BTreeMap::new()));
+            .or_insert_with(|| AstValue::Table(AstTable::new(TableOrigin::DottedKey)));
         match entry {
-            TomlValue::Table(child) => table = child,
+            AstValue::Table(child)
+                if matches!(
+                    child.origin,
+                    TableOrigin::DottedKey | TableOrigin::ImplicitSuper
+                ) =>
+            {
+                child.origin = TableOrigin::DottedKey;
+                table = child;
+            }
             _ => return Err("malformed-toml".to_owned()),
         }
     }
-    if table.contains_key(last) {
+    if table.entries.contains_key(last) {
         return Err("malformed-toml".to_owned());
     }
-    let _ = table.insert(last.clone(), val);
+    let _ = table.entries.insert(last.clone(), val);
     Ok(())
 }
 
 fn descend_table_header<'a>(
-    root: &'a mut BTreeMap<String, TomlValue>,
+    root: &'a mut AstTable,
     path: &[String],
     is_array_table: bool,
-) -> Result<&'a mut BTreeMap<String, TomlValue>, String> {
+) -> Result<&'a mut AstTable, String> {
     let Some((last, prefix)) = path.split_last() else {
         return Err("malformed-toml".to_owned());
     };
     let mut current = root;
     for seg in prefix {
         let entry = current
+            .entries
             .entry(seg.clone())
-            .or_insert_with(|| TomlValue::Table(BTreeMap::new()));
+            .or_insert_with(|| AstValue::Table(AstTable::new(TableOrigin::ImplicitSuper)));
         current = match entry {
-            TomlValue::Table(child) => child,
-            TomlValue::Array(items) => match items.last_mut() {
-                Some(TomlValue::Table(child)) => child,
-                _ => return Err("malformed-toml".to_owned()),
+            AstValue::Table(child) if child.origin != TableOrigin::InlineSealed => child,
+            AstValue::ArrayOfTables(items) => match items.last_mut() {
+                Some(child) => child,
+                None => return Err("malformed-toml".to_owned()),
             },
             _ => return Err("malformed-toml".to_owned()),
         };
     }
     if is_array_table {
         let entry = current
+            .entries
             .entry(last.clone())
-            .or_insert_with(|| TomlValue::Array(Vec::new()));
-        let TomlValue::Array(items) = entry else {
+            .or_insert_with(|| AstValue::ArrayOfTables(Vec::new()));
+        let AstValue::ArrayOfTables(items) = entry else {
             return Err("malformed-toml".to_owned());
         };
-        items.push(TomlValue::Table(BTreeMap::new()));
-        match items.last_mut() {
-            Some(TomlValue::Table(child)) => Ok(child),
-            _ => Err("malformed-toml".to_owned()),
-        }
+        items.push(AstTable::new(TableOrigin::ExplicitHeader));
+        items.last_mut().ok_or_else(|| "malformed-toml".to_owned())
     } else {
         let entry = current
+            .entries
             .entry(last.clone())
-            .or_insert_with(|| TomlValue::Table(BTreeMap::new()));
+            .or_insert_with(|| AstValue::Table(AstTable::new(TableOrigin::ImplicitSuper)));
         match entry {
-            TomlValue::Table(child) => Ok(child),
+            AstValue::Table(child) if child.origin == TableOrigin::ImplicitSuper => {
+                child.origin = TableOrigin::ExplicitHeader;
+                Ok(child)
+            }
             _ => Err("malformed-toml".to_owned()),
         }
     }
 }
 
-/// Strictly parse a TOML document into a typed table hierarchy.
+fn locate_active_table_mut<'a>(
+    root: &'a mut AstTable,
+    path: &[String],
+    is_array_table: bool,
+) -> Result<&'a mut AstTable, String> {
+    let Some((last, prefix)) = path.split_last() else {
+        return Err("malformed-toml".to_owned());
+    };
+    let mut current = root;
+    for seg in prefix {
+        current = match current.entries.get_mut(seg) {
+            Some(AstValue::Table(child)) => child,
+            Some(AstValue::ArrayOfTables(items)) => match items.last_mut() {
+                Some(child) => child,
+                None => return Err("malformed-toml".to_owned()),
+            },
+            _ => return Err("malformed-toml".to_owned()),
+        };
+    }
+    if is_array_table {
+        match current.entries.get_mut(last) {
+            Some(AstValue::ArrayOfTables(items)) => {
+                items.last_mut().ok_or_else(|| "malformed-toml".to_owned())
+            }
+            _ => Err("malformed-toml".to_owned()),
+        }
+    } else {
+        match current.entries.get_mut(last) {
+            Some(AstValue::Table(child)) => Ok(child),
+            _ => Err("malformed-toml".to_owned()),
+        }
+    }
+}
+
+/// Strictly parse a TOML v1.0 document into a typed table hierarchy.
 pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlValue>, String> {
     let mut parser = TomlParser::new(input);
-    let mut root: BTreeMap<String, TomlValue> = BTreeMap::new();
+    let mut root = AstTable::new(TableOrigin::Root);
     let mut active_header: Option<(Vec<String>, bool)> = None;
-    let mut explicit_tables: BTreeSet<Vec<String>> = BTreeSet::new();
 
     loop {
         parser.skip_ws_and_comments()?;
@@ -664,7 +966,7 @@ pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlVa
         if next == b'[' {
             let is_array = parser.starts_with("[[");
             parser.pos = parser.pos.saturating_add(if is_array { 2 } else { 1 });
-            let path = parser.parse_key_path()?;
+            let path = parser.parse_key_path(MAX_TOML_DEPTH)?;
             parser.skip_inline_ws();
             if is_array {
                 if !parser.starts_with("]]") {
@@ -676,21 +978,21 @@ pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlVa
                     return Err("malformed-toml".to_owned());
                 }
                 parser.pos = parser.pos.saturating_add(1);
-                if !explicit_tables.insert(path.clone()) {
-                    return Err("malformed-toml".to_owned());
-                }
             }
             parser.expect_line_end()?;
             let _ = descend_table_header(&mut root, &path, is_array)?;
             active_header = Some((path, is_array));
         } else {
-            let key_path = parser.parse_key_path()?;
+            let table_depth = active_header.as_ref().map_or(0, |(p, _)| p.len());
+            let max_key_segments = MAX_TOML_DEPTH.saturating_sub(table_depth).saturating_add(1);
+            let key_path = parser.parse_key_path(max_key_segments)?;
+            let val_depth = table_depth.saturating_add(key_path.len().saturating_sub(1));
             parser.skip_inline_ws();
             if parser.peek() != Some(b'=') {
                 return Err("malformed-toml".to_owned());
             }
             parser.pos = parser.pos.saturating_add(1);
-            let value = parser.parse_value(0)?;
+            let value = parser.parse_value(val_depth)?;
             parser.expect_line_end()?;
             let target = match active_header.as_ref() {
                 None => &mut root,
@@ -701,42 +1003,7 @@ pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlVa
             insert_dotted_value(target, &key_path, value)?;
         }
     }
-    Ok(root)
-}
-
-fn locate_active_table_mut<'a>(
-    root: &'a mut BTreeMap<String, TomlValue>,
-    path: &[String],
-    is_array_table: bool,
-) -> Result<&'a mut BTreeMap<String, TomlValue>, String> {
-    let Some((last, prefix)) = path.split_last() else {
-        return Err("malformed-toml".to_owned());
-    };
-    let mut current = root;
-    for seg in prefix {
-        current = match current.get_mut(seg) {
-            Some(TomlValue::Table(child)) => child,
-            Some(TomlValue::Array(items)) => match items.last_mut() {
-                Some(TomlValue::Table(child)) => child,
-                _ => return Err("malformed-toml".to_owned()),
-            },
-            _ => return Err("malformed-toml".to_owned()),
-        };
-    }
-    if is_array_table {
-        match current.get_mut(last) {
-            Some(TomlValue::Array(items)) => match items.last_mut() {
-                Some(TomlValue::Table(child)) => Ok(child),
-                _ => Err("malformed-toml".to_owned()),
-            },
-            _ => Err("malformed-toml".to_owned()),
-        }
-    } else {
-        match current.get_mut(last) {
-            Some(TomlValue::Table(child)) => Ok(child),
-            _ => Err("malformed-toml".to_owned()),
-        }
-    }
+    Ok(materialize_table(root))
 }
 
 #[cfg(test)]
@@ -766,6 +1033,14 @@ mod tests {
             parse_rfc3339_utc_unix("2026-04-30T12:34:56.123456789Z"),
             Ok(1_777_552_496)
         );
+        assert_eq!(civil_from_unix_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_unix_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_unix_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_unix_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_unix_days(20_794), (2026, 12, 7));
+        assert_eq!(civil_from_unix_days(47_541), (2100, 3, 1));
+        assert_eq!(civil_from_unix_days(157_054), (2400, 1, 1));
+
         for bad in [
             "",
             "2026-09-10",
@@ -801,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_toml_parser_handles_strings_escapes_tables_arrays_dates_and_rejects_malformed()
+    fn strict_toml_parser_handles_full_v1_scalars_tables_and_rejects_malformed()
     -> Result<(), String> {
         let doc = parse_toml_document(
             "title = \"a\\tb\\nc\\r\\f\\b\\\"\\\\\\u0041\\U00000042\"\r\n\
@@ -810,12 +1085,33 @@ mod tests {
             ml_lit = '''\nline1\r\nline2''''\n\
             flag_t = true # comment\r\n\
             flag_f = false\n\
+            zero = 0\n\
+            neg_zero = -0\n\
+            pos_zero = +0\n\
             num = -1_024\n\
             pos = +42\n\
+            hex = 0xdead_beef\n\
+            oct = 0o755\n\
+            bin = 0b1101_0110\n\
+            flt = 0.9\n\
+            flt_exp = -6.626e-34\n\
+            flt_int_exp = 5e+22\n\
+            flt_pos_inf = +inf\n\
+            flt_neg_inf = -inf\n\
+            flt_inf = inf\n\
+            flt_nan = nan\n\
+            flt_pos_nan = +nan\n\
+            flt_neg_nan = -nan\n\
             date = 2026-09-03\n\
-            ts = 2026-09-03T12:00:00Z\n\
+            time = 07:32:00.123456\n\
+            ldt = 2026-09-03T12:00:00\n\
+            ldt_space = 2026-09-03 12:00:00.5\n\
+            ts_utc = 2026-09-03T12:00:00Z\n\
+            ts_lower = 2026-09-03t12:00:00z\n\
+            ts_off = 2026-09-03 12:00:00+02:30\n\
+            ts_neg_off = 2026-09-03T12:00:00-07:00\n\
             empty_inline = {}\n\
-            inline = { a.b = \"v\", 'c' = [1, 2,] }\n\
+            inline = { a.b = \"v\", a.d = 1, 'c' = [1, 2,] }\n\
             \"quoted.key\".sub = 7\n\
             \n\
             [sec]\n\
@@ -824,7 +1120,11 @@ mod tests {
             [[arr]]\n\
             name = \"one\"\n\
             [arr.nested]\n\
-            v = true\n",
+            v = true\n\
+            [[arr]]\n\
+            name = \"two\"\n\
+            [arr.nested]\n\
+            v = false\n",
         )?;
         assert_eq!(
             doc.get("title"),
@@ -846,16 +1146,80 @@ mod tests {
         );
         assert_eq!(doc.get("flag_t"), Some(&TomlValue::Bool(true)));
         assert_eq!(doc.get("flag_f"), Some(&TomlValue::Bool(false)));
+        assert_eq!(doc.get("zero"), Some(&TomlValue::Integer(0)));
+        assert_eq!(doc.get("neg_zero"), Some(&TomlValue::Integer(0)));
+        assert_eq!(doc.get("pos_zero"), Some(&TomlValue::Integer(0)));
         assert_eq!(doc.get("num"), Some(&TomlValue::Integer(-1024)));
         assert_eq!(doc.get("pos"), Some(&TomlValue::Integer(42)));
+        assert_eq!(doc.get("hex"), Some(&TomlValue::Integer(0xdead_beef)));
+        assert_eq!(doc.get("oct"), Some(&TomlValue::Integer(0o755)));
+        assert_eq!(doc.get("bin"), Some(&TomlValue::Integer(0b1101_0110)));
+        assert_eq!(doc.get("flt"), Some(&TomlValue::Float("0.9".to_owned())));
+        assert_eq!(
+            doc.get("flt_exp"),
+            Some(&TomlValue::Float("-6.626e-34".to_owned()))
+        );
+        assert_eq!(
+            doc.get("flt_int_exp"),
+            Some(&TomlValue::Float("5e+22".to_owned()))
+        );
+        assert_eq!(
+            doc.get("flt_pos_inf"),
+            Some(&TomlValue::Float("+inf".to_owned()))
+        );
+        assert_eq!(
+            doc.get("flt_nan"),
+            Some(&TomlValue::Float("nan".to_owned()))
+        );
         assert_eq!(
             doc.get("date"),
             Some(&TomlValue::DateTime("2026-09-03".to_owned()))
         );
         assert_eq!(
-            doc.get("ts"),
+            doc.get("time"),
+            Some(&TomlValue::DateTime("07:32:00.123456".to_owned()))
+        );
+        assert_eq!(
+            doc.get("ldt"),
+            Some(&TomlValue::DateTime("2026-09-03T12:00:00".to_owned()))
+        );
+        assert_eq!(
+            doc.get("ldt_space"),
+            Some(&TomlValue::DateTime("2026-09-03 12:00:00.5".to_owned()))
+        );
+        assert_eq!(
+            doc.get("ts_utc"),
             Some(&TomlValue::DateTime("2026-09-03T12:00:00Z".to_owned()))
         );
+        assert_eq!(
+            doc.get("ts_lower"),
+            Some(&TomlValue::DateTime("2026-09-03t12:00:00z".to_owned()))
+        );
+        assert_eq!(
+            doc.get("ts_off"),
+            Some(&TomlValue::DateTime("2026-09-03 12:00:00+02:30".to_owned()))
+        );
+        assert_eq!(
+            doc.get("ts_neg_off"),
+            Some(&TomlValue::DateTime("2026-09-03T12:00:00-07:00".to_owned()))
+        );
+        // Repeated `[arr.nested]` under distinct `[[arr]]` elements must both materialize cleanly.
+        let Some(TomlValue::Array(arr_items)) = doc.get("arr") else {
+            return Err("expected arr array".to_owned());
+        };
+        assert_eq!(arr_items.len(), 2);
+
+        // Super-table opened after sub-table header and sub-table under dotted-key table are valid.
+        let super_after_sub = parse_toml_document("[a.b]\nx = 1\n[a]\ny = 2\n")?;
+        assert!(matches!(
+            super_after_sub.get("a"),
+            Some(TomlValue::Table(_))
+        ));
+        let sub_under_dotted = parse_toml_document("a.b = 1\n[a.c]\nd = 2\n")?;
+        assert!(matches!(
+            sub_under_dotted.get("a"),
+            Some(TomlValue::Table(_))
+        ));
 
         // EOF without trailing newline and raw tabs in strings/comments must parse cleanly.
         assert_eq!(
@@ -887,11 +1251,72 @@ mod tests {
             "a = 'line\nbreak'",
             "a = '''unterminated",
             "a = '''too''''''",
+            // Numeric grammar rejections (leading zeros, bad radix, bad float)
+            "a = 01",
+            "a = +01",
+            "a = -01",
+            "a = 00",
+            "a = 0_0",
+            "a = +0x1",
+            "a = -0x1",
+            "a = 0x",
+            "a = 0x_1",
+            "a = 0x1_",
+            "a = 0x1__2",
+            "a = 0xgg",
+            "a = 0xffffffffffffffff",
+            "a = 0o8",
+            "a = 0b2",
+            "a = .7",
+            "a = 7.",
+            "a = 3.e+20",
+            "a = 01.5",
+            "a = 1._5",
+            "a = 1_.5",
+            "a = 1.5_",
+            "a = 1e",
+            "a = 1e+",
+            "a = 1e_2",
+            "a = 1e2_",
+            "a = 1.2.3",
             "a = 1__2",
             "a = _1",
             "a = 1_",
             "a = 12a",
+            // Date/time calendar and offset rejections
+            "a = 2026-02-29",
+            "a = 2026-02-30",
+            "a = 2100-02-29",
+            "a = 2026-04-31",
+            "a = 2026-00-01",
+            "a = 2026-13-01",
+            "a = 2026-01-00",
             "a = 2026-09-03bad",
+            "a = 2026-09-03T24:00:00Z",
+            "a = 2026-09-03T00:60:00Z",
+            "a = 2026-09-03T00:00:60Z",
+            "a = 2026-09-03T00:00:00+24:00",
+            "a = 2026-09-03T00:00:00-00:60",
+            "a = 2026-09-03T00:00:00+0200",
+            "a = 2026-09-03 07:32:00.Z",
+            "a = 24:00:00",
+            "a = 07:32:00.",
+            // Table provenance & array-of-tables vs static array rules
+            "a = { b = 1 }\na.c = 2\n",
+            "a = { b = 1 }\n[a]\nc = 2\n",
+            "a = { b = 1 }\n[a.d]\nc = 2\n",
+            "a = { b = { c = 1 }, b.d = 2 }\n",
+            "a = { k = 1, }\n",
+            "a.b = 1\n[a]\nc = 2\n",
+            "[a.b]\nc = 1\n[a]\nb.d = 2\n",
+            "[a.b.c]\nx = 1\n[a]\nb.y = 2\n[a.b]\nz = 3\n",
+            "arr = []\n[[arr]]\nx = 1\n",
+            "arr = [{}]\n[[arr]]\nx = 1\n",
+            "arr = [{}]\n[arr.sub]\nx = 1\n",
+            "[[arr]]\n[arr.meta]\na = 1\n[arr.meta]\nb = 2\n",
+            "[[arr]]\na = 1\n[arr]\nb = 2\n",
+            "[arr]\na = 1\n[[arr]]\nb = 2\n",
+            // General syntax & control-char rejections
             "a = ",
             "a = 1\na = 2\n",
             "a = 1\na.b = 2\n",
@@ -931,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn toml_crlf_nested_tables_and_boundary_edges() -> Result<(), String> {
+    fn toml_crlf_depth_bounds_and_real_repo_manifests() -> Result<(), String> {
         let doc = parse_toml_document(
             "# comment\r\n\r\na = \"\"\"\r\nline1\\nline2\r\n\"\"\"\r\nb = '''\r\nlit'''\r\n[outer.inner]\r\nk = 1\r\n[[items]]\r\n[items.meta]\r\ntag = \"ok\"\r\n",
         )?;
@@ -993,36 +1418,148 @@ mod tests {
             Err("malformed-toml".to_owned())
         );
 
-        // Recursion depth boundary: depth 64 succeeds (65 nested containers), depth 65 fails.
-        let arr_ok = format!("a = {}1{}\n", "[".repeat(65), "]".repeat(65));
+        // Unified nesting depth boundary (`MAX_TOML_DEPTH = 64`):
+        // 1. Nested arrays (64 ok, 65 rejected).
+        let arr_ok = format!(
+            "a = {}1{}\n",
+            "[".repeat(MAX_TOML_DEPTH),
+            "]".repeat(MAX_TOML_DEPTH)
+        );
         assert!(parse_toml_document(&arr_ok).is_ok());
-        let arr_too_deep = format!("a = {}1{}\n", "[".repeat(66), "]".repeat(66));
+        let arr_too_deep = format!(
+            "a = {}1{}\n",
+            "[".repeat(MAX_TOML_DEPTH + 1),
+            "]".repeat(MAX_TOML_DEPTH + 1)
+        );
         assert_eq!(
             parse_toml_document(&arr_too_deep),
             Err("malformed-toml".to_owned())
         );
-        let tbl_ok = format!("a = {}1{}\n", "{k=".repeat(65), "}".repeat(65));
+
+        // 2. Nested inline tables (64 ok, 65 rejected).
+        let tbl_ok = format!(
+            "a = {}1{}\n",
+            "{k=".repeat(MAX_TOML_DEPTH),
+            "}".repeat(MAX_TOML_DEPTH)
+        );
         assert!(parse_toml_document(&tbl_ok).is_ok());
-        let tbl_too_deep = format!("a = {}1{}\n", "{k=".repeat(66), "}".repeat(66));
+        let tbl_too_deep = format!(
+            "a = {}1{}\n",
+            "{k=".repeat(MAX_TOML_DEPTH + 1),
+            "}".repeat(MAX_TOML_DEPTH + 1)
+        );
         assert_eq!(
             parse_toml_document(&tbl_too_deep),
             Err("malformed-toml".to_owned())
         );
 
-        // Bare TOML date grammar rejects every single-segment malformed 10-byte token.
-        assert!(is_toml_date_or_datetime("2026-09-01"));
-        for bad_date in [
-            "abcd-01-02",
-            "2026/01-02",
-            "2026-ab-02",
-            "2026-01/02",
-            "2026-01-ab",
+        // 3. Dotted key paths (64 intermediate tables = 65 segments ok; 66 segments rejected).
+        let dotted_ok = format!("{}=1\n", vec!["k"; MAX_TOML_DEPTH + 1].join("."));
+        assert!(parse_toml_document(&dotted_ok).is_ok());
+        let dotted_too_deep = format!("{}=1\n", vec!["k"; MAX_TOML_DEPTH + 2].join("."));
+        assert_eq!(
+            parse_toml_document(&dotted_too_deep),
+            Err("malformed-toml".to_owned())
+        );
+
+        // 4. Table headers (64 segments ok; 65 segments rejected).
+        let hdr_ok = format!("[{}]\nk = 1\n", vec!["h"; MAX_TOML_DEPTH].join("."));
+        assert!(parse_toml_document(&hdr_ok).is_ok());
+        let hdr_too_deep = format!("[{}]\nk = 1\n", vec!["h"; MAX_TOML_DEPTH + 1].join("."));
+        assert_eq!(
+            parse_toml_document(&hdr_too_deep),
+            Err("malformed-toml".to_owned())
+        );
+
+        // 5. Combined header + dotted key + nested array across the boundary.
+        let half = MAX_TOML_DEPTH / 2;
+        let combined_ok = format!(
+            "[{}]\n{} = [1]\n",
+            vec!["h"; half].join("."),
+            vec!["k"; half].join(".")
+        );
+        assert!(parse_toml_document(&combined_ok).is_ok());
+        let combined_too_deep = format!(
+            "[{}]\n{} = [[1]]\n",
+            vec!["h"; half].join("."),
+            vec!["k"; half].join(".")
+        );
+        assert_eq!(
+            parse_toml_document(&combined_too_deep),
+            Err("malformed-toml".to_owned())
+        );
+
+        // 6. Dotted key inside an inline table respects remaining depth budget.
+        let inline_dotted_too_deep = format!(
+            "a = {{ {} = 1 }}\n",
+            vec!["k"; MAX_TOML_DEPTH + 1].join(".")
+        );
+        assert_eq!(
+            parse_toml_document(&inline_dotted_too_deep),
+            Err("malformed-toml".to_owned())
+        );
+
+        // Verify real repository TOML manifests (including `deny.toml` containing float `0.9`)
+        // parse cleanly with the shared parser.
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| "missing-manifest-parent".to_owned())?;
+        for rel in [
+            "Cargo.toml",
+            "deny.toml",
+            "ci/gates.toml",
+            "governance/exceptions.toml",
+            "governance/identities.toml",
         ] {
+            let content = std::fs::read_to_string(repo_root.join(rel))
+                .map_err(|e| format!("read {rel}: {e}"))?;
+            let parsed =
+                parse_toml_document(&content).map_err(|e| format!("parse {rel} failed: {e}"))?;
             assert!(
-                !is_toml_date_or_datetime(bad_date),
-                "expected invalid TOML date for {bad_date}"
+                !parsed.is_empty(),
+                "expected non-empty parsed map for {rel}"
             );
         }
+        assert!(
+            !parse_toml_document("d = 2026-01-01T12:34:56Z\n")
+                .map_err(|e| format!("parse Z datetime failed: {e}"))?
+                .is_empty()
+        );
+        assert!(parse_toml_document("d = 2026-01-01T12:34:56z\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01T12:34:56+02:30\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01T12:34:56-05:00\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01 12:34:56Z\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01 12:34:56\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01 # comment\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01 #0:\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01 #x:\n").is_ok());
+        assert!(parse_toml_document("d = 2026-01-01 #1a\n").is_ok());
+        assert_eq!(
+            parse_toml_document("d = 2026-01-01T12:34:56+02:0\n"),
+            Err("malformed-toml".to_owned())
+        );
+        assert_eq!(
+            parse_toml_document("d = 2026-01-01T12:34:56*02:00\n"),
+            Err("malformed-toml".to_owned())
+        );
+        assert_eq!(
+            parse_toml_document("d = 2026-01-01T12:34:56+02-00\n"),
+            Err("malformed-toml".to_owned())
+        );
+        assert_eq!(
+            parse_iso_date_ymd("+026-01-01", 1970, "invalid-date"),
+            Err("invalid-date".to_owned())
+        );
+        assert_eq!(days_from_civil_utc(1970, 1, 1), Ok(0));
+        assert_eq!(
+            days_from_civil_utc(1969, 12, 31),
+            Err("invalid-rfc3339-timestamp".to_owned())
+        );
+        assert_eq!(
+            days_from_civil_utc(2026, 2, 30),
+            Err("invalid-rfc3339-timestamp".to_owned())
+        );
         Ok(())
     }
 }

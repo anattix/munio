@@ -2,33 +2,46 @@
 //!
 //! Supports two decoupled phases so CI can preserve strict offline evaluation (`network = "none"`):
 //!
-//! - `--provision --diff-base <rev> --pubtimes-out <path>`: diffs `diff_base:Cargo.lock` against
-//!   `HEAD:Cargo.lock`, short-circuits with zero network calls when unchanged, resolves publish
-//!   timestamps for newly added or version-changed crates.io registry packages from local
-//!   `CARGO_HOME` sparse index caches or `crates.io`, and writes a canonical JSON publish-time
-//!   snapshot.
-//! - `--check --diff-base <rev> [--offline] [--pubtimes-file <path>]`: diffs `Cargo.lock` first
-//!   and short-circuits immediately when unchanged; otherwise reads policy thresholds and active
-//!   `kind = "dependency-age"` exceptions strictly from `diff_base`, verifies any matching
-//!   exception against the local `CARGO_HOME/advisory-dbs` RustSec database, and enforces
-//!   `[dependency_updates].minimum_publish_age_days` using the preloaded snapshot or local sparse
-//!   index cache (failing closed under `--offline`).
+//! - `--provision --diff-base <rev> --pubtimes-out <path> [--pubtimes-sha256-out <path>]`: diffs
+//!   `diff_base:Cargo.lock` against `HEAD:Cargo.lock`, short-circuits with zero network calls when
+//!   unchanged, resolves publish timestamps for newly added or version-changed crates.io registry
+//!   packages from local `CARGO_HOME` sparse index caches or `crates.io`, and atomically writes a
+//!   canonical JSON publish-time snapshot (plus an optional lowercase SHA-256 digest file).
+//! - `--check --diff-base <rev> [--offline] [--pubtimes-file <path> [--pubtimes-sha256 <64-hex>]]`:
+//!   verifies `--pubtimes-sha256` against `--pubtimes-file` when supplied, diffs
+//!   `diff_base:Cargo.lock` against `HEAD:Cargo.lock` and short-circuits when unchanged, reads
+//!   policy thresholds and active `kind = "dependency-age"` exceptions strictly from `diff_base`,
+//!   verifies any matching exception against the local `CARGO_HOME/advisory-dbs` RustSec database
+//!   (including `[versions].patched` SemVer range matching), and enforces
+//!   `[dependency_updates].minimum_publish_age_days`. Under `--offline`, publish-time lookup reads
+//!   strictly from the verified `--pubtimes-file` snapshot and never consults mutable
+//!   `CARGO_HOME` registry caches.
+//!
+//! CI workflow and `ci/gates.toml` gate-table wiring intentionally land in the follow-up CI
+//! integration change once `xtask deps-age` is present on the trusted base branch, ensuring the
+//! provisioning job builds and executes `xtask deps-age` strictly from the base revision.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::evidence::{JsonNumber, JsonValue, parse_json_strict};
-use crate::policy::{
-    ValidatedDependencyAgeException, civil_from_unix_days, extract_active_dependency_age_exceptions,
+use crate::hygiene::try_sha256_hex;
+use crate::policy::{ValidatedDependencyAgeException, extract_active_dependency_age_exceptions};
+use crate::toml_doc::{
+    SECONDS_PER_DAY, TomlValue, civil_from_unix_days, parse_rfc3339_utc_unix, parse_toml_document,
 };
-use crate::toml_doc::{SECONDS_PER_DAY, TomlValue, parse_rfc3339_utc_unix, parse_toml_document};
 
 const CRATES_IO_GIT_INDEX: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const CRATES_IO_SPARSE_INDEX: &str = "sparse+https://index.crates.io/";
 const MAX_PUBTIMES_SNAPSHOT_BYTES: u64 = 1_048_576;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Extract all `(name, version)` pairs for crates.io registry packages from a `Cargo.lock`
 /// document using the shared strict TOML parser.
@@ -121,6 +134,347 @@ pub(crate) fn is_valid_crate_version(version: &str) -> bool {
         && version.bytes().next().is_some_and(|b| b.is_ascii_digit())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strict SemVer 2.0 version (ignoring build metadata for precedence per SemVer 2.0 §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreIdent>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_u64(raw: &str) -> Result<u64, String> {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) || (raw.len() > 1 && raw.starts_with('0')) {
+        return Err("invalid-semver".to_owned());
+    }
+    raw.parse::<u64>().map_err(|_| "invalid-semver".to_owned())
+}
+
+fn validate_build_metadata(raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("invalid-semver".to_owned());
+    }
+    for part in raw.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("invalid-semver".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn parse_prerelease(raw: &str) -> Result<Vec<PreIdent>, String> {
+    if raw.is_empty() {
+        return Err("invalid-semver".to_owned());
+    }
+    let mut out = Vec::new();
+    for part in raw.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("invalid-semver".to_owned());
+        }
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            out.push(PreIdent::Numeric(parse_semver_u64(part)?));
+        } else {
+            out.push(PreIdent::AlphaNumeric(part.to_owned()));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a strict SemVer 2.0 version string (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`).
+pub(crate) fn parse_semver(raw: &str) -> Result<SemVer, String> {
+    let without_build = match raw.split_once('+') {
+        Some((head, build)) => {
+            validate_build_metadata(build)?;
+            head
+        }
+        None => raw,
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((head, pre_raw)) => (head, parse_prerelease(pre_raw)?),
+        None => (without_build, Vec::new()),
+    };
+    let mut parts = core.split('.');
+    let major = parse_semver_u64(parts.next().ok_or_else(|| "invalid-semver".to_owned())?)?;
+    let minor = parse_semver_u64(parts.next().ok_or_else(|| "invalid-semver".to_owned())?)?;
+    let patch = parse_semver_u64(parts.next().ok_or_else(|| "invalid-semver".to_owned())?)?;
+    if parts.next().is_some() {
+        return Err("invalid-semver".to_owned());
+    }
+    Ok(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompOp {
+    Exact,
+    Greater,
+    GreaterEq,
+    Less,
+    LessEq,
+    Tilde,
+    Caret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompVersion {
+    Any,
+    Major(u64),
+    MajorMinor(u64, u64),
+    Full(SemVer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionComparator {
+    op: CompOp,
+    version: CompVersion,
+}
+
+impl VersionComparator {
+    fn matches(&self, ver: &SemVer) -> bool {
+        match &self.version {
+            CompVersion::Any => true,
+            CompVersion::Major(maj) => match self.op {
+                CompOp::Exact | CompOp::Tilde | CompOp::Caret => ver.major == *maj,
+                CompOp::Greater => ver.major > *maj,
+                CompOp::GreaterEq => ver.major >= *maj,
+                CompOp::Less => ver.major < *maj,
+                CompOp::LessEq => ver.major <= *maj,
+            },
+            CompVersion::MajorMinor(maj, min) => match self.op {
+                CompOp::Exact | CompOp::Tilde => ver.major == *maj && ver.minor == *min,
+                CompOp::Greater => (ver.major, ver.minor) > (*maj, *min),
+                CompOp::GreaterEq => (ver.major, ver.minor) >= (*maj, *min),
+                CompOp::Less => (ver.major, ver.minor) < (*maj, *min),
+                CompOp::LessEq => (ver.major, ver.minor) <= (*maj, *min),
+                CompOp::Caret => {
+                    if *maj > 0 {
+                        ver.major == *maj && ver.minor >= *min
+                    } else {
+                        ver.major == 0 && ver.minor == *min
+                    }
+                }
+            },
+            CompVersion::Full(target) => match self.op {
+                CompOp::Exact => ver == target,
+                CompOp::Greater => ver > target,
+                CompOp::GreaterEq => ver >= target,
+                CompOp::Less => ver < target,
+                CompOp::LessEq => ver <= target,
+                CompOp::Tilde => {
+                    ver >= target && ver.major == target.major && ver.minor == target.minor
+                }
+                CompOp::Caret => {
+                    if ver < target {
+                        return false;
+                    }
+                    if target.major > 0 {
+                        ver.major == target.major
+                    } else if target.minor > 0 {
+                        ver.major == 0 && ver.minor == target.minor
+                    } else {
+                        ver.major == 0 && ver.minor == 0 && ver.patch == target.patch
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Cargo-compatible SemVer version requirement (as declared in RustSec `[versions].patched`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VersionReq {
+    comparators: Vec<VersionComparator>,
+}
+
+impl VersionReq {
+    /// Evaluate whether `ver` satisfies every comparator in this requirement, applying Cargo's
+    /// prerelease matching rule.
+    pub(crate) fn matches(&self, ver: &SemVer) -> bool {
+        if !self.comparators.iter().all(|c| c.matches(ver)) {
+            return false;
+        }
+        if ver.pre.is_empty() {
+            return true;
+        }
+        self.comparators.iter().any(|c| match &c.version {
+            CompVersion::Full(target) => {
+                !target.pre.is_empty()
+                    && target.major == ver.major
+                    && target.minor == ver.minor
+                    && target.patch == ver.patch
+            }
+            CompVersion::Any | CompVersion::Major(_) | CompVersion::MajorMinor(_, _) => false,
+        })
+    }
+}
+
+fn parse_version_comparator(raw: &str) -> Result<VersionComparator, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid-version-req".to_owned());
+    }
+    if trimmed == "*" {
+        return Ok(VersionComparator {
+            op: CompOp::Caret,
+            version: CompVersion::Any,
+        });
+    }
+    let (op, rest) = if let Some(r) = trimmed.strip_prefix(">=") {
+        (CompOp::GreaterEq, r)
+    } else if let Some(r) = trimmed.strip_prefix("<=") {
+        (CompOp::LessEq, r)
+    } else if let Some(r) = trimmed.strip_prefix('>') {
+        (CompOp::Greater, r)
+    } else if let Some(r) = trimmed.strip_prefix('<') {
+        (CompOp::Less, r)
+    } else if let Some(r) = trimmed.strip_prefix('=') {
+        (CompOp::Exact, r)
+    } else if let Some(r) = trimmed.strip_prefix('^') {
+        (CompOp::Caret, r)
+    } else if let Some(r) = trimmed.strip_prefix('~') {
+        (CompOp::Tilde, r)
+    } else {
+        (CompOp::Caret, trimmed)
+    };
+    let operand = rest.trim_start();
+    if operand.is_empty() {
+        return Err("invalid-version-req".to_owned());
+    }
+    let without_build = match operand.split_once('+') {
+        Some((head, build)) => {
+            validate_build_metadata(build).map_err(|_| "invalid-version-req".to_owned())?;
+            head
+        }
+        None => operand,
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((head, pre_raw)) => (
+            head,
+            parse_prerelease(pre_raw).map_err(|_| "invalid-version-req".to_owned())?,
+        ),
+        None => (without_build, Vec::new()),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    match parts.as_slice() {
+        [maj] => {
+            if !pre.is_empty() {
+                return Err("invalid-version-req".to_owned());
+            }
+            let major = parse_semver_u64(maj).map_err(|_| "invalid-version-req".to_owned())?;
+            Ok(VersionComparator {
+                op,
+                version: CompVersion::Major(major),
+            })
+        }
+        [maj, "*"] => {
+            if !pre.is_empty() || !matches!(op, CompOp::Exact | CompOp::Caret | CompOp::Tilde) {
+                return Err("invalid-version-req".to_owned());
+            }
+            let major = parse_semver_u64(maj).map_err(|_| "invalid-version-req".to_owned())?;
+            Ok(VersionComparator {
+                op: CompOp::Exact,
+                version: CompVersion::Major(major),
+            })
+        }
+        [maj, min] => {
+            if !pre.is_empty() {
+                return Err("invalid-version-req".to_owned());
+            }
+            let major = parse_semver_u64(maj).map_err(|_| "invalid-version-req".to_owned())?;
+            let minor = parse_semver_u64(min).map_err(|_| "invalid-version-req".to_owned())?;
+            Ok(VersionComparator {
+                op,
+                version: CompVersion::MajorMinor(major, minor),
+            })
+        }
+        [maj, min, "*"] => {
+            if !pre.is_empty() || !matches!(op, CompOp::Exact | CompOp::Caret | CompOp::Tilde) {
+                return Err("invalid-version-req".to_owned());
+            }
+            let major = parse_semver_u64(maj).map_err(|_| "invalid-version-req".to_owned())?;
+            let minor = parse_semver_u64(min).map_err(|_| "invalid-version-req".to_owned())?;
+            Ok(VersionComparator {
+                op: CompOp::Exact,
+                version: CompVersion::MajorMinor(major, minor),
+            })
+        }
+        [maj, min, pat] => {
+            let major = parse_semver_u64(maj).map_err(|_| "invalid-version-req".to_owned())?;
+            let minor = parse_semver_u64(min).map_err(|_| "invalid-version-req".to_owned())?;
+            let patch = parse_semver_u64(pat).map_err(|_| "invalid-version-req".to_owned())?;
+            Ok(VersionComparator {
+                op,
+                version: CompVersion::Full(SemVer {
+                    major,
+                    minor,
+                    patch,
+                    pre,
+                }),
+            })
+        }
+        _ => Err("invalid-version-req".to_owned()),
+    }
+}
+
+/// Parse a Cargo-compatible comma-separated `VersionReq` string (e.g., `">=1.2.3, <2.0.0"`).
+pub(crate) fn parse_version_req(raw: &str) -> Result<VersionReq, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid-version-req".to_owned());
+    }
+    let mut comparators = Vec::new();
+    for clause in trimmed.split(',') {
+        comparators.push(parse_version_comparator(clause)?);
+    }
+    Ok(VersionReq { comparators })
+}
+
 /// Serialize a provisioned `(crate_name, version) -> pubtime_unix` map into the canonical JSON
 /// snapshot format consumed by `xtask deps-age --check --offline --pubtimes-file`.
 pub(crate) fn format_pubtimes_snapshot_json(
@@ -178,34 +532,127 @@ pub(crate) fn parse_pubtimes_snapshot_json(
     Ok(out)
 }
 
-fn read_pubtimes_snapshot_file(path: &Path) -> Result<BTreeMap<(String, String), u64>, String> {
+fn read_pubtimes_snapshot_file(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<BTreeMap<(String, String), u64>, String> {
     let meta = fs::symlink_metadata(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
     if !meta.file_type().is_file() || meta.len() > MAX_PUBTIMES_SNAPSHOT_BYTES {
         return Err("invalid-pubtimes-file".to_owned());
     }
     let raw = fs::read_to_string(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
+    if let Some(expected) = expected_sha256 {
+        let actual = try_sha256_hex(raw.as_bytes())
+            .map_err(|_| "pubtimes-snapshot-digest-mismatch".to_owned())?;
+        if actual != expected {
+            return Err("pubtimes-snapshot-digest-mismatch".to_owned());
+        }
+    }
     parse_pubtimes_snapshot_json(&raw)
+}
+
+fn validate_atomic_output_target(path: &Path, invalid_err: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => Err(invalid_err.to_owned()),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(invalid_err.to_owned()),
+    }
+}
+
+fn is_retryable_temp_open_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AlreadyExists
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8], invalid_err: &str) -> Result<(), String> {
+    validate_atomic_output_target(path, invalid_err)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta = fs::metadata(parent).map_err(|_| invalid_err.to_owned())?;
+    if !parent_meta.is_dir() {
+        return Err(invalid_err.to_owned());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| invalid_err.to_owned())?;
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if is_retryable_temp_open_error(&err) => continue,
+            Err(err) => return Err(format!("io-error: {err}")),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err("io-error: atomic-temp-file-exhausted".to_owned());
+    };
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("io-error: {err}"));
+    }
+    drop(file);
+    if let Err(err) = validate_atomic_output_target(path, invalid_err) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("io-error: {err}"));
+    }
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| format!("io-error: {err}"))?;
+    }
+    Ok(())
 }
 
 fn write_pubtimes_snapshot_file(
     path: &Path,
     pubtimes: &BTreeMap<(String, String), u64>,
-) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err("invalid-pubtimes-out".to_owned());
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("invalid-pubtimes-out".to_owned()),
-    }
+) -> Result<String, String> {
     let body = format_pubtimes_snapshot_json(pubtimes)?;
-    fs::write(path, body).map_err(|e| format!("io-error: {e}"))
+    let digest = try_sha256_hex(body.as_bytes()).map_err(|_| "invalid-pubtimes-out".to_owned())?;
+    write_file_atomically(path, body.as_bytes(), "invalid-pubtimes-out")?;
+    Ok(digest)
 }
 
-/// Extract `[advisory].id` and `[advisory].package` from a RustSec advisory markdown file's
-/// fenced `toml` metadata block, failing closed on withdrawn or malformed advisories.
-pub(crate) fn parse_rustsec_advisory_metadata(markdown: &str) -> Result<(String, String), String> {
+/// Parsed RustSec advisory metadata required to validate a `dependency-age` exemption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RustSecAdvisoryMetadata {
+    pub(crate) id: String,
+    pub(crate) package: String,
+    pub(crate) patched: Vec<VersionReq>,
+}
+
+/// Extract `[advisory].id`, `[advisory].package`, and `[versions].patched` SemVer requirements
+/// from a RustSec advisory markdown file's fenced `toml` metadata block, failing closed on
+/// withdrawn or malformed advisories.
+pub(crate) fn parse_rustsec_advisory_metadata(
+    markdown: &str,
+) -> Result<RustSecAdvisoryMetadata, String> {
     let mut in_toml = false;
     let mut closed = false;
     let mut toml_buf = String::new();
@@ -244,15 +691,36 @@ pub(crate) fn parse_rustsec_advisory_metadata(markdown: &str) -> Result<(String,
     if id.is_empty() || pkg.is_empty() {
         return Err("dependency-age-advisory-invalid".to_owned());
     }
-    Ok((id.clone(), pkg.clone()))
+    let Some(TomlValue::Table(versions)) = doc.get("versions") else {
+        return Err("dependency-age-advisory-invalid".to_owned());
+    };
+    let Some(TomlValue::Array(raw_patched)) = versions.get("patched") else {
+        return Err("dependency-age-advisory-invalid".to_owned());
+    };
+    let mut patched = Vec::with_capacity(raw_patched.len());
+    for entry in raw_patched {
+        let TomlValue::String(req_raw) = entry else {
+            return Err("dependency-age-advisory-invalid".to_owned());
+        };
+        let req =
+            parse_version_req(req_raw).map_err(|_| "dependency-age-advisory-invalid".to_owned())?;
+        patched.push(req);
+    }
+    Ok(RustSecAdvisoryMetadata {
+        id: id.clone(),
+        package: pkg.clone(),
+        patched,
+    })
 }
 
 /// Verify that `advisory` exists in the local `<CARGO_HOME>/advisory-dbs/advisory-db-*` RustSec
-/// database, is not withdrawn, and declares `[advisory].id == advisory` and
-/// `[advisory].package == package`.
+/// database, is not withdrawn, declares `[advisory].id == advisory` and
+/// `[advisory].package == package`, and lists a `[versions].patched` SemVer range satisfied by
+/// `version`.
 pub(crate) fn verify_rustsec_advisory_for_package(
     cargo_home: Option<&Path>,
     package: &str,
+    version: &str,
     advisory: &str,
 ) -> Result<(), String> {
     if !is_valid_crate_name(package)
@@ -265,6 +733,8 @@ pub(crate) fn verify_rustsec_advisory_for_package(
             "dependency-age-advisory-mismatch: {advisory} {package}"
         ));
     }
+    let parsed_version = parse_semver(version)
+        .map_err(|_| format!("dependency-age-advisory-mismatch: {advisory} {package}"))?;
     let Some(home) = cargo_home else {
         return Err(format!(
             "dependency-age-advisory-unverified: {advisory} {package}"
@@ -293,9 +763,12 @@ pub(crate) fn verify_rustsec_advisory_for_package(
         let Ok(markdown) = fs::read_to_string(&candidate) else {
             continue;
         };
-        let (parsed_id, parsed_pkg) = parse_rustsec_advisory_metadata(&markdown)
+        let meta = parse_rustsec_advisory_metadata(&markdown)
             .map_err(|_| format!("dependency-age-advisory-mismatch: {advisory} {package}"))?;
-        if parsed_id == advisory && parsed_pkg == package {
+        if meta.id == advisory
+            && meta.package == package
+            && meta.patched.iter().any(|req| req.matches(&parsed_version))
+        {
             return Ok(());
         }
         return Err(format!(
@@ -456,11 +929,11 @@ fn fetch_crates_io_pubtime_with_bin(
 fn read_git_file_at_rev_with_bin(
     git_bin: &Path,
     repo_root: &Path,
-    diff_base: &str,
+    rev: &str,
     rel_path: &str,
     err_code: &'static str,
 ) -> Result<String, String> {
-    let spec = format!("{diff_base}:{rel_path}");
+    let spec = format!("{rev}:{rel_path}");
     let output = Command::new(git_bin)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -491,8 +964,13 @@ fn diff_changed_registry_packages_with_bin(
     diff_base: &str,
     git_bin: &Path,
 ) -> Result<Vec<(String, String)>, String> {
-    let head_lock_toml =
-        fs::read_to_string(repo_root.join("Cargo.lock")).map_err(|e| format!("io-error: {e}"))?;
+    let head_lock_toml = read_git_file_at_rev_with_bin(
+        git_bin,
+        repo_root,
+        "HEAD",
+        "Cargo.lock",
+        "git-head-cargo-lock-unavailable",
+    )?;
     let base_lock_toml = read_git_file_at_rev_with_bin(
         git_bin,
         repo_root,
@@ -505,9 +983,9 @@ fn diff_changed_registry_packages_with_bin(
     Ok(added_or_changed_registry_packages(&base_pkgs, &head_pkgs))
 }
 
-/// Evaluate the minimum publish-age rule over `added_or_changed` registry packages, verifying any
-/// matching `dependency-age` exception against the local RustSec advisory database before
-/// allowing an exemption.
+/// Evaluate the minimum publish-age rule over `added_or_changed` registry packages, enforcing the
+/// active `[issued_at, expires]` date window and verifying any matching `dependency-age` exception
+/// against the local RustSec advisory database before allowing an exemption.
 pub(crate) fn evaluate_dependency_publish_ages<F, V>(
     added_or_changed: &[(String, String)],
     min_age_days: u64,
@@ -518,17 +996,23 @@ pub(crate) fn evaluate_dependency_publish_ages<F, V>(
 ) -> Result<(), String>
 where
     F: FnMut(&str, &str) -> Result<u64, String>,
-    V: FnMut(&str, &str) -> Result<(), String>,
+    V: FnMut(&str, &str, &str) -> Result<(), String>,
 {
     let min_age_secs = min_age_days
         .checked_mul(SECONDS_PER_DAY)
         .ok_or_else(|| "invalid-minimum-publish-age".to_owned())?;
+    let as_of_days = i64::try_from(as_of_unix / SECONDS_PER_DAY)
+        .map_err(|_| "system-clock-overflow".to_owned())?;
+    let as_of_date = civil_from_unix_days(as_of_days);
+
     for (name, version) in added_or_changed {
-        if let Some(exc) = active_exceptions
-            .iter()
-            .find(|exc| exc.package == *name && exc.version == *version)
-        {
-            verify_advisory(&exc.package, &exc.advisory)?;
+        if let Some(exc) = active_exceptions.iter().find(|exc| {
+            exc.package == *name
+                && exc.version == *version
+                && exc.issued_at <= as_of_date
+                && as_of_date <= exc.expires
+        }) {
+            verify_advisory(&exc.package, &exc.version, &exc.advisory)?;
             continue;
         }
         let pubtime_unix = resolve_pubtime(name, version)?;
@@ -563,18 +1047,21 @@ fn resolve_cargo_home_path() -> Option<PathBuf> {
     )
 }
 
-/// Execute `xtask deps-age --provision` to write a publish-time snapshot for added/changed
-/// crates.io registry packages relative to `diff_base`.
+/// Execute `xtask deps-age --provision` to atomically write a publish-time snapshot (and optional
+/// SHA-256 digest file) for added/changed crates.io registry packages between `diff_base` and
+/// `HEAD`.
 pub(crate) fn run_deps_age_provision(
     repo_root: &Path,
     diff_base: &str,
     pubtimes_out: &Path,
+    pubtimes_sha256_out: Option<&Path>,
 ) -> Result<(), String> {
     let cargo_home = resolve_cargo_home_path();
     run_deps_age_provision_with_bins(
         repo_root,
         diff_base,
         pubtimes_out,
+        pubtimes_sha256_out,
         cargo_home.as_deref(),
         Path::new("git"),
         Path::new("curl"),
@@ -585,6 +1072,7 @@ fn run_deps_age_provision_with_bins(
     repo_root: &Path,
     diff_base: &str,
     pubtimes_out: &Path,
+    pubtimes_sha256_out: Option<&Path>,
     cargo_home: Option<&Path>,
     git_bin: &Path,
     curl_bin: &Path,
@@ -601,17 +1089,23 @@ fn run_deps_age_provision_with_bins(
         };
         let _ = pubtimes.insert((name.clone(), version.clone()), ts);
     }
-    write_pubtimes_snapshot_file(pubtimes_out, &pubtimes)
+    let digest = write_pubtimes_snapshot_file(pubtimes_out, &pubtimes)?;
+    if let Some(sha_out) = pubtimes_sha256_out {
+        let line = format!("{digest}\n");
+        write_file_atomically(sha_out, line.as_bytes(), "invalid-pubtimes-sha256-out")?;
+    }
+    Ok(())
 }
 
 /// Execute `xtask deps-age --check` against `repo_root` and `diff_base` using the live system
-/// clock, optional pre-provisioned publish-time snapshot, and local `CARGO_HOME` registry and
-/// RustSec advisory caches.
+/// clock, optional pre-provisioned publish-time snapshot (with optional SHA-256 verification), and
+/// local `CARGO_HOME` RustSec advisory caches.
 pub(crate) fn run_deps_age_check(
     repo_root: &Path,
     diff_base: &str,
     offline: bool,
     pubtimes_file: Option<&Path>,
+    pubtimes_sha256: Option<&str>,
 ) -> Result<(), String> {
     let as_of_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -624,6 +1118,7 @@ pub(crate) fn run_deps_age_check(
         as_of_unix,
         offline,
         pubtimes_file,
+        pubtimes_sha256,
         cargo_home.as_deref(),
         Path::new("git"),
         Path::new("curl"),
@@ -632,7 +1127,7 @@ pub(crate) fn run_deps_age_check(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dependency-injected test seam keeps git, curl, clock, cache, and snapshot paths explicit"
+    reason = "dependency-injected test seam keeps git, curl, clock, cache, digest, and snapshot paths explicit"
 )]
 fn run_deps_age_check_with_bins(
     repo_root: &Path,
@@ -640,13 +1135,24 @@ fn run_deps_age_check_with_bins(
     as_of_unix: u64,
     offline: bool,
     pubtimes_file: Option<&Path>,
+    pubtimes_sha256: Option<&str>,
     cargo_home: Option<&Path>,
     git_bin: &Path,
     curl_bin: &Path,
 ) -> Result<(), String> {
-    // Diff `Cargo.lock` FIRST so changes with no added or version-changed registry dependencies
-    // short-circuit without reading base `governance/exceptions.toml` or touching any network or
-    // publish-time cache.
+    // When `--pubtimes-sha256` is supplied, verify the snapshot digest upfront even if `Cargo.lock`
+    // is unchanged so tampered snapshots are never silently accepted.
+    let mut preloaded_pubtimes = match (pubtimes_file, pubtimes_sha256) {
+        (Some(path), Some(expected_sha)) => {
+            Some(read_pubtimes_snapshot_file(path, Some(expected_sha))?)
+        }
+        (None, Some(_)) => return Err("pubtimes-sha256-requires-pubtimes-file".to_owned()),
+        _ => None,
+    };
+
+    // Diff `diff_base:Cargo.lock` against `HEAD:Cargo.lock` FIRST so changes with no added or
+    // version-changed registry dependencies short-circuit without reading base governance files
+    // or touching any network or publish-time cache.
     let changed = diff_changed_registry_packages_with_bin(repo_root, diff_base, git_bin)?;
     if changed.is_empty() {
         return Ok(());
@@ -685,18 +1191,27 @@ fn run_deps_age_check_with_bins(
     let active_dep_exceptions =
         extract_active_dependency_age_exceptions(&exceptions_toml, &identities_toml, as_of_date)?;
 
-    let preloaded_pubtimes = match pubtimes_file {
-        Some(path) => Some(read_pubtimes_snapshot_file(path)?),
-        None => None,
-    };
+    if preloaded_pubtimes.is_none()
+        && let Some(path) = pubtimes_file
+    {
+        preloaded_pubtimes = Some(read_pubtimes_snapshot_file(path, None)?);
+    }
 
     evaluate_dependency_publish_ages(
         &changed,
         min_age_days,
         as_of_unix,
         &active_dep_exceptions,
-        |package, advisory| verify_rustsec_advisory_for_package(cargo_home, package, advisory),
+        |package, version, advisory| {
+            verify_rustsec_advisory_for_package(cargo_home, package, version, advisory)
+        },
         |name, version| {
+            if offline {
+                return preloaded_pubtimes
+                    .as_ref()
+                    .and_then(|map| map.get(&(name.to_owned(), version.to_owned())).copied())
+                    .ok_or_else(|| "dependency-publish-age-unknown".to_owned());
+            }
             if let Some(map) = preloaded_pubtimes.as_ref()
                 && let Some(&ts) = map.get(&(name.to_owned(), version.to_owned()))
             {
@@ -707,9 +1222,6 @@ fn run_deps_age_check_with_bins(
             {
                 return Ok(ts);
             }
-            if offline {
-                return Err("dependency-publish-age-unknown".to_owned());
-            }
             fetch_crates_io_pubtime_with_bin(curl_bin, name, version)
         },
     )
@@ -718,7 +1230,6 @@ fn run_deps_age_check_with_bins(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -732,7 +1243,7 @@ mod tests {
                 .unwrap_or_else(std::env::temp_dir);
             let pid = std::process::id();
             for _ in 0..64 {
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
@@ -764,6 +1275,151 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn semver_and_version_req_matching_cover_all_operators_and_prereleases() -> Result<(), String> {
+        let v100 = parse_semver("1.0.0")?;
+        let v123 = parse_semver("1.2.3+build.1")?;
+        let v123_a1 = parse_semver("1.2.3-alpha.1")?;
+        let v123_a2 = parse_semver("1.2.3-alpha.2")?;
+        let v123_a10 = parse_semver("1.2.3-alpha.10")?;
+        let v123_ab = parse_semver("1.2.3-alpha.beta")?;
+        let v124_a1 = parse_semver("1.2.4-alpha.1")?;
+        let v023 = parse_semver("0.2.3")?;
+        let v003 = parse_semver("0.0.3")?;
+
+        assert!(v123_a1 < v123_a2);
+        assert!(v123_a2 < v123_a10);
+        assert!(v123_a10 < v123_ab);
+        assert!(v123_ab < v123);
+        assert_eq!(v123, parse_semver("1.2.3")?);
+
+        for bad_ver in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3-01",
+            "1.2.3-a..b",
+            "1.2.3-a!b",
+            "1.2.3+a..b",
+            "1.2.3+a!b",
+            "v1.2.3",
+        ] {
+            assert_eq!(
+                parse_semver(bad_ver),
+                Err("invalid-semver".to_owned()),
+                "expected invalid-semver for {bad_ver:?}"
+            );
+        }
+
+        // Caret (explicit and implicit)
+        assert!(parse_version_req("^1.2.3")?.matches(&v123));
+        assert!(parse_version_req("1.2.3")?.matches(&parse_semver("1.9.0")?));
+        assert!(!parse_version_req("^1.2.3")?.matches(&parse_semver("2.0.0")?));
+        assert!(!parse_version_req("^1.2.3")?.matches(&parse_semver("1.2.2")?));
+        assert!(parse_version_req("^0.2.3")?.matches(&v023));
+        assert!(parse_version_req("^0.2.3")?.matches(&parse_semver("0.2.9")?));
+        assert!(!parse_version_req("^0.2.3")?.matches(&parse_semver("0.3.0")?));
+        assert!(parse_version_req("^0.0.3")?.matches(&v003));
+        assert!(!parse_version_req("^0.0.3")?.matches(&parse_semver("0.0.4")?));
+        assert!(parse_version_req("^1.2")?.matches(&parse_semver("1.5.0")?));
+        assert!(!parse_version_req("^1.2")?.matches(&parse_semver("1.1.9")?));
+        assert!(parse_version_req("^0.2")?.matches(&parse_semver("0.2.9")?));
+        assert!(!parse_version_req("^0.2")?.matches(&parse_semver("0.3.0")?));
+        assert!(parse_version_req("^1")?.matches(&v123));
+        assert!(!parse_version_req("^1")?.matches(&parse_semver("2.0.0")?));
+
+        // Tilde
+        assert!(parse_version_req("~1.2.3")?.matches(&parse_semver("1.2.9")?));
+        assert!(!parse_version_req("~1.2.3")?.matches(&parse_semver("1.3.0")?));
+        assert!(!parse_version_req("~1.2.3")?.matches(&parse_semver("1.2.2")?));
+        assert!(parse_version_req("~1.2")?.matches(&parse_semver("1.2.0")?));
+        assert!(!parse_version_req("~1.2")?.matches(&parse_semver("1.3.0")?));
+        assert!(parse_version_req("~1")?.matches(&v123));
+        assert!(!parse_version_req("~1")?.matches(&parse_semver("2.0.0")?));
+
+        // Exact, ordering, wildcards, and compound AND clauses
+        assert!(parse_version_req("=1.2.3")?.matches(&v123));
+        assert!(!parse_version_req("=1.2.3")?.matches(&parse_semver("1.2.4")?));
+        assert!(parse_version_req("=1.2")?.matches(&v123));
+        assert!(!parse_version_req("=1.2")?.matches(&parse_semver("1.3.0")?));
+        assert!(parse_version_req("=1")?.matches(&v123));
+        assert!(!parse_version_req("=1")?.matches(&parse_semver("2.0.0")?));
+        assert!(parse_version_req(">1.2.3")?.matches(&parse_semver("1.2.4")?));
+        assert!(!parse_version_req(">1.2.3")?.matches(&v123));
+        assert!(parse_version_req(">1.2")?.matches(&parse_semver("1.3.0")?));
+        assert!(!parse_version_req(">1.2")?.matches(&v123));
+        assert!(parse_version_req(">1")?.matches(&parse_semver("2.0.0")?));
+        assert!(!parse_version_req(">1")?.matches(&v123));
+        assert!(parse_version_req(">=1.2.3")?.matches(&v123));
+        assert!(parse_version_req(">=1.2")?.matches(&v123));
+        assert!(!parse_version_req(">=1.2")?.matches(&parse_semver("1.1.9")?));
+        assert!(parse_version_req(">=1")?.matches(&v100));
+        assert!(!parse_version_req(">=1")?.matches(&v023));
+        assert!(parse_version_req("<1.2.3")?.matches(&parse_semver("1.2.2")?));
+        assert!(!parse_version_req("<1.2.3")?.matches(&v123));
+        assert!(parse_version_req("<1.2")?.matches(&parse_semver("1.1.9")?));
+        assert!(!parse_version_req("<1.2")?.matches(&v123));
+        assert!(parse_version_req("<1")?.matches(&v023));
+        assert!(!parse_version_req("<1")?.matches(&v100));
+        assert!(parse_version_req("<=1.2.3")?.matches(&v123));
+        assert!(!parse_version_req("<=1.2.3")?.matches(&parse_semver("1.2.4")?));
+        assert!(parse_version_req("<=1.2")?.matches(&v123));
+        assert!(!parse_version_req("<=1.2")?.matches(&parse_semver("1.3.0")?));
+        assert!(parse_version_req("<=1")?.matches(&v123));
+        assert!(!parse_version_req("<=1")?.matches(&parse_semver("2.0.0")?));
+        assert!(parse_version_req("*")?.matches(&v123));
+        assert!(parse_version_req("1.*")?.matches(&v123));
+        assert!(!parse_version_req("1.*")?.matches(&parse_semver("2.0.0")?));
+        assert!(parse_version_req("1.2.*")?.matches(&v123));
+        assert!(!parse_version_req("1.2.*")?.matches(&parse_semver("1.3.0")?));
+
+        let compound = parse_version_req(">=1.2.3, <2.0.0")?;
+        assert!(compound.matches(&v123));
+        assert!(!compound.matches(&parse_semver("1.2.2")?));
+        assert!(!compound.matches(&parse_semver("2.0.0")?));
+
+        // Prerelease matching rules (Cargo semver semantics).
+        assert!(!parse_version_req(">=1.2.3")?.matches(&v124_a1));
+        assert!(!parse_version_req("*")?.matches(&v123_a1));
+        assert!(parse_version_req(">=1.2.3-alpha.1")?.matches(&v123_a1));
+        assert!(parse_version_req(">=1.2.3-alpha.1")?.matches(&v123_a2));
+        assert!(parse_version_req(">=1.2.3-alpha.1")?.matches(&v123));
+        assert!(!parse_version_req(">=1.2.3-alpha.2")?.matches(&v123_a1));
+        assert!(!parse_version_req(">=1.2.3-alpha.1")?.matches(&v124_a1));
+        assert!(parse_version_req("=1.2.3-alpha.1+meta")?.matches(&v123_a1));
+
+        for bad_req in [
+            "",
+            "   ",
+            ">=",
+            ">=1.2.3,",
+            ",>=1.2.3",
+            "1.2.3.4",
+            ">1.*",
+            "<1.2.*",
+            "1-alpha.1",
+            "1.2-alpha.1",
+            "1.*-alpha.1",
+            "1.2.*-alpha.1",
+            ">=1.2.3+",
+            ">=1.2.3-",
+            "==1.2.3",
+        ] {
+            assert_eq!(
+                parse_version_req(bad_req),
+                Err("invalid-version-req".to_owned()),
+                "expected invalid-version-req for {bad_req:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -862,7 +1518,8 @@ registry+https://github.com/rust-lang/crates.io-index"""
     }
 
     #[test]
-    fn pubtimes_snapshot_roundtrip_and_strict_validation() -> Result<(), String> {
+    fn pubtimes_snapshot_roundtrip_atomic_write_digest_and_strict_validation() -> Result<(), String>
+    {
         let empty = BTreeMap::new();
         let empty_json = format_pubtimes_snapshot_json(&empty)?;
         assert_eq!(empty_json, "{\"schema_version\":1,\"pubtimes\":{}}\n");
@@ -915,7 +1572,7 @@ registry+https://github.com/rust-lang/crates.io-index"""
         let subdir = dir.path().join("subdir");
         fs::create_dir_all(&subdir).map_err(|e| e.to_string())?;
         assert_eq!(
-            read_pubtimes_snapshot_file(&subdir),
+            read_pubtimes_snapshot_file(&subdir, None),
             Err("invalid-pubtimes-file".to_owned())
         );
         assert_eq!(
@@ -923,18 +1580,60 @@ registry+https://github.com/rust-lang/crates.io-index"""
             Err("invalid-pubtimes-out".to_owned())
         );
         assert_eq!(
-            read_pubtimes_snapshot_file(&dir.path().join("missing.json")),
+            write_pubtimes_snapshot_file(
+                &dir.path().join("missing-parent/out.json"),
+                &BTreeMap::new()
+            ),
+            Err("invalid-pubtimes-out".to_owned())
+        );
+        assert_eq!(
+            read_pubtimes_snapshot_file(&dir.path().join("missing.json"), None),
             Err("invalid-pubtimes-file".to_owned())
         );
 
         let file = dir.path().join("pubtimes.json");
-        write_pubtimes_snapshot_file(&file, &BTreeMap::new())?;
-        assert_eq!(read_pubtimes_snapshot_file(&file), Ok(BTreeMap::new()));
-        // Overwriting an existing regular file succeeds.
+        let empty_digest = write_pubtimes_snapshot_file(&file, &BTreeMap::new())?;
+        assert_eq!(empty_digest.len(), 64);
+        assert_eq!(
+            read_pubtimes_snapshot_file(&file, Some(&empty_digest)),
+            Ok(BTreeMap::new())
+        );
+        assert_eq!(
+            read_pubtimes_snapshot_file(
+                &file,
+                Some("0000000000000000000000000000000000000000000000000000000000000000")
+            ),
+            Err("pubtimes-snapshot-digest-mismatch".to_owned())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(&file)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Overwriting an existing regular file atomically succeeds and leaves no `.tmp.*` sibling.
         let mut updated = BTreeMap::new();
         let _ = updated.insert(("alpha".to_owned(), "1.0.0".to_owned()), 42);
-        write_pubtimes_snapshot_file(&file, &updated)?;
-        assert_eq!(read_pubtimes_snapshot_file(&file), Ok(updated));
+        let updated_digest = write_pubtimes_snapshot_file(&file, &updated)?;
+        assert_ne!(updated_digest, empty_digest);
+        assert_eq!(
+            read_pubtimes_snapshot_file(&file, Some(&updated_digest)),
+            Ok(updated)
+        );
+        let leftover_tmps: Vec<String> = fs::read_dir(dir.path())
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temps: {leftover_tmps:?}"
+        );
 
         // Exact snapshot size ceiling (MAX_PUBTIMES_SNAPSHOT_BYTES) succeeds; +1 byte fails closed.
         let prefix = "{\"schema_version\":1,\"pubtimes\":{}";
@@ -950,14 +1649,17 @@ registry+https://github.com/rust-lang/crates.io-index"""
         exact_max.push_str(suffix);
         let max_file = dir.path().join("exact-max.json");
         fs::write(&max_file, &exact_max).map_err(|e| e.to_string())?;
-        assert_eq!(read_pubtimes_snapshot_file(&max_file), Ok(BTreeMap::new()));
+        assert_eq!(
+            read_pubtimes_snapshot_file(&max_file, None),
+            Ok(BTreeMap::new())
+        );
 
         let over_max_file = dir.path().join("over-max.json");
         let mut over_max = exact_max;
         over_max.push(' ');
         fs::write(&over_max_file, &over_max).map_err(|e| e.to_string())?;
         assert_eq!(
-            read_pubtimes_snapshot_file(&over_max_file),
+            read_pubtimes_snapshot_file(&over_max_file, None),
             Err("invalid-pubtimes-file".to_owned())
         );
 
@@ -966,7 +1668,7 @@ registry+https://github.com/rust-lang/crates.io-index"""
             let link = dir.path().join("link.json");
             std::os::unix::fs::symlink(&file, &link).map_err(|e| e.to_string())?;
             assert_eq!(
-                read_pubtimes_snapshot_file(&link),
+                read_pubtimes_snapshot_file(&link, None),
                 Err("invalid-pubtimes-file".to_owned())
             );
             assert_eq!(
@@ -978,30 +1680,38 @@ registry+https://github.com/rust-lang/crates.io-index"""
     }
 
     #[test]
-    fn rustsec_advisory_verification_checks_package_id_and_withdrawn_status() -> Result<(), String>
-    {
+    fn rustsec_advisory_verification_checks_package_id_patched_semver_and_withdrawn_status()
+    -> Result<(), String> {
         let valid_md = "\
 ```toml
 [advisory]
 id = \"RUSTSEC-2026-0042\"
 package = \"fresh\"
 date = 2026-09-01
+
+[versions]
+patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
 ```
 
 # Summary
 ";
-        assert_eq!(
-            parse_rustsec_advisory_metadata(valid_md),
-            Ok(("RUSTSEC-2026-0042".to_owned(), "fresh".to_owned()))
-        );
+        let meta = parse_rustsec_advisory_metadata(valid_md)?;
+        assert_eq!(meta.id, "RUSTSEC-2026-0042");
+        assert_eq!(meta.package, "fresh");
+        assert_eq!(meta.patched.len(), 2);
+
         for bad_adv in [
             "no fence",
-            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0042\"\npackage = \"fresh\"\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0042\"\npackage = \"fresh\"\n[versions]\npatched = [\">=2.0.0\"]\n",
             "```toml\n[other]\nid = \"x\"\n```\n",
-            "```toml\n[advisory]\npackage = \"foo\"\n```\n",
-            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\n```\n",
-            "```toml\n[advisory]\nid = \"\"\npackage = \"fresh\"\n```\n",
-            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"\"\n```\n",
+            "```toml\n[advisory]\npackage = \"foo\"\n[versions]\npatched = [\">=1.0.0\"]\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\n[versions]\npatched = [\">=1.0.0\"]\n```\n",
+            "```toml\n[advisory]\nid = \"\"\npackage = \"fresh\"\n[versions]\npatched = [\">=1.0.0\"]\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"\"\n[versions]\npatched = [\">=1.0.0\"]\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n[versions]\nunaffected = [\"<1.0.0\"]\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n[versions]\npatched = [123]\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n[versions]\npatched = [\"not-a-req\"]\n```\n",
         ] {
             assert_eq!(
                 parse_rustsec_advisory_metadata(bad_adv),
@@ -1011,27 +1721,36 @@ date = 2026-09-01
         }
         assert_eq!(
             parse_rustsec_advisory_metadata(
-                "```toml\n[advisory]\nid = \"RUSTSEC-2026-0042\"\npackage = \"fresh\"\nwithdrawn = 2026-09-02\n```\n"
+                "```toml\n[advisory]\nid = \"RUSTSEC-2026-0042\"\npackage = \"fresh\"\nwithdrawn = 2026-09-02\n[versions]\npatched = [\">=2.0.0\"]\n```\n"
             ),
             Err("dependency-age-advisory-withdrawn".to_owned())
         );
 
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "fresh", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(None, "fresh", "2.0.0", "RUSTSEC-2026-0042"),
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0042 fresh".to_owned())
         );
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "../bad", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(None, "../bad", "2.0.0", "RUSTSEC-2026-0042"),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 ../bad".to_owned())
         );
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "fresh", "CVE-2026-0042"),
+            verify_rustsec_advisory_for_package(None, "fresh", "2.0.0", "CVE-2026-0042"),
             Err("dependency-age-advisory-mismatch: CVE-2026-0042 fresh".to_owned())
+        );
+        assert_eq!(
+            verify_rustsec_advisory_for_package(None, "fresh", "bad-ver", "RUSTSEC-2026-0042"),
+            Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 fresh".to_owned())
         );
 
         let dir = TempDir::new("munio-deps-age-advisory-db")?;
         assert_eq!(
-            verify_rustsec_advisory_for_package(Some(dir.path()), "fresh", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0042"
+            ),
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0042 fresh".to_owned())
         );
 
@@ -1039,7 +1758,12 @@ date = 2026-09-01
         fs::create_dir_all(&other_dir).map_err(|e| e.to_string())?;
         fs::write(other_dir.join("RUSTSEC-2026-0042.md"), valid_md).map_err(|e| e.to_string())?;
         assert_eq!(
-            verify_rustsec_advisory_for_package(Some(dir.path()), "fresh", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0042"
+            ),
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0042 fresh".to_owned())
         );
 
@@ -1048,25 +1772,81 @@ date = 2026-09-01
             .join("advisory-dbs/advisory-db-test/crates/fresh");
         fs::create_dir_all(&db_dir).map_err(|e| e.to_string())?;
         fs::write(db_dir.join("RUSTSEC-2026-0042.md"), valid_md).map_err(|e| e.to_string())?;
-        verify_rustsec_advisory_for_package(Some(dir.path()), "fresh", "RUSTSEC-2026-0042")?;
+        // Patched versions match; unpatched versions fail closed.
+        verify_rustsec_advisory_for_package(
+            Some(dir.path()),
+            "fresh",
+            "2.0.0",
+            "RUSTSEC-2026-0042",
+        )?;
+        verify_rustsec_advisory_for_package(
+            Some(dir.path()),
+            "fresh",
+            "1.5.2",
+            "RUSTSEC-2026-0042",
+        )?;
+        assert_eq!(
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "1.5.1",
+                "RUSTSEC-2026-0042"
+            ),
+            Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 fresh".to_owned())
+        );
+        assert_eq!(
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "1.6.0",
+                "RUSTSEC-2026-0042"
+            ),
+            Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 fresh".to_owned())
+        );
 
+        // Unpatched advisory (`patched = []`) never grants an exemption.
         fs::write(
-            db_dir.join("RUSTSEC-2026-0043.md"),
-            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0043\"\npackage = \"different\"\n```\n",
+            db_dir.join("RUSTSEC-2026-0045.md"),
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0045\"\npackage = \"fresh\"\n[versions]\npatched = []\n```\n",
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(
-            verify_rustsec_advisory_for_package(Some(dir.path()), "fresh", "RUSTSEC-2026-0043"),
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0045"
+            ),
+            Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0045 fresh".to_owned())
+        );
+
+        fs::write(
+            db_dir.join("RUSTSEC-2026-0043.md"),
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0043\"\npackage = \"different\"\n[versions]\npatched = [\">=2.0.0\"]\n```\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0043"
+            ),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0043 fresh".to_owned())
         );
 
         fs::write(
             db_dir.join("RUSTSEC-2026-0044.md"),
-            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0044\"\npackage = \"fresh\"\nwithdrawn = 2026-09-02\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0044\"\npackage = \"fresh\"\nwithdrawn = 2026-09-02\n[versions]\npatched = [\">=2.0.0\"]\n```\n",
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(
-            verify_rustsec_advisory_for_package(Some(dir.path()), "fresh", "RUSTSEC-2026-0044"),
+            verify_rustsec_advisory_for_package(
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0044"
+            ),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0044 fresh".to_owned())
         );
 
@@ -1180,7 +1960,8 @@ date = 2026-09-01
     }
 
     #[test]
-    fn minimum_age_parser_and_evaluator_enforce_exact_boundaries_and_advisory_verification() {
+    fn minimum_age_parser_and_evaluator_enforce_exact_boundaries_window_and_advisory()
+    -> Result<(), String> {
         assert_eq!(
             parse_minimum_publish_age_days(
                 "[dependency_updates]\nnotes = [\"ok\"]\nminimum_publish_age_days = 7\n"
@@ -1207,7 +1988,7 @@ date = 2026-09-01
             );
         }
 
-        let pub_ts = 1_700_000_000u64;
+        let pub_ts = parse_rfc3339_utc_unix("2026-12-26T00:00:00Z")?;
         let seven_days = 7 * SECONDS_PER_DAY;
         let changed = vec![("bitflags".to_owned(), "2.13.2".to_owned())];
         assert_eq!(
@@ -1216,7 +1997,7 @@ date = 2026-09-01
                 7,
                 pub_ts + seven_days - 1,
                 &[],
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(pub_ts),
             ),
             Err("dependency-publish-age: bitflags 2.13.2".to_owned())
@@ -1227,7 +2008,7 @@ date = 2026-09-01
                 7,
                 pub_ts + seven_days,
                 &[],
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(pub_ts),
             ),
             Ok(())
@@ -1238,7 +2019,7 @@ date = 2026-09-01
                 7,
                 pub_ts + seven_days,
                 &[],
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Err("dependency-publish-age-unknown".to_owned()),
             ),
             Err("dependency-publish-age-unknown".to_owned())
@@ -1247,10 +2028,10 @@ date = 2026-09-01
             evaluate_dependency_publish_ages(
                 &changed,
                 u64::MAX,
-                1_789_000_000,
+                pub_ts + seven_days,
                 &[],
-                |_, _| Ok(()),
-                |_, _| Ok(1_788_000_000),
+                |_, _, _| Ok(()),
+                |_, _| Ok(pub_ts),
             ),
             Err("invalid-minimum-publish-age".to_owned())
         );
@@ -1258,9 +2039,9 @@ date = 2026-09-01
             evaluate_dependency_publish_ages(
                 &changed,
                 7,
-                1_789_000_000,
+                pub_ts + seven_days,
                 &[],
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(u64::MAX),
             ),
             Err("dependency-publish-age-unknown".to_owned())
@@ -1273,32 +2054,65 @@ date = 2026-09-01
             advisory: "RUSTSEC-2026-0001".to_owned(),
             approved_by: "sec_01".to_owned(),
             issued_at: (2026, 12, 27),
-            expires: (2027, 1, 10),
+            expires: (2026, 12, 30),
             renewed_from: None,
             renewal_approved_by: None,
         }];
+        let before_start = parse_rfc3339_utc_unix("2026-12-26T23:59:59Z")?;
+        let on_start = parse_rfc3339_utc_unix("2026-12-27T00:00:00Z")?;
+        let on_end = parse_rfc3339_utc_unix("2026-12-30T23:59:59Z")?;
+        let after_end = parse_rfc3339_utc_unix("2026-12-31T00:00:00Z")?;
+
+        // Before `issued_at`: exception is NOT active yet.
         assert_eq!(
             evaluate_dependency_publish_ages(
                 &changed,
                 7,
-                pub_ts + 1,
+                before_start,
                 &exc,
-                |pkg, adv| {
-                    assert_eq!(pkg, "bitflags");
-                    assert_eq!(adv, "RUSTSEC-2026-0001");
-                    Ok(())
-                },
-                |_, _| Err("should-not-resolve".to_owned()),
+                |_, _, _| Err("should-not-verify-before-start".to_owned()),
+                |_, _| Ok(pub_ts),
             ),
-            Ok(())
+            Err("dependency-publish-age: bitflags 2.13.2".to_owned())
+        );
+        // On `issued_at` and on `expires`: exception IS active and verifies advisory.
+        for active_ts in [on_start, on_end] {
+            assert_eq!(
+                evaluate_dependency_publish_ages(
+                    &changed,
+                    7,
+                    active_ts,
+                    &exc,
+                    |pkg, ver, adv| {
+                        assert_eq!(pkg, "bitflags");
+                        assert_eq!(ver, "2.13.2");
+                        assert_eq!(adv, "RUSTSEC-2026-0001");
+                        Ok(())
+                    },
+                    |_, _| Err("should-not-resolve".to_owned()),
+                ),
+                Ok(())
+            );
+        }
+        // After `expires`: exception is no longer active.
+        assert_eq!(
+            evaluate_dependency_publish_ages(
+                &changed,
+                7,
+                after_end,
+                &exc,
+                |_, _, _| Err("should-not-verify-after-end".to_owned()),
+                |_, _| Ok(pub_ts),
+            ),
+            Err("dependency-publish-age: bitflags 2.13.2".to_owned())
         );
         assert_eq!(
             evaluate_dependency_publish_ages(
                 &changed,
                 7,
-                pub_ts + 1,
+                on_start,
                 &exc,
-                |_, _| Err(
+                |_, _, _| Err(
                     "dependency-age-advisory-mismatch: RUSTSEC-2026-0001 bitflags".to_owned()
                 ),
                 |_, _| Ok(pub_ts),
@@ -1312,7 +2126,7 @@ date = 2026-09-01
             advisory: "RUSTSEC-2026-0001".to_owned(),
             approved_by: "sec_01".to_owned(),
             issued_at: (2026, 12, 27),
-            expires: (2027, 1, 10),
+            expires: (2026, 12, 30),
             renewed_from: None,
             renewal_approved_by: None,
         }];
@@ -1320,18 +2134,18 @@ date = 2026-09-01
             evaluate_dependency_publish_ages(
                 &changed,
                 7,
-                pub_ts + 1,
+                on_start,
                 &wrong_ver,
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
                 |_, _| Ok(pub_ts),
             ),
             Err("dependency-publish-age: bitflags 2.13.2".to_owned())
         );
+        Ok(())
     }
 
     #[cfg(unix)]
     fn write_executable_script(path: &Path, body: &[u8]) -> Result<(), String> {
-        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
 
         let mut f = fs::OpenOptions::new()
@@ -1383,7 +2197,7 @@ date = 2026-09-01
                 dir.path(),
                 "HEAD",
                 "Cargo.lock",
-                "git-diff-base-cargo-lock-unavailable",
+                "git-head-cargo-lock-unavailable",
             ),
             Ok("version = 4\n".to_owned())
         );
@@ -1396,9 +2210,9 @@ date = 2026-09-01
                 dir.path(),
                 "HEAD",
                 "Cargo.lock",
-                "git-diff-base-cargo-lock-unavailable",
+                "git-head-cargo-lock-unavailable",
             ),
-            Err("git-diff-base-cargo-lock-unavailable".to_owned())
+            Err("git-head-cargo-lock-unavailable".to_owned())
         );
         Ok(())
     }
@@ -1466,7 +2280,7 @@ ignored = \"value\"
 
     #[cfg(unix)]
     #[test]
-    fn run_deps_age_provision_and_check_cover_short_circuit_snapshot_exceptions_and_offline()
+    fn run_deps_age_provision_and_check_cover_digest_offline_isolation_window_and_head_lock()
     -> Result<(), String> {
         let dir = TempDir::new("munio-deps-age-e2e")?;
         let repo = dir.path().join("repo");
@@ -1501,21 +2315,22 @@ sec_02 = [\"sec2@example.org\"]
 
         let base_lock = "version = 4\n\n[[package]]\nname = \"old\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
         let head_lock = "version = 4\n\n[[package]]\nname = \"old\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"fresh\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
-        fs::write(repo.join("Cargo.lock"), head_lock).map_err(|e| e.to_string())?;
+        // Working tree Cargo.lock deliberately differs from HEAD:Cargo.lock to prove diffing
+        // reads `HEAD:Cargo.lock` via git, not the mutable working tree file.
+        fs::write(repo.join("Cargo.lock"), base_lock).map_err(|e| e.to_string())?;
 
+        let head_lock_file = dir.path().join("head.lock");
         let base_lock_file = dir.path().join("base.lock");
         let base_gates_file = dir.path().join("base-gates.toml");
         let base_exc_file = dir.path().join("base-exceptions.toml");
         let base_id_file = dir.path().join("base-identities.toml");
+        fs::write(&head_lock_file, head_lock).map_err(|e| e.to_string())?;
         fs::write(&base_lock_file, base_lock).map_err(|e| e.to_string())?;
         fs::write(
             &base_gates_file,
             "[dependency_updates]\nminimum_publish_age_days = 7\n",
         )
         .map_err(|e| e.to_string())?;
-        // Include an unrelated base exception pointing at a renamed/deleted file AND overdue
-        // `review_by`, plus an expired `dependency-age` exception — neither may block unrelated
-        // PRs or mature dependency updates.
         let base_exc_with_unrelated_and_expired = "\
 schema_version = 1
 
@@ -1544,7 +2359,9 @@ expires = \"2026-08-15\"
 
         let fake_git = dir.path().join("fake-git.sh");
         let fake_git_body = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *:Cargo.lock) cat \"{}\" ;;\n  *:ci/gates.toml) cat \"{}\" ;;\n  *:governance/exceptions.toml) cat \"{}\" ;;\n  *:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  HEAD:Cargo.lock) [ -f \"{}\" ] && cat \"{}\" || exit 1 ;;\n  *:Cargo.lock) cat \"{}\" ;;\n  *:ci/gates.toml) cat \"{}\" ;;\n  *:governance/exceptions.toml) cat \"{}\" ;;\n  *:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac\n",
+            head_lock_file.display(),
+            head_lock_file.display(),
             base_lock_file.display(),
             base_gates_file.display(),
             base_exc_file.display(),
@@ -1564,27 +2381,35 @@ expires = \"2026-08-15\"
         let sep_10 = parse_rfc3339_utc_unix("2026-09-10T00:00:00Z")?;
         let cargo_home = dir.path().join("cargo-home");
         let snapshot = dir.path().join("pubtimes.json");
+        let snapshot_sha = dir.path().join("pubtimes.sha256");
 
-        // 1. Provision fetches publish time via curl (cache miss) and writes canonical snapshot;
-        // offline `--check --pubtimes-file` succeeds for mature crate and rejects fresh crate
-        // WITHOUT touching curl even when base contains unrelated deleted-scope/overdue and
-        // expired dependency-age exceptions.
+        // 1. Provision fetches publish time via curl (cache miss) and atomically writes both the
+        // canonical snapshot and its SHA-256 digest file.
         run_deps_age_provision_with_bins(
             &repo,
             "HEAD~1",
             &snapshot,
+            Some(&snapshot_sha),
             Some(&cargo_home),
             &fake_git,
             &fake_curl,
         )?;
         let snap_text = fs::read_to_string(&snapshot).map_err(|e| e.to_string())?;
         assert!(snap_text.contains("\"fresh@2.0.0\":1788220800"));
+        let expected_sha = fs::read_to_string(&snapshot_sha)
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_owned();
+        assert_eq!(expected_sha.len(), 64);
+
+        // Verified digest passes for mature crate and rejects fresh crate offline.
         run_deps_age_check_with_bins(
             &repo,
             "HEAD~1",
             sep_10,
             true,
             Some(&snapshot),
+            Some(&expected_sha),
             Some(&cargo_home),
             &fake_git,
             &fail_curl,
@@ -1596,6 +2421,7 @@ expires = \"2026-08-15\"
                 sep_05,
                 true,
                 Some(&snapshot),
+                Some(&expected_sha),
                 Some(&cargo_home),
                 &fake_git,
                 &fail_curl,
@@ -1603,24 +2429,22 @@ expires = \"2026-08-15\"
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
 
-        // 2. Empty snapshot with offline cache miss fails closed.
-        let empty_snap = dir.path().join("empty-pubtimes.json");
-        write_pubtimes_snapshot_file(&empty_snap, &BTreeMap::new())?;
+        // Mismatched SHA-256 digest fails closed immediately.
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000";
         assert_eq!(
             run_deps_age_check_with_bins(
                 &repo,
                 "HEAD~1",
                 sep_10,
                 true,
-                Some(&empty_snap),
+                Some(&snapshot),
+                Some(wrong_sha),
                 Some(&cargo_home),
                 &fake_git,
                 &fail_curl,
             ),
-            Err("dependency-publish-age-unknown".to_owned())
+            Err("pubtimes-snapshot-digest-mismatch".to_owned())
         );
-
-        // 3. Offline cache miss without snapshot fails closed; online fallback calls curl.
         assert_eq!(
             run_deps_age_check_with_bins(
                 &repo,
@@ -1628,38 +2452,16 @@ expires = \"2026-08-15\"
                 sep_10,
                 true,
                 None,
+                Some(&expected_sha),
                 Some(&cargo_home),
                 &fake_git,
-                &fake_curl,
+                &fail_curl,
             ),
-            Err("dependency-publish-age-unknown".to_owned())
-        );
-        run_deps_age_check_with_bins(
-            &repo,
-            "HEAD~1",
-            sep_10,
-            false,
-            None,
-            Some(&cargo_home),
-            &fake_git,
-            &fake_curl,
-        )?;
-        assert_eq!(
-            run_deps_age_check_with_bins(
-                &repo,
-                "HEAD~1",
-                sep_05,
-                false,
-                None,
-                Some(&cargo_home),
-                &fake_git,
-                &fake_curl,
-            ),
-            Err("dependency-publish-age: fresh 2.0.0".to_owned())
+            Err("pubtimes-sha256-requires-pubtimes-file".to_owned())
         );
 
-        // 4. Populated sparse index cache satisfies both `--provision` and offline `--check`
-        // without calling curl.
+        // 2. Populated CARGO_HOME sparse index cache satisfies `--provision` and ONLINE `--check`,
+        // but STRICTLY NOT `--offline --check` (which must only trust the verified snapshot).
         let cache_dir = cargo_home.join("registry/index/index.crates.io-test/.cache/fr/es");
         fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
         fs::write(
@@ -1672,6 +2474,51 @@ expires = \"2026-08-15\"
             &repo,
             "HEAD~1",
             &cached_snap,
+            None,
+            Some(&cargo_home),
+            &fake_git,
+            &fail_curl,
+        )?;
+        // Offline without snapshot MUST fail closed even when CARGO_HOME sparse cache has entry!
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo,
+                "HEAD~1",
+                sep_10,
+                true,
+                None,
+                None,
+                Some(&cargo_home),
+                &fake_git,
+                &fail_curl,
+            ),
+            Err("dependency-publish-age-unknown".to_owned())
+        );
+        // Offline with empty snapshot MUST ALSO fail closed even when CARGO_HOME cache has entry!
+        let empty_snap = dir.path().join("empty-pubtimes.json");
+        let _ = write_pubtimes_snapshot_file(&empty_snap, &BTreeMap::new())?;
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo,
+                "HEAD~1",
+                sep_10,
+                true,
+                Some(&empty_snap),
+                None,
+                Some(&cargo_home),
+                &fake_git,
+                &fail_curl,
+            ),
+            Err("dependency-publish-age-unknown".to_owned())
+        );
+        // Online `--check` (non-offline) uses snapshot -> CARGO_HOME sparse cache -> curl.
+        run_deps_age_check_with_bins(
+            &repo,
+            "HEAD~1",
+            sep_10,
+            false,
+            None,
+            None,
             Some(&cargo_home),
             &fake_git,
             &fail_curl,
@@ -1680,14 +2527,25 @@ expires = \"2026-08-15\"
             &repo,
             "HEAD~1",
             sep_10,
-            true,
+            false,
+            Some(&snapshot),
             None,
-            Some(&cargo_home),
+            None,
             &fake_git,
             &fail_curl,
         )?;
+        run_deps_age_check_with_bins(
+            &repo, "HEAD~1", sep_10, false, None, None, None, &fake_git, &fake_curl,
+        )?;
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo, "HEAD~1", sep_05, false, None, None, None, &fake_git, &fake_curl,
+            ),
+            Err("dependency-publish-age: fresh 2.0.0".to_owned())
+        );
 
-        // 5a. PR-local (HEAD-only) self-added exception or lowered threshold cannot bypass base.
+        // 3. Base exception window (`issued_at <= as_of_date <= expires`) and RustSec
+        // `[versions].patched` SemVer verification.
         let dep_age_exc = "\
 schema_version = 1
 
@@ -1698,9 +2556,10 @@ package = \"fresh\"
 version = \"2.0.0\"
 advisory = \"RUSTSEC-2026-0001\"
 approved_by = \"sec_01\"
-issued_at = \"2026-09-01\"
+issued_at = \"2026-09-03\"
 expires = \"2026-09-06\"
 ";
+        // PR-local self-added exception cannot bypass base.
         fs::write(repo.join("governance/exceptions.toml"), dep_age_exc)
             .map_err(|e| e.to_string())?;
         fs::write(
@@ -1715,6 +2574,7 @@ expires = \"2026-09-06\"
                 sep_05,
                 true,
                 Some(&snapshot),
+                Some(&expected_sha),
                 Some(&cargo_home),
                 &fake_git,
                 &fail_curl,
@@ -1722,7 +2582,7 @@ expires = \"2026-09-06\"
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
 
-        // 5b. Base exception WITHOUT matching RustSec advisory fails closed.
+        // Base exception WITHOUT matching RustSec advisory fails closed.
         fs::write(&base_exc_file, dep_age_exc).map_err(|e| e.to_string())?;
         assert_eq!(
             run_deps_age_check_with_bins(
@@ -1731,6 +2591,7 @@ expires = \"2026-09-06\"
                 sep_05,
                 true,
                 Some(&snapshot),
+                Some(&expected_sha),
                 Some(&cargo_home),
                 &fake_git,
                 &fail_curl,
@@ -1738,28 +2599,70 @@ expires = \"2026-09-06\"
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0001 fresh".to_owned())
         );
 
-        // 5c. Base exception WITH matching RustSec advisory exempts fresh crate.
+        // Base exception WITH RustSec advisory whose `[versions].patched` does NOT cover 2.0.0
+        // fails closed.
         let adv_dir = cargo_home.join("advisory-dbs/advisory-db-test/crates/fresh");
         fs::create_dir_all(&adv_dir).map_err(|e| e.to_string())?;
         fs::write(
             adv_dir.join("RUSTSEC-2026-0001.md"),
-            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n```\n",
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n[versions]\npatched = [\">=2.1.0\"]\n```\n",
         )
         .map_err(|e| e.to_string())?;
-        run_deps_age_check_with_bins(
-            &repo,
-            "HEAD~1",
-            sep_05,
-            true,
-            Some(&snapshot),
-            Some(&cargo_home),
-            &fake_git,
-            &fail_curl,
-        )?;
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo,
+                "HEAD~1",
+                sep_05,
+                true,
+                Some(&snapshot),
+                Some(&expected_sha),
+                Some(&cargo_home),
+                &fake_git,
+                &fail_curl,
+            ),
+            Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0001 fresh".to_owned())
+        );
 
-        // 5d. Once `as_of_unix` advances past `expires` (2026-09-07 > 2026-09-06) while the
-        // crate is still younger than 7 days, the expired base exception no longer exempts it.
+        // Updating RustSec `[versions].patched` to cover `2.0.0`:
+        // - before `issued_at` (2026-09-02 < 2026-09-03): NOT active -> fails age gate.
+        // - on `issued_at` (2026-09-03) and on `expires` (2026-09-06): active -> passes.
+        // - after `expires` (2026-09-07 > 2026-09-06): expired -> fails age gate.
+        fs::write(
+            adv_dir.join("RUSTSEC-2026-0001.md"),
+            "```toml\n[advisory]\nid = \"RUSTSEC-2026-0001\"\npackage = \"fresh\"\n[versions]\npatched = [\">=2.0.0\"]\n```\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let sep_02 = parse_rfc3339_utc_unix("2026-09-02T12:00:00Z")?;
+        let sep_03 = parse_rfc3339_utc_unix("2026-09-03T00:00:00Z")?;
+        let sep_06 = parse_rfc3339_utc_unix("2026-09-06T23:59:59Z")?;
         let sep_07 = parse_rfc3339_utc_unix("2026-09-07T00:00:00Z")?;
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo,
+                "HEAD~1",
+                sep_02,
+                true,
+                Some(&snapshot),
+                Some(&expected_sha),
+                Some(&cargo_home),
+                &fake_git,
+                &fail_curl,
+            ),
+            Err("dependency-publish-age: fresh 2.0.0".to_owned())
+        );
+        for active_ts in [sep_03, sep_05, sep_06] {
+            run_deps_age_check_with_bins(
+                &repo,
+                "HEAD~1",
+                active_ts,
+                true,
+                Some(&snapshot),
+                Some(&expected_sha),
+                Some(&cargo_home),
+                &fake_git,
+                &fail_curl,
+            )?;
+        }
         assert_eq!(
             run_deps_age_check_with_bins(
                 &repo,
@@ -1767,6 +2670,7 @@ expires = \"2026-09-06\"
                 sep_07,
                 true,
                 Some(&snapshot),
+                Some(&expected_sha),
                 Some(&cargo_home),
                 &fake_git,
                 &fail_curl,
@@ -1774,16 +2678,17 @@ expires = \"2026-09-06\"
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
 
-        // 6. Unchanged Cargo.lock short-circuits cleanly in BOTH `--provision` and `--check`
-        // without calling curl and without reading base `governance/exceptions.toml` (even if
-        // corrupt in base!).
+        // 4. Unchanged `HEAD:Cargo.lock` short-circuits cleanly without reading base governance,
+        // while still rejecting a tampered `--pubtimes-sha256` if supplied.
         fs::write(&base_exc_file, "corrupt = [[\n").map_err(|e| e.to_string())?;
-        fs::write(repo.join("Cargo.lock"), base_lock).map_err(|e| e.to_string())?;
+        fs::write(&head_lock_file, base_lock).map_err(|e| e.to_string())?;
         let unchanged_snap = dir.path().join("unchanged-pubtimes.json");
+        let unchanged_sha = dir.path().join("unchanged-pubtimes.sha256");
         run_deps_age_provision_with_bins(
             &repo,
             "HEAD~1",
             &unchanged_snap,
+            Some(&unchanged_sha),
             None,
             &fake_git,
             &fail_curl,
@@ -1792,17 +2697,43 @@ expires = \"2026-09-06\"
             fs::read_to_string(&unchanged_snap).map_err(|e| e.to_string())?,
             "{\"schema_version\":1,\"pubtimes\":{}}\n"
         );
+        let unchanged_digest = fs::read_to_string(&unchanged_sha)
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_owned();
         run_deps_age_check_with_bins(
-            &repo, "HEAD~1", sep_05, true, None, None, &fake_git, &fail_curl,
+            &repo,
+            "HEAD~1",
+            sep_05,
+            true,
+            Some(&unchanged_snap),
+            Some(&unchanged_digest),
+            None,
+            &fake_git,
+            &fail_curl,
         )?;
-
-        // 7. Missing HEAD Cargo.lock fails closed with an I/O error.
-        fs::remove_file(repo.join("Cargo.lock")).map_err(|e| e.to_string())?;
-        assert!(
+        assert_eq!(
             run_deps_age_check_with_bins(
-                &repo, "HEAD~1", sep_05, true, None, None, &fake_git, &fail_curl,
-            )
-            .is_err_and(|e| e.starts_with("io-error: "))
+                &repo,
+                "HEAD~1",
+                sep_05,
+                true,
+                Some(&unchanged_snap),
+                Some(wrong_sha),
+                None,
+                &fake_git,
+                &fail_curl,
+            ),
+            Err("pubtimes-snapshot-digest-mismatch".to_owned())
+        );
+
+        // 5. Missing `HEAD:Cargo.lock` in git fails closed with `git-head-cargo-lock-unavailable`.
+        fs::remove_file(&head_lock_file).map_err(|e| e.to_string())?;
+        assert_eq!(
+            run_deps_age_check_with_bins(
+                &repo, "HEAD~1", sep_05, true, None, None, None, &fake_git, &fail_curl,
+            ),
+            Err("git-head-cargo-lock-unavailable".to_owned())
         );
 
         Ok(())
@@ -1812,20 +2743,29 @@ expires = \"2026-09-06\"
     fn run_deps_age_entry_points_fail_closed_outside_git_repo() -> Result<(), String> {
         let dir = TempDir::new("munio-deps-age-nogit")?;
         let out = dir.path().join("pubtimes.json");
-        assert!(
-            run_deps_age_check(dir.path(), "HEAD", true, None)
-                .is_err_and(|e| e.starts_with("io-error: "))
-        );
-        // Verify both entrypoints fail closed when `Cargo.lock` exists but `.git` is absent.
-        fs::write(dir.path().join("Cargo.lock"), "version = 4\n").map_err(|e| e.to_string())?;
         assert_eq!(
-            run_deps_age_check(dir.path(), "HEAD", true, None),
-            Err("git-diff-base-cargo-lock-unavailable".to_owned())
+            run_deps_age_check(dir.path(), "HEAD", true, None, None),
+            Err("git-head-cargo-lock-unavailable".to_owned())
         );
         assert_eq!(
-            run_deps_age_provision(dir.path(), "HEAD", &out),
-            Err("git-diff-base-cargo-lock-unavailable".to_owned())
+            run_deps_age_provision(dir.path(), "HEAD", &out, None),
+            Err("git-head-cargo-lock-unavailable".to_owned())
         );
+
+        // Semver numeric components reject explicit `+` signs and empty segments.
+        assert_eq!(parse_semver("+1.0.0"), Err("invalid-semver".to_owned()));
+        assert_eq!(parse_semver(".1.0"), Err("invalid-semver".to_owned()));
+
+        // Retry only on AlreadyExists collisions during atomic temp-file creation.
+        assert!(is_retryable_temp_open_error(&std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists
+        )));
+        assert!(!is_retryable_temp_open_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_retryable_temp_open_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
         Ok(())
     }
 }

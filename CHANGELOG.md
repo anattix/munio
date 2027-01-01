@@ -15,23 +15,29 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
-- **Dependency minimum publish-age gate (`xtask deps-age`) and shared strict TOML parser
+- **Dependency minimum publish-age gate (`xtask deps-age`) and shared strict TOML v1.0 parser
   (`xtask/src/toml_doc.rs`, `xtask/src/deps_age.rs`, `xtask/src/policy/mod.rs`):**
   - Added a strict pure-Rust TOML v1.0 document parser (`xtask/src/toml_doc.rs`) supporting
-    basic/literal/multiline strings, arrays, inline tables, nested and dotted keys, tables, and
-    arrays of tables, alongside UTC civil-date and RFC 3339 timestamp conversion helpers.
+    basic/literal/multiline strings, decimal and radix integers (`0x`, `0o`, `0b`), IEEE-754 floats
+    (including `inf`/`nan`), booleans, offset/local date-times/dates/times with Gregorian calendar
+    validation, static arrays, inline tables, nested and dotted keys, tables, and arrays of tables
+    with per-node provenance tracking and a unified container/table nesting depth cap, alongside
+    consolidated UTC civil-date and RFC 3339 timestamp helpers.
   - Added the decoupled `cargo xtask deps-age` subcommand supporting
-    `--provision --diff-base <rev> --pubtimes-out <path>` and
-    `--check --diff-base <rev> [--offline] [--pubtimes-file <path>]` so CI can separate online
-    publish-time resolution from offline (`network = "none"`) gate evaluation. Both phases diff
-    `Cargo.lock` first and short-circuit with zero network or governance reads when no crates.io
-    registry package is added or version-changed, while rejecting git and alternate-registry
-    sources fail-closed.
-  - Extended `governance/exceptions.toml` validation to support time-bounded (`<= 14` days),
+    `--provision --diff-base <rev> --pubtimes-out <path> [--pubtimes-sha256-out <path>]` and
+    `--check --diff-base <rev> [--offline] [--pubtimes-file <path> [--pubtimes-sha256 <64-hex>]]`
+    so CI can separate online publish-time provisioning from offline (`network = "none"`) gate
+    evaluation with atomic snapshot writes and SHA-256 digest binding. Both phases diff
+    `diff_base:Cargo.lock` against `HEAD:Cargo.lock` first, reject git and alternate-registry
+    sources fail-closed, restrict `--offline` evaluation strictly to the verified publish-time
+    snapshot, and verify RustSec `[versions].patched` SemVer version ranges before admitting a
+    `dependency-age` exemption (CI workflow and `ci/gates.toml` gate-table wiring follow once
+    `xtask deps-age` is available on the trusted base branch).
+  - Migrated `governance/exceptions.toml` validation onto the shared `toml_doc` parser, enforced
+    `[dependency_updates].minimum_publish_age_days` inside `cargo xtask policy-check`, and extended
+    exception validation to support time-bounded (`<= 14` days, `issued_at <= today <= expires`),
     RustSec-backed `kind = "dependency-age"` exceptions authorized by registered security
-    authorizers with independent two-person renewal enforcement, reading thresholds and active
-    exceptions strictly from `--diff-base` during `deps-age --check` without evaluating candidate
-    filesystem paths or unrelated `review_by` deadlines.
+    authorizers with independent two-person renewal enforcement.
 - **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
   confinement (`xtask`, `.github/workflows/ci.yml`):**
   - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured

@@ -1509,26 +1509,11 @@ pub(crate) fn validate_gate_network_declarations(gates_toml: &str) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (
-        u32::try_from(year).unwrap_or(1970),
-        u32::try_from(m).unwrap_or(1),
-        u32::try_from(d).unwrap_or(1),
-    )
-}
+use crate::toml_doc::civil_from_unix_days;
 
 fn utc_date_from_unix_secs(secs: u64) -> Result<(u32, u32, u32), String> {
-    let days = i64::try_from(secs / 86_400).map_err(|_| "system-clock-overflow".to_owned())?;
+    let days = i64::try_from(secs / crate::toml_doc::SECONDS_PER_DAY)
+        .map_err(|_| "system-clock-overflow".to_owned())?;
     Ok(civil_from_unix_days(days))
 }
 
@@ -1541,31 +1526,7 @@ fn current_utc_date() -> Result<(u32, u32, u32), String> {
 }
 
 pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
-    let bytes = raw.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err("invalid-governance-exception-date".to_owned());
-    }
-    let year = raw[0..4]
-        .parse::<u32>()
-        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
-    let month = raw[5..7]
-        .parse::<u32>()
-        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
-    let day = raw[8..10]
-        .parse::<u32>()
-        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap => 29,
-        2 => 28,
-        _ => return Err("invalid-governance-exception-date".to_owned()),
-    };
-    if year < 2020 || day == 0 || day > max_day {
-        return Err("invalid-governance-exception-date".to_owned());
-    }
-    Ok((year, month, day))
+    crate::toml_doc::parse_iso_date_ymd(raw, 2020, "invalid-governance-exception-date")
 }
 
 const MAX_DEPENDENCY_AGE_EXCEPTION_DAYS: u64 = 14;
@@ -1682,7 +1643,7 @@ fn validate_dependency_age_fields(
     draft: GovernanceExceptionDraft,
     identities: &crate::evidence::IdentityRegistry,
     today_utc: (u32, u32, u32),
-    allow_expired_as_inactive: bool,
+    omit_outside_active_window: bool,
 ) -> Result<Option<ValidatedDependencyAgeException>, String> {
     if draft.status.is_some()
         || draft.owner.is_some()
@@ -1742,8 +1703,14 @@ fn validate_dependency_age_fields(
         }
         _ => return Err("incomplete-dependency-age-renewal".to_owned()),
     };
+    if today_utc < issued_at {
+        if omit_outside_active_window {
+            return Ok(None);
+        }
+        return Err("future-dependency-age-exception".to_owned());
+    }
     if expires < today_utc {
-        if allow_expired_as_inactive {
+        if omit_outside_active_window {
             return Ok(None);
         }
         return Err("expired-dependency-age-exception".to_owned());
@@ -1805,7 +1772,7 @@ fn finalize_governance_exception(
         };
         let dep_age =
             validate_dependency_age_fields(id.clone(), draft, identities, today_utc, false)?
-                .ok_or_else(|| "expired-dependency-age-exception".to_owned())?;
+                .ok_or_else(|| "invalid-dependency-age-exception-window".to_owned())?;
         return Ok(ValidatedGovernanceException {
             id,
             status: "accepted".to_owned(),
@@ -1899,8 +1866,9 @@ fn finalize_governance_exception(
 /// `governance/exceptions.toml` document without inspecting candidate filesystem `scope` paths or
 /// unrelated standard exception `review_by` deadlines.
 ///
-/// Expired `dependency-age` exceptions in the base document are omitted as inactive so stale
-/// entries do not break unrelated pull requests, whereas malformed entries, unknown `kind` values,
+/// Not-yet-active (`today_utc < issued_at`) and expired (`expires < today_utc`) `dependency-age`
+/// exceptions in the base document are omitted as inactive so out-of-window entries do not grant
+/// exemptions or break unrelated pull requests, whereas malformed entries, unknown `kind` values,
 /// duplicate IDs, unregistered approvers, invalid windows, or malformed renewal pairs fail closed.
 pub(crate) fn extract_active_dependency_age_exceptions(
     exceptions_toml: &str,
@@ -1981,11 +1949,18 @@ pub(crate) fn extract_active_dependency_age_exceptions(
     Ok(active)
 }
 
-#[derive(Clone, Copy)]
-enum ExceptionArrayField {
-    Scope,
-    VetExemptions,
-    CompensatingControls,
+fn toml_string_array(val: &crate::toml_doc::TomlValue) -> Result<Vec<String>, String> {
+    let crate::toml_doc::TomlValue::Array(items) = val else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let crate::toml_doc::TomlValue::String(s) = item else {
+            return Err("malformed-governance-exception".to_owned());
+        };
+        out.push(s.clone());
+    }
+    Ok(out)
 }
 
 /// Validate `governance/exceptions.toml` schema, unique IDs, recognized status, registered
@@ -1997,152 +1972,84 @@ pub(crate) fn validate_governance_exceptions(
     identities_toml: &str,
     today_utc: (u32, u32, u32),
 ) -> Result<Vec<ValidatedGovernanceException>, String> {
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
     let registered_roles: BTreeSet<String> = parse_registered_roles(identities_toml)?
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let mut schema_version_ok = false;
-    let mut current: Option<GovernanceExceptionDraft> = None;
+    let root = parse_toml_document(exceptions_toml)
+        .map_err(|_| "malformed-governance-exception".to_owned())?;
+    let Some(TomlValue::Integer(1)) = root.get("schema_version") else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    for key in root.keys() {
+        if key != "schema_version" && key != "exceptions" {
+            return Err("malformed-governance-exception".to_owned());
+        }
+    }
+    let Some(raw_entries) = root.get("exceptions") else {
+        return Ok(Vec::new());
+    };
+    let TomlValue::Array(entries) = raw_entries else {
+        return Err("malformed-governance-exception".to_owned());
+    };
     let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
     let mut seen_ids = BTreeSet::new();
-    let mut validated = Vec::new();
-    let mut active_array_field: Option<ExceptionArrayField> = None;
-    let mut array_collector = TomlArrayCollector::default();
+    let mut validated = Vec::with_capacity(entries.len());
 
-    for raw_line in exceptions_toml.lines() {
-        let trimmed = crate::evidence::strip_toml_comment(raw_line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(field) = active_array_field {
-            if let Some(body) = array_collector
-                .push_line(trimmed)
-                .map_err(|()| "malformed-governance-exception".to_owned())?
-            {
-                let items = parse_string_list(&body)
-                    .map_err(|_| "malformed-governance-exception".to_owned())?;
-                let Some(draft) = current.as_mut() else {
-                    return Err("malformed-governance-exception".to_owned());
-                };
-                match field {
-                    ExceptionArrayField::Scope => draft.scope = Some(items),
-                    ExceptionArrayField::VetExemptions => draft.vet_exemptions = Some(items),
-                    ExceptionArrayField::CompensatingControls => {
-                        draft.compensating_controls = Some(items);
-                    }
-                }
-                active_array_field = None;
-            }
-            continue;
-        }
-        if trimmed == "[[exceptions]]" {
-            if let Some(prev) = current.take() {
-                validated.push(finalize_governance_exception(
-                    prev,
-                    repo_root,
-                    &registered_roles,
-                    identities_toml,
-                    &mut cached_identities,
-                    &mut seen_ids,
-                    today_utc,
-                )?);
-            }
-            current = Some(GovernanceExceptionDraft::default());
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            return Err("malformed-governance-exception".to_owned());
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
+    for entry_val in entries {
+        let TomlValue::Table(table) = entry_val else {
             return Err("malformed-governance-exception".to_owned());
         };
-        let key = k.trim();
-        let val = v.trim();
-        if current.is_none() {
-            if key == "schema_version" && val == "1" {
-                schema_version_ok = true;
-                continue;
-            }
-            return Err("malformed-governance-exception".to_owned());
-        }
-        let Some(draft) = current.as_mut() else {
-            return Err("malformed-governance-exception".to_owned());
-        };
-        match key {
-            "id"
-            | "kind"
-            | "status"
-            | "owner"
-            | "risk"
-            | "review_by"
-            | "package"
-            | "version"
-            | "advisory"
-            | "approved_by"
-            | "issued_at"
-            | "expires"
-            | "renewed_from"
-            | "renewal_approved_by" => {
-                let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-                    return Err("malformed-governance-exception".to_owned());
-                };
-                let slot = match key {
-                    "id" => &mut draft.id,
-                    "kind" => &mut draft.kind,
-                    "status" => &mut draft.status,
-                    "owner" => &mut draft.owner,
-                    "risk" => &mut draft.risk,
-                    "review_by" => &mut draft.review_by,
-                    "package" => &mut draft.package,
-                    "version" => &mut draft.version,
-                    "advisory" => &mut draft.advisory,
-                    "approved_by" => &mut draft.approved_by,
-                    "issued_at" => &mut draft.issued_at,
-                    "expires" => &mut draft.expires,
-                    "renewed_from" => &mut draft.renewed_from,
-                    "renewal_approved_by" => &mut draft.renewal_approved_by,
-                    _ => return Err("malformed-governance-exception".to_owned()),
-                };
-                if slot.is_some() {
-                    return Err("malformed-governance-exception".to_owned());
-                }
-                *slot = Some(unquoted.to_owned());
-            }
-            "scope" | "vet_exemptions" | "compensating_controls" => {
-                let field = match key {
-                    "scope" => ExceptionArrayField::Scope,
-                    "vet_exemptions" => ExceptionArrayField::VetExemptions,
-                    _ => ExceptionArrayField::CompensatingControls,
-                };
-                let slot = match field {
-                    ExceptionArrayField::Scope => &mut draft.scope,
-                    ExceptionArrayField::VetExemptions => &mut draft.vet_exemptions,
-                    ExceptionArrayField::CompensatingControls => &mut draft.compensating_controls,
-                };
-                if slot.is_some() {
-                    return Err("malformed-governance-exception".to_owned());
-                }
-                match array_collector
-                    .start(val)
-                    .map_err(|()| "malformed-governance-exception".to_owned())?
-                {
-                    Some(body) => {
-                        let items = parse_string_list(&body)
-                            .map_err(|_| "malformed-governance-exception".to_owned())?;
-                        *slot = Some(items);
+        let mut draft = GovernanceExceptionDraft::default();
+        for (key, value) in table {
+            match key.as_str() {
+                "id"
+                | "kind"
+                | "status"
+                | "owner"
+                | "risk"
+                | "review_by"
+                | "package"
+                | "version"
+                | "advisory"
+                | "approved_by"
+                | "issued_at"
+                | "expires"
+                | "renewed_from"
+                | "renewal_approved_by" => {
+                    let TomlValue::String(s) = value else {
+                        return Err("malformed-governance-exception".to_owned());
+                    };
+                    match key.as_str() {
+                        "id" => draft.id = Some(s.clone()),
+                        "kind" => draft.kind = Some(s.clone()),
+                        "status" => draft.status = Some(s.clone()),
+                        "owner" => draft.owner = Some(s.clone()),
+                        "risk" => draft.risk = Some(s.clone()),
+                        "review_by" => draft.review_by = Some(s.clone()),
+                        "package" => draft.package = Some(s.clone()),
+                        "version" => draft.version = Some(s.clone()),
+                        "advisory" => draft.advisory = Some(s.clone()),
+                        "approved_by" => draft.approved_by = Some(s.clone()),
+                        "issued_at" => draft.issued_at = Some(s.clone()),
+                        "expires" => draft.expires = Some(s.clone()),
+                        "renewed_from" => draft.renewed_from = Some(s.clone()),
+                        "renewal_approved_by" => draft.renewal_approved_by = Some(s.clone()),
+                        _ => return Err("malformed-governance-exception".to_owned()),
                     }
-                    None => active_array_field = Some(field),
                 }
+                "scope" => draft.scope = Some(toml_string_array(value)?),
+                "vet_exemptions" => draft.vet_exemptions = Some(toml_string_array(value)?),
+                "compensating_controls" => {
+                    draft.compensating_controls = Some(toml_string_array(value)?);
+                }
+                _ => return Err("malformed-governance-exception".to_owned()),
             }
-            _ => return Err("malformed-governance-exception".to_owned()),
         }
-    }
-    if array_collector.is_active() || !schema_version_ok {
-        return Err("malformed-governance-exception".to_owned());
-    }
-    if let Some(last) = current {
         validated.push(finalize_governance_exception(
-            last,
+            draft,
             repo_root,
             &registered_roles,
             identities_toml,
@@ -3485,6 +3392,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let hygiene_policy = crate::hygiene::load_pinned_text_hygiene_rules(repo_root)?;
     validate_repo_labels_contract(repo_root, &hygiene_policy)?;
     validate_sync_labels_script_digest(repo_root)?;
+    let _ = crate::deps_age::parse_minimum_publish_age_days(&gates_toml)?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }
@@ -7354,6 +7262,32 @@ renewal_approved_by = \"sec2@example.org\"
             Some("sec_02")
         );
 
+        // Before-start (`today_utc < issued_at`) fails `validate_governance_exceptions` and is
+        // omitted as inactive by `extract_active_dependency_age_exceptions`.
+        assert_eq!(
+            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 8, 31)),
+            Err("future-dependency-age-exception".to_owned())
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 8, 31)),
+            Ok(Vec::new())
+        );
+        // Exact start boundary (`today_utc == issued_at`) is active in both validators.
+        assert_eq!(
+            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 1))?
+                .len(),
+            1
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 1))?.len(),
+            1
+        );
+        // Exact end boundary (`today_utc == expires`) is active in both validators.
+        assert_eq!(
+            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 15))?.len(),
+            1
+        );
+
         // Expired entry fails `validate_governance_exceptions` (policy-check) but is omitted as
         // inactive by `extract_active_dependency_age_exceptions`.
         assert_eq!(
@@ -7363,6 +7297,68 @@ renewal_approved_by = \"sec2@example.org\"
         assert_eq!(
             extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 16)),
             Ok(Vec::new())
+        );
+
+        // Grammar parity: both `validate_governance_exceptions` and
+        // `extract_active_dependency_age_exceptions` share `toml_doc::parse_toml_document` and
+        // therefore agree on literal strings, basic escapes, multiline strings, and invalid escapes.
+        let toml_syntax_dep = "\
+schema_version = 1
+
+[[exceptions]]
+id = 'dep-age-literal'
+kind = 'dependency-age'
+package = \"bit\\u0066lags\"
+version = \"\"\"
+2.13.2\"\"\"
+advisory = '''
+RUSTSEC-2026-0042'''
+approved_by = 'sec1@example.org'
+issued_at = '2026-09-01'
+expires = '2026-09-15'
+";
+        let validated_syntax = validate_governance_exceptions(
+            Path::new("."),
+            toml_syntax_dep,
+            identities,
+            (2026, 9, 5),
+        )?;
+        let extracted_syntax =
+            extract_active_dependency_age_exceptions(toml_syntax_dep, identities, (2026, 9, 5))?;
+        assert_eq!(validated_syntax.len(), 1);
+        assert_eq!(extracted_syntax.len(), 1);
+        assert_eq!(
+            validated_syntax[0].dependency_age.as_ref(),
+            Some(&extracted_syntax[0])
+        );
+        assert_eq!(extracted_syntax[0].package, "bitflags");
+        assert_eq!(extracted_syntax[0].version, "2.13.2");
+
+        let invalid_escape_dep = "\
+schema_version = 1
+
+[[exceptions]]
+id = \"dep-bad-esc\"
+kind = \"dependency-age\"
+package = \"bit\\qflags\"
+version = \"2.13.2\"
+advisory = \"RUSTSEC-2026-0042\"
+approved_by = \"sec_01\"
+issued_at = \"2026-09-01\"
+expires = \"2026-09-15\"
+";
+        assert_eq!(
+            validate_governance_exceptions(
+                Path::new("."),
+                invalid_escape_dep,
+                identities,
+                (2026, 9, 5),
+            ),
+            Err("malformed-governance-exception".to_owned())
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(invalid_escape_dep, identities, (2026, 9, 5),),
+            Err("malformed-governance-exception".to_owned())
         );
 
         // Empty exceptions table succeeds in extractor.
