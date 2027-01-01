@@ -117,6 +117,13 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-agent-proto/src/cas.rs",
+    "crates/munio-agent-proto/src/error.rs",
+    "crates/munio-agent-proto/src/framing.rs",
+    "crates/munio-agent-proto/src/limits.rs",
+    "crates/munio-agent-proto/src/rpc.rs",
+    "crates/munio-agent-proto/src/session.rs",
+    "crates/munio-agent-proto/src/wire.rs",
     "crates/munio-app/src/bundle.rs",
     "crates/munio-app/src/capability.rs",
     "crates/munio-app/src/error.rs",
@@ -411,6 +418,15 @@ setup_teardown_headroom_seconds = 1200
 harness_memory_limit_bytes = 12884901888
 solver = "cadical"
 harnesses = [
+    "munio_agent_proto::cas::kani_proofs::kani_cas_manifest_chunk_layout_invariants",
+    "munio_agent_proto::framing::kani_proofs::kani_grpc_frame_rejects_compression_and_truncation",
+    "munio_agent_proto::framing::kani_proofs::kani_grpc_stream_decoder_poison_latch",
+    "munio_agent_proto::framing::kani_proofs::kani_grpc_stream_decoder_split_invariance",
+    "munio_agent_proto::session::kani_proofs::kani_receipt_window_monotonic_and_bounded",
+    "munio_agent_proto::session::kani_proofs::kani_wire_counter_high_decimal_roundtrip",
+    "munio_agent_proto::session::kani_proofs::kani_wire_counter_low_decimal_roundtrip",
+    "munio_agent_proto::session::kani_proofs::kani_wire_counter_overflow_rejection",
+    "munio_agent_proto::wire::kani_proofs::kani_varint_roundtrip_and_canonical_bounds",
     "munio_bundle::limits::kani_proofs::kani_bundle_limits_validate_enforces_invariants",
     "munio_bundle::ustar::kani_proofs::kani_format_checksum_field_canonical_octal",
     "munio_bundle::ustar::kani_proofs::kani_write_canonical_octal_exact_range_and_format",
