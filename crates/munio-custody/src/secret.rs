@@ -11,7 +11,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
-use core::hint::black_box;
 
 use munio_contracts::envelope_frame::MAX_LP_LEN;
 
@@ -40,15 +39,12 @@ pub fn scrub_observer_stats() -> (usize, usize) {
 /// [`core::hint::black_box`] (no compiler guarantee against dead-store elimination or stack
 /// copies under `#![forbid(unsafe_code)]`).
 pub fn scrub_bytes(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        *byte = 0;
-    }
+    munio_crypto::scrub::scrub_bytes(bytes);
     #[cfg(any(test, feature = "scrub-observer"))]
     TEST_SCRUB_STATS.with(|stats| {
         let (calls, total_bytes) = stats.get();
         stats.set((calls + 1, total_bytes + bytes.len()));
     });
-    let _ = black_box(bytes);
 }
 
 /// Compare two byte slices in constant time with respect to their contents when lengths match.
@@ -57,14 +53,7 @@ pub fn scrub_bytes(bytes: &mut [u8]) {
 /// short-circuiting on the first mismatch.
 #[must_use]
 pub fn ct_eq_slices(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    black_box(diff) == 0
+    munio_crypto::scrub::ct_eq_slices(a, b)
 }
 
 /// Fixed-size secret byte array that redacts `Debug` output, forbids implicit `Copy`/`Clone`, and

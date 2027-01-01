@@ -15,6 +15,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
+  and centralized secret scrubbing (`munio-crypto`, `munio-custody`):**
+  - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` and delegated
+    `munio_custody::secret::{scrub_bytes, ct_eq_slices}` to the centralized `munio-crypto`
+    implementation while preserving `munio-custody`'s opt-in `scrub-observer` instrumentation.
+  - Added best-effort drop scrubbing to `Sha256Hasher` (matching `Sha512Hasher`), cleared
+    compression message-schedule words, and exposed `try_sha256_parts` and
+    `try_sha256_parts_into` for caller-owned drop-scrubbed output buffers.
+  - Added `munio_crypto::kdf` providing `#![no_std]` zero-allocation-per-iteration
+    `HmacSha256Key`, `hmac_sha256_into`, `hmac_sha256_parts_into`, and
+    `pbkdf2_hmac_sha256_into` verified against RFC 4231 Test Cases 1–7, OpenSSL PBKDF2-HMAC-SHA-256
+    vectors, and the RFC 7677 §3 SCRAM-SHA-256 worked example.
 - **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
   confinement (`xtask`, `.github/workflows/ci.yml`):**
   - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured
