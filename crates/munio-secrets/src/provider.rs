@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::roles::SignatureVerifier;
-use munio_custody::secret::{SecretVec, ct_eq_slices};
+use munio_crypto::scrub::ct_eq_slices;
+use munio_custody::secret::SecretVec;
 
 use crate::auth::{TrustedClock, WorkloadCallerContext, validate_https_url};
 use crate::codec::{decode_pem, extract_kv_v2_secret_from_bytes};

@@ -40,6 +40,7 @@ system is correct.
 | Crate | Area | Role | Maturity | Since | Summary |
 |---|---|---|---|---|---|
 | `munio` | cli | binary | unassessed | unreleased | Command-line interface binary |
+| `munio-agent-proto` | contracts | library | unassessed | unreleased | Agent and CAS wire protocol framing, carriers, and session bounds |
 | `munio-app` | kernel | library | unassessed | unreleased | Mode-neutral application orchestration for plans, bundles, and trust |
 | `munio-approver` | approver | library | unassessed | unreleased | Tenant hardware quorum approval ceremony and verification |
 | `munio-approver-app` | approver | binary | unassessed | unreleased | Isolated approver and freshness-anchor host binary |
@@ -125,7 +126,7 @@ Coverage, mutation and bounded-proof gates need extra tools; see
 ## Assurance
 
 <!-- BEGIN GENERATED: assurance (sources: ci/gates.toml, .github/workflows/ci.yml, deny.toml, supply-chain/config.toml; check: cargo xtask docs-status --check) -->
-- 181 bounded Kani harnesses, checked in CI on every pull request and on `main`.
+- 191 bounded Kani harnesses, checked in CI on every pull request and on `main`.
 - Per-file line coverage of at least 95 % for declared decision files.
 - Per-file line coverage of at least 90 % for the CLI surface.
 - Zero surviving viable mutants on declared decision files; full-workspace mutation sweeps run on `main` and nightly.

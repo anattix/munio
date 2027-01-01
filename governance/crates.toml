@@ -17,7 +17,7 @@ area = "contracts"
 role = "library"
 maturity = "unassessed"
 since = "unreleased"
-summary = "Agent and CAS wire protocol framing, canonical Protobuf carriers, and session negotiation"
+summary = "Agent and CAS wire protocol framing, carriers, and session bounds"
 limitations = ""
 
 [[crates]]

@@ -36,6 +36,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     records, relative and repository-feature link integrity across community docs, decision-record
     inventory parity in `governance/inventory.toml`, and product-name isolation outside generated
     blocks and code fences.
+- **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
+  and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
+  - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,
+    delegated `munio_custody::secret::scrub_bytes` to the centralized `munio-crypto`
+    implementation while preserving `munio-custody`'s opt-in `scrub-observer` instrumentation,
+    and removed `munio_custody::secret::ct_eq_slices` in favor of importing
+    `munio_crypto::scrub::ct_eq_slices` directly across callers.
+  - Added best-effort drop scrubbing to `Sha256Hasher` (matching `Sha512Hasher`), cleared
+    compression message-schedule words, and exposed `try_sha256_parts` and
+    `try_sha256_parts_into` for caller-owned drop-scrubbed output buffers.
+  - Added `munio_crypto::kdf` providing `#![no_std]` zero-allocation-per-iteration
+    `HmacSha256Key`, `hmac_sha256_into`, `hmac_sha256_parts_into`, and
+    `pbkdf2_hmac_sha256_into` with bounded Kani block-count/output-limit verification, verified
+    against RFC 4231 Test Cases 1–7, OpenSSL PBKDF2-HMAC-SHA-256 vectors (RFC 6070 inputs,
+    HMAC-SHA-256 PRF), the RFC 7677 §3 SCRAM-SHA-256 worked example, and edge-case extension
+    vectors.
 - **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
   confinement (`xtask`, `.github/workflows/ci.yml`):**
   - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured

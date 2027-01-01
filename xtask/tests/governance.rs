@@ -251,15 +251,6 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
         concat!(
             "schema_version = 1\n\n",
             "[[crates]]\n",
-            "package = \"munio-agent-proto\"\n",
-            "path = \"crates/munio-agent-proto\"\n",
-            "area = \"contracts\"\n",
-            "role = \"library\"\n",
-            "maturity = \"unassessed\"\n",
-            "since = \"unreleased\"\n",
-            "summary = \"Agent and CAS wire protocol contracts\"\n",
-            "limitations = \"\"\n\n",
-            "[[crates]]\n",
             "package = \"munio-contracts\"\n",
             "path = \"crates/munio-contracts\"\n",
             "area = \"contracts\"\n",
@@ -294,6 +285,15 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
             "maturity = \"unassessed\"\n",
             "since = \"unreleased\"\n",
             "summary = \"Target execution runtime and host IPC orchestration\"\n",
+            "limitations = \"\"\n\n",
+            "[[crates]]\n",
+            "package = \"munio-agent-proto\"\n",
+            "path = \"crates/munio-agent-proto\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Agent and CAS wire protocol contracts\"\n",
             "limitations = \"\"\n",
         ),
     )
@@ -313,11 +313,11 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
                 if line == "<!-- END GENERATED: crate-table -->" {
                     updated.push("| Crate | Area | Role | Maturity | Since | Summary |");
                     updated.push("|---|---|---|---|---|---|");
-                    updated.push("| `munio-agent-proto` | contracts | library | unassessed | unreleased | Agent and CAS wire protocol contracts |");
                     updated.push("| `munio-contracts` | contracts | library | unassessed | unreleased | Canonical wire formats and domain identifiers |");
                     updated.push("| `munio-custody` | crypto | library | unassessed | unreleased | Secret custody envelopes and signing primitives |");
                     updated.push("| `munio-kernel` | kernel | library | unassessed | unreleased | Pure scheduling, leasing, and trust-floor decisions |");
                     updated.push("| `munio-execution` | kernel | library | unassessed | unreleased | Target execution runtime and host IPC orchestration |");
+                    updated.push("| `munio-agent-proto` | contracts | library | unassessed | unreleased | Agent and CAS wire protocol contracts |");
                     updated.push(line);
                     in_table = false;
                 }
@@ -975,8 +975,10 @@ const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "crates/munio-contracts/src/protection.rs",
     "crates/munio-contracts/src/tenancy.rs",
     "crates/munio-crypto/src/digest.rs",
+    "crates/munio-crypto/src/kdf.rs",
     "crates/munio-crypto/src/registry.rs",
     "crates/munio-crypto/src/roles.rs",
+    "crates/munio-crypto/src/scrub.rs",
     "crates/munio-crypto/src/sha256.rs",
     "crates/munio-crypto/src/sha512.rs",
     "crates/munio-crypto/src/sha3.rs",
