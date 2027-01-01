@@ -1921,6 +1921,193 @@ fn parse_inline_html_tag_end(s: &str, lt_idx: usize) -> Option<usize> {
     Some(lt_idx + close + 1)
 }
 
+/// Common XML/HTML4/HTML5 single-codepoint named character references used in Markdown
+/// documents (GFM §6.2), kept strictly sorted by ASCII name for deterministic binary search.
+const NAMED_HTML_ENTITIES: &[(&str, char)] = &[
+    ("AElig", 'Æ'),
+    ("AMP", '&'),
+    ("Aacute", 'Á'),
+    ("Acirc", 'Â'),
+    ("Agrave", 'À'),
+    ("Aring", 'Å'),
+    ("Atilde", 'Ã'),
+    ("Auml", 'Ä'),
+    ("COPY", '©'),
+    ("Ccedil", 'Ç'),
+    ("Eacute", 'É'),
+    ("Ecirc", 'Ê'),
+    ("Egrave", 'È'),
+    ("Euml", 'Ë'),
+    ("GT", '>'),
+    ("Hat", '^'),
+    ("Iacute", 'Í'),
+    ("Icirc", 'Î'),
+    ("Igrave", 'Ì'),
+    ("Iuml", 'Ï'),
+    ("LT", '<'),
+    ("Ntilde", 'Ñ'),
+    ("Oacute", 'Ó'),
+    ("Ocirc", 'Ô'),
+    ("Ograve", 'Ò'),
+    ("Oslash", 'Ø'),
+    ("Otilde", 'Õ'),
+    ("Ouml", 'Ö'),
+    ("QUOT", '"'),
+    ("REG", '®'),
+    ("Tab", '\t'),
+    ("Uacute", 'Ú'),
+    ("Ucirc", 'Û'),
+    ("Ugrave", 'Ù'),
+    ("Uuml", 'Ü'),
+    ("Yacute", 'Ý'),
+    ("aacute", 'á'),
+    ("acirc", 'â'),
+    ("aelig", 'æ'),
+    ("agrave", 'à'),
+    ("amp", '&'),
+    ("apos", '\''),
+    ("approx", '≈'),
+    ("aring", 'å'),
+    ("ast", '*'),
+    ("atilde", 'ã'),
+    ("auml", 'ä'),
+    ("bsol", '\\'),
+    ("bull", '•'),
+    ("ccedil", 'ç'),
+    ("cent", '¢'),
+    ("colon", ':'),
+    ("comma", ','),
+    ("commat", '@'),
+    ("copy", '©'),
+    ("darr", '↓'),
+    ("deg", '°'),
+    ("divide", '÷'),
+    ("dollar", '$'),
+    ("eacute", 'é'),
+    ("ecirc", 'ê'),
+    ("egrave", 'è'),
+    ("emsp", '\u{2003}'),
+    ("ensp", '\u{2002}'),
+    ("equals", '='),
+    ("euml", 'ë'),
+    ("euro", '€'),
+    ("excl", '!'),
+    ("frac12", '½'),
+    ("frac14", '¼'),
+    ("frac34", '¾'),
+    ("ge", '≥'),
+    ("grave", '`'),
+    ("gt", '>'),
+    ("harr", '↔'),
+    ("hellip", '…'),
+    ("iacute", 'í'),
+    ("icirc", 'î'),
+    ("iexcl", '¡'),
+    ("igrave", 'ì'),
+    ("infin", '∞'),
+    ("iquest", '¿'),
+    ("iuml", 'ï'),
+    ("laquo", '«'),
+    ("larr", '←'),
+    ("lcub", '{'),
+    ("ldquo", '“'),
+    ("le", '≤'),
+    ("lowbar", '_'),
+    ("lpar", '('),
+    ("lsqb", '['),
+    ("lsquo", '‘'),
+    ("lt", '<'),
+    ("mdash", '—'),
+    ("middot", '·'),
+    ("minus", '−'),
+    ("nbsp", '\u{00A0}'),
+    ("ndash", '–'),
+    ("ne", '≠'),
+    ("not", '¬'),
+    ("ntilde", 'ñ'),
+    ("num", '#'),
+    ("oacute", 'ó'),
+    ("ocirc", 'ô'),
+    ("ograve", 'ò'),
+    ("oslash", 'ø'),
+    ("otilde", 'õ'),
+    ("ouml", 'ö'),
+    ("para", '¶'),
+    ("percnt", '%'),
+    ("period", '.'),
+    ("plus", '+'),
+    ("plusmn", '±'),
+    ("pound", '£'),
+    ("quest", '?'),
+    ("quot", '"'),
+    ("raquo", '»'),
+    ("rarr", '→'),
+    ("rcub", '}'),
+    ("rdquo", '”'),
+    ("reg", '®'),
+    ("rpar", ')'),
+    ("rsqb", ']'),
+    ("rsquo", '’'),
+    ("sect", '§'),
+    ("semi", ';'),
+    ("sol", '/'),
+    ("szlig", 'ß'),
+    ("thinsp", '\u{2009}'),
+    ("tilde", '˜'),
+    ("times", '×'),
+    ("trade", '™'),
+    ("uacute", 'ú'),
+    ("uarr", '↑'),
+    ("ucirc", 'û'),
+    ("ugrave", 'ù'),
+    ("uuml", 'ü'),
+    ("verbar", '|'),
+    ("yacute", 'ý'),
+    ("yen", '¥'),
+    ("yuml", 'ÿ'),
+];
+
+const MAX_CHAR_REF_BYTES: usize = 33;
+
+fn decode_numeric_char_ref(val: u32) -> char {
+    if val == 0 {
+        return char::REPLACEMENT_CHARACTER;
+    }
+    char::from_u32(val).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+fn decode_markdown_char_ref(s: &str) -> Option<(char, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    let limit = bytes.len().min(MAX_CHAR_REF_BYTES);
+    let rel_semi = bytes[1..limit].iter().position(|&b| b == b';')?;
+    let semi_idx = rel_semi + 1;
+    let body = &s[1..semi_idx];
+    let consumed = semi_idx + 1;
+
+    if let Some(num) = body.strip_prefix('#') {
+        if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            if !(1..=6).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let val = u32::from_str_radix(hex, 16).ok()?;
+            return Some((decode_numeric_char_ref(val), consumed));
+        }
+        if !(1..=7).contains(&num.len()) || !num.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let val = num.parse::<u32>().ok()?;
+        return Some((decode_numeric_char_ref(val), consumed));
+    }
+
+    let idx = NAMED_HTML_ENTITIES
+        .binary_search_by_key(&body, |&(name, _)| name)
+        .ok()?;
+    Some((NAMED_HTML_ENTITIES[idx].1, consumed))
+}
+
 fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -1954,6 +2141,13 @@ fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) 
                 out.push_str(&raw[idx..idx + run_len]);
                 skip_until = idx + run_len;
             }
+            continue;
+        }
+        if b == b'&'
+            && let Some((decoded, consumed)) = decode_markdown_char_ref(&raw[idx..])
+        {
+            out.push(decoded);
+            skip_until = idx + consumed;
             continue;
         }
         if b == b'<' {
@@ -2074,9 +2268,27 @@ pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String>
 fn parse_markdown_destination(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if let Some(after_open) = trimmed.strip_prefix('<') {
-        let close = after_open.find('>')?;
-        let dest = after_open[..close].trim();
-        return (!dest.is_empty()).then_some(dest);
+        let bytes = after_open.as_bytes();
+        let mut scan = 0usize;
+        while let Some(&b) = bytes.get(scan) {
+            if b == b'\\'
+                && bytes
+                    .get(scan.saturating_add(1))
+                    .is_some_and(u8::is_ascii_punctuation)
+            {
+                scan = scan.saturating_add(2);
+                continue;
+            }
+            if b == b'<' {
+                return None;
+            }
+            if b == b'>' {
+                let dest = after_open[..scan].trim();
+                return (!dest.is_empty()).then_some(dest);
+            }
+            scan = scan.saturating_add(1);
+        }
+        return None;
     }
     let dest = trimmed.split_ascii_whitespace().next().unwrap_or("");
     (!dest.is_empty()).then_some(dest)
@@ -2101,7 +2313,7 @@ fn parse_markdown_reference_definition(line: &str) -> Option<(String, String)> {
         return None;
     }
     let dest = parse_markdown_destination(after_colon)?;
-    Some((label, dest.to_owned()))
+    Some((label, unescape_markdown_destination(dest)))
 }
 
 fn skip_optional_markdown_ws(bytes: &[u8], mut pos: usize) -> Option<usize> {
@@ -2154,16 +2366,22 @@ fn parse_inline_link_title(bytes: &[u8], pos: usize) -> Option<usize> {
     None
 }
 
-fn unescape_markdown_ascii_punct(raw: &str) -> String {
+fn unescape_markdown_destination(raw: &str) -> String {
+    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\'
-            && let Some(&next) = chars.peek()
-            && next.is_ascii_punctuation()
+    let mut skip_until = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        if idx < skip_until {
+            continue;
+        }
+        if bytes[idx] == b'\\' && bytes.get(idx + 1).is_some_and(u8::is_ascii_punctuation) {
+            out.push(bytes[idx + 1] as char);
+            skip_until = idx + 2;
+        } else if bytes[idx] == b'&'
+            && let Some((decoded, consumed)) = decode_markdown_char_ref(&raw[idx..])
         {
-            out.push(next);
-            let _ = chars.next();
+            out.push(decoded);
+            skip_until = idx + consumed;
         } else {
             out.push(ch);
         }
@@ -2235,7 +2453,7 @@ fn parse_inline_link_tail(doc: &str, open_paren_idx: usize) -> Option<(Option<St
         }
         &doc[start..pos]
     };
-    let dest = (!dest.is_empty()).then(|| unescape_markdown_ascii_punct(dest));
+    let dest = (!dest.is_empty()).then(|| unescape_markdown_destination(dest));
     let after_dest = pos;
     pos = skip_optional_markdown_ws(bytes, pos)?;
     if bytes.get(pos) == Some(&b')') {
@@ -2403,11 +2621,47 @@ pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
     links
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = decode_hex_nibble(*bytes.get(idx + 1)?)?;
+            let lo = decode_hex_nibble(*bytes.get(idx + 2)?)?;
+            decoded.push(hi * 16 + lo);
+            idx += 3;
+        } else {
+            decoded.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn split_local_uri_components(target: &str) -> (&str, Option<&str>) {
+    let (before_frag, frag) = match target.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (target, None),
+    };
+    let path = before_frag.split_once('?').map_or(before_frag, |(p, _)| p);
+    (path, frag)
+}
+
 fn normalize_relative_repo_target(doc_rel_path: &str, link_path: &str) -> Option<PathBuf> {
     if link_path.is_empty()
         || link_path.starts_with('/')
         || link_path.contains('\\')
-        || link_path.bytes().any(|b| b.is_ascii_control())
+        || link_path.chars().any(char::is_control)
     {
         return None;
     }
@@ -2522,32 +2776,49 @@ fn validate_single_doc_links(
             }
             continue;
         }
-        if let Some(fragment) = target.strip_prefix('#') {
-            if fragment.is_empty() {
+        if let Some(raw_fragment) = target.strip_prefix('#') {
+            if raw_fragment.is_empty() {
                 return Err("doc-link-broken".to_owned());
             }
+            let fragment = percent_decode_utf8_once(raw_fragment)
+                .ok_or_else(|| "doc-link-broken".to_owned())?;
             let slugs = self_slugs.get_or_insert_with(|| extract_markdown_heading_slugs(content));
-            if !slugs.contains(fragment) {
+            if !slugs.contains(&fragment) {
                 return Err("doc-link-broken".to_owned());
             }
             continue;
         }
 
-        let (raw_path, fragment) = match target.split_once('#') {
-            Some((p, f)) => (p, Some(f)),
-            None => (target.as_str(), None),
+        let (raw_path, raw_fragment) = split_local_uri_components(&target);
+        let decoded_path =
+            percent_decode_utf8_once(raw_path).ok_or_else(|| "doc-link-broken".to_owned())?;
+        let decoded_fragment = match raw_fragment {
+            Some(raw_frag) => {
+                if raw_frag.is_empty() {
+                    return Err("doc-link-broken".to_owned());
+                }
+                Some(
+                    percent_decode_utf8_once(raw_frag)
+                        .ok_or_else(|| "doc-link-broken".to_owned())?,
+                )
+            }
+            None => None,
         };
-        let Some(rel_target) = normalize_relative_repo_target(doc_rel_path, raw_path) else {
+        let Some(rel_target) = normalize_relative_repo_target(doc_rel_path, &decoded_path) else {
             return Err("doc-link-broken".to_owned());
         };
-        let full_target =
-            resolve_confined_existing_path(repo_root, &rel_target, fragment.is_some(), false)
-                .map_err(|_| "doc-link-broken".to_owned())?;
-        if let Some(frag) = fragment {
+        let full_target = resolve_confined_existing_path(
+            repo_root,
+            &rel_target,
+            decoded_fragment.is_some(),
+            false,
+        )
+        .map_err(|_| "doc-link-broken".to_owned())?;
+        if let Some(frag) = decoded_fragment {
             let target_content =
                 fs::read_to_string(&full_target).map_err(|_| "doc-link-broken".to_owned())?;
             let slugs = extract_markdown_heading_slugs(&target_content);
-            if !slugs.contains(frag) {
+            if !slugs.contains(&frag) {
                 return Err("doc-link-broken".to_owned());
             }
         }
@@ -6354,5 +6625,194 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "```",
             )
         );
+    }
+
+    #[test]
+    fn markdown_char_refs_and_percent_decoding_match_gfm_boundaries() {
+        // Entity table is strictly sorted so binary search is deterministic.
+        assert!(NAMED_HTML_ENTITIES.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // Named, decimal, and hexadecimal character reference boundaries.
+        assert_eq!(decode_markdown_char_ref("&amp;tail"), Some(('&', 5)));
+        assert_eq!(decode_markdown_char_ref("&AMP;"), Some(('&', 5)));
+        assert_eq!(decode_markdown_char_ref("&eacute;"), Some(('é', 8)));
+        assert_eq!(decode_markdown_char_ref("&Eacute;"), Some(('É', 8)));
+        assert_eq!(decode_markdown_char_ref("&copy;"), Some(('©', 6)));
+        assert_eq!(decode_markdown_char_ref("&#233;"), Some(('é', 6)));
+        assert_eq!(decode_markdown_char_ref("&#xE9;"), Some(('é', 6)));
+        assert_eq!(decode_markdown_char_ref("&#Xe9;"), Some(('é', 6)));
+        assert_eq!(decode_markdown_char_ref("&#0;"), Some(('\u{FFFD}', 4)));
+        assert_eq!(decode_markdown_char_ref("&#x0;"), Some(('\u{FFFD}', 5)));
+        assert_eq!(decode_markdown_char_ref("&#xD800;"), Some(('\u{FFFD}', 8)));
+        assert_eq!(
+            decode_markdown_char_ref("&#1114111;"),
+            Some(('\u{10FFFF}', 10))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#1114112;"),
+            Some(('\u{FFFD}', 10))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#x10FFFF;"),
+            Some(('\u{10FFFF}', 10))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#x110000;"),
+            Some(('\u{FFFD}', 10))
+        );
+        assert_eq!(decode_markdown_char_ref("&#12345678;"), None);
+        assert_eq!(decode_markdown_char_ref("&#x010FFFF;"), None);
+        assert_eq!(decode_markdown_char_ref("&#;"), None);
+        assert_eq!(decode_markdown_char_ref("&#x;"), None);
+        assert_eq!(decode_markdown_char_ref("&#12a;"), None);
+        assert_eq!(decode_markdown_char_ref("&#x12g;"), None);
+        assert_eq!(decode_markdown_char_ref("&a;"), None);
+        assert_eq!(decode_markdown_char_ref("&not_valid;"), None);
+        assert_eq!(decode_markdown_char_ref("&unknownentity;"), None);
+        assert_eq!(decode_markdown_char_ref("&amp"), None);
+        assert_eq!(decode_markdown_char_ref("plain"), None);
+
+        // Heading slug parity between character references and literal characters, while
+        // preserving escaped ampersands, code spans, and unrecognized syntax literally.
+        let md = concat!(
+            "## Install &amp; Configure\n\n",
+            "## Caf&#233;\n\n",
+            "## Caf&#xE9;\n\n",
+            "## Escaped \\&amp; and `&amp;` and &unknown;\n",
+        );
+        let slugs = extract_markdown_heading_slugs(md);
+        assert!(slugs.contains("install--configure"), "slugs={slugs:?}");
+        assert!(slugs.contains("café"), "slugs={slugs:?}");
+        assert!(slugs.contains("café-1"), "slugs={slugs:?}");
+        assert!(
+            slugs.contains("escaped-amp-and-amp-and-unknown"),
+            "slugs={slugs:?}"
+        );
+
+        // Inline and reference-definition destinations decode character references and escapes.
+        let links_md = concat!(
+            "[a](docs/entity&amp;note.md)\n",
+            "[b][ref-ent]\n",
+            "[c](docs/escaped\\&amp;note.md)\n",
+            "[d][ref-angle]\n\n",
+            "[ref-ent]: docs/entity&#x26;note.md\n",
+            "[ref-angle]: <docs/my\\>file&amp;1.md>\n",
+            "[bad-angle]: <docs/bad<file.md>\n",
+        );
+        let links = extract_markdown_links(links_md);
+        assert_eq!(
+            links,
+            vec![
+                "docs/entity&note.md".to_owned(),
+                "docs/entity&note.md".to_owned(),
+                "docs/escaped&amp;note.md".to_owned(),
+                "docs/my>file&1.md".to_owned(),
+            ]
+        );
+        assert!(parse_markdown_destination("<unclosed").is_none());
+        assert_eq!(unescape_markdown_destination("docs/a\\b"), "docs/a\\b");
+        assert_eq!(unescape_markdown_destination("docs/a\\"), "docs/a\\");
+
+        // Single-pass percent decoding & URI component splitting.
+        assert_eq!(
+            split_local_uri_components("docs/my%20guide.md?plain=1#caf%C3%A9"),
+            ("docs/my%20guide.md", Some("caf%C3%A9"))
+        );
+        assert_eq!(
+            split_local_uri_components("docs/what%3F.md"),
+            ("docs/what%3F.md", None)
+        );
+        assert_eq!(
+            percent_decode_utf8_once("docs/my%20guide.md"),
+            Some("docs/my guide.md".to_owned())
+        );
+        assert_eq!(
+            percent_decode_utf8_once("caf%C3%A9"),
+            Some("café".to_owned())
+        );
+        assert_eq!(
+            percent_decode_utf8_once("caf%c3%a9"),
+            Some("café".to_owned())
+        );
+        assert_eq!(
+            percent_decode_utf8_once("100%2520"),
+            Some("100%20".to_owned())
+        );
+        assert_eq!(percent_decode_utf8_once("bad%2"), None);
+        assert_eq!(percent_decode_utf8_once("bad%ZZ"), None);
+        assert_eq!(percent_decode_utf8_once("bad%FF"), None);
+        assert_eq!(percent_decode_utf8_once("bad%00"), Some("bad\0".to_owned()));
+
+        // End-to-end validation in a confined temp repository: encoded paths, Unicode,
+        // literal %, parent-relative within repo, malformed/escaped/control rejections.
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let unique = format!(
+            "munio-doc-links-gfm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmp = DirGuard(base.join(unique));
+        let root = tmp.0.as_path();
+        let _ = fs::remove_dir_all(root);
+        assert!(fs::create_dir_all(root.join("docs/sub")).is_ok());
+        assert!(fs::write(root.join("docs/my guide.md"), "# Guide\n\n## Café\n").is_ok());
+        assert!(fs::write(root.join("docs/café.md"), "# Café\n").is_ok());
+        assert!(fs::write(root.join("docs/100%.md"), "# Percent\n").is_ok());
+        assert!(fs::write(root.join("docs/entity&note.md"), "# Entity\n").is_ok());
+        let state = RepoStateSnapshot {
+            has_discussions: false,
+            private_vulnerability_reporting: true,
+        };
+        let valid_doc = concat!(
+            "# Root\n\n",
+            "## Install &amp; Configure\n\n",
+            "## Caf&#233;\n\n",
+            "- [self-amp](#install--configure)\n",
+            "- [self-cafe-pct](#caf%C3%A9)\n",
+            "- [space](docs/my%20guide.md#caf%C3%A9)\n",
+            "- [space-lit](<docs/my guide.md#café>)\n",
+            "- [unicode](docs/caf%C3%A9.md)\n",
+            "- [unicode-lit](docs/café.md)\n",
+            "- [pct](docs/100%25.md)\n",
+            "- [entity](docs/entity&amp;note.md)\n",
+            "- [entity-ref][ent]\n",
+            "- [parent-in-repo](docs/sub/../my%20guide.md)\n\n",
+            "[ent]: docs/entity&#x26;note.md\n",
+        );
+        assert_eq!(
+            validate_single_doc_links(root, "README.md", valid_doc, "org/repo", state),
+            Ok(())
+        );
+        for broken in [
+            "[empty-frag](docs/café.md#)",
+            "[bare-pct](docs/100%.md)",
+            "[bad-pct](docs/my%2guide.md)",
+            "[bad-utf8](docs/caf%FF.md)",
+            "[bad-frag-pct](#caf%ZZ)",
+            "[bad-target-frag-pct](docs/my%20guide.md#caf%ZZ)",
+            "[double-encoded](docs/my%2520guide.md)",
+            "[encoded-nul](docs/caf%00.md)",
+            "[encoded-escape](docs/%2e%2e/%2e%2e/etc/passwd)",
+            "[encoded-abs](%2Fetc/passwd)",
+            "[encoded-bsol](docs%5Ccafé.md)",
+            "[encoded-c1](docs/a%C2%85b.md)",
+        ] {
+            assert_eq!(
+                validate_single_doc_links(root, "README.md", broken, "org/repo", state),
+                Err("doc-link-broken".to_owned()),
+                "expected failure for {broken}"
+            );
+        }
     }
 }

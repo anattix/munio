@@ -21,8 +21,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   - Added `governance/crates.toml` indexing every workspace crate in `Cargo.toml` member order with
     its area, role, maturity, release baseline, summary, and limitations, and added a declared
     `governance/repository-state.toml` snapshot (`has_discussions`,
-    `private_vulnerability_reporting`, maintained in sync with repository settings) checked
-    fail-closed offline for repository-feature documentation links.
+    `private_vulnerability_reporting`, synchronized via manual repository audits rather than
+    automated live API polling) checked fail-closed offline for repository-feature documentation
+    links.
   - Replaced `README.md` with an evidence-gated layout whose badges, release status, crate table,
     assurance bullets, and release verification blocks are deterministically rendered and validated
     from repository configuration files (`Cargo.toml`, `rust-toolchain.toml`, `ci/gates.toml`,

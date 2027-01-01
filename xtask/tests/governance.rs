@@ -13898,6 +13898,75 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
         run_policy_check_clean_env(seed_str),
         Err("doc-link-broken".to_owned())
     );
+
+    // Character references in headings & destinations plus percent-encoded local paths/fragments
+    // pass both `docs-status --check` and `policy-check` alongside their literal controls.
+    let docs_dir = seed.join("docs");
+    fs::create_dir_all(docs_dir.join("nested")).map_err(|e| format!("mkdir docs/nested: {e}"))?;
+    let space_doc = docs_dir.join("my guide.md");
+    let unicode_doc = docs_dir.join("café.md");
+    let pct_doc = docs_dir.join("100%.md");
+    let entity_doc = docs_dir.join("entity&note.md");
+    fs::write(&space_doc, "# My Guide\n\n## Café\n")
+        .map_err(|e| format!("write my guide.md: {e}"))?;
+    fs::write(&unicode_doc, "# Café\n").map_err(|e| format!("write café.md: {e}"))?;
+    fs::write(&pct_doc, "# Percent\n").map_err(|e| format!("write 100%.md: {e}"))?;
+    fs::write(&entity_doc, "# Entity\n").map_err(|e| format!("write entity&note.md: {e}"))?;
+
+    let gfm_links_doc = concat!(
+        "# Support\n\n",
+        "## Install &amp; Configure\n\n",
+        "## Caf&#233;\n\n",
+        "## Caf&#xE9;\n\n",
+        "- [amp-ref](#install--configure)\n",
+        "- [cafe-dec](#café)\n",
+        "- [cafe-hex-pct](#caf%C3%A9-1)\n",
+        "- [space-pct](docs/my%20guide.md#caf%C3%A9)\n",
+        "- [space-lit](<docs/my guide.md#café>)\n",
+        "- [unicode-pct](docs/caf%C3%A9.md)\n",
+        "- [unicode-lit](docs/café.md)\n",
+        "- [pct-encoded](docs/100%25.md)\n",
+        "- [entity-inline](docs/entity&amp;note.md)\n",
+        "- [entity-ref][ent]\n",
+        "- [entity-lit](docs/entity&note.md)\n",
+        "- [parent-relative](docs/nested/../my%20guide.md)\n\n",
+        "[ent]: docs/entity&amp;note.md\n",
+    );
+    fs::write(&support_path, gfm_links_doc).map_err(|e| format!("write SUPPORT.md (GFM): {e}"))?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Bare unescaped `%`, malformed percent escape, and encoded traversal escape fail closed via CLI.
+    fs::write(&support_path, "# Support\n\nSee [bare](docs/100%.md).\n")
+        .map_err(|e| format!("write SUPPORT.md (bare pct): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+    fs::write(
+        &support_path,
+        "# Support\n\nSee [bad](docs/my%2guide.md).\n",
+    )
+    .map_err(|e| format!("write SUPPORT.md (bad pct): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+    fs::write(
+        &support_path,
+        "# Support\n\nSee [escape](docs/%2e%2e/%2e%2e/etc/passwd).\n",
+    )
+    .map_err(|e| format!("write SUPPORT.md (encoded escape): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+
+    fs::remove_file(&space_doc).map_err(|e| format!("remove my guide.md: {e}"))?;
+    fs::remove_file(&unicode_doc).map_err(|e| format!("remove café.md: {e}"))?;
+    fs::remove_file(&pct_doc).map_err(|e| format!("remove 100%.md: {e}"))?;
+    fs::remove_file(&entity_doc).map_err(|e| format!("remove entity&note.md: {e}"))?;
+    fs::remove_dir(docs_dir.join("nested")).map_err(|e| format!("rmdir docs/nested: {e}"))?;
     fs::remove_file(&support_path).map_err(|e| format!("remove SUPPORT.md: {e}"))?;
 
     run_policy_check_clean_env(seed_str)?;
