@@ -1140,11 +1140,23 @@ impl CiFullFixture {
                     root.display()
                 ));
             }
-            let cli_segments = make_segments(100, cli_covered);
-            items.push(format!(
-                r#"{{"filename":"{}/crates/munio-cli/src/lib.rs","segments":{cli_segments},"summary":{{"lines":{{"count":100,"covered":{cli_covered},"percent":0.0}}}}}}"#,
-                root.display()
-            ));
+            for cli_path in [
+                "crates/munio-cli/src/bundle_cmd.rs",
+                "crates/munio-cli/src/context.rs",
+                "crates/munio-cli/src/lib.rs",
+                "crates/munio-cli/src/trust_cmd.rs",
+            ] {
+                let covered = if cli_path == "crates/munio-cli/src/lib.rs" {
+                    cli_covered
+                } else {
+                    100
+                };
+                let cli_segments = make_segments(100, covered);
+                items.push(format!(
+                    r#"{{"filename":"{}/{cli_path}","segments":{cli_segments},"summary":{{"lines":{{"count":100,"covered":{covered},"percent":0.0}}}}}}"#,
+                    root.display()
+                ));
+            }
             format!(r#"{{"data":[{{"files":[{}]}}]}}"#, items.join(","))
         };
 
@@ -1245,11 +1257,12 @@ impl CiFullFixture {
             }
             fs::write(&dst, "# ADR\n").map_err(|e| format!("write {adr} for fixture: {e}"))?;
         }
-        for target in CI_FULL_ALL_CORE_FILES
-            .iter()
-            .copied()
-            .chain(std::iter::once("crates/munio-cli/src/lib.rs"))
-        {
+        for target in CI_FULL_ALL_CORE_FILES.iter().copied().chain([
+            "crates/munio-cli/src/bundle_cmd.rs",
+            "crates/munio-cli/src/context.rs",
+            "crates/munio-cli/src/lib.rs",
+            "crates/munio-cli/src/trust_cmd.rs",
+        ]) {
             let dst = fixture_root.join(target);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)

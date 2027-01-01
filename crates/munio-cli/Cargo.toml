@@ -11,10 +11,16 @@ publish.workspace = true
 [dependencies]
 munio-app = { version = "0.1.0", path = "../munio-app" }
 munio-authz = { version = "0.1.0", path = "../munio-authz" }
+munio-bundle = { version = "0.1.0", path = "../munio-bundle" }
 munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-custody = { version = "0.1.0", path = "../munio-custody" }
 munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
+munio-store-local = { version = "0.1.0", path = "../munio-store-local" }
 munio-support-profiles = { version = "0.1.0", path = "../munio-support-profiles" }
+
+[dev-dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts", features = ["anchor-witness-gate"] }
 
 [lints]
 workspace = true

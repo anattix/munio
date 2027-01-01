@@ -16,12 +16,22 @@
 
 #![forbid(unsafe_code)]
 
+mod bundle_cmd;
+pub mod context;
+mod trust_cmd;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
+pub use context::{DynFreshnessAnchor, DynFreshnessAnchorError, SelfExecutionContext};
+
 use munio_app::capability::{resolve_capability, resolve_capability_for_target};
+use munio_app::evidence::{
+    project_authenticated_evidence_to_ocsf, project_schema_evidence_to_ocsf, verify_evidence,
+    verify_evidence_schema,
+};
 use munio_app::plan::{
     PlanAuthzPreflight, PlanValidationOutcome, evaluate_plan_validation, inspect_plan,
 };
@@ -38,7 +48,10 @@ use munio_crypto::registry::{
     validate_envelope_policy, validate_signature_policy,
 };
 use munio_crypto::roles::{ArtifactCryptoProfile, CryptoRole};
-use munio_evidence::ocsf::{measure_object_budget, project_to_ocsf};
+use munio_evidence::ocsf::measure_object_budget;
+#[cfg(test)]
+use munio_evidence::ocsf::project_to_ocsf;
+#[cfg(test)]
 use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_support_profiles::register::{
     IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor,
@@ -122,12 +135,27 @@ fn validate_module_registry(modules: &[&dyn GatedCommandModule]) -> Result<(), S
     Ok(())
 }
 
-/// Execute the CLI with explicit arguments and injected IO streams.
+/// Execute the CLI with explicit arguments and injected IO streams under the default fail-closed
+/// [`SelfExecutionContext`].
 #[must_use]
 pub fn run_with_args(
     args: &[String],
     modules: &[&dyn GatedCommandModule],
     io: &mut CliIo<'_>,
+) -> MunioExitCode {
+    let mut ctx = SelfExecutionContext::default();
+    run_with_args_and_context(args, modules, io, &mut ctx)
+}
+
+/// Execute the CLI with explicit arguments, injected IO streams, and an explicit
+/// [`SelfExecutionContext`] supplying cryptographic, evidence, freshness-anchor, and approver
+/// adapters.
+#[must_use]
+pub fn run_with_args_and_context(
+    args: &[String],
+    modules: &[&dyn GatedCommandModule],
+    io: &mut CliIo<'_>,
+    ctx: &mut SelfExecutionContext<'_>,
 ) -> MunioExitCode {
     if let Err(err) = validate_module_registry(modules) {
         let _ = writeln!(io.stderr, "error: {err}");
@@ -148,7 +176,7 @@ pub fn run_with_args(
             MunioExitCode::Ok
         }
         "version" => handle_version(rest, io),
-        "self" => handle_self(rest, io),
+        "self" => handle_self(rest, io, ctx),
         other => {
             for module in modules {
                 if module.name() == other {
@@ -202,6 +230,34 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     writeln!(
         out,
         "  self crypto negotiate --profile <p> --category <cat> --local <csv> --peer <csv> [--allow-unavailable]  Negotiate strongest common suite"
+    )?;
+    writeln!(
+        out,
+        "  self bundle export (--request <path|-> | --from-store <repo-dir> --bundle-id <id> [--compare-original <path>]) --out <path>  Export or deterministically re-export an MNB-1 bundle"
+    )?;
+    writeln!(
+        out,
+        "  self bundle verify --policy <path|-> [--now-epoch-secs <u64>] [--] <bundle-path|->  Verify an MNB-1 bundle offline with zero storage mutation"
+    )?;
+    writeln!(
+        out,
+        "  self bundle import --repo-dir <dir> --policy <path|-> [--now-epoch-secs <u64>] [--trust-root-id <u64>] [--role-id <u64>] [--] <bundle-path|->  Verify and commit an MNB-1 bundle into local storage"
+    )?;
+    writeln!(
+        out,
+        "  self bundle envelope-seal --request <path|-> --out <path>  Seal an unprotected mne2 recipient envelope"
+    )?;
+    writeln!(
+        out,
+        "  self bundle envelope-open --request <path|-> [--out <path>] [--] <envelope-path|->  Authenticate and open an unprotected mne2 recipient envelope"
+    )?;
+    writeln!(
+        out,
+        "  self trust anchor [--approver-bin <path>] [--] [args...]  Delegate freshness-anchor actions to the standalone munio-approve binary"
+    )?;
+    writeln!(
+        out,
+        "  self trust restore-check --floor-dir <path> --tenant <uuid> [--backup-tenant <uuid>] --backup-epoch <u64> --backup-digest <sha512-hex> [--anchor-state missing|stale|unverifiable]  Evaluate fail-closed epoch-fenced restore admission"
     )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
@@ -300,11 +356,15 @@ fn parse_output_format(raw: &str) -> Option<OutputFormat> {
     }
 }
 
-fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+fn handle_self(
+    args: &[String],
+    io: &mut CliIo<'_>,
+    ctx: &mut SelfExecutionContext<'_>,
+) -> MunioExitCode {
     let Some((sub, rest)) = args.split_first() else {
         let _ = writeln!(
             io.stderr,
-            "error: expected subcommand after `self` (`plan`, `evidence`, `capability`, or `crypto`)"
+            "error: expected subcommand after `self` (`plan`, `evidence`, `capability`, `crypto`, `bundle`, or `trust`)"
         );
         return MunioExitCode::UsageError;
     };
@@ -333,7 +393,7 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                 return MunioExitCode::UsageError;
             };
             match action.as_str() {
-                "verify" => handle_evidence_verify(action_args, io),
+                "verify" => handle_evidence_verify(action_args, io, ctx),
                 other => {
                     let safe = format_escaped_bounded(other, 128);
                     let _ = writeln!(io.stderr, "error: unknown `self evidence` action `{safe}`");
@@ -381,6 +441,8 @@ fn handle_self(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
                 }
             }
         }
+        "bundle" => bundle_cmd::handle_bundle(rest, io, ctx),
+        "trust" => trust_cmd::handle_trust(rest, io, ctx),
         other => {
             let safe = format_escaped_bounded(other, 128);
             let _ = writeln!(io.stderr, "error: unknown `self` subcommand `{safe}`");
@@ -465,7 +527,7 @@ fn open_nonblocking_readonly(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
 
-fn read_input_bytes(
+pub(crate) fn read_input_bytes(
     path_arg: &str,
     input_kind: &str,
     max_bytes: u64,
@@ -969,7 +1031,11 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     }
 }
 
-fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
+fn handle_evidence_verify(
+    args: &[String],
+    io: &mut CliIo<'_>,
+    ctx: &SelfExecutionContext<'_>,
+) -> MunioExitCode {
     let mut schema_only = false;
     let mut include_ocsf = false;
     let mut path_arg: Option<&str> = None;
@@ -1018,7 +1084,7 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         return MunioExitCode::UsageError;
     };
 
-    if !schema_only {
+    if !schema_only && ctx.evidence_verifier.is_none() {
         let _ = writeln!(
             io.stderr,
             "error [signature_verification_unavailable]: cryptographic signature verification requires configured trust roots; pass --schema-only to perform unauthenticated structural validation"
@@ -1031,59 +1097,106 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         Err(code) => return code,
     };
 
-    let verified = match validate_evidence_schema_bytes(&raw) {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
-            return MunioExitCode::ValidationError;
-        }
+    let mut obj = BTreeMap::new();
+    let ocsf_projection = if schema_only {
+        let verified = match verify_evidence_schema(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+                return err.exit_code();
+            }
+        };
+        obj.insert(
+            "status".to_owned(),
+            JsonValue::String("schema_valid_unauthenticated".to_owned()),
+        );
+        obj.insert("authenticated".to_owned(), JsonValue::Bool(false));
+        obj.insert(
+            "signature_verification".to_owned(),
+            JsonValue::String(verified.signature_verification().as_str().to_owned()),
+        );
+        obj.insert(
+            "schema_version".to_owned(),
+            JsonValue::String(verified.schema_version().to_owned()),
+        );
+        obj.insert(
+            "profile".to_owned(),
+            JsonValue::String(verified.profile().as_str().to_owned()),
+        );
+        obj.insert(
+            "record_id".to_owned(),
+            JsonValue::String(verified.record_id().to_owned()),
+        );
+        obj.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(verified.tenant_id().to_owned()),
+        );
+        obj.insert(
+            "origin".to_owned(),
+            JsonValue::String(verified.origin().as_str().to_owned()),
+        );
+        obj.insert(
+            "ocsf_class_uid".to_owned(),
+            match verified.ocsf_class_uid() {
+                Some(uid) => JsonValue::Int(i64::from(uid)),
+                None => JsonValue::Null,
+            },
+        );
+        include_ocsf.then(|| project_schema_evidence_to_ocsf(&verified))
+    } else {
+        let Some(verifier) = ctx.evidence_verifier else {
+            return MunioExitCode::PolicyRefused;
+        };
+        let authenticated = match verify_evidence(&raw, verifier) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
+                return err.exit_code();
+            }
+        };
+        let ev = authenticated.evidence();
+        obj.insert(
+            "status".to_owned(),
+            JsonValue::String("authenticated".to_owned()),
+        );
+        obj.insert("authenticated".to_owned(), JsonValue::Bool(true));
+        obj.insert(
+            "signature_verification".to_owned(),
+            JsonValue::String(ev.signature_verification().as_str().to_owned()),
+        );
+        obj.insert(
+            "schema_version".to_owned(),
+            JsonValue::String(ev.schema_version().to_owned()),
+        );
+        obj.insert(
+            "profile".to_owned(),
+            JsonValue::String(ev.profile().as_str().to_owned()),
+        );
+        obj.insert(
+            "record_id".to_owned(),
+            JsonValue::String(ev.record_id().to_owned()),
+        );
+        obj.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(ev.tenant_id().to_owned()),
+        );
+        obj.insert(
+            "origin".to_owned(),
+            JsonValue::String(ev.origin().as_str().to_owned()),
+        );
+        obj.insert(
+            "ocsf_class_uid".to_owned(),
+            match ev.ocsf_class_uid() {
+                Some(uid) => JsonValue::Int(i64::from(uid)),
+                None => JsonValue::Null,
+            },
+        );
+        include_ocsf.then(|| project_authenticated_evidence_to_ocsf(&authenticated))
     };
 
-    let mut obj = BTreeMap::new();
-    obj.insert(
-        "status".to_owned(),
-        JsonValue::String("schema_valid_unauthenticated".to_owned()),
-    );
-    obj.insert("authenticated".to_owned(), JsonValue::Bool(false));
-    obj.insert(
-        "signature_verification".to_owned(),
-        JsonValue::String(verified.signature_verification().as_str().to_owned()),
-    );
-    obj.insert(
-        "schema_version".to_owned(),
-        JsonValue::String(verified.schema_version().to_owned()),
-    );
-    obj.insert(
-        "profile".to_owned(),
-        JsonValue::String(verified.profile().as_str().to_owned()),
-    );
-    obj.insert(
-        "record_id".to_owned(),
-        JsonValue::String(verified.record_id().to_owned()),
-    );
-    obj.insert(
-        "tenant_id".to_owned(),
-        JsonValue::String(verified.tenant_id().to_owned()),
-    );
-    obj.insert(
-        "origin".to_owned(),
-        JsonValue::String(verified.origin().as_str().to_owned()),
-    );
-    obj.insert(
-        "ocsf_class_uid".to_owned(),
-        match verified.ocsf_class_uid() {
-            Some(uid) => JsonValue::Int(i64::from(uid)),
-            None => JsonValue::Null,
-        },
-    );
-
-    if include_ocsf
-        && let Err(err) = attach_ocsf_projection(
-            &mut obj,
-            project_to_ocsf(&verified),
-            MCJ1_MAX_NODES,
-            MCJ1_MAX_STRING_BYTES,
-        )
+    if let Some(proj) = ocsf_projection
+        && let Err(err) =
+            attach_ocsf_projection(&mut obj, proj, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES)
     {
         let _ = writeln!(io.stderr, "error: {err}");
         return MunioExitCode::ValidationError;
@@ -1443,7 +1556,7 @@ fn handle_crypto_profiles(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
     write_json_line(io, &JsonValue::Object(obj))
 }
 
-fn read_flag_value<'a>(
+pub(crate) fn read_flag_value<'a>(
     args: &'a [String],
     idx: usize,
     flag: &str,
@@ -1998,7 +2111,7 @@ fn handle_crypto_negotiate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode
     }
 }
 
-fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {
+pub(crate) fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {
     write_json_line_with_max_string_bytes(io, value, MCJ1_MAX_STRING_BYTES)
 }
 

@@ -135,9 +135,12 @@ version = "0.1.0"
 dependencies = [
  "munio-app",
  "munio-authz",
+ "munio-bundle",
  "munio-contracts",
  "munio-crypto",
+ "munio-custody",
  "munio-evidence",
+ "munio-store-local",
  "munio-support-profiles",
 ]
 
