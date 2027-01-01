@@ -169,6 +169,37 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `--target <branch|tag>` for operator-run live branch/tag ruleset drift verification, enforced
     `required_linear_history` and `required_review_thread_resolution: true` as mandatory
     branch-ruleset invariants, and enabled both in `.github/rulesets/branches.json`.
+- **SSH-2.0 agentless connector policy, wire contract, and pluggable transport seam (`munio-connector-ssh`, `munio-execution`):**
+  - Added the pure-Rust (`#![forbid(unsafe_code)]`, zero native C `-sys` dependencies) SSH-2.0
+    `AgentlessConnector` policy and seam crate (`SshTransport`, `SshAuthProvider`,
+    `SshHostCaVerifier`, `SshUserCaVerifier`, `SshHostSignatureVerifier`, `SshClock` /
+    `SystemSshClock`) implementing bounded RFC 4251 / RFC 4253 binary wire codecs, `SSH-2.0`
+    identification banner validation (including the Windows OpenSSH `>= 7.9` floor with explicit
+    non-JEA posture), RFC 4253 §7.1 `SSH_MSG_KEXINIT` negotiation enforcing the RFC 10042
+    `mlkem768x25519-sha256` hybrid post-quantum KEX floor (unconditionally refusing
+    `sntrup761x25519-sha512` on live handshakes while probes and low-level `negotiate_kexinit`
+    identify and tag it as `lattice_only_pq`), zero-TOFU host identity verification (pre-enrolled
+    host public-key SHA-512 pins scoped to their declared plain wire key type and pinned OpenSSH
+    Host CA roots with clean-room OpenSSH certificate v01 parsing, strict plain public-key and
+    CA/exchange-hash signature-blob structural verification supporting both RFC 4253/8332
+    2-string framing and OpenSSH `PROTOCOL.u2f` SK `flags || counter` trailers, exact KEX
+    exchange-hash digest length checks, dedicated `ExecutionError::HostCertificateInvalid` /
+    `host_certificate_invalid` refusal mapping, and conservative clock-uncertainty validity
+    windows), session-bound public-key and short-lived user-certificate authentication with
+    delegated cryptographic User CA signature verification (`SshUserCaVerifier`), raw live
+    exchange-hash `SshSessionId` propagation and exact RFC 4252 §7 public-key signing payload
+    construction (`build_rfc4252_publickey_signing_payload`), isolated `client-auth:` legacy
+    allowlist scoping, session-lifetime `BoundCredential` expiry enforcement, zeroized
+    `SecretVec` custody dropped immediately after authentication, and unconditional refusal of
+    password, keyboard-interactive, and `none` methods, fixed signed adapter path validation
+    (including Windows reserved device-name and trailing-dot checks) and exact canonical MCJ-1
+    structured stdin/stdout verification with strict per-operation unknown-key rejection (zero
+    shell interpolation), fail-closed session poisoning on any post-exec failure, bounded RFC
+    4254 exec channel accounting preserving distinct exit status, exit signal (printable ASCII
+    only), and stdout/stderr truncation flags, non-secret `SSH_MSG_KEXINIT` capability probing,
+    reboot-spanning boot-identity probing, and seven bounded Kani verification harnesses (concrete
+    live TCP/SSH transport backends — including wire transcript reconstruction of `H` — plug into
+    `SshTransport` separately).
 - **Pinned NIST OSCAL 1.2.3 released-schema conformance harness (`munio-policy`):**
   - Vendored the verbatim released NIST OSCAL `v1.2.3` Draft-07 JSON Schemas (`assessment-results`
     and `assessment-plan`) with pinned SHA-256 provenance metadata under

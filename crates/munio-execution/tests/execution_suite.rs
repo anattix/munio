@@ -6587,6 +6587,60 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         ),
         Err(ExecutionError::AuthDenied(_))
     ));
+    // Read-only scope accessors expose every bound execution coordinate.
+    assert_eq!(cred.tenant_id(), &t);
+    assert_eq!(cred.operation_id(), "op-cred");
+    assert_eq!(cred.lease_id(), "lease-cred");
+    assert_eq!(cred.plan_digest(), plan_d);
+    assert_eq!(cred.step_id(), "s-1");
+    assert_eq!(cred.target_id(), "host-01");
+
+    // Direct validity-window helper enforces exact half-open [issued_at, expires_at) boundaries
+    // and fail-closed checked arithmetic under clock uncertainty.
+    assert!(
+        cred.verify_validity_window_with_uncertainty(1_700_000_000, 0)
+            .is_ok()
+    );
+    assert!(
+        cred.verify_validity_window_with_uncertainty(1_700_000_999, 0)
+            .is_ok()
+    );
+    assert!(matches!(
+        cred.verify_validity_window_with_uncertainty(1_699_999_999, 0),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        cred.verify_validity_window_with_uncertainty(1_700_001_000, 0),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(
+        cred.verify_validity_window_with_uncertainty(1_700_000_010, 10)
+            .is_ok()
+    );
+    assert!(
+        cred.verify_validity_window_with_uncertainty(1_700_000_989, 10)
+            .is_ok()
+    );
+    assert!(matches!(
+        cred.verify_validity_window_with_uncertainty(1_700_000_009, 10),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        cred.verify_validity_window_with_uncertainty(1_700_000_990, 10),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        cred.verify_validity_window_with_uncertainty(5, 10),
+        Err(ExecutionError::Lease(
+            munio_kernel::lease::LeaseError::ClockUncertaintyOverflow
+        ))
+    ));
+    assert!(matches!(
+        cred.verify_validity_window_with_uncertainty(u64::MAX, 1),
+        Err(ExecutionError::Lease(
+            munio_kernel::lease::LeaseError::ClockUncertaintyOverflow
+        ))
+    ));
 
     // Mock AgentlessConnector to test every orchestration path.
     struct MockConnector {
