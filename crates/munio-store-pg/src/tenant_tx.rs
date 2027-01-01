@@ -27,11 +27,18 @@ pub const MAX_GUARD_SALT_LEN: usize = 64;
 /// Maximum nested savepoints tracked within a single [`TenantTx`].
 pub const MAX_ACTIVE_SAVEPOINTS: usize = 32;
 
+/// Fixed SQL query issued inside every opened [`TenantTx`] to record the live backend process ID
+/// (`pg_backend_pid()`) serving that transaction (accurate even across PgBouncer transaction-mode
+/// backend reassignments).
+pub const TX_BACKEND_PID_SQL: &str = "SELECT pg_catalog.pg_backend_pid()::bigint";
+
 /// PostgreSQL transaction isolation level for [`TenantTx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxIsolation {
     /// `BEGIN ISOLATION LEVEL READ COMMITTED`.
     ReadCommitted,
+    /// `BEGIN ISOLATION LEVEL REPEATABLE READ` (snapshot-consistent multi-query reads).
+    RepeatableRead,
     /// `BEGIN ISOLATION LEVEL SERIALIZABLE` (required for monotonic trust-floor compare-and-advance).
     Serializable,
 }
@@ -42,6 +49,7 @@ impl TxIsolation {
     pub const fn begin_sql(self) -> &'static str {
         match self {
             Self::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Self::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
             Self::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
         }
     }
@@ -230,7 +238,8 @@ impl QueryTemplate {
     /// Fixed compile-time parameterized SQL statement prefixed with the materialized
     /// `munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok` CTE and
     /// gating unconditionally on `g` even when the target table returns 0 rows or RLS filters out
-    /// all rows.
+    /// all rows. Every template takes the owning `tenant_id` as `$6::uuid` (`args[0]`), which
+    /// [`TenantTx::execute`] validates against [`TenantTx::tenant_id`] before dispatching.
     #[must_use]
     pub const fn sql(self) -> &'static str {
         match self {
@@ -597,6 +606,7 @@ pub struct TenantTx<'conn, C: PgConnection> {
     conn: &'conn mut VerifiedRoleConnection<C>,
     role: RuntimeRole,
     tenant_id: TenantId,
+    tx_backend_pid: u32,
     bindings: Vec<(ContextGucStatement, String)>,
     guard_salt_hex: String,
     context_digest_hex: String,
@@ -725,6 +735,44 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             return Err(err);
         }
 
+        let pid_res = match raw.query_simple(TX_BACKEND_PID_SQL) {
+            Ok(res) => res,
+            Err(err) => {
+                rollback_if_healthy(raw);
+                raw.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let tx_backend_pid = match pid_res
+            .rows
+            .first()
+            .ok_or_else(|| {
+                PgStoreError::WireProtocol(
+                    "transaction backend PID query returned no rows".to_owned(),
+                )
+            })
+            .and_then(|row| row.get_u64(0))
+            .and_then(|raw_pid| {
+                let pid = u32::try_from(raw_pid).map_err(|_| {
+                    PgStoreError::WireProtocol(format!(
+                        "transaction backend PID {raw_pid} exceeds u32 range"
+                    ))
+                })?;
+                if pid == 0 {
+                    return Err(PgStoreError::WireProtocol(
+                        "transaction backend PID must be non-zero".to_owned(),
+                    ));
+                }
+                Ok(pid)
+            }) {
+            Ok(pid) => pid,
+            Err(err) => {
+                rollback_if_healthy(raw);
+                raw.mark_poisoned();
+                return Err(err);
+            }
+        };
+
         let mut nonce_raw = [0u8; 16];
         if let Err(err) = getrandom::fill(&mut nonce_raw) {
             rollback_if_healthy(raw);
@@ -747,6 +795,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             conn,
             role,
             tenant_id,
+            tx_backend_pid,
             bindings,
             guard_salt_hex,
             context_digest_hex,
@@ -769,6 +818,13 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
     #[must_use]
     pub const fn role(&self) -> RuntimeRole {
         self.role
+    }
+
+    /// Return the live PostgreSQL backend process identifier (`pg_backend_pid()`) captured inside
+    /// this transaction after `BEGIN`.
+    #[must_use]
+    pub const fn tx_backend_pid(&self) -> u32 {
+        self.tx_backend_pid
     }
 
     /// Return the transaction correlation nonce bound into every `munio_guc_guard` call for
@@ -830,6 +886,16 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
                 args.len()
             )));
         }
+        let bound = self.tenant_id.as_str();
+        match args.first().copied().flatten() {
+            Some(arg_tenant) if arg_tenant == bound => {}
+            _ => {
+                return Err(PgStoreError::InvalidInput(format!(
+                    "template `{}` argument $6 must equal bound tenant_id `{bound}`",
+                    template.id()
+                )));
+            }
+        }
         reject_forbidden_session_carrier(template.sql())?;
 
         let next_seq = self
@@ -840,7 +906,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         let arg_digest_hex = compute_salted_arg_digest(&self.guard_salt_hex, template.id(), args)?;
 
         let entry = GuardJournalEntry {
-            backend_pid: self.conn.backend_pid(),
+            backend_pid: self.tx_backend_pid,
             virtual_xid: self.virtual_xid.clone(),
             sequence: next_seq,
             context_digest_hex: self.context_digest_hex.clone(),
@@ -998,7 +1064,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             self.conn.conn_mut().mark_poisoned();
             self.finished = true;
             return Err(PgStoreError::GucRebindDetected(GucRebindAlert::new(
-                self.conn.backend_pid(),
+                self.tx_backend_pid,
                 self.virtual_xid.clone(),
                 mismatched,
             )));
@@ -1052,6 +1118,20 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
                 Err(err)
             }
         }
+    }
+
+    /// Cleanly roll back this transaction if it is still open on a healthy connection, poisoning
+    /// the connection only if the `ROLLBACK` itself fails.
+    pub(crate) fn rollback_if_open(mut self) {
+        if self.finished {
+            return;
+        }
+        if self.conn.health() == ConnectionHealth::Healthy
+            && self.conn.conn_mut().query_simple("ROLLBACK").is_err()
+        {
+            self.conn.conn_mut().mark_poisoned();
+        }
+        self.finished = true;
     }
 }
 
@@ -1142,6 +1222,10 @@ mod tests {
             "BEGIN ISOLATION LEVEL READ COMMITTED"
         );
         assert_eq!(
+            TxIsolation::RepeatableRead.begin_sql(),
+            "BEGIN ISOLATION LEVEL REPEATABLE READ"
+        );
+        assert_eq!(
             TxIsolation::Serializable.begin_sql(),
             "BEGIN ISOLATION LEVEL SERIALIZABLE"
         );
@@ -1155,6 +1239,7 @@ mod tests {
             assert!(!tpl.id().is_empty());
             assert!(seen_ids.insert(tpl.id()));
             assert!(tpl.expected_arg_count() >= 1);
+            assert!(tpl.sql().contains("$6::uuid"));
             assert!(!tpl.required_operations().is_empty());
             assert!(tpl.required_operations().contains(&tpl.operation()));
         }
@@ -1280,6 +1365,7 @@ mod tests {
         role: RuntimeRole,
         health: ConnectionHealth,
         reject_poisoned_wire_calls: bool,
+        pid_responses: Vec<Result<QueryResult, PgStoreError>>,
         simple: Vec<Result<QueryResult, PgStoreError>>,
         params: Vec<Result<QueryResult, PgStoreError>>,
     }
@@ -1294,6 +1380,7 @@ mod tests {
                 role,
                 health: ConnectionHealth::Healthy,
                 reject_poisoned_wire_calls: true,
+                pid_responses: Vec::new(),
                 simple,
                 params,
             }
@@ -1357,6 +1444,15 @@ mod tests {
             if sql == RuntimeRole::ownership_check_sql() {
                 return Ok(QueryResult {
                     rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                    command_tag: "SELECT 1".to_owned(),
+                });
+            }
+            if sql == TX_BACKEND_PID_SQL {
+                if !self.pid_responses.is_empty() {
+                    return self.pid_responses.remove(0);
+                }
+                return Ok(QueryResult {
+                    rows: vec![PgRow::new(vec![Some("707".to_owned())])],
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
@@ -2001,6 +2097,188 @@ mod tests {
             .map(|stmt| format!("COALESCE(current_setting('{}', true), '')", stmt.guc_name()))
             .collect();
         assert_eq!(reread_sql, format!("SELECT {}", expected_cols.join(", ")));
+
+        // 14. TenantTx captures live pg_backend_pid() inside BEGIN (PgBouncer reassignment
+        //     resilience) and rejects missing/zero/overflow/errored PID queries.
+        let mut pgbouncer_conn = verify_script(
+            RuntimeRole::App,
+            vec![
+                empty_baseline_result(),
+                Ok(QueryResult::default()), // BEGIN
+                Ok(QueryResult {
+                    rows: vec![PgRow::new(vec![
+                        Some(
+                            "0193a8b2-7c4d-7e01-8a9b-0123456789dd".to_owned()
+                        );
+                        ContextGucStatement::ALL.len()
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }), // tampered pre-commit reread
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
+            vec![],
+        )?;
+        pgbouncer_conn.conn_mut().pid_responses = vec![Ok(QueryResult {
+            rows: vec![PgRow::new(vec![Some("9099".to_owned())])],
+            command_tag: "SELECT 1".to_owned(),
+        })];
+        let startup_pid = pgbouncer_conn.backend_pid();
+        let mut tx_pgb = TenantTx::begin(
+            &mut pgbouncer_conn,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::RepeatableRead,
+        )?;
+        assert_eq!(tx_pgb.tx_backend_pid(), 9099);
+        assert_ne!(startup_pid, 9099);
+        // Client-side bound tenant_id check rejects wrong UUID and None BEFORE dispatching or
+        // incrementing the statement sequence.
+        assert!(matches!(
+            tx_pgb.execute(
+                QueryTemplate::SelectLatestTrustFloor,
+                &[Some("0193a8b2-7c4d-7e01-8a9b-0123456789dd")]
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tx_pgb.execute(QueryTemplate::SelectLatestTrustFloor, &[None]),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(tx_pgb.journal().is_empty());
+        let _ = tx_pgb.execute(
+            QueryTemplate::SelectLatestTrustFloor,
+            &[Some(tenant_str.as_str())],
+        )?;
+        assert_eq!(tx_pgb.journal()[0].backend_pid, 9099);
+        let rebind_err = tx_pgb.commit();
+        assert!(matches!(
+            rebind_err,
+            Err(PgStoreError::GucRebindDetected(ref alert)) if alert.backend_pid() == 9099
+        ));
+        assert_eq!(pgbouncer_conn.health(), ConnectionHealth::Poisoned);
+
+        for bad_pid_res in [
+            Err(PgStoreError::TransportIo("pid io fail".to_owned())),
+            Ok(QueryResult::default()),
+            Ok(QueryResult {
+                rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(QueryResult {
+                rows: vec![PgRow::new(vec![Some(
+                    (u64::from(u32::MAX) + 1).to_string(),
+                )])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+        ] {
+            let mut bad_pid_conn = verify_script(
+                RuntimeRole::App,
+                vec![
+                    empty_baseline_result(),
+                    Ok(QueryResult::default()), // BEGIN
+                    Ok(QueryResult::default()), // ROLLBACK
+                ],
+                vec![],
+            )?;
+            bad_pid_conn.conn_mut().pid_responses = vec![bad_pid_res];
+            assert!(
+                TenantTx::begin(
+                    &mut bad_pid_conn,
+                    &resolved,
+                    &action,
+                    None,
+                    &good_salt,
+                    TxIsolation::ReadCommitted,
+                )
+                .is_err()
+            );
+            assert_eq!(bad_pid_conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // 15. rollback_if_open cleanly rolls back without poisoning when ROLLBACK succeeds,
+        //     poisons when ROLLBACK fails, and is a no-op when already finished.
+        let mut clean_rb_open = verify_script(
+            RuntimeRole::App,
+            vec![
+                empty_baseline_result(),
+                Ok(QueryResult::default()), // BEGIN
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
+            vec![],
+        )?;
+        let tx_clean = TenantTx::begin(
+            &mut clean_rb_open,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        tx_clean.rollback_if_open();
+        assert_eq!(clean_rb_open.health(), ConnectionHealth::Healthy);
+
+        let mut fail_rb_open = verify_script(
+            RuntimeRole::App,
+            vec![
+                empty_baseline_result(),
+                Ok(QueryResult::default()), // BEGIN
+                Err(PgStoreError::TransportIo("rollback io fail".to_owned())),
+            ],
+            vec![],
+        )?;
+        let tx_fail_rb = TenantTx::begin(
+            &mut fail_rb_open,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        tx_fail_rb.rollback_if_open();
+        assert_eq!(fail_rb_open.health(), ConnectionHealth::Poisoned);
+
+        let mut already_finished = verify_script(
+            RuntimeRole::App,
+            vec![
+                empty_baseline_result(),
+                Ok(QueryResult::default()), // BEGIN
+                Ok(QueryResult::default()), // ROLLBACK on 40001
+            ],
+            vec![
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Ok(QueryResult::default()),
+                Err(PgStoreError::ServerError {
+                    sqlstate: SQLSTATE_SERIALIZATION_FAILURE.to_owned(),
+                    message: "serialization".to_owned(),
+                }),
+            ],
+        )?;
+        let mut tx_done = TenantTx::begin(
+            &mut already_finished,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::Serializable,
+        )?;
+        assert_eq!(
+            tx_done.execute(
+                QueryTemplate::SelectLatestTrustFloor,
+                &[Some(tenant_str.as_str())]
+            ),
+            Err(PgStoreError::SerializationConflict)
+        );
+        tx_done.rollback_if_open();
+        assert_eq!(already_finished.health(), ConnectionHealth::Healthy);
+
         Ok(())
     }
 }

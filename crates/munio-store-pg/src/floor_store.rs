@@ -191,6 +191,31 @@ fn lock_conn<C>(mutex: &Mutex<C>) -> Result<std::sync::MutexGuard<'_, C>, PgStor
     mutex.lock().map_err(|_| PgStoreError::ConnectionPoisoned)
 }
 
+fn run_in_tx<C, T, F>(
+    conn_mutex: &Mutex<VerifiedRoleConnection<C>>,
+    ctx: &PgStoreContext,
+    isolation: TxIsolation,
+    audit_sink: &GuardAuditSink,
+    f: F,
+) -> Result<T, PgStoreError>
+where
+    C: PgConnection,
+    F: FnOnce(&mut TenantTx<'_, C>) -> Result<T, PgStoreError>,
+{
+    let mut guard = lock_conn(conn_mutex)?;
+    let mut tx = ctx.begin_tx(&mut *guard, isolation, audit_sink)?;
+    match f(&mut tx) {
+        Ok(value) => {
+            let _ = tx.commit()?;
+            Ok(value)
+        }
+        Err(err) => {
+            tx.rollback_if_open();
+            Err(err)
+        }
+    }
+}
+
 fn retry_serializable<T, F>(mut op: F) -> Result<T, PgStoreError>
 where
     F: FnMut() -> Result<T, PgStoreError>,
@@ -266,13 +291,13 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
     ///
     /// Returns a storage or wire error if the query fails.
     pub fn restore_fence_state(&self) -> Result<Option<RestoreFenceState>, PgStoreError> {
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let state = read_restore_fence_in_tx(&mut tx, self.ctx.tenant_id())?;
-        let _ = tx.commit()?;
-        Ok(state)
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| read_restore_fence_in_tx(tx, self.ctx.tenant_id()),
+        )
     }
 
     /// Returns `true` when the persisted fence row in `munio.trust_floor_restore_fences` marks
@@ -303,22 +328,23 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
                 "candidate checkpoint tenant_id does not match bound context".to_owned(),
             ));
         }
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        if let Some(fence) = read_restore_fence_in_tx(&mut tx, self.ctx.tenant_id())?
-            && fence.fenced
-        {
-            let _ = tx.commit()?;
-            return Err(PgStoreError::ExecutionFenced(format!(
-                "store is fenced pending anchored restore replay to epoch >= {} ({})",
-                fence.required_epoch, fence.reason
-            )));
-        }
-        let current = read_latest_floor_in_tx(&mut tx, &next.tenant_id)?;
-        let _ = tx.commit()?;
-        drop(guard);
+        let current = run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                if let Some(fence) = read_restore_fence_in_tx(tx, self.ctx.tenant_id())?
+                    && fence.fenced
+                {
+                    return Err(PgStoreError::ExecutionFenced(format!(
+                        "store is fenced pending anchored restore replay to epoch >= {} ({})",
+                        fence.required_epoch, fence.reason
+                    )));
+                }
+                read_latest_floor_in_tx(tx, &next.tenant_id)
+            },
+        )?;
 
         evaluate_trust_floor(current.as_ref(), None, next)
             .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
@@ -388,42 +414,45 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
         anchor_read: &RestoreAnchorRead,
     ) -> Result<RestoreDecision, PgStoreError> {
         retry_serializable(|| {
-            let mut guard = lock_conn(&self.conn)?;
-            let mut tx =
-                self.ctx
-                    .begin_tx(&mut *guard, TxIsolation::Serializable, &self.audit_sink)?;
-            let local_epoch =
-                read_latest_floor_in_tx(&mut tx, self.ctx.tenant_id())?.map_or(0, |cp| cp.epoch);
-            let decision = restore_admission(
-                self.ctx.tenant_id(),
-                backup_tenant,
-                backup_epoch,
-                backup_digest,
-                local_epoch,
-                anchor_read,
-            );
-            let fenced = decision != RestoreDecision::Admit;
-            let required_epoch = if fenced {
-                match anchor_read {
-                    RestoreAnchorRead::AssertedFreshVerified { anchor_epoch, .. } => {
-                        (*anchor_epoch).max(local_epoch)
-                    }
-                    _ => local_epoch.max(backup_epoch),
-                }
-            } else {
-                backup_epoch
-            };
-            let reason = restore_fence_reason(decision);
-            upsert_restore_fence_in_tx(
-                &mut tx,
-                self.ctx.tenant_id(),
-                fenced,
-                required_epoch,
-                reason,
-                local_epoch,
-            )?;
-            let _ = tx.commit()?;
-            Ok(decision)
+            run_in_tx(
+                &self.conn,
+                &self.ctx,
+                TxIsolation::Serializable,
+                &self.audit_sink,
+                |tx| {
+                    let local_epoch =
+                        read_latest_floor_in_tx(tx, self.ctx.tenant_id())?.map_or(0, |cp| cp.epoch);
+                    let decision = restore_admission(
+                        self.ctx.tenant_id(),
+                        backup_tenant,
+                        backup_epoch,
+                        backup_digest,
+                        local_epoch,
+                        anchor_read,
+                    );
+                    let fenced = decision != RestoreDecision::Admit;
+                    let required_epoch = if fenced {
+                        match anchor_read {
+                            RestoreAnchorRead::AssertedFreshVerified { anchor_epoch, .. } => {
+                                (*anchor_epoch).max(local_epoch)
+                            }
+                            _ => local_epoch.max(backup_epoch),
+                        }
+                    } else {
+                        backup_epoch
+                    };
+                    let reason = restore_fence_reason(decision);
+                    upsert_restore_fence_in_tx(
+                        tx,
+                        self.ctx.tenant_id(),
+                        fenced,
+                        required_epoch,
+                        reason,
+                        local_epoch,
+                    )?;
+                    Ok(decision)
+                },
+            )
         })
     }
 
@@ -457,46 +486,48 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
             state_digest: pending.checkpoint_digest,
         };
         retry_serializable(|| {
-            let mut guard = lock_conn(&self.conn)?;
-            let mut tx =
-                self.ctx
-                    .begin_tx(&mut *guard, TxIsolation::Serializable, &self.audit_sink)?;
-            if let Some(fence) = read_restore_fence_in_tx(&mut tx, self.ctx.tenant_id())?
-                && fence.fenced
-                && anchor_cp.epoch < fence.required_epoch
-            {
-                let _ = tx.rollback()?;
-                return Err(PgStoreError::TrustFloorRejected(format!(
-                    "anchored replay epoch {} is below required fenced epoch {}",
-                    anchor_cp.epoch, fence.required_epoch
-                )));
-            }
-            let current = read_latest_floor_in_tx(&mut tx, &anchor_cp.tenant_id)?;
-            if current.as_ref() != Some(&anchor_cp) {
-                evaluate_trust_floor(current.as_ref(), Some(&anchor_cp), &anchor_cp)
-                    .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
-                let epoch_str = anchor_cp.epoch.to_string();
-                let digest_hex = anchor_cp.state_digest.to_hex();
-                tx.execute(
-                    QueryTemplate::InsertTrustFloor,
-                    &[
-                        Some(anchor_cp.tenant_id.as_str()),
-                        Some(epoch_str.as_str()),
-                        Some(digest_hex.as_str()),
-                    ],
-                )
-                .map_err(map_floor_write_err)?;
-            }
-            upsert_restore_fence_in_tx(
-                &mut tx,
-                self.ctx.tenant_id(),
-                false,
-                anchor_cp.epoch,
-                "replayed",
-                anchor_cp.epoch,
-            )?;
-            let _ = tx.commit()?;
-            Ok(())
+            run_in_tx(
+                &self.conn,
+                &self.ctx,
+                TxIsolation::Serializable,
+                &self.audit_sink,
+                |tx| {
+                    if let Some(fence) = read_restore_fence_in_tx(tx, self.ctx.tenant_id())?
+                        && fence.fenced
+                        && anchor_cp.epoch < fence.required_epoch
+                    {
+                        return Err(PgStoreError::TrustFloorRejected(format!(
+                            "anchored replay epoch {} is below required fenced epoch {}",
+                            anchor_cp.epoch, fence.required_epoch
+                        )));
+                    }
+                    let current = read_latest_floor_in_tx(tx, &anchor_cp.tenant_id)?;
+                    if current.as_ref() != Some(&anchor_cp) {
+                        evaluate_trust_floor(current.as_ref(), Some(&anchor_cp), &anchor_cp)
+                            .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
+                        let epoch_str = anchor_cp.epoch.to_string();
+                        let digest_hex = anchor_cp.state_digest.to_hex();
+                        tx.execute(
+                            QueryTemplate::InsertTrustFloor,
+                            &[
+                                Some(anchor_cp.tenant_id.as_str()),
+                                Some(epoch_str.as_str()),
+                                Some(digest_hex.as_str()),
+                            ],
+                        )
+                        .map_err(map_floor_write_err)?;
+                    }
+                    upsert_restore_fence_in_tx(
+                        tx,
+                        self.ctx.tenant_id(),
+                        false,
+                        anchor_cp.epoch,
+                        "replayed",
+                        anchor_cp.epoch,
+                    )?;
+                    Ok(())
+                },
+            )
         })
     }
 
@@ -504,50 +535,51 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
         &self,
         checkpoint: &FloorCheckpoint,
     ) -> Result<(), PgStoreError> {
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx = self
-            .ctx
-            .begin_tx(&mut *guard, TxIsolation::Serializable, &self.audit_sink)?;
-        if let Some(fence) = read_restore_fence_in_tx(&mut tx, self.ctx.tenant_id())?
-            && fence.fenced
-        {
-            let _ = tx.rollback()?;
-            return Err(PgStoreError::ExecutionFenced(format!(
-                "store is fenced pending anchored restore replay to epoch >= {} ({})",
-                fence.required_epoch, fence.reason
-            )));
-        }
-        let current = read_latest_floor_in_tx(&mut tx, &checkpoint.tenant_id)?;
-        // Idempotent anchored reconciliation: if a prior crash committed this exact anchor-verified
-        // checkpoint before reporting success, accept cleanly without inserting a duplicate.
-        if current.as_ref() == Some(checkpoint) {
-            let _ = tx.commit()?;
-            return Ok(());
-        }
-        if let Some(existing) = &current
-            && existing.epoch == checkpoint.epoch
-        {
-            let _ = tx.rollback()?;
-            return Err(PgStoreError::ConflictingDuplicate {
-                kind: "trust_floor_version",
-                key: checkpoint.epoch.to_string(),
-            });
-        }
-        evaluate_trust_floor(current.as_ref(), Some(checkpoint), checkpoint)
-            .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
-        let epoch_str = checkpoint.epoch.to_string();
-        let digest_hex = checkpoint.state_digest.to_hex();
-        tx.execute(
-            QueryTemplate::InsertTrustFloor,
-            &[
-                Some(checkpoint.tenant_id.as_str()),
-                Some(epoch_str.as_str()),
-                Some(digest_hex.as_str()),
-            ],
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::Serializable,
+            &self.audit_sink,
+            |tx| {
+                if let Some(fence) = read_restore_fence_in_tx(tx, self.ctx.tenant_id())?
+                    && fence.fenced
+                {
+                    return Err(PgStoreError::ExecutionFenced(format!(
+                        "store is fenced pending anchored restore replay to epoch >= {} ({})",
+                        fence.required_epoch, fence.reason
+                    )));
+                }
+                let current = read_latest_floor_in_tx(tx, &checkpoint.tenant_id)?;
+                // Idempotent anchored reconciliation: if a prior crash committed this exact
+                // anchor-verified checkpoint before reporting success, accept cleanly without
+                // inserting a duplicate.
+                if current.as_ref() == Some(checkpoint) {
+                    return Ok(());
+                }
+                if let Some(existing) = &current
+                    && existing.epoch == checkpoint.epoch
+                {
+                    return Err(PgStoreError::ConflictingDuplicate {
+                        kind: "trust_floor_version",
+                        key: checkpoint.epoch.to_string(),
+                    });
+                }
+                evaluate_trust_floor(current.as_ref(), Some(checkpoint), checkpoint)
+                    .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
+                let epoch_str = checkpoint.epoch.to_string();
+                let digest_hex = checkpoint.state_digest.to_hex();
+                tx.execute(
+                    QueryTemplate::InsertTrustFloor,
+                    &[
+                        Some(checkpoint.tenant_id.as_str()),
+                        Some(epoch_str.as_str()),
+                        Some(digest_hex.as_str()),
+                    ],
+                )
+                .map_err(map_floor_write_err)?;
+                Ok(())
+            },
         )
-        .map_err(map_floor_write_err)?;
-        let _ = tx.commit()?;
-        Ok(())
     }
 }
 
@@ -648,14 +680,55 @@ impl<C: PgConnection> FloorReader for PgMonotonicFloorStore<C> {
                 "requested tenant_id does not match bound context".to_owned(),
             ));
         }
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let result = read_latest_floor_in_tx(&mut tx, tenant_id)?;
-        let _ = tx.commit()?;
-        Ok(result)
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| read_latest_floor_in_tx(tx, tenant_id),
+        )
     }
+}
+
+fn list_receipts_page_in_tx<C: PgConnection>(
+    tx: &mut TenantTx<'_, C>,
+    tenant_id: &TenantId,
+    after_seq: u64,
+    limit: u32,
+) -> Result<(Vec<ReceiptRecord>, Option<u64>), PgStoreError> {
+    let after_str = after_seq.to_string();
+    let limit_str = limit.to_string();
+    let res = tx.execute(
+        QueryTemplate::ListReceipts,
+        &[
+            Some(tenant_id.as_str()),
+            Some(after_str.as_str()),
+            Some(limit_str.as_str()),
+        ],
+    )?;
+    let mut out = Vec::with_capacity(res.rows.len());
+    let mut last_seq: Option<u64> = None;
+    for row in &res.rows {
+        let seq = row.get_u64(0)?;
+        let receipt_id = ReceiptId::parse(row.get_str(1)?).map_err(|err| {
+            PgStoreError::WireProtocol(format!("invalid persisted receipt_id: {err}"))
+        })?;
+        let floor_epoch = row.get_u64(2)?;
+        let payload_digest = decode_sha512_hex(row.get_str(3)?)?;
+        last_seq = Some(seq);
+        out.push(ReceiptRecord::new(
+            receipt_id,
+            tenant_id.clone(),
+            floor_epoch,
+            payload_digest,
+        ));
+    }
+    let next_cursor = if out.len() == usize::try_from(limit).unwrap_or(usize::MAX) {
+        last_seq
+    } else {
+        None
+    };
+    Ok((out, next_cursor))
 }
 
 /// PostgreSQL tenant-scoped durable idempotent receipt store built on [`TenantTx`].
@@ -721,44 +794,13 @@ impl<C: PgConnection> PgDurableReceiptStore<C> {
                 "receipt page limit must be in 1..={MAX_RECEIPT_PAGE_SIZE}"
             )));
         }
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let after_str = after_seq.to_string();
-        let limit_str = limit.to_string();
-        let res = tx.execute(
-            QueryTemplate::ListReceipts,
-            &[
-                Some(tenant_id.as_str()),
-                Some(after_str.as_str()),
-                Some(limit_str.as_str()),
-            ],
-        )?;
-        let mut out = Vec::with_capacity(res.rows.len());
-        let mut last_seq: Option<u64> = None;
-        for row in &res.rows {
-            let seq = row.get_u64(0)?;
-            let receipt_id = ReceiptId::parse(row.get_str(1)?).map_err(|err| {
-                PgStoreError::WireProtocol(format!("invalid persisted receipt_id: {err}"))
-            })?;
-            let floor_epoch = row.get_u64(2)?;
-            let payload_digest = decode_sha512_hex(row.get_str(3)?)?;
-            last_seq = Some(seq);
-            out.push(ReceiptRecord::new(
-                receipt_id,
-                tenant_id.clone(),
-                floor_epoch,
-                payload_digest,
-            ));
-        }
-        let _ = tx.commit()?;
-        let next_cursor = if out.len() == usize::try_from(limit).unwrap_or(usize::MAX) {
-            last_seq
-        } else {
-            None
-        };
-        Ok((out, next_cursor))
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| list_receipts_page_in_tx(tx, tenant_id, after_seq, limit),
+        )
     }
 }
 
@@ -772,44 +814,47 @@ impl<C: PgConnection> DurableReceiptStore for PgDurableReceiptStore<C> {
             ));
         }
         retry_serializable(|| {
-            let mut guard = lock_conn(&self.conn)?;
-            let mut tx =
-                self.ctx
-                    .begin_tx(&mut *guard, TxIsolation::Serializable, &self.audit_sink)?;
-            let existing = tx.execute(
-                QueryTemplate::SelectReceiptById,
-                &[
-                    Some(receipt.tenant_id.as_str()),
-                    Some(receipt.receipt_id.as_str()),
-                ],
-            )?;
-            if let Some(row) = existing.rows.first() {
-                let stored_epoch = row.get_u64(1)?;
-                let stored_digest = decode_sha512_hex(row.get_str(2)?)?;
-                if stored_epoch == receipt.floor_epoch && stored_digest == receipt.payload_digest {
-                    let _ = tx.commit()?;
-                    return Ok(false);
-                }
-                let _ = tx.rollback()?;
-                return Err(PgStoreError::ConflictingDuplicate {
-                    kind: "receipt",
-                    key: receipt.receipt_id.as_str().to_owned(),
-                });
-            }
+            run_in_tx(
+                &self.conn,
+                &self.ctx,
+                TxIsolation::Serializable,
+                &self.audit_sink,
+                |tx| {
+                    let existing = tx.execute(
+                        QueryTemplate::SelectReceiptById,
+                        &[
+                            Some(receipt.tenant_id.as_str()),
+                            Some(receipt.receipt_id.as_str()),
+                        ],
+                    )?;
+                    if let Some(row) = existing.rows.first() {
+                        let stored_epoch = row.get_u64(1)?;
+                        let stored_digest = decode_sha512_hex(row.get_str(2)?)?;
+                        if stored_epoch == receipt.floor_epoch
+                            && stored_digest == receipt.payload_digest
+                        {
+                            return Ok(false);
+                        }
+                        return Err(PgStoreError::ConflictingDuplicate {
+                            kind: "receipt",
+                            key: receipt.receipt_id.as_str().to_owned(),
+                        });
+                    }
 
-            let epoch_str = receipt.floor_epoch.to_string();
-            let digest_hex = receipt.payload_digest.to_hex();
-            tx.execute(
-                QueryTemplate::InsertReceipt,
-                &[
-                    Some(receipt.tenant_id.as_str()),
-                    Some(receipt.receipt_id.as_str()),
-                    Some(epoch_str.as_str()),
-                    Some(digest_hex.as_str()),
-                ],
-            )?;
-            let _ = tx.commit()?;
-            Ok(true)
+                    let epoch_str = receipt.floor_epoch.to_string();
+                    let digest_hex = receipt.payload_digest.to_hex();
+                    tx.execute(
+                        QueryTemplate::InsertReceipt,
+                        &[
+                            Some(receipt.tenant_id.as_str()),
+                            Some(receipt.receipt_id.as_str()),
+                            Some(epoch_str.as_str()),
+                            Some(digest_hex.as_str()),
+                        ],
+                    )?;
+                    Ok(true)
+                },
+            )
         })
     }
 
@@ -819,17 +864,19 @@ impl<C: PgConnection> DurableReceiptStore for PgDurableReceiptStore<C> {
                 "receipt lookup tenant_id does not match bound context".to_owned(),
             ));
         }
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let res = tx.execute(
-            QueryTemplate::SelectReceiptById,
-            &[Some(tenant_id.as_str()), Some(receipt_id.as_str())],
-        )?;
-        let found = !res.rows.is_empty();
-        let _ = tx.commit()?;
-        Ok(found)
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                let res = tx.execute(
+                    QueryTemplate::SelectReceiptById,
+                    &[Some(tenant_id.as_str()), Some(receipt_id.as_str())],
+                )?;
+                Ok(!res.rows.is_empty())
+            },
+        )
     }
 
     fn list_receipts(&self, tenant_id: &TenantId) -> Result<Vec<ReceiptRecord>, Self::Error> {
@@ -838,25 +885,33 @@ impl<C: PgConnection> DurableReceiptStore for PgDurableReceiptStore<C> {
                 "receipt list tenant_id does not match bound context".to_owned(),
             ));
         }
-        let mut all = Vec::new();
-        let mut cursor = 0_u64;
-        for _ in 0..MAX_RECEIPT_SCAN_PAGES {
-            let (page, next) =
-                self.list_receipts_page(tenant_id, cursor, DEFAULT_RECEIPT_PAGE_SIZE)?;
-            all.extend(page);
-            match next {
-                Some(next_seq) if next_seq > cursor => cursor = next_seq,
-                None => return Ok(all),
-                Some(_) => {
-                    return Err(PgStoreError::WireProtocol(
-                        "non-monotonic receipt keyset pagination cursor".to_owned(),
-                    ));
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::RepeatableRead,
+            &self.audit_sink,
+            |tx| {
+                let mut all = Vec::new();
+                let mut cursor = 0_u64;
+                for _ in 0..MAX_RECEIPT_SCAN_PAGES {
+                    let (page, next) =
+                        list_receipts_page_in_tx(tx, tenant_id, cursor, DEFAULT_RECEIPT_PAGE_SIZE)?;
+                    all.extend(page);
+                    match next {
+                        Some(next_seq) if next_seq > cursor => cursor = next_seq,
+                        None => return Ok(all),
+                        Some(_) => {
+                            return Err(PgStoreError::WireProtocol(
+                                "non-monotonic receipt keyset pagination cursor".to_owned(),
+                            ));
+                        }
+                    }
                 }
-            }
-        }
-        Err(PgStoreError::WireProtocol(format!(
-            "receipt pagination exceeded maximum page bound ({MAX_RECEIPT_SCAN_PAGES})"
-        )))
+                Err(PgStoreError::WireProtocol(format!(
+                    "receipt pagination exceeded maximum page bound ({MAX_RECEIPT_SCAN_PAGES})"
+                )))
+            },
+        )
     }
 }
 
@@ -935,24 +990,27 @@ impl<C: PgConnection> PgOutboxStore<C> {
                 "invalid outbox event tenant_id or empty event_id".to_owned(),
             ));
         }
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let exp = event.expires_at_unix_secs.to_string();
-        tx.execute(
-            QueryTemplate::InsertOutboxEvent,
-            &[
-                Some(event.tenant_id.as_str()),
-                Some(event.event_id.as_str()),
-                Some(event.event_kind.as_str()),
-                Some(event.payload_digest.as_str()),
-                Some(event.status.as_str()),
-                Some(exp.as_str()),
-            ],
-        )?;
-        let _ = tx.commit()?;
-        Ok(())
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                let exp = event.expires_at_unix_secs.to_string();
+                let _ = tx.execute(
+                    QueryTemplate::InsertOutboxEvent,
+                    &[
+                        Some(event.tenant_id.as_str()),
+                        Some(event.event_id.as_str()),
+                        Some(event.event_kind.as_str()),
+                        Some(event.payload_digest.as_str()),
+                        Some(event.status.as_str()),
+                        Some(exp.as_str()),
+                    ],
+                )?;
+                Ok(())
+            },
+        )
     }
 
     /// Atomically claim and lease up to `limit` pending (or lease-expired) outbox events for
@@ -980,53 +1038,56 @@ impl<C: PgConnection> PgOutboxStore<C> {
             .ok_or_else(|| {
                 PgStoreError::InvalidInput("lease expiry timestamp overflow".to_owned())
             })?;
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let now_str = now_unix_secs.to_string();
-        let lease_str = lease_until.to_string();
-        let limit_str = limit.to_string();
-        let res = tx.execute(
-            QueryTemplate::ClaimPendingOutboxEvents,
-            &[
-                Some(self.ctx.tenant_id().as_str()),
-                Some(worker_id),
-                Some(now_str.as_str()),
-                Some(lease_str.as_str()),
-                Some(limit_str.as_str()),
-            ],
-        )?;
-        let mut out = Vec::with_capacity(res.rows.len());
-        for row in &res.rows {
-            let exp_raw = row.get_str(4)?;
-            let expires_at_unix_secs = exp_raw.parse::<i64>().map_err(|err| {
-                PgStoreError::WireProtocol(format!(
-                    "invalid expires_at_unix_secs `{exp_raw}`: {err}"
-                ))
-            })?;
-            let claimed_by = row.get_opt_str(5)?.map(str::to_owned);
-            let lease_expires_at_unix_secs = match row.get_opt_str(6)? {
-                Some(raw) => Some(raw.parse::<i64>().map_err(|err| {
-                    PgStoreError::WireProtocol(format!(
-                        "invalid lease_expires_at_unix_secs `{raw}`: {err}"
-                    ))
-                })?),
-                None => None,
-            };
-            out.push(OutboxEventRecord {
-                tenant_id: self.ctx.tenant_id().clone(),
-                event_id: row.get_str(0)?.to_owned(),
-                event_kind: row.get_str(1)?.to_owned(),
-                payload_digest: row.get_str(2)?.to_owned(),
-                status: row.get_str(3)?.to_owned(),
-                expires_at_unix_secs,
-                claimed_by,
-                lease_expires_at_unix_secs,
-            });
-        }
-        let _ = tx.commit()?;
-        Ok(out)
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                let now_str = now_unix_secs.to_string();
+                let lease_str = lease_until.to_string();
+                let limit_str = limit.to_string();
+                let res = tx.execute(
+                    QueryTemplate::ClaimPendingOutboxEvents,
+                    &[
+                        Some(self.ctx.tenant_id().as_str()),
+                        Some(worker_id),
+                        Some(now_str.as_str()),
+                        Some(lease_str.as_str()),
+                        Some(limit_str.as_str()),
+                    ],
+                )?;
+                let mut out = Vec::with_capacity(res.rows.len());
+                for row in &res.rows {
+                    let exp_raw = row.get_str(4)?;
+                    let expires_at_unix_secs = exp_raw.parse::<i64>().map_err(|err| {
+                        PgStoreError::WireProtocol(format!(
+                            "invalid expires_at_unix_secs `{exp_raw}`: {err}"
+                        ))
+                    })?;
+                    let claimed_by = row.get_opt_str(5)?.map(str::to_owned);
+                    let lease_expires_at_unix_secs = match row.get_opt_str(6)? {
+                        Some(raw) => Some(raw.parse::<i64>().map_err(|err| {
+                            PgStoreError::WireProtocol(format!(
+                                "invalid lease_expires_at_unix_secs `{raw}`: {err}"
+                            ))
+                        })?),
+                        None => None,
+                    };
+                    out.push(OutboxEventRecord {
+                        tenant_id: self.ctx.tenant_id().clone(),
+                        event_id: row.get_str(0)?.to_owned(),
+                        event_kind: row.get_str(1)?.to_owned(),
+                        payload_digest: row.get_str(2)?.to_owned(),
+                        status: row.get_str(3)?.to_owned(),
+                        expires_at_unix_secs,
+                        claimed_by,
+                        lease_expires_at_unix_secs,
+                    });
+                }
+                Ok(out)
+            },
+        )
     }
 
     /// Mark an outbox event as delivered (`munio_worker_outbox` role) if and only if it is
@@ -1047,21 +1108,23 @@ impl<C: PgConnection> PgOutboxStore<C> {
                 "worker_id and event_id must be non-empty".to_owned(),
             ));
         }
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let res = tx.execute(
-            QueryTemplate::MarkOutboxEventDelivered,
-            &[
-                Some(self.ctx.tenant_id().as_str()),
-                Some(event_id),
-                Some(worker_id),
-            ],
-        )?;
-        let transitioned = !res.rows.is_empty();
-        let _ = tx.commit()?;
-        Ok(transitioned)
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                let res = tx.execute(
+                    QueryTemplate::MarkOutboxEventDelivered,
+                    &[
+                        Some(self.ctx.tenant_id().as_str()),
+                        Some(event_id),
+                        Some(worker_id),
+                    ],
+                )?;
+                Ok(!res.rows.is_empty())
+            },
+        )
     }
 
     /// Purge outbox events whose expiry timestamp is `<= now_unix_secs` (`munio_worker_retention`).
@@ -1070,17 +1133,20 @@ impl<C: PgConnection> PgOutboxStore<C> {
     ///
     /// Returns [`PgStoreError::RoleOperationDenied`] or a storage error.
     pub fn purge_expired(&mut self, now_unix_secs: i64) -> Result<(), PgStoreError> {
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let now_str = now_unix_secs.to_string();
-        tx.execute(
-            QueryTemplate::PurgeExpiredOutboxEvents,
-            &[Some(self.ctx.tenant_id().as_str()), Some(now_str.as_str())],
-        )?;
-        let _ = tx.commit()?;
-        Ok(())
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                let now_str = now_unix_secs.to_string();
+                let _ = tx.execute(
+                    QueryTemplate::PurgeExpiredOutboxEvents,
+                    &[Some(self.ctx.tenant_id().as_str()), Some(now_str.as_str())],
+                )?;
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1157,44 +1223,45 @@ impl<C: PgConnection> PgIdempotencyStore<C> {
             ));
         }
         retry_serializable(|| {
-            let mut guard = lock_conn(&self.conn)?;
-            let mut tx =
-                self.ctx
-                    .begin_tx(&mut *guard, TxIsolation::Serializable, &self.audit_sink)?;
-            let existing = tx.execute(
-                QueryTemplate::SelectIdempotencyOutcome,
-                &[
-                    Some(record.tenant_id.as_str()),
-                    Some(record.idempotency_key.as_str()),
-                ],
-            )?;
-            if let Some(row) = existing.rows.first() {
-                let req_d = row.get_str(1)?;
-                let resp_d = row.get_str(2)?;
-                if req_d == record.request_digest && resp_d == record.response_digest {
-                    let _ = tx.commit()?;
-                    return Ok(false);
-                }
-                let _ = tx.rollback()?;
-                return Err(PgStoreError::ConflictingDuplicate {
-                    kind: "idempotency",
-                    key: record.idempotency_key.clone(),
-                });
-            }
+            run_in_tx(
+                &self.conn,
+                &self.ctx,
+                TxIsolation::Serializable,
+                &self.audit_sink,
+                |tx| {
+                    let existing = tx.execute(
+                        QueryTemplate::SelectIdempotencyOutcome,
+                        &[
+                            Some(record.tenant_id.as_str()),
+                            Some(record.idempotency_key.as_str()),
+                        ],
+                    )?;
+                    if let Some(row) = existing.rows.first() {
+                        let req_d = row.get_str(1)?;
+                        let resp_d = row.get_str(2)?;
+                        if req_d == record.request_digest && resp_d == record.response_digest {
+                            return Ok(false);
+                        }
+                        return Err(PgStoreError::ConflictingDuplicate {
+                            kind: "idempotency",
+                            key: record.idempotency_key.clone(),
+                        });
+                    }
 
-            let exp = record.expires_at_unix_secs.to_string();
-            tx.execute(
-                QueryTemplate::InsertIdempotencyOutcome,
-                &[
-                    Some(record.tenant_id.as_str()),
-                    Some(record.idempotency_key.as_str()),
-                    Some(record.request_digest.as_str()),
-                    Some(record.response_digest.as_str()),
-                    Some(exp.as_str()),
-                ],
-            )?;
-            let _ = tx.commit()?;
-            Ok(true)
+                    let exp = record.expires_at_unix_secs.to_string();
+                    let _ = tx.execute(
+                        QueryTemplate::InsertIdempotencyOutcome,
+                        &[
+                            Some(record.tenant_id.as_str()),
+                            Some(record.idempotency_key.as_str()),
+                            Some(record.request_digest.as_str()),
+                            Some(record.response_digest.as_str()),
+                            Some(exp.as_str()),
+                        ],
+                    )?;
+                    Ok(true)
+                },
+            )
         })
     }
 
@@ -1204,17 +1271,20 @@ impl<C: PgConnection> PgIdempotencyStore<C> {
     ///
     /// Returns [`PgStoreError::RoleOperationDenied`] or a storage error.
     pub fn purge_expired(&mut self, now_unix_secs: i64) -> Result<(), PgStoreError> {
-        let mut guard = lock_conn(&self.conn)?;
-        let mut tx =
-            self.ctx
-                .begin_tx(&mut *guard, TxIsolation::ReadCommitted, &self.audit_sink)?;
-        let now_str = now_unix_secs.to_string();
-        tx.execute(
-            QueryTemplate::PurgeExpiredIdempotencyOutcomes,
-            &[Some(self.ctx.tenant_id().as_str()), Some(now_str.as_str())],
-        )?;
-        let _ = tx.commit()?;
-        Ok(())
+        run_in_tx(
+            &self.conn,
+            &self.ctx,
+            TxIsolation::ReadCommitted,
+            &self.audit_sink,
+            |tx| {
+                let now_str = now_unix_secs.to_string();
+                let _ = tx.execute(
+                    QueryTemplate::PurgeExpiredIdempotencyOutcomes,
+                    &[Some(self.ctx.tenant_id().as_str()), Some(now_str.as_str())],
+                )?;
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1304,6 +1374,7 @@ mod tests {
         health: ConnectionHealth,
         in_tx: bool,
         bound_gucs: Vec<String>,
+        begin_sqls: Vec<String>,
         template_results: Vec<Result<QueryResult, PgStoreError>>,
     }
 
@@ -1318,6 +1389,7 @@ mod tests {
                     health: ConnectionHealth::Healthy,
                     in_tx: false,
                     bound_gucs: Vec::new(),
+                    begin_sqls: Vec::new(),
                     template_results,
                 },
                 role,
@@ -1379,6 +1451,12 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
+            if sql == crate::tenant_tx::TX_BACKEND_PID_SQL {
+                return Ok(QueryResult {
+                    rows: vec![PgRow::new(vec![Some("404".to_owned())])],
+                    command_tag: "SELECT 1".to_owned(),
+                });
+            }
             if sql == crate::tenant_tx::pre_commit_guc_reread_sql() {
                 let vals = if self.in_tx {
                     self.bound_gucs.iter().cloned().map(Some).collect()
@@ -1393,6 +1471,7 @@ mod tests {
             if sql.starts_with("BEGIN") {
                 self.in_tx = true;
                 self.bound_gucs.clear();
+                self.begin_sqls.push(sql.to_owned());
                 return Ok(QueryResult {
                     rows: Vec::new(),
                     command_tag: "BEGIN".to_owned(),
@@ -1751,10 +1830,8 @@ mod tests {
             outbox.claim_pending("wk-1", 100, 60, 5),
             Err(PgStoreError::WireProtocol(_))
         ));
-        assert!(matches!(
-            outbox.claim_pending("wk-1", 100, 60, 5),
-            Err(PgStoreError::ConnectionPoisoned)
-        ));
+        // Expected domain/decode errors roll back cleanly via run_in_tx without poisoning.
+        assert!(outbox.claim_pending("wk-1", 100, 60, 5)?.is_empty());
         let mut outbox_lease = PgOutboxStore::try_new(
             MiniPgConn::with_results(RuntimeRole::WorkerOutbox, vec![Ok(bad_lease_row)])?,
             outbox_ctx,
@@ -1890,7 +1967,7 @@ mod tests {
         assert!(empty_rows.is_empty());
         assert_eq!(empty_next, None);
 
-        // Multi-page monotonic keyset pagination advances cursor across pages.
+        // Multi-page monotonic keyset pagination runs inside ONE REPEATABLE READ snapshot.
         let page1 = QueryResult {
             rows: (1..=page_len)
                 .map(|idx| {
@@ -1919,6 +1996,57 @@ mod tests {
         )?;
         let all_receipts = receipt_multi_page.list_receipts(ctx.tenant_id())?;
         assert_eq!(all_receipts.len(), page_len + 1);
+        {
+            let guard = lock_conn(&receipt_multi_page.conn)?;
+            let tx_begins: Vec<&str> = guard
+                .connection()
+                .begin_sqls
+                .iter()
+                .filter(|s| *s != "BEGIN")
+                .map(String::as_str)
+                .collect();
+            assert_eq!(tx_begins, vec![TxIsolation::RepeatableRead.begin_sql()]);
+        }
+
+        // Clean connection reuse after TrustFloorRejected (23505 unique violation) inside
+        // persist_checkpoint_serializable.
+        let mut floor_reuse = PgMonotonicFloorStore::try_new(
+            MiniPgConn::with_results(
+                RuntimeRole::App,
+                vec![
+                    Ok(QueryResult::default()), // is_execution_fenced()
+                    Ok(QueryResult::default()), // in-tx fence read
+                    Ok(QueryResult::default()), // latest floor read (None)
+                    Err(PgStoreError::ServerError {
+                        sqlstate: SQLSTATE_UNIQUE_VIOLATION.to_owned(),
+                        message: "duplicate epoch".to_owned(),
+                    }), // InsertTrustFloor -> TrustFloorRejected + clean ROLLBACK
+                    Ok(QueryResult::default()), // subsequent current_floor succeeds on healthy conn
+                ],
+            )?,
+            ctx.clone(),
+        )?;
+        let ack_reuse = AnchorAckState::asserted_verified(
+            munio_contracts::ports::AnchorAckRecord::asserted_verified(
+                ctx.tenant_id().clone(),
+                1,
+                1,
+                1,
+                Sha512Digest::from_bytes([7u8; 64]),
+            ),
+        );
+        let p_reuse = PendingAdvance {
+            tenant_id: ctx.tenant_id().clone(),
+            trust_root_id: 1,
+            role_id: 1,
+            sequence: 1,
+            checkpoint_digest: Sha512Digest::from_bytes([7u8; 64]),
+        };
+        assert!(matches!(
+            floor_reuse.commit_anchored_advance(&p_reuse, &ack_reuse),
+            Err(PgStoreError::TrustFloorRejected(_))
+        ));
+        assert_eq!(floor_reuse.current_floor(ctx.tenant_id())?, None);
 
         // GuardSalt redacts Debug output and scrubs its backing bytes on drop.
         let salt = GuardSalt(vec![0xAB; 24]);

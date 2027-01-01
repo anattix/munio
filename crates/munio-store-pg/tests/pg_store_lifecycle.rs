@@ -781,8 +781,15 @@ impl PgConnection for MockRlsConn {
                 command_tag: "SELECT 1".to_owned(),
             });
         }
+        if sql == munio_store_pg::tenant_tx::TX_BACKEND_PID_SQL {
+            return Ok(QueryResult {
+                rows: vec![PgRow::new(vec![Some(self.backend_pid.to_string())])],
+                command_tag: "SELECT 1".to_owned(),
+            });
+        }
         if sql == "BEGIN"
             || sql == TxIsolation::ReadCommitted.begin_sql()
+            || sql == TxIsolation::RepeatableRead.begin_sql()
             || sql == TxIsolation::Serializable.begin_sql()
         {
             self.in_tx = true;
@@ -970,13 +977,42 @@ fn tenant_reuse_a_to_b_enforces_isolation_and_baseline_hygiene() -> Result<(), P
             &[Some(tb.as_str()), Some("0"), Some("100")],
         )?;
         assert!(res.rows.is_empty());
-        // Even if tenant B attempts to query tenant A's UUID, RLS filters it to zero rows.
+        // Client-side defense-in-depth rejects querying a different tenant's UUID inside tenant B's
+        // transaction before dispatching to PostgreSQL.
         let cross = tx.execute(
             QueryTemplate::ListReceipts,
             &[Some(ta.as_str()), Some("0"), Some("100")],
-        )?;
-        assert!(cross.rows.is_empty());
+        );
+        assert!(matches!(cross, Err(PgStoreError::InvalidInput(_))));
         let _ = tx.commit()?;
+    }
+
+    // Even if the client-side check were bypassed on a raw connection with tenant B's 8 GUCs
+    // bound, server-side RLS independently filters tenant A's rows to zero.
+    {
+        let mut raw_b = MockRlsConn::new(Arc::clone(&shared), RuntimeRole::App);
+        let bindings = ctx_b.context_guc_bindings(&act, None)?;
+        let _ = raw_b.query_simple("BEGIN")?;
+        for (stmt, val) in &bindings {
+            let _ = raw_b.query_params(stmt.sql(), &[Some(val.as_str())])?;
+        }
+        let salt_hex = encode_hex_lower(&salt_bytes(0x23));
+        let ctx_dig = compute_salted_context_digest(&salt_hex, &bindings)?;
+        let cross_raw = raw_b.query_params(
+            QueryTemplate::ListReceipts.sql(),
+            &[
+                Some(ctx_dig.as_str()),
+                Some(salt_hex.as_str()),
+                Some("1"),
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                Some("raw-rls-probe"),
+                Some(ta.as_str()),
+                Some("0"),
+                Some("100"),
+            ],
+        )?;
+        assert!(cross_raw.rows.is_empty());
+        let _ = raw_b.query_simple("ROLLBACK")?;
     }
 
     // Stale non-empty baseline on ANY of the 8 munio.* GUCs poisons connection before BEGIN.
@@ -1714,11 +1750,89 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
 
     use munio_store_pg::guc_audit::parse_guard_log_line;
     use munio_store_pg::schema::verify_installed_catalog_rls_posture;
-    use munio_store_pg::scram::ScramSecret;
+    use munio_store_pg::scram::{SASL_SCRAM_SHA_256_PLUS, ScramSecret};
     use munio_store_pg::wire::{
-        PgBouncerMode, PgStreamConnection, PgUnixAuth, enforce_postgres_version_floor,
-        probe_connection_pooling,
+        PgBouncerMode, PgStreamConnection, PgTcpAuth, PgUnixAuth, VerifiedTlsSession,
+        enforce_postgres_version_floor, probe_connection_pooling,
     };
+
+    #[derive(Debug)]
+    struct OpenSslTlsStream {
+        child: std::process::Child,
+        stdin: Option<std::process::ChildStdin>,
+        stdout: std::process::ChildStdout,
+    }
+
+    impl OpenSslTlsStream {
+        fn connect(addr: &str, ca_path: &str) -> Result<Self, PgStoreError> {
+            use std::process::{Command, Stdio};
+
+            let mut child = Command::new("openssl")
+                .args([
+                    "s_client",
+                    "-quiet",
+                    "-no_ign_eof",
+                    "-connect",
+                    addr,
+                    "-starttls",
+                    "postgres",
+                    "-CAfile",
+                    ca_path,
+                    "-verify_return_error",
+                    "-verify_hostname",
+                    "localhost",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| PgStoreError::TransportIo(format!("spawn openssl s_client: {e}")))?;
+            let stdin = child.stdin.take().ok_or_else(|| {
+                PgStoreError::TransportIo("openssl s_client missing piped stdin".to_owned())
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                PgStoreError::TransportIo("openssl s_client missing piped stdout".to_owned())
+            })?;
+            Ok(Self {
+                child,
+                stdin: Some(stdin),
+                stdout,
+            })
+        }
+    }
+
+    impl std::io::Read for OpenSslTlsStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.stdout.read(buf)
+        }
+    }
+
+    impl std::io::Write for OpenSslTlsStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.stdin.as_mut() {
+                Some(stdin) => stdin.write(buf),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "openssl s_client stdin closed",
+                )),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self.stdin.as_mut() {
+                Some(stdin) => stdin.flush(),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for OpenSslTlsStream {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 
     let socket_path = std::env::var("MUNIO_TEST_PG_SOCKET")
         .unwrap_or_else(|_| "/var/run/postgresql/.s.PGSQL.5432".to_owned());
@@ -1750,15 +1864,17 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     let pool_mode = probe_connection_pooling(&mut admin_conn)?;
     assert_eq!(pool_mode, PgBouncerMode::TransactionOrSession);
 
-    // Build an ephemeral test-only password including a Unicode character with distinct NFD/NFKC
-    // forms so live SCRAM-SHA-256 authentication also verifies SASLprep normalization against
-    // PostgreSQL.
-    let role_pw = format!("munio-rls-live-é-{}-{}", std::process::id(), version.major);
-    let role_pw_nfd = format!(
-        "munio-rls-live-e\u{0301}-{}-{}",
+    // Ephemeral printable US-ASCII test-only password with punctuation symbols, and verify that
+    // non-ASCII passwords are rejected fail-closed by `ScramSecret::new`.
+    let role_pw = format!(
+        "munio-rls-live-!#$%-{}-{}",
         std::process::id(),
         version.major
     );
+    assert!(matches!(
+        ScramSecret::new("munio-rls-live-\u{00E9}"),
+        Err(PgStoreError::InvalidInput(_))
+    ));
 
     // Reset disposable schema and create/configure all 8 non-superuser, non-owner runtime roles.
     let _ = admin_conn.query_simple("DROP SCHEMA IF EXISTS \"munio\" CASCADE")?;
@@ -1779,16 +1895,6 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
 
     let schema = CanonicalPgSchema::build()?;
     let _ = admin_conn.query_simple(schema.full_ddl())?;
-
-    // Verify SASLprep NFD->NFKC password equivalence directly against live PostgreSQL SCRAM-SHA-256.
-    let saslprep_probe = PgStreamConnection::connect_unix_socket(
-        std::path::Path::new(&socket_path),
-        RuntimeRole::App.as_str(),
-        &database,
-        "munio-live-saslprep-probe",
-        PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw_nfd)?),
-    )?;
-    drop(saslprep_probe);
 
     let ta = tenant_a()?;
     let tb = tenant_b()?;
@@ -1941,9 +2047,32 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     let cross_rows = tx_b.execute(
         QueryTemplate::ListReceipts,
         &[Some(ta.as_str()), Some("0"), Some("100")],
-    )?;
-    assert!(cross_rows.rows.is_empty());
+    );
+    assert!(matches!(cross_rows, Err(PgStoreError::InvalidInput(_))));
     clean_journal.extend(tx_b.commit()?);
+
+    // Independently verify live server-side PostgreSQL RLS on a raw `munio_app` connection with
+    // tenant B's 8 GUCs bound (bypassing `TenantTx`'s client-side tenant-arg check).
+    {
+        let mut rls_probe_conn = PgStreamConnection::connect_unix_socket(
+            std::path::Path::new(&socket_path),
+            RuntimeRole::App.as_str(),
+            &database,
+            "munio-live-rls-probe",
+            PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
+        )?;
+        let _ = rls_probe_conn.query_simple("BEGIN")?;
+        for (stmt, val) in ctx_b.context_guc_bindings(&act, None)? {
+            let _ = rls_probe_conn.query_params(stmt.sql(), &[Some(val.as_str())])?;
+        }
+        let live_rls_count = rls_probe_conn.query_params(
+            "SELECT count(*)::text FROM \"munio\".\"durable_receipts\" WHERE tenant_id = $1::uuid",
+            &[Some(ta.as_str())],
+        )?;
+        assert_eq!(live_rls_count.rows.len(), 1);
+        assert_eq!(live_rls_count.rows[0].get_str(0)?, "0");
+        let _ = rls_probe_conn.query_simple("ROLLBACK")?;
+    }
 
     // 4. Live PgOutboxStore across munio_app -> munio_worker_outbox -> munio_worker_retention.
     let ob_app_conn = connect_verified(RuntimeRole::App)?;
@@ -2145,6 +2274,66 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         return Err(PgStoreError::InvalidInput(
             "MUNIO_TEST_PG_LOG_PATH must be set when MUNIO_REQUIRE_LIVE_PG=1".to_owned(),
         ));
+    }
+
+    // 8. Live TLS 1.3 + SCRAM-SHA-256-PLUS (`tls-server-end-point` channel binding) verification
+    //    against live PostgreSQL, plus negative tampered-binding rejection.
+    match (
+        std::env::var("MUNIO_TEST_PG_TLS_ADDR"),
+        std::env::var("MUNIO_TEST_PG_TLS_CA_PATH"),
+        std::env::var("MUNIO_TEST_PG_TLS_SERVER_DER_PATH"),
+    ) {
+        (Ok(tls_addr), Ok(ca_path), Ok(server_der_path)) => {
+            let server_der = std::fs::read(&server_der_path)
+                .map_err(|e| PgStoreError::TransportIo(format!("read {server_der_path}: {e}")))?;
+            let end_point = try_sha256(&server_der)
+                .map_err(|e| PgStoreError::WireProtocol(format!("sha256 server der: {e}")))?
+                .as_bytes()
+                .to_vec();
+
+            let tls_stream = OpenSslTlsStream::connect(&tls_addr, &ca_path)?;
+            let mut tls_conn = PgStreamConnection::from_verified_tls_stream(
+                VerifiedTlsSession::new(tls_stream, Some(end_point)),
+                RuntimeRole::App.as_str(),
+                &database,
+                "munio-live-tls-plus",
+                PgTcpAuth::scram_sha256(ScramSecret::new(&role_pw)?),
+            )?;
+            assert_eq!(
+                tls_conn.negotiated_sasl_mechanism(),
+                Some(SASL_SCRAM_SHA_256_PLUS)
+            );
+            let ssl_check = tls_conn.query_simple(
+                "SELECT ssl::text FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()",
+            )?;
+            assert_eq!(ssl_check.rows.len(), 1);
+            assert_eq!(ssl_check.rows[0].get_str(0)?, "t");
+            drop(tls_conn);
+
+            // Tampered `tls-server-end-point` bytes must be rejected by live PostgreSQL.
+            let bad_stream = OpenSslTlsStream::connect(&tls_addr, &ca_path)?;
+            let bad_res = PgStreamConnection::from_verified_tls_stream(
+                VerifiedTlsSession::new(bad_stream, Some(vec![0xFFu8; 32])),
+                RuntimeRole::App.as_str(),
+                &database,
+                "munio-live-tls-plus-bad",
+                PgTcpAuth::scram_sha256(ScramSecret::new(&role_pw)?),
+            );
+            assert!(
+                matches!(
+                    bad_res,
+                    Err(PgStoreError::AuthenticationFailed(_))
+                        | Err(PgStoreError::ServerError { .. })
+                ),
+                "expected tampered SCRAM-SHA-256-PLUS channel binding to fail, got {bad_res:?}"
+            );
+        }
+        _ if require_live => {
+            return Err(PgStoreError::InvalidInput(
+                "MUNIO_TEST_PG_TLS_ADDR, MUNIO_TEST_PG_TLS_CA_PATH, and MUNIO_TEST_PG_TLS_SERVER_DER_PATH must be set when MUNIO_REQUIRE_LIVE_PG=1".to_owned(),
+            ));
+        }
+        _ => {}
     }
 
     Ok(())

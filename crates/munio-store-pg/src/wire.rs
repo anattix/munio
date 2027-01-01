@@ -15,7 +15,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::PgStoreError;
 use crate::scram::{
@@ -39,6 +39,12 @@ pub const PG_MAX_RESPONSE_ROWS: usize = 10_000;
 
 /// Default read/write socket timeout for PostgreSQL stream connections.
 pub const PG_DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default total wall-clock timeout budget for PostgreSQL startup and authentication handshake.
+pub const PG_DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard maximum number of backend wire frames accepted during startup before `ReadyForQuery`.
+pub const PG_MAX_STARTUP_FRAMES: usize = 64;
 
 /// Minimum supported PostgreSQL 15 minor release (`15.20`).
 pub const MIN_PG_15_MINOR: u32 = 20;
@@ -941,6 +947,11 @@ pub struct PgStreamConnection<S: Read + Write> {
     health: ConnectionHealth,
     backend_pid: u32,
     server_version: Option<PgServerVersion>,
+    negotiated_sasl_mechanism: Option<&'static str>,
+}
+
+const fn is_startup_budget_exhausted(elapsed: Duration, startup_timeout: Duration) -> bool {
+    elapsed.as_nanos() >= startup_timeout.as_nanos()
 }
 
 impl<S: Read + Write> PgStreamConnection<S> {
@@ -1062,6 +1073,13 @@ impl<S: Read + Write> PgStreamConnection<S> {
         Self::handshake(stream, user, database, application_name, mode)
     }
 
+    /// Return the SASL mechanism authenticated during startup (`SCRAM-SHA-256` or
+    /// `SCRAM-SHA-256-PLUS`), or `None` when peer/mTLS authentication was used.
+    #[must_use]
+    pub const fn negotiated_sasl_mechanism(&self) -> Option<&'static str> {
+        self.negotiated_sasl_mechanism
+    }
+
     fn handshake(
         stream: S,
         user: &str,
@@ -1069,15 +1087,36 @@ impl<S: Read + Write> PgStreamConnection<S> {
         application_name: &str,
         auth_mode: StartupAuthMode,
     ) -> Result<Self, PgStoreError> {
+        Self::handshake_with_limits(
+            stream,
+            user,
+            database,
+            application_name,
+            auth_mode,
+            PG_DEFAULT_STARTUP_TIMEOUT,
+            PG_MAX_STARTUP_FRAMES,
+        )
+    }
+
+    fn handshake_with_limits(
+        stream: S,
+        user: &str,
+        database: &str,
+        application_name: &str,
+        auth_mode: StartupAuthMode,
+        startup_timeout: Duration,
+        max_startup_frames: usize,
+    ) -> Result<Self, PgStoreError> {
         let mut conn = Self {
             stream,
             health: ConnectionHealth::Healthy,
             backend_pid: 0,
             server_version: None,
+            negotiated_sasl_mechanism: None,
         };
         let startup = encode_startup_message(user, database, application_name)?;
         conn.write_all_checked(&startup)?;
-        conn.consume_startup(user, auth_mode)?;
+        conn.consume_startup(user, auth_mode, startup_timeout, max_startup_frames)?;
         let Some(version) = conn.server_version else {
             conn.mark_poisoned();
             return Err(PgStoreError::WireProtocol(
@@ -1128,15 +1167,39 @@ impl<S: Read + Write> PgStreamConnection<S> {
         &mut self,
         user: &str,
         mut auth_mode: StartupAuthMode,
+        startup_timeout: Duration,
+        max_startup_frames: usize,
     ) -> Result<(), PgStoreError> {
         let mut scram_client: Option<ScramClient> = None;
+        let mut pending_sasl_mechanism: Option<&'static str> = None;
         let mut scram_final_verified = false;
         let mut auth_ok_received = false;
         let mut parsed_from_string: Option<PgServerVersion> = None;
         let mut parsed_from_num: Option<PgServerVersion> = None;
+        let started_at = Instant::now();
+        let mut frames_read = 0usize;
 
         loop {
+            if is_startup_budget_exhausted(started_at.elapsed(), startup_timeout) {
+                self.health = ConnectionHealth::Poisoned;
+                return Err(PgStoreError::TransportIo(
+                    "PostgreSQL startup handshake exceeded total timeout budget".to_owned(),
+                ));
+            }
+            if frames_read >= max_startup_frames {
+                self.health = ConnectionHealth::Poisoned;
+                return Err(PgStoreError::WireProtocol(format!(
+                    "PostgreSQL startup handshake exceeded {max_startup_frames}-frame safety cap"
+                )));
+            }
             let (tag, body) = self.read_frame()?;
+            frames_read += 1;
+            if is_startup_budget_exhausted(started_at.elapsed(), startup_timeout) {
+                self.health = ConnectionHealth::Poisoned;
+                return Err(PgStoreError::TransportIo(
+                    "PostgreSQL startup handshake exceeded total timeout budget".to_owned(),
+                ));
+            }
             match tag {
                 b'R' => {
                     if body.len() < 4 {
@@ -1259,6 +1322,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                             let frame =
                                 encode_sasl_initial_response(mech, client_first.as_bytes())?;
                             self.write_all_checked(&frame)?;
+                            pending_sasl_mechanism = Some(mech);
                             scram_client = Some(client);
                         }
                         11 => {
@@ -1308,6 +1372,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                                 self.health = ConnectionHealth::Poisoned;
                                 return Err(err);
                             }
+                            self.negotiated_sasl_mechanism = pending_sasl_mechanism;
                             scram_final_verified = true;
                         }
                         other => {
@@ -1713,7 +1778,8 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::scram::{encode_base64 as base64_encode, hmac_sha256, pbkdf2_hmac_sha256};
+    use crate::scram::encode_base64 as base64_encode;
+    use munio_crypto::kdf::{hmac_sha256_into, pbkdf2_hmac_sha256_into};
 
     struct LoopbackTlsConnector {
         end_point: Option<Vec<u8>>,
@@ -2310,16 +2376,21 @@ mod tests {
                 base64_encode(&gs2_with_cb)
             )));
 
-            let Ok(salted) = pbkdf2_hmac_sha256(server_password.as_bytes(), &salt, 4096) else {
+            let mut salted = [0u8; 32];
+            if pbkdf2_hmac_sha256_into(server_password.as_bytes(), &salt, 4096, &mut salted)
+                .is_err()
+            {
                 return;
-            };
-            let Ok(server_key) = hmac_sha256(&salted, b"Server Key") else {
+            }
+            let mut server_key = [0u8; 32];
+            if hmac_sha256_into(&salted, b"Server Key", &mut server_key).is_err() {
                 return;
-            };
+            }
             let auth_msg = format!("{client_first_bare},{server_first},{cf_without_proof}");
-            let Ok(server_sig) = hmac_sha256(&server_key, auth_msg.as_bytes()) else {
+            let mut server_sig = [0u8; 32];
+            if hmac_sha256_into(&server_key, auth_msg.as_bytes(), &mut server_sig).is_err() {
                 return;
-            };
+            }
             let server_final = format!("v={}", base64_encode(&server_sig));
             let mut auth12 = 12_i32.to_be_bytes().to_vec();
             auth12.extend_from_slice(server_final.as_bytes());
@@ -2369,6 +2440,10 @@ mod tests {
             },
         )?;
         assert_eq!(conn.backend_pid(), 1234);
+        assert_eq!(
+            conn.negotiated_sasl_mechanism(),
+            Some(SASL_SCRAM_SHA_256_PLUS)
+        );
         assert_eq!(
             conn.server_version(),
             Some(PgServerVersion {
@@ -3279,6 +3354,7 @@ mod tests {
                 "test",
                 PgUnixAuth::Peer,
             )?;
+            assert_eq!(conn.negotiated_sasl_mechanism(), None);
             assert_eq!(
                 conn.server_version().map(|v| (v.major, v.minor)),
                 Some((18, 7))
@@ -3338,6 +3414,131 @@ mod tests {
             },
         );
         assert!(matches!(refused, Err(PgStoreError::TransportIo(_))));
+
+        // 7. Startup wall-clock timeout budget and frame-count safety cap.
+        assert!(!is_startup_budget_exhausted(
+            Duration::from_millis(9),
+            Duration::from_millis(10)
+        ));
+        assert!(is_startup_budget_exhausted(
+            Duration::from_millis(10),
+            Duration::from_millis(10)
+        ));
+        assert!(is_startup_budget_exhausted(
+            Duration::from_millis(11),
+            Duration::from_millis(10)
+        ));
+
+        // 7a. Pre-read timeout budget rejects before attempting any read_frame().
+        struct FailingReadStream;
+        impl Read for FailingReadStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "unexpected read after zero startup timeout",
+                ))
+            }
+        }
+        impl Write for FailingReadStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let pre_timeout_err = PgStreamConnection::handshake_with_limits(
+            FailingReadStream,
+            "munio_app",
+            "munio",
+            "test",
+            StartupAuthMode::AllowAuthOk,
+            Duration::ZERO,
+            PG_MAX_STARTUP_FRAMES,
+        );
+        assert!(matches!(
+            pre_timeout_err,
+            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("total timeout budget")
+        ));
+
+        // 7b. Post-read timeout budget rejects a single slow frame even when no second read occurs.
+        struct SlowSingleFrameStream {
+            data: std::io::Cursor<Vec<u8>>,
+            delay: Duration,
+            slept: bool,
+        }
+        impl Read for SlowSingleFrameStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.slept {
+                    self.slept = true;
+                    thread::sleep(self.delay);
+                }
+                self.data.read(buf)
+            }
+        }
+        impl Write for SlowSingleFrameStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut single_ready = Vec::new();
+        push_backend_frame(&mut single_ready, b'Z', b"I");
+        let post_timeout_err = PgStreamConnection::handshake_with_limits(
+            SlowSingleFrameStream {
+                data: std::io::Cursor::new(single_ready),
+                delay: Duration::from_millis(25),
+                slept: false,
+            },
+            "munio_app",
+            "munio",
+            "test",
+            StartupAuthMode::AllowAuthOk,
+            Duration::from_millis(5),
+            PG_MAX_STARTUP_FRAMES,
+        );
+        assert!(matches!(
+            post_timeout_err,
+            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("total timeout budget")
+        ));
+
+        // 7c. Exact startup frame cap boundary: 3 frames allowed when max_startup_frames == 3,
+        //     4 frames rejected with WireProtocol before reading frame 4.
+        let mut three_frames = Vec::new();
+        push_backend_frame(&mut three_frames, b'R', &0_i32.to_be_bytes());
+        push_backend_frame(&mut three_frames, b'S', b"server_version\x0018.7\0");
+        push_backend_frame(&mut three_frames, b'Z', b"I");
+        let ok_exact = PgStreamConnection::handshake_with_limits(
+            MemStream::new(three_frames),
+            "munio_app",
+            "munio",
+            "test",
+            StartupAuthMode::AllowAuthOk,
+            PG_DEFAULT_STARTUP_TIMEOUT,
+            3,
+        )?;
+        assert_eq!(ok_exact.negotiated_sasl_mechanism(), None);
+
+        let mut four_frames = Vec::new();
+        push_backend_frame(&mut four_frames, b'R', &0_i32.to_be_bytes());
+        push_backend_frame(&mut four_frames, b'N', b"Mnotice\0\0");
+        push_backend_frame(&mut four_frames, b'S', b"server_version\x0018.7\0");
+        push_backend_frame(&mut four_frames, b'Z', b"I");
+        let cap_err = PgStreamConnection::handshake_with_limits(
+            MemStream::new(four_frames),
+            "munio_app",
+            "munio",
+            "test",
+            StartupAuthMode::AllowAuthOk,
+            PG_DEFAULT_STARTUP_TIMEOUT,
+            3,
+        );
+        assert!(matches!(
+            cap_err,
+            Err(PgStoreError::WireProtocol(ref msg)) if msg.contains("3-frame safety cap")
+        ));
 
         Ok(())
     }

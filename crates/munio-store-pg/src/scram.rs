@@ -1,13 +1,18 @@
 //! Pure-Rust RFC 5802 / RFC 7677 `SCRAM-SHA-256` and `SCRAM-SHA-256-PLUS` authentication client
 //! for PostgreSQL v3.0 SASL exchanges.
 //!
-//! Uses zero C FFI (`#![forbid(unsafe_code)]`), `munio_crypto::digest::try_sha256`, and OS CSPRNG
-//! nonces via `getrandom::fill`. Sensitive key and password buffers are scrubbed on drop and
-//! after key derivation, and `ServerSignature` verification runs in constant time.
+//! Uses zero C FFI (`#![forbid(unsafe_code)]`), delegates `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`,
+//! SHA-256, constant-time equality, and byte scrubbing to `munio-crypto`, and obtains OS CSPRNG
+//! nonces via `getrandom::fill`. Passwords are restricted to printable US-ASCII (`0x20..=0x7E`),
+//! which is an exact fixed point of RFC 4013 SASLprep and matches PostgreSQL's `pg_saslprep`
+//! byte-for-byte without hand-rolled Unicode subset drift. All sensitive buffers are wrapped in
+//! RAII scrubbing guards so every success and error exit path clears key material on drop.
 
 use core::fmt;
 
 use munio_crypto::digest::try_sha256;
+use munio_crypto::kdf::{HmacSha256Key, KdfError, hmac_sha256_into, pbkdf2_hmac_sha256_into};
+use munio_crypto::scrub::{ct_eq_slices, scrub_bytes as crypto_scrub_bytes};
 
 use crate::error::PgStoreError;
 
@@ -47,25 +52,43 @@ pub(crate) fn scrub_observer_stats() -> (usize, usize) {
     TEST_SCRUB_STATS.with(core::cell::Cell::get)
 }
 
-/// Scrub a mutable byte slice in place with an optimization barrier.
+/// Best-effort in-place scrubbing delegating to `munio_crypto::scrub::scrub_bytes`.
 pub(crate) fn scrub_bytes(buf: &mut [u8]) {
     #[cfg(test)]
     TEST_SCRUB_STATS.with(|stats| {
         let (calls, bytes) = stats.get();
         stats.set((calls + 1, bytes + buf.len()));
     });
-    buf.fill(0);
-    core::hint::black_box(buf);
+    crypto_scrub_bytes(buf);
 }
 
-/// Constant-time comparison of two 32-byte digests.
-#[must_use]
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (lhs, rhs) in a.iter().zip(b.iter()) {
-        diff |= lhs ^ rhs;
+/// Fixed-size secret byte array automatically scrubbed on drop across all return paths.
+struct ScrubArray<const N: usize>([u8; N]);
+
+impl<const N: usize> ScrubArray<N> {
+    const fn zeroed() -> Self {
+        Self([0u8; N])
     }
-    core::hint::black_box(diff) == 0
+}
+
+impl<const N: usize> Drop for ScrubArray<N> {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+    }
+}
+
+/// Heap-allocated secret byte vector automatically scrubbed on drop across all return paths.
+struct ScrubVec(Vec<u8>);
+
+impl Drop for ScrubVec {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+        self.0.clear();
+    }
+}
+
+fn map_kdf_error(err: KdfError) -> PgStoreError {
+    PgStoreError::AuthenticationFailed(format!("SCRAM key derivation failed: {err}"))
 }
 
 /// Opaque single-use password buffer that scrubs itself on drop and never exposes secret bytes in
@@ -76,15 +99,20 @@ pub struct ScramSecret {
 }
 
 impl ScramSecret {
-    /// Construct a new password secret from UTF-8 text.
+    /// Construct a new password secret from printable US-ASCII text (`0x20..=0x7E`).
+    ///
+    /// Printable US-ASCII is an exact fixed point of RFC 4013 SASLprep, guaranteeing exact
+    /// byte-for-byte interoperability with PostgreSQL's `pg_saslprep` without maintaining a
+    /// partial Unicode normalization table.
     ///
     /// # Errors
     ///
-    /// Returns [`PgStoreError::AuthenticationFailed`] if `password` is empty or contains NUL.
+    /// Returns [`PgStoreError::AuthenticationFailed`] if `password` is empty or contains any
+    /// control character (`< 0x20`, `0x7F`) or non-ASCII byte (`>= 0x80`).
     pub fn new(password: &str) -> Result<Self, PgStoreError> {
-        if password.is_empty() || password.as_bytes().contains(&0) {
+        if password.is_empty() || !password.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
             return Err(PgStoreError::AuthenticationFailed(
-                "SCRAM password must be non-empty and contain no NUL bytes".to_owned(),
+                "SCRAM password must be non-empty printable US-ASCII (0x20..=0x7E)".to_owned(),
             ));
         }
         Ok(Self {
@@ -311,315 +339,6 @@ pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, PgStoreError> {
     Ok(out)
 }
 
-/// Pure-Rust HMAC-SHA-256 using `munio_crypto::digest::try_sha256`.
-pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<[u8; 32], PgStoreError> {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let mut hashed = *try_sha256(key)?.as_bytes();
-        key_block[..32].copy_from_slice(&hashed);
-        scrub_bytes(&mut hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner_input = Vec::with_capacity(64 + message.len());
-    for byte in key_block {
-        inner_input.push(byte ^ 0x36);
-    }
-    inner_input.extend_from_slice(message);
-    let mut inner_digest = *try_sha256(&inner_input)?.as_bytes();
-    scrub_bytes(&mut inner_input);
-
-    let mut outer_input = [0u8; 96];
-    for (idx, byte) in key_block.iter().enumerate() {
-        outer_input[idx] = byte ^ 0x5c;
-    }
-    outer_input[64..96].copy_from_slice(&inner_digest);
-    scrub_bytes(&mut inner_digest);
-    scrub_bytes(&mut key_block);
-
-    let outer_digest = *try_sha256(&outer_input)?.as_bytes();
-    scrub_bytes(&mut outer_input);
-    Ok(outer_digest)
-}
-
-/// Pure-Rust PBKDF2-HMAC-SHA-256 (`Hi(str, salt, i)` per RFC 5802 / RFC 7677).
-pub(crate) fn pbkdf2_hmac_sha256(
-    password: &[u8],
-    salt: &[u8],
-    iterations: u32,
-) -> Result<[u8; 32], PgStoreError> {
-    if !is_scram_iteration_count_valid(iterations) {
-        return Err(PgStoreError::AuthenticationFailed(format!(
-            "SCRAM iteration count {iterations} outside allowed range {SCRAM_MIN_ITERATIONS}..={SCRAM_MAX_ITERATIONS}"
-        )));
-    }
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1_u32.to_be_bytes());
-    let mut u_prev = hmac_sha256(password, &salt_block)?;
-    scrub_bytes(&mut salt_block);
-
-    let mut out = u_prev;
-    for _ in 1..iterations {
-        let mut u_next = hmac_sha256(password, &u_prev)?;
-        for (acc, byte) in out.iter_mut().zip(u_next.iter()) {
-            *acc ^= *byte;
-        }
-        u_prev.copy_from_slice(&u_next);
-        scrub_bytes(&mut u_next);
-    }
-    scrub_bytes(&mut u_prev);
-    Ok(out)
-}
-
-/// RFC 3454 Table B.1 (commonly mapped to nothing).
-const fn is_saslprep_mapped_to_nothing(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{1806}'
-            | '\u{180B}'..='\u{180D}'
-            | '\u{200B}'..='\u{200D}'
-            | '\u{2060}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-    )
-}
-
-/// RFC 3454 Table C.1.2 (non-ASCII space characters mapped to ASCII space `0x20`).
-const fn is_saslprep_non_ascii_space(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200B}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-    )
-}
-
-/// RFC 4013 / RFC 3454 prohibited character tables (C.1.2, C.2.1, C.2.2, C.3, C.4, C.6, C.7, C.8,
-/// C.9). Surrogates (C.5) cannot occur in valid Rust `char`.
-const fn is_saslprep_prohibited(ch: char) -> bool {
-    let cp = ch as u32;
-    if is_saslprep_non_ascii_space(ch) {
-        return true;
-    }
-    // C.2.1 ASCII control characters + C.2.2 non-ASCII control characters.
-    if matches!(
-        cp,
-        0x0000..=0x001F
-            | 0x007F..=0x009F
-            | 0x06DD
-            | 0x070F
-            | 0x180E
-            | 0x200C
-            | 0x200D
-            | 0x2028
-            | 0x2029
-            | 0x2060..=0x2063
-            | 0x206A..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFC
-            | 0x1D173..=0x1D17A
-    ) {
-        return true;
-    }
-    // C.3 Private use.
-    if matches!(
-        cp,
-        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
-    ) {
-        return true;
-    }
-    // C.4 Non-character code points.
-    if matches!(cp, 0xFDD0..=0xFDEF) || (cp & 0xFFFF) == 0xFFFE || (cp & 0xFFFF) == 0xFFFF {
-        return true;
-    }
-    // C.6 Inappropriate for plain text, C.7 canonical representation, C.8 display/deprecated,
-    // C.9 tagging characters.
-    matches!(
-        cp,
-        0xFFF9..=0xFFFD
-            | 0x2FF0..=0x2FFB
-            | 0x0340
-            | 0x0341
-            | 0x200E
-            | 0x200F
-            | 0x202A..=0x202E
-            | 0x206A..=0x206F
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
-}
-
-/// Apply NFKC compatibility decomposition for common Unicode compatibility characters (fullwidth
-/// ASCII, superscripts, ligatures, singleton equivalences).
-fn push_nfkc_compat_decomp(ch: char, out: &mut Vec<char>) {
-    let cp = ch as u32;
-    if (0xFF01..=0xFF5E).contains(&cp)
-        && let Some(ascii) = char::from_u32(cp - 0xFEE0)
-    {
-        out.push(ascii);
-        return;
-    }
-    match ch {
-        '\u{00B2}' => out.push('2'),
-        '\u{00B3}' => out.push('3'),
-        '\u{00B9}' => out.push('1'),
-        '\u{00AA}' => out.push('a'),
-        '\u{00BA}' => out.push('o'),
-        '\u{00B5}' => out.push('\u{03BC}'),
-        '\u{2126}' => out.push('\u{03A9}'),
-        '\u{212A}' => out.push('K'),
-        '\u{212B}' => out.push('\u{00C5}'),
-        '\u{FB00}' => out.extend(['f', 'f']),
-        '\u{FB01}' => out.extend(['f', 'i']),
-        '\u{FB02}' => out.extend(['f', 'l']),
-        '\u{FB03}' => out.extend(['f', 'f', 'i']),
-        '\u{FB04}' => out.extend(['f', 'f', 'l']),
-        '\u{FB05}' | '\u{FB06}' => out.extend(['s', 't']),
-        other => out.push(other),
-    }
-}
-
-/// Compose an ASCII Latin base character with a common Unicode combining diacritic into its NFC
-/// precomposed Latin-1 code point.
-const fn compose_latin_combining(base: char, mark: char) -> Option<char> {
-    match (base, mark) {
-        ('A', '\u{0300}') => Some('\u{00C0}'),
-        ('A', '\u{0301}') => Some('\u{00C1}'),
-        ('A', '\u{0302}') => Some('\u{00C2}'),
-        ('A', '\u{0303}') => Some('\u{00C3}'),
-        ('A', '\u{0308}') => Some('\u{00C4}'),
-        ('A', '\u{030A}') => Some('\u{00C5}'),
-        ('C', '\u{0327}') => Some('\u{00C7}'),
-        ('E', '\u{0300}') => Some('\u{00C8}'),
-        ('E', '\u{0301}') => Some('\u{00C9}'),
-        ('E', '\u{0302}') => Some('\u{00CA}'),
-        ('E', '\u{0308}') => Some('\u{00CB}'),
-        ('I', '\u{0300}') => Some('\u{00CC}'),
-        ('I', '\u{0301}') => Some('\u{00CD}'),
-        ('I', '\u{0302}') => Some('\u{00CE}'),
-        ('I', '\u{0308}') => Some('\u{00CF}'),
-        ('N', '\u{0303}') => Some('\u{00D1}'),
-        ('O', '\u{0300}') => Some('\u{00D2}'),
-        ('O', '\u{0301}') => Some('\u{00D3}'),
-        ('O', '\u{0302}') => Some('\u{00D4}'),
-        ('O', '\u{0303}') => Some('\u{00D5}'),
-        ('O', '\u{0308}') => Some('\u{00D6}'),
-        ('U', '\u{0300}') => Some('\u{00D9}'),
-        ('U', '\u{0301}') => Some('\u{00DA}'),
-        ('U', '\u{0302}') => Some('\u{00DB}'),
-        ('U', '\u{0308}') => Some('\u{00DC}'),
-        ('Y', '\u{0301}') => Some('\u{00DD}'),
-        ('a', '\u{0300}') => Some('\u{00E0}'),
-        ('a', '\u{0301}') => Some('\u{00E1}'),
-        ('a', '\u{0302}') => Some('\u{00E2}'),
-        ('a', '\u{0303}') => Some('\u{00E3}'),
-        ('a', '\u{0308}') => Some('\u{00E4}'),
-        ('a', '\u{030A}') => Some('\u{00E5}'),
-        ('c', '\u{0327}') => Some('\u{00E7}'),
-        ('e', '\u{0300}') => Some('\u{00E8}'),
-        ('e', '\u{0301}') => Some('\u{00E9}'),
-        ('e', '\u{0302}') => Some('\u{00EA}'),
-        ('e', '\u{0308}') => Some('\u{00EB}'),
-        ('i', '\u{0300}') => Some('\u{00EC}'),
-        ('i', '\u{0301}') => Some('\u{00ED}'),
-        ('i', '\u{0302}') => Some('\u{00EE}'),
-        ('i', '\u{0308}') => Some('\u{00EF}'),
-        ('n', '\u{0303}') => Some('\u{00F1}'),
-        ('o', '\u{0300}') => Some('\u{00F2}'),
-        ('o', '\u{0301}') => Some('\u{00F3}'),
-        ('o', '\u{0302}') => Some('\u{00F4}'),
-        ('o', '\u{0303}') => Some('\u{00F5}'),
-        ('o', '\u{0308}') => Some('\u{00F6}'),
-        ('u', '\u{0300}') => Some('\u{00F9}'),
-        ('u', '\u{0301}') => Some('\u{00FA}'),
-        ('u', '\u{0302}') => Some('\u{00FB}'),
-        ('u', '\u{0308}') => Some('\u{00FC}'),
-        ('y', '\u{0301}') => Some('\u{00FD}'),
-        ('y', '\u{0308}') => Some('\u{00FF}'),
-        _ => None,
-    }
-}
-
-/// Apply RFC 4013 / PostgreSQL-compatible SASLprep preparation to a UTF-8 SCRAM password.
-///
-/// Mirrors PostgreSQL's `pg_saslprep` / `scram_SaltedPassword` behavior:
-/// - Pure printable ASCII (`0x20..=0x7E`) passes through unchanged.
-/// - Strips RFC 3454 B.1 mapped-to-nothing code points (e.g. soft hyphen `U+00AD`) and maps
-///   C.1.2 non-ASCII spaces (e.g. `U+00A0`, `U+3000`) to ASCII space `' '`.
-/// - Applies NFKC compatibility decomposition and canonical composition (fullwidth ASCII,
-///   compatibility characters, Latin combining sequences, and Hangul Jamo).
-/// - If any RFC 4013 prohibited character remains, returns `None` so callers fall back to the
-///   raw UTF-8 password bytes exactly as PostgreSQL `libpq` and the server do.
-pub(crate) fn saslprep_for_scram(password: &[u8]) -> Option<Vec<u8>> {
-    if password.iter().all(u8::is_ascii) {
-        if password.iter().any(|&b| b < 0x20 || b == 0x7F) {
-            return None;
-        }
-        return Some(password.to_vec());
-    }
-    let text = core::str::from_utf8(password).ok()?;
-    let mut mapped: Vec<char> = Vec::with_capacity(text.len());
-    for ch in text.chars() {
-        if is_saslprep_mapped_to_nothing(ch) {
-            continue;
-        }
-        if is_saslprep_non_ascii_space(ch) {
-            mapped.push(' ');
-            continue;
-        }
-        push_nfkc_compat_decomp(ch, &mut mapped);
-    }
-
-    // Canonical composition for Latin combining sequences and Hangul Jamo (U+1100..U+11C2).
-    let mut composed: Vec<char> = Vec::with_capacity(mapped.len());
-    for ch in mapped {
-        if let Some(&prev) = composed.last() {
-            if let Some(precomposed) = compose_latin_combining(prev, ch) {
-                if let Some(slot) = composed.last_mut() {
-                    *slot = precomposed;
-                }
-                continue;
-            }
-            let p = prev as u32;
-            let c = ch as u32;
-            if (0x1100..=0x1112).contains(&p)
-                && (0x1161..=0x1175).contains(&c)
-                && let Some(lv) = char::from_u32(0xAC00 + ((p - 0x1100) * 21 + (c - 0x1161)) * 28)
-            {
-                if let Some(slot) = composed.last_mut() {
-                    *slot = lv;
-                }
-                continue;
-            }
-            if (0xAC00..=0xD7A3).contains(&p)
-                && (p - 0xAC00).is_multiple_of(28)
-                && (0x11A8..=0x11C2).contains(&c)
-                && let Some(lvt) = char::from_u32(p + (c - 0x11A7))
-            {
-                if let Some(slot) = composed.last_mut() {
-                    *slot = lvt;
-                }
-                continue;
-            }
-        }
-        composed.push(ch);
-    }
-
-    if composed.iter().copied().any(is_saslprep_prohibited) {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(password.len());
-    let mut utf8_buf = [0u8; 4];
-    for ch in composed {
-        out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
-    }
-    scrub_bytes(&mut utf8_buf);
-    Some(out)
-}
-
 /// Return `true` iff `iterations` lies within [`SCRAM_MIN_ITERATIONS`]..=[`SCRAM_MAX_ITERATIONS`].
 #[must_use]
 pub const fn is_scram_iteration_count_valid(iterations: u32) -> bool {
@@ -667,7 +386,7 @@ pub struct ScramClient {
     channel_binding: ScramChannelBinding,
     client_nonce: String,
     client_first_bare: String,
-    expected_server_signature: Option<[u8; 32]>,
+    expected_server_signature: Option<ScrubArray<32>>,
 }
 
 impl fmt::Debug for ScramClient {
@@ -683,15 +402,6 @@ impl fmt::Debug for ScramClient {
     }
 }
 
-impl Drop for ScramClient {
-    fn drop(&mut self) {
-        self.password.scrub();
-        if let Some(ref mut sig) = self.expected_server_signature {
-            scrub_bytes(sig);
-        }
-    }
-}
-
 impl ScramClient {
     /// Create a new SCRAM client using a fresh CSPRNG client nonce from the OS entropy source.
     ///
@@ -704,12 +414,12 @@ impl ScramClient {
         password: ScramSecret,
         channel_binding: ScramChannelBinding,
     ) -> Result<Self, PgStoreError> {
-        let mut nonce_raw = [0u8; SCRAM_CLIENT_NONCE_BYTES];
-        getrandom::fill(&mut nonce_raw).map_err(|err| {
+        let mut nonce_raw = ScrubArray::<SCRAM_CLIENT_NONCE_BYTES>::zeroed();
+        getrandom::fill(&mut nonce_raw.0).map_err(|err| {
             PgStoreError::AuthenticationFailed(format!("OS CSPRNG getrandom failed: {err}"))
         })?;
-        let client_nonce = encode_base64(&nonce_raw);
-        scrub_bytes(&mut nonce_raw);
+        let client_nonce = encode_base64(&nonce_raw.0);
+        drop(nonce_raw);
         Self::with_nonce(username, password, channel_binding, client_nonce)
     }
 
@@ -843,16 +553,14 @@ impl ScramClient {
                 "missing SCRAM salt".to_owned(),
             ));
         };
-        let mut salt = decode_base64_strict(salt_b64)?;
-        if salt.len() < SCRAM_MIN_SALT_BYTES {
-            scrub_bytes(&mut salt);
+        let salt = ScrubVec(decode_base64_strict(salt_b64)?);
+        if salt.0.len() < SCRAM_MIN_SALT_BYTES {
             return Err(PgStoreError::AuthenticationFailed(
                 "SCRAM server salt shorter than minimum 8 bytes".to_owned(),
             ));
         }
 
         let Some(iter_raw) = iter_raw else {
-            scrub_bytes(&mut salt);
             return Err(PgStoreError::AuthenticationFailed(
                 "missing SCRAM iteration count".to_owned(),
             ));
@@ -860,19 +568,35 @@ impl ScramClient {
         let iterations = iter_raw.parse::<u32>().map_err(|_| {
             PgStoreError::AuthenticationFailed("invalid SCRAM iteration count".to_owned())
         })?;
+        if !is_scram_iteration_count_valid(iterations) {
+            return Err(PgStoreError::AuthenticationFailed(format!(
+                "SCRAM iteration count {iterations} outside allowed range {SCRAM_MIN_ITERATIONS}..={SCRAM_MAX_ITERATIONS}"
+            )));
+        }
 
-        let mut prepared_password = saslprep_for_scram(self.password.as_bytes())
-            .unwrap_or_else(|| self.password.as_bytes().to_vec());
-        let salted_res = pbkdf2_hmac_sha256(&prepared_password, &salt, iterations);
-        scrub_bytes(&mut prepared_password);
-        scrub_bytes(&mut salt);
+        let mut salted_password = ScrubArray::<32>::zeroed();
+        let pbkdf2_res = pbkdf2_hmac_sha256_into(
+            self.password.as_bytes(),
+            &salt.0,
+            iterations,
+            &mut salted_password.0,
+        );
         self.password.scrub();
-        let mut salted_password = salted_res?;
+        drop(salt);
+        pbkdf2_res.map_err(map_kdf_error)?;
 
-        let mut client_key = hmac_sha256(&salted_password, b"Client Key")?;
-        let mut stored_key = *try_sha256(&client_key)?.as_bytes();
-        let mut server_key = hmac_sha256(&salted_password, b"Server Key")?;
-        scrub_bytes(&mut salted_password);
+        let salted_key = HmacSha256Key::try_new(&salted_password.0).map_err(map_kdf_error)?;
+        let mut client_key = ScrubArray::<32>::zeroed();
+        salted_key
+            .mac_into(b"Client Key", &mut client_key.0)
+            .map_err(map_kdf_error)?;
+        let stored_key = ScrubArray(*try_sha256(&client_key.0)?.as_bytes());
+        let mut server_key = ScrubArray::<32>::zeroed();
+        salted_key
+            .mac_into(b"Server Key", &mut server_key.0)
+            .map_err(map_kdf_error)?;
+        drop(salted_key);
+        drop(salted_password);
 
         let mut cbind_input = Vec::with_capacity(
             self.channel_binding.gs2_header().len()
@@ -887,26 +611,39 @@ impl ScramClient {
             "{},{server_first},{client_final_without_proof}",
             self.client_first_bare
         );
-        let mut client_signature = hmac_sha256(&stored_key, auth_message.as_bytes())?;
-        scrub_bytes(&mut stored_key);
+        let mut client_signature = ScrubArray::<32>::zeroed();
+        hmac_sha256_into(
+            &stored_key.0,
+            auth_message.as_bytes(),
+            &mut client_signature.0,
+        )
+        .map_err(map_kdf_error)?;
+        drop(stored_key);
 
-        let mut client_proof = [0u8; 32];
+        let mut client_proof = ScrubArray::<32>::zeroed();
         for ((dst, ck), cs) in client_proof
+            .0
             .iter_mut()
-            .zip(client_key.iter())
-            .zip(client_signature.iter())
+            .zip(client_key.0.iter())
+            .zip(client_signature.0.iter())
         {
             *dst = *ck ^ *cs;
         }
-        scrub_bytes(&mut client_key);
-        scrub_bytes(&mut client_signature);
+        drop(client_key);
+        drop(client_signature);
 
-        let expected_server_sig = hmac_sha256(&server_key, auth_message.as_bytes())?;
-        scrub_bytes(&mut server_key);
+        let mut expected_server_sig = ScrubArray::<32>::zeroed();
+        hmac_sha256_into(
+            &server_key.0,
+            auth_message.as_bytes(),
+            &mut expected_server_sig.0,
+        )
+        .map_err(map_kdf_error)?;
+        drop(server_key);
         self.expected_server_signature = Some(expected_server_sig);
 
-        let proof_b64 = encode_base64(&client_proof);
-        scrub_bytes(&mut client_proof);
+        let proof_b64 = encode_base64(&client_proof.0);
+        drop(client_proof);
         Ok(format!("{client_final_without_proof},p={proof_b64}"))
     }
 
@@ -917,7 +654,7 @@ impl ScramClient {
     /// Returns [`PgStoreError::AuthenticationFailed`] if called out of order, if the server
     /// reported an `e=` error, if `v=` is missing/malformed, or if the signature does not match.
     pub fn verify_server_final(&mut self, server_final: &str) -> Result<(), PgStoreError> {
-        let Some(mut expected_sig) = self.expected_server_signature.take() else {
+        let Some(expected_sig) = self.expected_server_signature.take() else {
             return Err(PgStoreError::AuthenticationFailed(
                 "SCRAM verify_server_final called before process_server_first".to_owned(),
             ));
@@ -926,28 +663,24 @@ impl ScramClient {
         let mut verifier_b64: Option<&str> = None;
         for part in server_final.split(',') {
             let Some((attr, value)) = part.split_once('=') else {
-                scrub_bytes(&mut expected_sig);
                 return Err(PgStoreError::AuthenticationFailed(
                     "malformed SCRAM server-final attribute".to_owned(),
                 ));
             };
             match attr {
                 "e" => {
-                    scrub_bytes(&mut expected_sig);
                     return Err(PgStoreError::AuthenticationFailed(format!(
                         "SCRAM server rejected authentication: {value}"
                     )));
                 }
                 "v" => {
                     if verifier_b64.replace(value).is_some() {
-                        scrub_bytes(&mut expected_sig);
                         return Err(PgStoreError::AuthenticationFailed(
                             "duplicate SCRAM server verifier attribute".to_owned(),
                         ));
                     }
                 }
                 _ => {
-                    scrub_bytes(&mut expected_sig);
                     return Err(PgStoreError::AuthenticationFailed(format!(
                         "unexpected SCRAM server-final attribute `{attr}`"
                     )));
@@ -956,29 +689,20 @@ impl ScramClient {
         }
 
         let Some(verifier_b64) = verifier_b64 else {
-            scrub_bytes(&mut expected_sig);
             return Err(PgStoreError::AuthenticationFailed(
                 "missing SCRAM server verifier".to_owned(),
             ));
         };
-        let mut decoded = match decode_base64_strict(verifier_b64) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                scrub_bytes(&mut expected_sig);
-                return Err(err);
-            }
-        };
-        let Ok(observed_sig): Result<[u8; 32], _> = decoded.as_slice().try_into() else {
-            scrub_bytes(&mut decoded);
-            scrub_bytes(&mut expected_sig);
+        let decoded = ScrubVec(decode_base64_strict(verifier_b64)?);
+        if decoded.0.len() != 32 {
             return Err(PgStoreError::AuthenticationFailed(
                 "SCRAM server verifier is not 32 bytes".to_owned(),
             ));
-        };
-        scrub_bytes(&mut decoded);
+        }
 
-        let matched = ct_eq_32(&expected_sig, &observed_sig);
-        scrub_bytes(&mut expected_sig);
+        let matched = ct_eq_slices(&expected_sig.0, &decoded.0);
+        drop(decoded);
+        drop(expected_sig);
         if !matched {
             return Err(PgStoreError::AuthenticationFailed(
                 "SCRAM server signature verification failed".to_owned(),
@@ -1191,9 +915,13 @@ mod tests {
         let expected_c = format!("c={},r={server_nonce},p=", encode_base64(&expected_cb));
         assert!(client_final.starts_with(&expected_c));
 
-        // Independently derive expected ServerSignature to verify server-final.
-        let salted = pbkdf2_hmac_sha256(test_pw.as_bytes(), &salt, 4096)?;
-        let server_key = hmac_sha256(&salted, b"Server Key")?;
+        // Independently derive expected ServerSignature via munio-crypto KDF primitives to verify
+        // server-final.
+        let mut salted = [0u8; 32];
+        pbkdf2_hmac_sha256_into(test_pw.as_bytes(), &salt, 4096, &mut salted)
+            .map_err(map_kdf_error)?;
+        let mut server_key = [0u8; 32];
+        hmac_sha256_into(&salted, b"Server Key", &mut server_key).map_err(map_kdf_error)?;
         let client_final_no_proof = client_final
             .rsplit_once(",p=")
             .map(|(head, _)| head)
@@ -1202,15 +930,16 @@ mod tests {
             .strip_prefix("p=tls-server-end-point,,")
             .ok_or_else(|| PgStoreError::InvalidInput("missing gs2".to_owned()))?;
         let auth_msg = format!("{bare},{server_first},{client_final_no_proof}");
-        let server_sig = hmac_sha256(&server_key, auth_msg.as_bytes())?;
+        let mut server_sig = [0u8; 32];
+        hmac_sha256_into(&server_key, auth_msg.as_bytes(), &mut server_sig)
+            .map_err(map_kdf_error)?;
         client.verify_server_final(&format!("v={}", encode_base64(&server_sig)))?;
         Ok(())
     }
 
     #[test]
-    fn base64_hmac_and_scram_reject_every_malformed_or_adversarial_input()
-    -> Result<(), PgStoreError> {
-        // Base64 strict roundtrip across all remainder lengths + long HMAC key (> 64 bytes).
+    fn base64_and_scram_reject_every_malformed_or_adversarial_input() -> Result<(), PgStoreError> {
+        // Base64 strict roundtrip across all remainder lengths.
         for sample in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
             let enc = encode_base64(sample);
             assert_eq!(decode_base64_strict(&enc)?, sample);
@@ -1236,25 +965,31 @@ mod tests {
             );
         }
 
-        // RFC 4231 Test Case 6 (131-byte key > 64-byte SHA-256 block size).
-        let long_key = [0xAAu8; 131];
-        let mac = hmac_sha256(
-            &long_key,
-            b"Test Using Larger Than Block-Size Key - Hash Key First",
-        )?;
-        assert_eq!(
-            crate::tenant_tx::encode_hex_lower(&mac),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
+        // KDF error mapping helper formats AuthenticationFailed cleanly.
+        assert!(matches!(
+            map_kdf_error(KdfError::ZeroIterations),
+            PgStoreError::AuthenticationFailed(ref msg) if msg.contains("SCRAM key derivation failed")
+        ));
 
-        // Secret/client validation failures.
+        // Secret/client validation failures, including exact printable US-ASCII boundaries
+        // (0x20..=0x7E accepted; empty, control < 0x20, DEL 0x7F, and non-ASCII UTF-8 rejected).
         let empty_pw = runtime_test_ascii(0);
         let nul_pw = format!("{}\0{}", runtime_test_ascii(1), runtime_test_ascii(1));
+        let ctrl_1f = test_utf8_from_codepoints(&[0x1F])?;
+        let ascii_20 = test_utf8_from_codepoints(&[0x20])?;
+        let ascii_7e = test_utf8_from_codepoints(&[0x7E])?;
+        let del_7f = test_utf8_from_codepoints(&[0x7F])?;
+        let utf8_non_ascii = test_utf8_from_codepoints(&[0x63, 0x61, 0x66, 0x00E9])?;
         let pw = runtime_test_ascii(8);
         let nonce = runtime_test_ascii(12);
         let bad_nonce = format!("{},{}", runtime_test_ascii(4), runtime_test_ascii(5));
         assert!(ScramSecret::new(&empty_pw).is_err());
         assert!(ScramSecret::new(&nul_pw).is_err());
+        assert!(ScramSecret::new(&ctrl_1f).is_err());
+        assert!(ScramSecret::new(&del_7f).is_err());
+        assert!(ScramSecret::new(&utf8_non_ascii).is_err());
+        assert!(ScramSecret::new(&ascii_20).is_ok());
+        assert!(ScramSecret::new(&ascii_7e).is_ok());
         assert!(
             ScramClient::with_nonce(
                 "",
@@ -1368,14 +1103,8 @@ mod tests {
         )?;
         assert!(fresh.verify_server_final("v=AAAA").is_err());
 
-        // Exact boundary checks: 64-byte HMAC key, ASCII space 0x20 username, 8-byte minimum salt,
-        // and distinct error messages for mandatory extension `m=` and server error `e=`.
-        let key64 = [0x42u8; 64];
-        let mac_direct = hmac_sha256(&key64, b"boundary-msg")?;
-        let hashed_key = *try_sha256(&key64)?.as_bytes();
-        let mac_hashed = hmac_sha256(&hashed_key, b"boundary-msg")?;
-        assert_ne!(mac_direct, mac_hashed);
-
+        // Exact boundary checks: ASCII space 0x20 username, 8-byte minimum salt, and distinct
+        // error messages for mandatory extension `m=` and server error `e=`.
         let mut space_client = ScramClient::with_nonce(
             "user name",
             ScramSecret::new(&pw)?,
@@ -1408,7 +1137,8 @@ mod tests {
             Err(PgStoreError::AuthenticationFailed(ref msg)) if msg.contains("mandatory")
         ));
 
-        // Explicit scrub and Drop scrubbing on ScramSecret and ScramClient.
+        // Explicit scrub and RAII Drop scrubbing on ScramSecret, ScrubArray, ScrubVec, and
+        // ScramClient across both success and error paths.
         let six_byte_pw = runtime_test_ascii(6);
         TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
         let mut s1 = ScramSecret::new(&six_byte_pw)?;
@@ -1420,200 +1150,71 @@ mod tests {
         drop(ScramSecret::new(&six_byte_pw)?);
         assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 6));
 
+        TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
+        drop(ScrubArray([0xA5u8; 32]));
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 32));
+
+        TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
+        drop(ScrubVec(vec![0x5Au8; 16]));
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 16));
+
+        // process_server_first scrubs password, salt, and all 32-byte intermediates on success.
         let mut drop_client = ScramClient::with_nonce(
             "user",
             ScramSecret::new(&pw)?,
             ScramChannelBinding::None,
-            nonce,
+            nonce.clone(),
         )?;
+        TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
         let _ = drop_client.process_server_first(&sf_min_salt)?;
+        let (pf_calls, pf_bytes) = TEST_SCRUB_STATS.with(core::cell::Cell::get);
+        assert!(pf_calls >= 8);
+        assert!(pf_bytes >= 6 * 32 + SCRAM_MIN_SALT_BYTES + pw.len());
+
+        // Dropping an unverified ScramClient scrubs its stored expected_server_signature (32 B).
         TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
         drop(drop_client);
         let (drop_calls, drop_bytes) = TEST_SCRUB_STATS.with(core::cell::Cell::get);
         assert!(drop_calls >= 2);
         assert_eq!(drop_bytes, 32);
 
-        // SASLprep normalization equivalence (non-ASCII space, mapped-to-nothing, fullwidth,
-        // combining diacritics, Hangul Jamo) and prohibited-character fallback.
-        let non_ascii_space = test_utf8_from_codepoints(&[0x61, 0x00A0, 0x62])?;
-        assert_eq!(
-            saslprep_for_scram(non_ascii_space.as_bytes()),
-            Some(b"a b".to_vec())
-        );
-        let mapped_to_nothing = test_utf8_from_codepoints(&[0x61, 0x00AD, 0x62])?;
-        assert_eq!(
-            saslprep_for_scram(mapped_to_nothing.as_bytes()),
-            Some(b"ab".to_vec())
-        );
-        let fullwidth = test_utf8_from_codepoints(&[0xFF21, 0xFF11])?;
-        assert_eq!(
-            saslprep_for_scram(fullwidth.as_bytes()),
-            Some(b"A1".to_vec())
-        );
-        let combining_e = test_utf8_from_codepoints(&[0x63, 0x61, 0x66, 0x65, 0x0301])?;
-        assert_eq!(
-            saslprep_for_scram(combining_e.as_bytes()),
-            Some("caf\u{00E9}".as_bytes().to_vec())
-        );
-        let hangul_jamo = test_utf8_from_codepoints(&[0x1100, 0x1161, 0x11A8])?;
-        assert_eq!(
-            saslprep_for_scram(hangul_jamo.as_bytes()),
-            Some("\u{AC01}".as_bytes().to_vec())
-        );
-        let bad_ctrl =
-            test_utf8_from_codepoints(&[0x62, 0x61, 0x64, 0x07, 0x63, 0x74, 0x72, 0x6C])?;
-        assert!(saslprep_for_scram(bad_ctrl.as_bytes()).is_none());
-        let priv_use =
-            test_utf8_from_codepoints(&[0x70, 0x72, 0x69, 0x76, 0xE000, 0x75, 0x73, 0x65])?;
-        assert!(saslprep_for_scram(priv_use.as_bytes()).is_none());
-        let non_char =
-            test_utf8_from_codepoints(&[0x6E, 0x6F, 0x6E, 0xFDD0, 0x63, 0x68, 0x61, 0x72])?;
-        assert!(saslprep_for_scram(non_char.as_bytes()).is_none());
-        let bad_fffe = test_utf8_from_codepoints(&[0x62, 0x61, 0x64, 0xFFFE, 0x63, 0x70])?;
-        assert!(saslprep_for_scram(bad_fffe.as_bytes()).is_none());
-        let bad_c7 = test_utf8_from_codepoints(&[0x62, 0x61, 0x64, 0x2FF0, 0x63, 0x37])?;
-        assert!(saslprep_for_scram(bad_c7.as_bytes()).is_none());
-        assert!(is_saslprep_prohibited('\u{00A0}'));
-
-        // Exhaustively exercise all NFKC compatibility decompositions and Latin combining rules.
-        let compat_in = test_utf8_from_codepoints(&[
-            0x00B2, 0x00B3, 0x00B9, 0x00AA, 0x00BA, 0x00B5, 0x2126, 0x212A, 0x212B, 0xFB00, 0xFB01,
-            0xFB02, 0xFB03, 0xFB04, 0xFB05, 0xFB06,
-        ])?;
-        let compat_expected = "231ao\u{03BC}\u{03A9}K\u{00C5}fffiflffifflstst";
-        assert_eq!(
-            saslprep_for_scram(compat_in.as_bytes()),
-            Some(compat_expected.as_bytes().to_vec())
-        );
-
-        let combining_pairs: &[(char, char, char)] = &[
-            ('A', '\u{0300}', '\u{00C0}'),
-            ('A', '\u{0301}', '\u{00C1}'),
-            ('A', '\u{0302}', '\u{00C2}'),
-            ('A', '\u{0303}', '\u{00C3}'),
-            ('A', '\u{0308}', '\u{00C4}'),
-            ('A', '\u{030A}', '\u{00C5}'),
-            ('C', '\u{0327}', '\u{00C7}'),
-            ('E', '\u{0300}', '\u{00C8}'),
-            ('E', '\u{0301}', '\u{00C9}'),
-            ('E', '\u{0302}', '\u{00CA}'),
-            ('E', '\u{0308}', '\u{00CB}'),
-            ('I', '\u{0300}', '\u{00CC}'),
-            ('I', '\u{0301}', '\u{00CD}'),
-            ('I', '\u{0302}', '\u{00CE}'),
-            ('I', '\u{0308}', '\u{00CF}'),
-            ('N', '\u{0303}', '\u{00D1}'),
-            ('O', '\u{0300}', '\u{00D2}'),
-            ('O', '\u{0301}', '\u{00D3}'),
-            ('O', '\u{0302}', '\u{00D4}'),
-            ('O', '\u{0303}', '\u{00D5}'),
-            ('O', '\u{0308}', '\u{00D6}'),
-            ('U', '\u{0300}', '\u{00D9}'),
-            ('U', '\u{0301}', '\u{00DA}'),
-            ('U', '\u{0302}', '\u{00DB}'),
-            ('U', '\u{0308}', '\u{00DC}'),
-            ('Y', '\u{0301}', '\u{00DD}'),
-            ('a', '\u{0300}', '\u{00E0}'),
-            ('a', '\u{0301}', '\u{00E1}'),
-            ('a', '\u{0302}', '\u{00E2}'),
-            ('a', '\u{0303}', '\u{00E3}'),
-            ('a', '\u{0308}', '\u{00E4}'),
-            ('a', '\u{030A}', '\u{00E5}'),
-            ('c', '\u{0327}', '\u{00E7}'),
-            ('e', '\u{0300}', '\u{00E8}'),
-            ('e', '\u{0301}', '\u{00E9}'),
-            ('e', '\u{0302}', '\u{00EA}'),
-            ('e', '\u{0308}', '\u{00EB}'),
-            ('i', '\u{0300}', '\u{00EC}'),
-            ('i', '\u{0301}', '\u{00ED}'),
-            ('i', '\u{0302}', '\u{00EE}'),
-            ('i', '\u{0308}', '\u{00EF}'),
-            ('n', '\u{0303}', '\u{00F1}'),
-            ('o', '\u{0300}', '\u{00F2}'),
-            ('o', '\u{0301}', '\u{00F3}'),
-            ('o', '\u{0302}', '\u{00F4}'),
-            ('o', '\u{0303}', '\u{00F5}'),
-            ('o', '\u{0308}', '\u{00F6}'),
-            ('u', '\u{0300}', '\u{00F9}'),
-            ('u', '\u{0301}', '\u{00FA}'),
-            ('u', '\u{0302}', '\u{00FB}'),
-            ('u', '\u{0308}', '\u{00FC}'),
-            ('y', '\u{0301}', '\u{00FD}'),
-            ('y', '\u{0308}', '\u{00FF}'),
-        ];
-        let mut combined_in = String::new();
-        let mut combined_out = String::new();
-        for &(base, mark, expected) in combining_pairs {
-            combined_in.push(base);
-            combined_in.push(mark);
-            combined_out.push(expected);
-        }
-        assert_eq!(
-            saslprep_for_scram(combined_in.as_bytes()),
-            Some(combined_out.as_bytes().to_vec())
-        );
-
-        // Exact ASCII boundary checks (0x1F prohibited, 0x20/0x7E allowed, 0x7F prohibited),
-        // non-BMP C.4 non-characters (U+1FFFE / U+1FFFF), and non-trivial Hangul Jamo L+V+T
-        // canonical composition where all offsets exceed 1.
-        let ascii_1f = test_utf8_from_codepoints(&[0x1F])?;
-        let ascii_20 = test_utf8_from_codepoints(&[0x20])?;
-        let ascii_7e = test_utf8_from_codepoints(&[0x7E])?;
-        let ascii_7f = test_utf8_from_codepoints(&[0x7F])?;
-        let non_bmp_1fffe = test_utf8_from_codepoints(&[0x61, 0x1FFFE, 0x62])?;
-        let non_bmp_1ffff = test_utf8_from_codepoints(&[0x61, 0x1FFFF, 0x62])?;
-        let hangul_lvt = test_utf8_from_codepoints(&[0x1102, 0x1164, 0x11AA])?;
-        assert_eq!(saslprep_for_scram(ascii_1f.as_bytes()), None);
-        assert_eq!(saslprep_for_scram(ascii_20.as_bytes()), Some(b" ".to_vec()));
-        assert_eq!(saslprep_for_scram(ascii_7e.as_bytes()), Some(b"~".to_vec()));
-        assert_eq!(saslprep_for_scram(ascii_7f.as_bytes()), None);
-        assert_eq!(saslprep_for_scram(non_bmp_1fffe.as_bytes()), None);
-        assert_eq!(saslprep_for_scram(non_bmp_1ffff.as_bytes()), None);
-        assert_eq!(
-            saslprep_for_scram(hangul_lvt.as_bytes()),
-            Some("\u{B0EF}".as_bytes().to_vec())
-        );
-
-        // ScramClient derives identical proof for SASLprep-equivalent passwords, falls back to raw
-        // password bytes on prohibited characters, and rejects mismatched server signatures.
+        // SupportedNotUsed (`y,,`) header and mismatched server signature scrub both expected
+        // signature and decoded verifier on error.
         let fixed_nonce = runtime_test_ascii(16);
         let fixed_server_nonce = format!("{fixed_nonce}{}", runtime_test_ascii(12));
         let fixed_sf = format!("r={fixed_server_nonce},s={min_salt_b64},i=4096");
-        let pw_plain =
-            test_utf8_from_codepoints(&[0x41, 0x20, 0x62, 0x20, 0x63, 0x61, 0x66, 0x00E9])?;
-        let pw_unicode = test_utf8_from_codepoints(&[
-            0xFF21, 0x00A0, 0x62, 0x00AD, 0x20, 0x63, 0x61, 0x66, 0x65, 0x0301,
-        ])?;
-        let mut c_plain = ScramClient::with_nonce(
+        let mut c_y = ScramClient::with_nonce(
             "user",
-            ScramSecret::new(&pw_plain)?,
+            ScramSecret::new(&pw)?,
             ScramChannelBinding::SupportedNotUsed,
-            fixed_nonce.clone(),
-        )?;
-        let mut c_unicode = ScramClient::with_nonce(
-            "user",
-            ScramSecret::new(&pw_unicode)?,
-            ScramChannelBinding::SupportedNotUsed,
-            fixed_nonce.clone(),
-        )?;
-        assert!(c_plain.client_first_message().starts_with("y,,"));
-        let fin_plain = c_plain.process_server_first(&fixed_sf)?;
-        let fin_unicode = c_unicode.process_server_first(&fixed_sf)?;
-        assert!(fin_plain.starts_with("c=eSws,"));
-        assert_eq!(fin_plain, fin_unicode);
-
-        let mut c_raw_fallback = ScramClient::with_nonce(
-            "user",
-            ScramSecret::new(&priv_use)?,
-            ScramChannelBinding::None,
             fixed_nonce,
         )?;
-        let _ = c_raw_fallback.process_server_first(&fixed_sf)?;
+        assert!(c_y.client_first_message().starts_with("y,,"));
+        let fin_y = c_y.process_server_first(&fixed_sf)?;
+        assert!(fin_y.starts_with("c=eSws,"));
         let wrong_sig = format!("v={}", encode_base64(&[0u8; 32]));
+        TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
         assert!(matches!(
-            c_raw_fallback.verify_server_final(&wrong_sig),
+            c_y.verify_server_final(&wrong_sig),
             Err(PgStoreError::AuthenticationFailed(_))
         ));
+        let (vf_calls, vf_bytes) = TEST_SCRUB_STATS.with(core::cell::Cell::get);
+        assert_eq!((vf_calls, vf_bytes), (2, 64));
+
+        // Short-salt error path scrubs decoded salt bytes via ScrubVec Drop.
+        let mut short_salt_client = ScramClient::with_nonce(
+            "user",
+            ScramSecret::new(&pw)?,
+            ScramChannelBinding::None,
+            nonce,
+        )?;
+        TEST_SCRUB_STATS.with(|s| s.set((0, 0)));
+        assert!(
+            short_salt_client
+                .process_server_first(&format!("r={server_nonce},s={short_salt},i=4096"))
+                .is_err()
+        );
+        assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 7));
         Ok(())
     }
 }
