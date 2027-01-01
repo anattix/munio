@@ -195,6 +195,19 @@ pub enum SpnegoNegState {
     RequestMic,
 }
 
+/// Classified RFC 4178 SPNEGO or RFC 4121 Kerberos v5 GSS-API `Negotiate` token kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NegotiateTokenKind {
+    /// Client-initiator RFC 4178 SPNEGO `NegTokenInit` (`0x60` GSS-API wrapper + SPNEGO OID).
+    SpnegoNegTokenInit,
+    /// RFC 4178 SPNEGO `NegTokenResp` (`0xA1` wrapper) carrying an optional `negState`.
+    SpnegoNegTokenResp(Option<SpnegoNegState>),
+    /// Direct client-initiator RFC 4121 Kerberos v5 GSS-API `AP-REQ` (`TOK_ID 0x01 0x00`).
+    KerberosApReq,
+    /// Direct server mutual-auth RFC 4121 Kerberos v5 GSS-API `AP-REP` (`TOK_ID 0x02 0x00`).
+    KerberosApRep,
+}
+
 /// Optional JEA (Just Enough Administration) constrained PowerShell endpoint policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JeaEndpointPolicy {
@@ -541,19 +554,19 @@ fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<Option<SpnegoNegState>,
     Ok(neg_state)
 }
 
-/// Validate decoded binary bytes of an HTTP `Negotiate` token (client or server) and return the
-/// parsed [`SpnegoNegState`] if the token is a SPNEGO `NegTokenResp`:
+/// Classify and validate decoded binary bytes of an HTTP `Negotiate` token (client or server):
 /// - rejects raw `NTLMSSP\0` payloads and NTLM SPNEGO OIDs (`LIM-WINRM-LEGACY-MECH`);
 /// - requires canonical DER outer framing starting with `0x60` (`APPLICATION [0]` GSS-API token
-///   carrying a valid Kerberos-only SPNEGO `NegTokenInit`, Kerberos v5, or Microsoft Kerberos v5
-///   OID) or `0xA1` (canonical SPNEGO `NegTokenResp` with Kerberos-only `supportedMech` and valid
-///   `negState`).
+///   carrying a valid Kerberos-only SPNEGO `NegTokenInit`, or a direct Kerberos v5 / Microsoft
+///   Kerberos v5 RFC 4121 §4.1 `AP-REQ` `[0x01, 0x00]` or `AP-REP` `[0x02, 0x00]` with non-empty
+///   inner ASN.1 body) or `0xA1` (canonical SPNEGO `NegTokenResp` with Kerberos-only
+///   `supportedMech` and valid `negState`).
 ///
 /// # Errors
 ///
 /// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
-/// [`WinRmError::AuthFailed`] if the DER structure or OID is invalid.
-pub fn inspect_spnego_neg_state(token: &[u8]) -> Result<Option<SpnegoNegState>, WinRmError> {
+/// [`WinRmError::AuthFailed`] if the DER structure, OID, or Kerberos `TOK_ID` is invalid.
+pub fn classify_negotiate_token(token: &[u8]) -> Result<NegotiateTokenKind, WinRmError> {
     if token.is_empty() {
         return Err(WinRmError::AuthFailed("empty Negotiate token"));
     }
@@ -580,61 +593,212 @@ pub fn inspect_spnego_neg_state(token: &[u8]) -> Result<Option<SpnegoNegState>, 
             let oid_tlv = &body[..oid_len];
             if oid_tlv == SPNEGO_OID_DER {
                 validate_spnego_neg_token_init(after_oid)?;
-                Ok(None)
+                Ok(NegotiateTokenKind::SpnegoNegTokenInit)
             } else if oid_tlv == KRB5_OID_DER || oid_tlv == MS_KRB5_OID_DER {
-                if after_oid.is_empty() {
+                let Some((&tok_hi, &tok_lo)) = after_oid.first().zip(after_oid.get(1)) else {
+                    return Err(WinRmError::AuthFailed(
+                        "Kerberos v5 GSS-API token missing RFC 4121 TOK_ID",
+                    ));
+                };
+                if after_oid.len() < 3 {
                     return Err(WinRmError::AuthFailed(
                         "Kerberos v5 GSS-API token has empty inner payload",
                     ));
                 }
-                Ok(None)
+                match [tok_hi, tok_lo] {
+                    [0x01, 0x00] => Ok(NegotiateTokenKind::KerberosApReq),
+                    [0x02, 0x00] => Ok(NegotiateTokenKind::KerberosApRep),
+                    _ => Err(WinRmError::AuthFailed(
+                        "Kerberos v5 GSS-API token carries unsupported RFC 4121 TOK_ID",
+                    )),
+                }
             } else {
                 Err(WinRmError::AuthFailed(
                     "Negotiate GSS-API token must carry SPNEGO or Kerberos v5 OID",
                 ))
             }
         }
-        0xA1 => validate_spnego_neg_token_resp(body),
+        0xA1 => Ok(NegotiateTokenKind::SpnegoNegTokenResp(
+            validate_spnego_neg_token_resp(body)?,
+        )),
         _ => Err(WinRmError::AuthFailed(
             "Negotiate token must be a DER GSS-API (0x60) or SPNEGO NegTokenResp (0xA1) element",
         )),
     }
 }
 
-fn validate_negotiate_token_bytes(token: &[u8]) -> Result<(), WinRmError> {
-    let _ = inspect_spnego_neg_state(token)?;
-    Ok(())
-}
-
-/// Validate a server `WWW-Authenticate` header from an HTTP `401` challenge or `200`
-/// mutual-authentication response.
-///
-/// Returns:
-/// - `Ok(None)` when the server offered bare `Negotiate` (prompting an initial token);
-/// - `Ok(Some(bytes))` when the server returned a validated `Negotiate <base64>` token.
+/// Validate decoded binary bytes of an HTTP `Negotiate` token (client or server) and return the
+/// parsed [`SpnegoNegState`] if the token is a SPNEGO `NegTokenResp`.
 ///
 /// # Errors
 ///
-/// Returns [`WinRmError::LegacyMechanismRefused`] if a `Negotiate` token embeds NTLM data or if
-/// the server offered only prohibited legacy schemes (`NTLM`, `Basic`, `Digest`, `CredSSP`), or
-/// [`WinRmError::AuthFailed`] if the header is malformed or does not offer `Negotiate`.
-/// Validate a server `WWW-Authenticate` header, scanning **every** comma-separated challenge entry
-/// before returning.
+/// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
+/// [`WinRmError::AuthFailed`] if the DER structure, OID, or Kerberos `TOK_ID` is invalid.
+pub fn inspect_spnego_neg_state(token: &[u8]) -> Result<Option<SpnegoNegState>, WinRmError> {
+    match classify_negotiate_token(token)? {
+        NegotiateTokenKind::SpnegoNegTokenResp(state) => Ok(state),
+        NegotiateTokenKind::SpnegoNegTokenInit
+        | NegotiateTokenKind::KerberosApReq
+        | NegotiateTokenKind::KerberosApRep => Ok(None),
+    }
+}
+
+/// Enforce server-response `Negotiate` token direction and RFC 4178 §4.2.2 `negState` semantics
+/// on an HTTP `401` continuation (`is_completion == false`) or HTTP `200` mutual-authentication
+/// completion (`is_completion == true`).
 ///
-/// Co-advertised non-`Negotiate` schemes (such as `Negotiate, Basic realm="..."` commonly emitted
-/// by Windows HTTP.sys / WinRM listeners) are tracked strictly to classify legacy-only servers
-/// when `Negotiate` is absent; co-advertisement never causes a non-`Negotiate` scheme to be
-/// selected. Multiple token-bearing `Negotiate <token>` entries are rejected as ambiguous.
+/// - Rejects client-initiator tokens (`SpnegoNegTokenInit`, `KerberosApReq`) on both HTTP `401`
+///   and HTTP `200`.
+/// - On HTTP `401` (`is_completion == false`), rejects `KerberosApRep`, `AcceptCompleted`,
+///   `Reject`, and an omitted `negState` on the first server token reply.
+/// - On HTTP `200` (`is_completion == true`), admits `SpnegoNegTokenResp(Some(AcceptCompleted))`,
+///   `SpnegoNegTokenResp(None)` only after an earlier server reply (`!is_first_server_reply`),
+///   and `KerberosApRep`, rejecting incomplete/rejected states and a first-reply omitted
+///   `negState`.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM is detected, or
+/// [`WinRmError::AuthFailed`] if the token kind or `negState` is invalid for the HTTP status and
+/// negotiation round.
+pub fn validate_server_negotiate_response_token(
+    token: &[u8],
+    is_first_server_reply: bool,
+    is_completion: bool,
+) -> Result<NegotiateTokenKind, WinRmError> {
+    let kind = classify_negotiate_token(token)?;
+    if is_completion {
+        match kind {
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
+            | NegotiateTokenKind::KerberosApRep => Ok(kind),
+            NegotiateTokenKind::SpnegoNegTokenResp(None) if !is_first_server_reply => Ok(kind),
+            NegotiateTokenKind::SpnegoNegTokenResp(None) => Err(WinRmError::AuthFailed(
+                "first server SPNEGO NegTokenResp in HTTP 200 missing required negState",
+            )),
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::Reject)) => {
+                Err(WinRmError::AuthFailed(
+                    "winrm peer returned SPNEGO reject negState in HTTP 200 mutual auth header",
+                ))
+            }
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(
+                SpnegoNegState::AcceptIncomplete | SpnegoNegState::RequestMic,
+            )) => Err(WinRmError::AuthFailed(
+                "winrm peer returned incomplete SPNEGO negState in HTTP 200 mutual auth header",
+            )),
+            NegotiateTokenKind::SpnegoNegTokenInit | NegotiateTokenKind::KerberosApReq => {
+                Err(WinRmError::AuthFailed(
+                    "winrm peer returned client-initiator Negotiate token in HTTP 200 mutual auth header",
+                ))
+            }
+        }
+    } else {
+        match kind {
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(
+                SpnegoNegState::AcceptIncomplete | SpnegoNegState::RequestMic,
+            )) => Ok(kind),
+            NegotiateTokenKind::SpnegoNegTokenResp(None) if !is_first_server_reply => Ok(kind),
+            NegotiateTokenKind::SpnegoNegTokenResp(None) => Err(WinRmError::AuthFailed(
+                "first server SPNEGO NegTokenResp in HTTP 401 missing required negState",
+            )),
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::Reject)) => {
+                Err(WinRmError::AuthFailed(
+                    "winrm peer returned SPNEGO reject negState in HTTP 401 challenge",
+                ))
+            }
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted)) => {
+                Err(WinRmError::AuthFailed(
+                    "winrm peer returned SPNEGO accept-completed negState in HTTP 401 challenge",
+                ))
+            }
+            NegotiateTokenKind::SpnegoNegTokenInit
+            | NegotiateTokenKind::KerberosApReq
+            | NegotiateTokenKind::KerberosApRep => Err(WinRmError::AuthFailed(
+                "winrm peer returned non-continuation Negotiate token in HTTP 401 challenge",
+            )),
+        }
+    }
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Split an RFC 9110 §11.6.1 `WWW-Authenticate` header on commas strictly outside double-quoted
+/// strings, honoring backslash `quoted-pair` escapes inside quoted strings and rejecting
+/// unterminated quotes or truncated escapes.
+fn split_www_authenticate_segments(header: &str) -> Result<Vec<&str>, WinRmError> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut iter = header.bytes().enumerate();
+    while let Some((idx, b)) = iter.next() {
+        if in_quotes {
+            if b == b'\\' {
+                if iter.next().is_none() {
+                    return Err(WinRmError::AuthFailed(
+                        "WWW-Authenticate header contains truncated quoted-pair escape",
+                    ));
+                }
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            segments.push(&header[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if in_quotes {
+        return Err(WinRmError::AuthFailed(
+            "WWW-Authenticate header contains unterminated quoted string",
+        ));
+    }
+    segments.push(&header[start..]);
+    Ok(segments)
+}
+
+/// Validate a server `WWW-Authenticate` header from an HTTP `401` challenge or `200`
+/// mutual-authentication response, parsing every RFC 9110 §11.6.1 challenge outside quoted
+/// strings before returning.
+///
+/// Returns:
+/// - `Ok(None)` when the server offered bare `Negotiate` (prompting an initial token);
+/// - `Ok(Some(secret))` when the server returned a validated `Negotiate <base64>` token inside a
+///   redacting, zeroizing [`SecretVec`].
+///
+/// Co-advertised non-`Negotiate` schemes (such as `Negotiate, Basic realm="corp, Negotiate"`
+/// commonly emitted by Windows HTTP.sys / WinRM listeners) are tracked strictly to classify
+/// legacy-only servers when `Negotiate` is absent; co-advertisement never causes a non-`Negotiate`
+/// scheme to be selected. Multiple token-bearing `Negotiate <token>` entries are rejected as
+/// ambiguous.
 ///
 /// # Errors
 ///
 /// Returns [`WinRmError::LegacyMechanismRefused`] if a `Negotiate` token carries NTLM bytes or
 /// the server offered only prohibited legacy schemes (`NTLM`, `Basic`, `Digest`, `CredSSP`), or
-/// [`WinRmError::AuthFailed`] if the header is malformed, contains multiple `Negotiate` tokens,
-/// or does not offer `Negotiate`.
+/// [`WinRmError::AuthFailed`] if the header is malformed, contains unterminated quotes, contains
+/// multiple `Negotiate` tokens, or does not offer `Negotiate`.
 pub fn validate_www_authenticate_challenge(
     www_authenticate: &str,
-) -> Result<Option<Vec<u8>>, WinRmError> {
+) -> Result<Option<SecretVec>, WinRmError> {
     if www_authenticate.is_empty() || www_authenticate.len() > MAX_AUTH_HEADER_BYTES {
         return Err(WinRmError::AuthFailed(
             "WWW-Authenticate header is empty or oversized",
@@ -645,18 +809,42 @@ pub fn validate_www_authenticate_challenge(
             "WWW-Authenticate header contains illegal control bytes",
         ));
     }
+    let segments = split_www_authenticate_segments(www_authenticate)?;
+    let mut saw_any_scheme = false;
     let mut saw_legacy = false;
     let mut saw_bare_negotiate = false;
     let mut negotiate_token: Option<SecretVec> = None;
-    for raw_part in www_authenticate.split(',') {
+    for raw_part in segments {
         let part = raw_part.trim_matches([' ', '\t']);
         if part.is_empty() {
             continue;
         }
-        let (scheme, rest) = match part.split_once(' ') {
-            Some((s, r)) => (s, r.trim_matches([' ', '\t'])),
-            None => (part, ""),
-        };
+        let tok_end = part.bytes().take_while(|&b| is_http_tchar(b)).count();
+        if tok_end == 0 {
+            return Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header contains invalid auth-scheme token",
+            ));
+        }
+        let head = &part[..tok_end];
+        let after_head = &part[tok_end..];
+        let trimmed_after = after_head.trim_start_matches([' ', '\t']);
+        if trimmed_after.starts_with('=') {
+            // RFC 9110 §11.6.1 `auth-param` continuation belonging to the preceding challenge.
+            if !saw_any_scheme {
+                return Err(WinRmError::AuthFailed(
+                    "WWW-Authenticate header contains auth-param without preceding scheme",
+                ));
+            }
+            continue;
+        }
+        if !after_head.is_empty() && after_head.len() == trimmed_after.len() {
+            return Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header has malformed auth-scheme delimiter",
+            ));
+        }
+        saw_any_scheme = true;
+        let scheme = head;
+        let rest = trimmed_after;
         if scheme.eq_ignore_ascii_case("negotiate") {
             if rest.is_empty() {
                 saw_bare_negotiate = true;
@@ -675,7 +863,7 @@ pub fn validate_www_authenticate_challenge(
             let decoded = decode_base64_secret(rest).map_err(|_| {
                 WinRmError::AuthFailed("WWW-Authenticate Negotiate token is not valid base64")
             })?;
-            validate_negotiate_token_bytes(decoded.as_slice())?;
+            let _ = classify_negotiate_token(decoded.as_slice())?;
             negotiate_token = Some(decoded);
             continue;
         }
@@ -684,7 +872,7 @@ pub fn validate_www_authenticate_challenge(
         }
     }
     if let Some(token) = negotiate_token {
-        return Ok(Some(token.as_slice().to_vec()));
+        return Ok(Some(token));
     }
     if saw_bare_negotiate {
         return Ok(None);
@@ -700,13 +888,13 @@ pub fn validate_www_authenticate_challenge(
 }
 
 /// Validate a server `WWW-Authenticate` mutual-authentication header and require a concrete
-/// decoded `Negotiate` response token.
+/// decoded `Negotiate` response token wrapped in a zeroizing [`SecretVec`].
 ///
 /// # Errors
 ///
 /// Returns [`WinRmError::LegacyMechanismRefused`] on NTLM/legacy mechanisms or
 /// [`WinRmError::AuthFailed`] if no concrete `Negotiate <token>` payload was returned.
-pub fn validate_server_negotiate_token(www_authenticate: &str) -> Result<Vec<u8>, WinRmError> {
+pub fn validate_server_negotiate_token(www_authenticate: &str) -> Result<SecretVec, WinRmError> {
     match validate_www_authenticate_challenge(www_authenticate)? {
         Some(token) => Ok(token),
         None => Err(WinRmError::AuthFailed(
@@ -771,7 +959,14 @@ impl AuthHeader {
         let decoded = decode_base64_secret(param).map_err(|_| {
             WinRmError::AuthFailed("Negotiate Authorization token is not valid base64")
         })?;
-        validate_negotiate_token_bytes(decoded.as_slice())?;
+        if matches!(
+            classify_negotiate_token(decoded.as_slice())?,
+            NegotiateTokenKind::KerberosApRep
+        ) {
+            return Err(WinRmError::AuthFailed(
+                "Negotiate Authorization header must not carry a server Kerberos AP-REP token",
+            ));
+        }
         Ok(Self { value: secret })
     }
 
@@ -919,16 +1114,23 @@ mod tests {
     }
 
     fn sample_krb5_init_token() -> Vec<u8> {
-        let mut out = vec![0x60, 13];
+        let mut out = vec![0x60, 16];
         out.extend_from_slice(&KRB5_OID_DER);
-        out.extend_from_slice(&[0x01, 0x00]);
+        out.extend_from_slice(&[0x01, 0x00, 0x6E, 0x01, 0x00]);
         out
     }
 
     fn sample_ms_krb5_init_token() -> Vec<u8> {
-        let mut out = vec![0x60, 13];
+        let mut out = vec![0x60, 16];
         out.extend_from_slice(&MS_KRB5_OID_DER);
-        out.extend_from_slice(&[0x01, 0x00]);
+        out.extend_from_slice(&[0x01, 0x00, 0x6E, 0x01, 0x00]);
+        out
+    }
+
+    fn sample_krb5_ap_rep_token() -> Vec<u8> {
+        let mut out = vec![0x60, 16];
+        out.extend_from_slice(&KRB5_OID_DER);
+        out.extend_from_slice(&[0x02, 0x00, 0x6F, 0x01, 0x00]);
         out
     }
 
@@ -1236,6 +1438,15 @@ mod tests {
             assert_eq!(format!("{hdr:?}"), "AuthHeader([REDACTED])");
         }
 
+        // Server-only Kerberos AP-REP is rejected in outbound client Authorization headers.
+        assert!(matches!(
+            AuthHeader::new(format!(
+                "Negotiate {}",
+                encode_base64_strict(&sample_krb5_ap_rep_token())
+            )),
+            Err(WinRmError::AuthFailed(_))
+        ));
+
         // Exact boundary checks for validate_kerberos_field and JeaEndpointPolicy::constrained.
         let exact_krb_256 = "A".repeat(MAX_KERBEROS_FIELD_LEN);
         let over_krb_257 = "A".repeat(MAX_KERBEROS_FIELD_LEN + 1);
@@ -1254,31 +1465,72 @@ mod tests {
     fn www_authenticate_challenge_and_default_provider_methods() -> Result<(), WinRmError> {
         let resp = sample_spnego_resp_token();
         let resp_b64 = encode_base64_strict(&resp);
-        assert_eq!(validate_www_authenticate_challenge("Negotiate")?, None);
+        assert!(validate_www_authenticate_challenge("Negotiate")?.is_none());
+        assert!(validate_www_authenticate_challenge("Basic realm=\"x\", Negotiate")?.is_none());
         assert_eq!(
-            validate_www_authenticate_challenge("Basic realm=\"x\", Negotiate")?,
-            None
-        );
-        assert_eq!(
-            validate_www_authenticate_challenge(&format!("Negotiate {resp_b64}"))?,
-            Some(resp.clone())
+            validate_www_authenticate_challenge(&format!("Negotiate {resp_b64}"))?
+                .as_ref()
+                .map(SecretVec::as_slice),
+            Some(resp.as_slice())
         );
         // Co-advertised Basic alongside Negotiate token is explicitly permitted (never selected);
         // duplicate token-bearing Negotiate challenges MUST be rejected after full scan.
         assert_eq!(
             validate_www_authenticate_challenge(&format!(
                 "Negotiate {resp_b64}, Basic realm=\"x\""
-            ))?,
-            Some(resp.clone())
+            ))?
+            .as_ref()
+            .map(SecretVec::as_slice),
+            Some(resp.as_slice())
         );
         assert_eq!(
             validate_www_authenticate_challenge(&format!(
                 "Negotiate {resp_b64}, Negotiate {resp_b64}"
-            )),
-            Err(WinRmError::AuthFailed(
+            ))
+            .err(),
+            Some(WinRmError::AuthFailed(
                 "WWW-Authenticate header contains multiple Negotiate tokens"
             ))
         );
+        // RFC 9110 §11.6.1 quoted-string-aware challenge parsing: commas and `Negotiate` inside
+        // quoted params or as auth-params must not spoof a Negotiate scheme; escaped `\"` and
+        // `\\` inside quoted strings are respected; unterminated quotes / truncated escapes fail.
+        assert!(matches!(
+            validate_www_authenticate_challenge("Basic realm=\"corp, Negotiate\""),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            validate_www_authenticate_challenge("Basic realm=\"corp\\\" , Negotiate\""),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            validate_www_authenticate_challenge("Digest realm=\"a, b\", Negotiate=\"fake\""),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        assert!(validate_www_authenticate_challenge("Basic realm=\"a\\\\\", Negotiate")?.is_none());
+        assert_eq!(
+            validate_www_authenticate_challenge(&format!(
+                "Digest realm=\"a, Negotiate\", qop=\"auth, auth-int\", Negotiate {resp_b64}"
+            ))?
+            .as_ref()
+            .map(SecretVec::as_slice),
+            Some(resp.as_slice())
+        );
+        for bad_quoted in [
+            "Basic realm=\"unterminated",
+            "Basic realm=\"trailing-escape\\",
+            "Negotiate=\"orphan\"",
+            "Negotiate\"bad\"",
+            "\"bad-scheme\"",
+        ] {
+            assert!(
+                matches!(
+                    validate_www_authenticate_challenge(bad_quoted),
+                    Err(WinRmError::AuthFailed(_))
+                ),
+                "expected AuthFailed for malformed WWW-Authenticate {bad_quoted:?}"
+            );
+        }
         // Partially valid base64 followed by invalid quad fails cleanly with zeroized buffer.
         assert!(matches!(
             AuthHeader::new(String::from("Negotiate Zm9v!!!!")),
@@ -1288,10 +1540,8 @@ mod tests {
             validate_www_authenticate_challenge("Negotiate Zm9v!!!!"),
             Err(WinRmError::AuthFailed(_))
         ));
-        assert_eq!(
-            validate_server_negotiate_token(&format!("Negotiate {resp_b64}"))?,
-            resp
-        );
+        let validated_srv = validate_server_negotiate_token(&format!("Negotiate {resp_b64}"))?;
+        assert_eq!(validated_srv.as_slice(), resp.as_slice());
         assert!(matches!(
             validate_server_negotiate_token("Negotiate"),
             Err(WinRmError::AuthFailed(_))
@@ -1309,8 +1559,8 @@ mod tests {
         ));
         // Exact WWW-Authenticate empty, MAX_AUTH_HEADER_BYTES, and control-byte boundaries.
         assert_eq!(
-            validate_www_authenticate_challenge(""),
-            Err(WinRmError::AuthFailed(
+            validate_www_authenticate_challenge("").err(),
+            Some(WinRmError::AuthFailed(
                 "WWW-Authenticate header is empty or oversized"
             ))
         );
@@ -1318,30 +1568,30 @@ mod tests {
             "Negotiate{}",
             ",".repeat(MAX_AUTH_HEADER_BYTES - "Negotiate".len())
         );
-        assert_eq!(validate_www_authenticate_challenge(&exact_www)?, None);
+        assert!(validate_www_authenticate_challenge(&exact_www)?.is_none());
         let over_www_1 = format!("{exact_www},");
         assert_eq!(
-            validate_www_authenticate_challenge(&over_www_1),
-            Err(WinRmError::AuthFailed(
+            validate_www_authenticate_challenge(&over_www_1).err(),
+            Some(WinRmError::AuthFailed(
                 "WWW-Authenticate header is empty or oversized"
             ))
         );
         let over_www_2 = format!("{exact_www},,");
         assert_eq!(
-            validate_www_authenticate_challenge(&over_www_2),
-            Err(WinRmError::AuthFailed(
+            validate_www_authenticate_challenge(&over_www_2).err(),
+            Some(WinRmError::AuthFailed(
                 "WWW-Authenticate header is empty or oversized"
             ))
         );
         assert_eq!(
-            validate_www_authenticate_challenge("Negotiate\x01"),
-            Err(WinRmError::AuthFailed(
+            validate_www_authenticate_challenge("Negotiate\x01").err(),
+            Some(WinRmError::AuthFailed(
                 "WWW-Authenticate header contains illegal control bytes"
             ))
         );
         assert_eq!(
-            validate_www_authenticate_challenge("Negotiate\x7F"),
-            Err(WinRmError::AuthFailed(
+            validate_www_authenticate_challenge("Negotiate\x7F").err(),
+            Some(WinRmError::AuthFailed(
                 "WWW-Authenticate header contains illegal control bytes"
             ))
         );
@@ -1464,8 +1714,21 @@ mod tests {
             None
         );
 
-        // 2. Direct Kerberos v5 & MS Kerberos v5 GSS-API 0x60 tokens (valid non-empty, invalid empty).
+        // 2. Direct Kerberos v5 & MS Kerberos v5 GSS-API 0x60 tokens (exact 3-byte TOK_ID+body
+        //    minimum accepted; 2-byte TOK_ID without body or empty payload rejected).
         for krb_oid in [KRB5_OID_DER, MS_KRB5_OID_DER] {
+            let mut min_ok_tok = krb_oid.to_vec();
+            min_ok_tok.extend_from_slice(&[0x01, 0x00, 0x6E]);
+            assert_eq!(
+                classify_negotiate_token(&tlv(0x60, &min_ok_tok))?,
+                NegotiateTokenKind::KerberosApReq
+            );
+            let mut tok_id_only = krb_oid.to_vec();
+            tok_id_only.extend_from_slice(&[0x01, 0x00]);
+            assert!(matches!(
+                classify_negotiate_token(&tlv(0x60, &tok_id_only)),
+                Err(WinRmError::AuthFailed(_))
+            ));
             let mut ok_tok = krb_oid.to_vec();
             ok_tok.extend_from_slice(&[0x01, 0x00, 0x6E, 0x01, 0x00]);
             assert_eq!(inspect_spnego_neg_state(&tlv(0x60, &ok_tok))?, None);
@@ -1687,6 +1950,94 @@ mod tests {
             validate_kerberos_mech_oid(&NTLMSSP_OID_DER),
             Err(WinRmError::LegacyMechanismRefused(_))
         ));
+
+        // 7. Token classification & server-response direction / RFC 4178 §4.2.2 negState checks.
+        let init_tok = sample_spnego_init_token();
+        let ap_req_tok = sample_krb5_init_token();
+        let ap_rep_tok = sample_krb5_ap_rep_token();
+        let resp_complete = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x00])));
+        let resp_incomplete = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x01])));
+        let resp_reject = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x02])));
+        let resp_mic = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x03])));
+        let resp_no_state = spnego_resp(&tlv(0xA2, &tlv(0x04, &[0xDE, 0xAD])));
+
+        assert_eq!(
+            classify_negotiate_token(&init_tok)?,
+            NegotiateTokenKind::SpnegoNegTokenInit
+        );
+        assert_eq!(
+            classify_negotiate_token(&ap_req_tok)?,
+            NegotiateTokenKind::KerberosApReq
+        );
+        assert_eq!(
+            classify_negotiate_token(&ap_rep_tok)?,
+            NegotiateTokenKind::KerberosApRep
+        );
+        // Truncated Kerberos TOK_ID, empty body after TOK_ID, and unsupported KRB-ERROR TOK_ID
+        // (`0x03 0x00`) fail closed.
+        for bad_krb_tail in [
+            &[0x01u8][..],
+            &[0x01, 0x00][..],
+            &[0x02, 0x00][..],
+            &[0x03, 0x00, 0x7E, 0x01, 0x00][..],
+        ] {
+            let mut body = KRB5_OID_DER.to_vec();
+            body.extend_from_slice(bad_krb_tail);
+            assert!(matches!(
+                classify_negotiate_token(&tlv(0x60, &body)),
+                Err(WinRmError::AuthFailed(_))
+            ));
+        }
+
+        // HTTP 401 (is_completion = false)
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_incomplete, true, false)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptIncomplete))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_mic, true, false)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::RequestMic))
+        );
+        assert!(validate_server_negotiate_response_token(&resp_no_state, true, false).is_err());
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_no_state, false, false)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(None)
+        );
+        for bad_401 in [
+            &init_tok,
+            &ap_req_tok,
+            &ap_rep_tok,
+            &resp_complete,
+            &resp_reject,
+        ] {
+            assert!(validate_server_negotiate_response_token(bad_401, true, false).is_err());
+            assert!(validate_server_negotiate_response_token(bad_401, false, false).is_err());
+        }
+
+        // HTTP 200 (is_completion = true)
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_complete, true, true)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&ap_rep_tok, true, true)?,
+            NegotiateTokenKind::KerberosApRep
+        );
+        assert!(validate_server_negotiate_response_token(&resp_no_state, true, true).is_err());
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_no_state, false, true)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(None)
+        );
+        for bad_200 in [
+            &init_tok,
+            &ap_req_tok,
+            &resp_incomplete,
+            &resp_mic,
+            &resp_reject,
+        ] {
+            assert!(validate_server_negotiate_response_token(bad_200, true, true).is_err());
+            assert!(validate_server_negotiate_response_token(bad_200, false, true).is_err());
+        }
         Ok(())
     }
 }

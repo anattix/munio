@@ -367,8 +367,8 @@ pub(crate) fn parse_document_with_budget(
         element_count: 0,
         declared_ns_bytes: 0,
         retained_bytes: 0,
-        ns_intern: Vec::new(),
-        active_ns: Vec::new(),
+        ns_intern: BTreeMap::new(),
+        active_ns: BTreeMap::new(),
     };
     if matches!(
         input,
@@ -451,8 +451,8 @@ struct XmlParser<'a> {
     element_count: usize,
     declared_ns_bytes: usize,
     retained_bytes: usize,
-    ns_intern: Vec<(String, Arc<str>)>,
-    active_ns: Vec<(String, Arc<str>)>,
+    ns_intern: BTreeMap<String, Arc<str>>,
+    active_ns: BTreeMap<String, Arc<str>>,
 }
 
 impl<'a> XmlParser<'a> {
@@ -461,25 +461,15 @@ impl<'a> XmlParser<'a> {
     }
 
     fn active_ns_get(&self, prefix: &str) -> Option<&Arc<str>> {
-        self.active_ns
-            .iter()
-            .find(|(k, _)| k == prefix)
-            .map(|(_, v)| v)
+        self.active_ns.get(prefix)
     }
 
     fn active_ns_set(&mut self, prefix: String, uri: Arc<str>) -> Option<Arc<str>> {
-        if let Some((_, slot)) = self.active_ns.iter_mut().find(|(k, _)| *k == prefix) {
-            return Some(std::mem::replace(slot, uri));
-        }
-        self.active_ns.push((prefix, uri));
-        None
+        self.active_ns.insert(prefix, uri)
     }
 
     fn active_ns_remove(&mut self, prefix: &str) -> Option<Arc<str>> {
-        self.active_ns
-            .iter()
-            .position(|(k, _)| k == prefix)
-            .map(|idx| self.active_ns.swap_remove(idx).1)
+        self.active_ns.remove(prefix)
     }
 
     fn charge_retained_bytes(&mut self, added: usize) -> Result<(), WinRmError> {
@@ -508,12 +498,12 @@ impl<'a> XmlParser<'a> {
             }
             self.declared_ns_bytes = next_declared;
         }
-        if let Some((_, existing)) = self.ns_intern.iter().find(|(k, _)| k == uri) {
+        if let Some(existing) = self.ns_intern.get(uri) {
             return Ok(Arc::clone(existing));
         }
         self.charge_retained_bytes(uri.len())?;
         let shared: Arc<str> = Arc::from(uri);
-        self.ns_intern.push((uri.to_owned(), Arc::clone(&shared)));
+        self.ns_intern.insert(uri.to_owned(), Arc::clone(&shared));
         Ok(shared)
     }
 
@@ -735,8 +725,8 @@ impl<'a> XmlParser<'a> {
             element_count: 0,
             declared_ns_bytes: 0,
             retained_bytes: 0,
-            ns_intern: Vec::new(),
-            active_ns: Vec::new(),
+            ns_intern: BTreeMap::new(),
+            active_ns: BTreeMap::new(),
         };
         let mut seen_version = false;
         let mut seen_encoding = false;
@@ -1825,6 +1815,46 @@ mod tests {
                 std::str::from_utf8(bad_decl)
             );
         }
+
+        // BTreeMap-backed active_ns and ns_intern preserve exact nested shadowing, default
+        // namespace unbinding, and shared Arc interning across many namespace declarations.
+        let mut decls = String::from("<root xmlns=\"urn:def:0\"");
+        for i in 0..24 {
+            decls.push_str(&format!(" xmlns:p{i}=\"urn:ns:{i}\""));
+        }
+        decls.push_str(
+            "><p0:a xmlns:p0=\"urn:ns:shadow\" xmlns=\"\"><p0:inner/><unqualified/></p0:a><p0:after/><p23:last/><def_after/></root>",
+        );
+        let ns_doc = parse_document(decls.as_bytes())?;
+        assert_eq!(ns_doc.root.namespace_uri.as_deref(), Some("urn:def:0"));
+        assert_eq!(ns_doc.root.children.len(), 4);
+        let first = &ns_doc.root.children[0];
+        assert_eq!(first.namespace_uri.as_deref(), Some("urn:ns:shadow"));
+        assert_eq!(
+            first.children[0].namespace_uri.as_deref(),
+            Some("urn:ns:shadow")
+        );
+        assert_eq!(first.children[1].namespace_uri.as_deref(), None);
+        assert_eq!(
+            ns_doc.root.children[1].namespace_uri.as_deref(),
+            Some("urn:ns:0")
+        );
+        assert_eq!(
+            ns_doc.root.children[2].namespace_uri.as_deref(),
+            Some("urn:ns:23")
+        );
+        assert_eq!(
+            ns_doc.root.children[3].namespace_uri.as_deref(),
+            Some("urn:def:0")
+        );
+        assert!(
+            ns_doc
+                .root
+                .namespace_uri
+                .as_ref()
+                .zip(ns_doc.root.children[3].namespace_uri.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        );
         Ok(())
     }
 }

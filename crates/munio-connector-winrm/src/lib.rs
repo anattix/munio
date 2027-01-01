@@ -60,8 +60,9 @@ pub mod xml;
 
 pub use auth::{
     AuthHeader, ClientCertBinding, JeaEndpointPolicy, KerberosSpnegoConfig, MAX_AUTH_HEADER_BYTES,
-    MAX_JEA_CONFIG_NAME_LEN, MAX_KERBEROS_FIELD_LEN, MAX_NEGOTIATE_ROUNDS, SpnegoNegState,
-    WinRmAuthMechanism, WinRmAuthProvider, inspect_spnego_neg_state, validate_auth_mechanism,
+    MAX_JEA_CONFIG_NAME_LEN, MAX_KERBEROS_FIELD_LEN, MAX_NEGOTIATE_ROUNDS, NegotiateTokenKind,
+    SpnegoNegState, WinRmAuthMechanism, WinRmAuthProvider, classify_negotiate_token,
+    inspect_spnego_neg_state, validate_auth_mechanism, validate_server_negotiate_response_token,
     validate_server_negotiate_token, validate_www_authenticate_challenge,
 };
 pub use connector::{
@@ -70,9 +71,9 @@ pub use connector::{
     WinRmConnectorConfig, WinRmSession,
 };
 pub use error::WinRmError;
-pub use munio_custody::secret::SecretBytes;
+pub use munio_custody::secret::{SecretBytes, SecretVec};
 pub use psrp::{
-    MAX_APPLICATION_PRIVATE_DATA_BYTES, MAX_FRAGMENTS_PER_OBJECT, MAX_INFLIGHT_OBJECTS,
+    CLIXML_NS, MAX_APPLICATION_PRIVATE_DATA_BYTES, MAX_FRAGMENTS_PER_OBJECT, MAX_INFLIGHT_OBJECTS,
     MAX_PIPELINE_ERROR_BYTES, MAX_PIPELINE_ERROR_RECORDS, MAX_PIPELINE_INFO_BYTES,
     MAX_PIPELINE_INFO_RECORDS, MAX_PSRP_FRAGMENT_BYTES, MAX_PSRP_MESSAGE_BYTES,
     MAX_REASSEMBLER_BUFFER_BYTES, PSRP_DESTINATION_CLIENT, PSRP_DESTINATION_SERVER, PSRP_FLAG_END,

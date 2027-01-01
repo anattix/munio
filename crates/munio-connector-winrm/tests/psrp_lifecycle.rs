@@ -155,6 +155,8 @@ fn default_obs(cert_pin: Sha512Digest) -> WinRmTransportObservation {
         server_hostname_verified_for: Some(String::from("win01.corp.example")),
         client_cert_sha512: None,
         client_issuer_sha512: None,
+        tls12_renegotiation_disabled: None,
+        tls12_extended_master_secret: None,
     }
 }
 

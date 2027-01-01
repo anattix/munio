@@ -730,6 +730,13 @@ pub struct WinRmTransportObservation {
     /// SHA-512 digest of the verified issuer certificate of the live mTLS client certificate (if
     /// client-certificate authentication was negotiated).
     pub client_issuer_sha512: Option<Sha512Digest>,
+    /// When `tls_version == TlsVersion::Tls12` under an authorized exception, whether the TLS
+    /// adapter disabled insecure/client-initiated renegotiation. MUST be `Some(true)` for TLS 1.2.
+    pub tls12_renegotiation_disabled: Option<bool>,
+    /// When `tls_version == TlsVersion::Tls12` under an authorized exception, whether the TLS
+    /// adapter negotiated RFC 7627 Extended Master Secret (`EMS`). MUST be `Some(true)` for
+    /// TLS 1.2.
+    pub tls12_extended_master_secret: Option<bool>,
 }
 
 impl WinRmTransportObservation {
@@ -878,6 +885,13 @@ impl WinRmTlsPolicy {
                         "TLS 1.2 observation reported an incompatible non-classical named group",
                     ));
                 }
+                if obs.tls12_renegotiation_disabled != Some(true)
+                    || obs.tls12_extended_master_secret != Some(true)
+                {
+                    return Err(WinRmError::TransportFloorRefused(
+                        "TLS 1.2 exception requires renegotiation disabled and RFC 7627 Extended Master Secret",
+                    ));
+                }
             }
             TlsVersion::Tls12 | TlsVersion::Tls11OrOlder => {
                 return Err(WinRmError::TransportFloorRefused(
@@ -945,12 +959,25 @@ impl fmt::Debug for HttpSoapRequest {
 /// Fields are private so callers and transport adapters cannot bypass RFC 9112 framing,
 /// `Transfer-Encoding` smuggling rejection, `Content-Length` enforcement, or HTTP `200`
 /// `Content-Type` validation by constructing an arbitrary `WinRmHttpResponse` directly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [`fmt::Debug`] is implemented manually to omit raw `WWW-Authenticate` tokens and response
+/// body bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct WinRmHttpResponse {
     status_code: u16,
     www_authenticate: Option<String>,
     content_type: Option<String>,
     body: Vec<u8>,
+}
+
+impl fmt::Debug for WinRmHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WinRmHttpResponse")
+            .field("status_code", &self.status_code)
+            .field("www_authenticate_present", &self.www_authenticate.is_some())
+            .field("content_type", &self.content_type)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl WinRmHttpResponse {
@@ -1302,7 +1329,10 @@ fn is_valid_http_origin_form_path(path: &str) -> bool {
 ///
 /// Implementations of `WinRmTransport` form the TLS and socket security boundary and MUST:
 /// 1. Restrict TLS ClientHello named groups strictly to `policy.admitted_tls_groups()` and enforce
-///    TLS 1.3 (or TLS 1.2 only when `policy.allow_tls12_exception()` is `true`).
+///    TLS 1.3 (or TLS 1.2 only when `policy.allow_tls12_exception()` is `true`, in which case the
+///    adapter MUST disable TLS renegotiation and require RFC 7627 Extended Master Secret and
+///    report `tls12_renegotiation_disabled: Some(true)` and
+///    `tls12_extended_master_secret: Some(true)` honestly).
 /// 2. Validate the server certificate against `policy.pinned_server_cert_sha512()` when pinned, or
 ///    perform full X.509 trust-chain and hostname verification against `endpoint.host()` when
 ///    unpinned, setting `server_chain_verified` and `server_hostname_verified_for` accurately.
@@ -1859,6 +1889,8 @@ pub(crate) mod tests {
             server_hostname_verified_for: None,
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: None,
+            tls12_extended_master_secret: None,
         };
         let ctx = TransportAppraisalContext {
             tenant_id: &tenant_id,
@@ -2028,6 +2060,8 @@ pub(crate) mod tests {
             server_hostname_verified_for: Some(String::from("WIN01.EXAMPLE.COM")),
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: None,
+            tls12_extended_master_secret: None,
         };
         let unpinned_appraisal = appraise_transport_floor(
             &unpinned_profile,
@@ -2118,6 +2152,12 @@ pub(crate) mod tests {
             Some("application/soap+xml;charset=UTF-8")
         );
         assert_eq!(decoded.body(), b"<s/>");
+        let dbg_str = format!("{decoded:?}");
+        assert!(dbg_str.contains("status_code: 200"));
+        assert!(dbg_str.contains("www_authenticate_present: true"));
+        assert!(dbg_str.contains("body_len: 4"));
+        assert!(!dbg_str.contains("oRQ="));
+        assert!(!dbg_str.contains("<s/>"));
 
         // RFC 9110 §5.3: repeated WWW-Authenticate header lines are combined with ", " and empty
         // lines are ignored cleanly.
@@ -2127,11 +2167,11 @@ pub(crate) mod tests {
             decoded_multi.www_authenticate(),
             Some("Negotiate, Kerberos")
         );
-        assert_eq!(
+        assert!(
             crate::auth::validate_www_authenticate_challenge(
                 decoded_multi.www_authenticate().unwrap_or("")
-            )?,
-            None
+            )?
+            .is_none()
         );
 
         // RFC 9112 §4 status-line bounds: empty reason phrase after mandatory SP is valid,
@@ -2286,8 +2326,28 @@ pub(crate) mod tests {
             server_hostname_verified_for: None,
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: Some(true),
+            tls12_extended_master_secret: Some(true),
         };
         let _ = exc_policy.verify_observation(&tls12_obs, None)?;
+        // TLS 1.2 exception MUST fail closed if renegotiation-disabled or RFC 7627 EMS is missing
+        // or false.
+        for (reneg, ems) in [
+            (None, Some(true)),
+            (Some(false), Some(true)),
+            (Some(true), None),
+            (Some(true), Some(false)),
+        ] {
+            let mut bad_tls12 = tls12_obs.clone();
+            bad_tls12.tls12_renegotiation_disabled = reneg;
+            bad_tls12.tls12_extended_master_secret = ems;
+            assert_eq!(
+                exc_policy.verify_observation(&bad_tls12, None),
+                Err(WinRmError::TransportFloorRefused(
+                    "TLS 1.2 exception requires renegotiation disabled and RFC 7627 Extended Master Secret"
+                ))
+            );
+        }
         // Impossible TLS 1.2 + hybrid-PQ pairing MUST fail closed as adapter honesty failure,
         // while TLS 1.3 + classical under exception policy remains permitted.
         let tls12_pq_impossible = WinRmTransportObservation {
@@ -2301,6 +2361,8 @@ pub(crate) mod tests {
             server_hostname_verified_for: None,
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: Some(true),
+            tls12_extended_master_secret: Some(true),
         };
         assert!(matches!(
             exc_policy.verify_observation(&tls12_pq_impossible, None),
@@ -2317,6 +2379,8 @@ pub(crate) mod tests {
             server_hostname_verified_for: None,
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: None,
+            tls12_extended_master_secret: None,
         };
         let _ = exc_policy.verify_observation(&tls13_classical_exc, None)?;
         let tls11_obs = WinRmTransportObservation {
@@ -2330,6 +2394,8 @@ pub(crate) mod tests {
             server_hostname_verified_for: None,
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: None,
+            tls12_extended_master_secret: None,
         };
         assert!(matches!(
             exc_policy.verify_observation(&tls11_obs, None),

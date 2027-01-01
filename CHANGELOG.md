@@ -99,9 +99,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     multi-round HTTP 401 `Negotiate` continuation and single-use token zeroization, mTLS client
     certificate binding, JEA constrained endpoint policies, `LIM-WINRM-LEGACY-MECH` and
     `LIM-WINRM-PQ` policy enforcement with explicit unpinned chain+hostname verification,
-    authoritative typed-result handling with effect-uncertainty reporting, and nine bounded Kani
-    proofs covering XML escaping/DTD rejection, strict Base64, PSRP fragment headers/reassembly/
-    string escaping, and HTTP/1.1 status-line parsing.
+    authoritative typed-result handling with effect-uncertainty reporting, and thirteen bounded
+    Kani proofs registered in `ci/gates.toml` covering XML escaping/DTD rejection, strict Base64,
+    PSRP fragment headers/reassembly/string escaping, and HTTP/1.1 status-line parsing.
 - **Telemetry export pipeline, cardinality-guarded metrics, and OCSF bridges (`munio-telemetry`):**
   - Added `crates/munio-telemetry` providing pinned OTLP `1.12.0` (`OtlpGrpc` binary Protobuf
     with gRPC framing, `OtlpHttp`, `GrafanaLokiOtlp` relying on native OTLP log attributes for

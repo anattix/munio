@@ -1603,16 +1603,23 @@ fn parse_protocol_version(raw: &str) -> Result<(u16, u16), WinRmError> {
     Ok((major, minor))
 }
 
+/// Official `[MS-PSRP]` / PowerShell CLIXML XML namespace URI.
+pub const CLIXML_NS: &str = "http://schemas.microsoft.com/powershell/2004/04";
+
+fn is_admitted_clixml_element(elem: &crate::xml::XmlElement, local: &str) -> bool {
+    elem.local_name == local && matches!(elem.namespace_uri.as_deref(), None | Some(CLIXML_NS))
+}
+
 fn extract_top_level_clixml_member<'a>(
     doc: &'a XmlDocument,
     expected_tag: &str,
     prop_name: &str,
 ) -> Result<&'a str, WinRmError> {
-    if doc.root.local_name != "Obj" {
+    if !is_admitted_clixml_element(&doc.root, "Obj") {
         return Err(WinRmError::Psrp("CLIXML control payload root is not Obj"));
     }
     let ms_children = doc.root.children_by_local("MS");
-    if ms_children.len() != 1 {
+    if ms_children.len() != 1 || !is_admitted_clixml_element(ms_children[0], "MS") {
         return Err(WinRmError::Psrp(
             "CLIXML control payload must contain exactly one top-level MS element",
         ));
@@ -1621,7 +1628,7 @@ fn extract_top_level_clixml_member<'a>(
     let mut found: Option<&'a str> = None;
     for child in &ms.children {
         if child.attr("N") == Some(prop_name) {
-            if child.local_name != expected_tag {
+            if !is_admitted_clixml_element(child, expected_tag) {
                 return Err(WinRmError::Psrp(
                     "CLIXML control member has unexpected element type",
                 ));
@@ -1643,11 +1650,13 @@ fn extract_top_level_clixml_member<'a>(
 
 fn find_container_s_prop<'a>(obj: &'a crate::xml::XmlElement, prop_name: &str) -> Option<&'a str> {
     for container in &obj.children {
-        if container.local_name != "MS" && container.local_name != "Props" {
+        if !is_admitted_clixml_element(container, "MS")
+            && !is_admitted_clixml_element(container, "Props")
+        {
             continue;
         }
         for child in &container.children {
-            if child.local_name == "S"
+            if is_admitted_clixml_element(child, "S")
                 && child.attr("N") == Some(prop_name)
                 && let Ok(text) = child.simple_text()
                 && !text.is_empty()
@@ -1664,11 +1673,13 @@ fn find_container_obj<'a>(
     prop_name: &str,
 ) -> Option<&'a crate::xml::XmlElement> {
     for container in &obj.children {
-        if container.local_name != "MS" && container.local_name != "Props" {
+        if !is_admitted_clixml_element(container, "MS")
+            && !is_admitted_clixml_element(container, "Props")
+        {
             continue;
         }
         for child in &container.children {
-            if child.local_name == "Obj" && child.attr("N") == Some(prop_name) {
+            if is_admitted_clixml_element(child, "Obj") && child.attr("N") == Some(prop_name) {
                 return Some(child);
             }
         }
@@ -1677,7 +1688,7 @@ fn find_container_obj<'a>(
 }
 
 fn extract_error_record_message(doc: &XmlDocument) -> Option<&str> {
-    if doc.root.local_name == "Obj" {
+    if is_admitted_clixml_element(&doc.root, "Obj") {
         if let Some(exc) = find_container_obj(&doc.root, "Exception")
             && let Some(msg) = find_container_s_prop(exc, "Message")
         {
@@ -1694,7 +1705,7 @@ fn extract_error_record_message(doc: &XmlDocument) -> Option<&str> {
 }
 
 fn extract_progress_record_message(doc: &XmlDocument) -> Option<&str> {
-    if doc.root.local_name == "Obj" {
+    if is_admitted_clixml_element(&doc.root, "Obj") {
         if let Some(act) = find_container_s_prop(&doc.root, "Activity") {
             return Some(act);
         }
@@ -1707,7 +1718,7 @@ fn extract_progress_record_message(doc: &XmlDocument) -> Option<&str> {
 
 fn extract_stream_record_message(doc: &XmlDocument) -> Option<&str> {
     extract_clixml_string(doc).or_else(|| {
-        if doc.root.local_name == "Obj" {
+        if is_admitted_clixml_element(&doc.root, "Obj") {
             find_container_s_prop(&doc.root, "Message")
         } else {
             None
@@ -1716,7 +1727,7 @@ fn extract_stream_record_message(doc: &XmlDocument) -> Option<&str> {
 }
 
 fn extract_information_record_message(doc: &XmlDocument) -> Option<&str> {
-    if doc.root.local_name == "Obj"
+    if is_admitted_clixml_element(&doc.root, "Obj")
         && let Some(data) = find_container_s_prop(&doc.root, "MessageData")
     {
         return Some(data);
@@ -1725,11 +1736,14 @@ fn extract_information_record_message(doc: &XmlDocument) -> Option<&str> {
 }
 
 fn extract_clixml_string(doc: &XmlDocument) -> Option<&str> {
-    if doc.root.local_name == "S" {
+    if is_admitted_clixml_element(&doc.root, "S") {
         return doc.root.simple_text().ok();
     }
+    if !is_admitted_clixml_element(&doc.root, "Obj") {
+        return None;
+    }
     for child in &doc.root.children {
-        if child.local_name == "S" {
+        if is_admitted_clixml_element(child, "S") {
             return child.simple_text().ok();
         }
     }
@@ -3719,6 +3733,74 @@ mod tests {
             b"<Other><MS><S N=\"Message\">warn-non-obj</S></MS></Other>",
         )?;
         assert_eq!(extract_stream_record_message(&non_obj_stream_doc), None);
+
+        // CLIXML namespace policy: unqualified and official PowerShell CLIXML namespace pass,
+        // while arbitrary foreign XML namespaces and non-Obj/S string roots fail closed.
+        let ns_ok_ctrl = crate::xml::parse_document(
+            format!("<Obj xmlns=\"{CLIXML_NS}\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>")
+                .as_bytes(),
+        )?;
+        assert_eq!(
+            extract_top_level_clixml_member(&ns_ok_ctrl, "I32", "RunspaceState")?,
+            "2"
+        );
+        let ns_ok_str = crate::xml::parse_document(
+            format!("<Obj xmlns=\"{CLIXML_NS}\"><S>ns-string</S></Obj>").as_bytes(),
+        )?;
+        assert_eq!(extract_clixml_string(&ns_ok_str), Some("ns-string"));
+        let ns_ok_root_s =
+            crate::xml::parse_document(format!("<S xmlns=\"{CLIXML_NS}\">root-s</S>").as_bytes())?;
+        assert_eq!(extract_clixml_string(&ns_ok_root_s), Some("root-s"));
+        let ns_ok_err = crate::xml::parse_document(format!(
+            "<Obj xmlns=\"{CLIXML_NS}\"><Props><Obj N=\"Exception\"><MS><S N=\"Message\">ns-err</S></MS></Obj></Props></Obj>"
+        ).as_bytes())?;
+        assert_eq!(extract_error_record_message(&ns_ok_err), Some("ns-err"));
+
+        for bad_ctrl in [
+            "<Obj xmlns=\"urn:evil\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>",
+            "<Obj><e:MS xmlns:e=\"urn:evil\"><I32 N=\"RunspaceState\">2</I32></e:MS></Obj>",
+            "<Obj><MS><e:I32 xmlns:e=\"urn:evil\" N=\"RunspaceState\">2</e:I32></MS></Obj>",
+        ] {
+            let doc = crate::xml::parse_document(bad_ctrl.as_bytes())?;
+            assert!(
+                extract_top_level_clixml_member(&doc, "I32", "RunspaceState").is_err(),
+                "expected foreign namespace rejection for {bad_ctrl}"
+            );
+        }
+        for bad_str in [
+            "<Other><S>spoof</S></Other>",
+            "<S xmlns=\"urn:evil\">spoof</S>",
+            "<Obj xmlns=\"urn:evil\"><S>spoof</S></Obj>",
+            "<Obj><e:S xmlns:e=\"urn:evil\">spoof</e:S></Obj>",
+        ] {
+            let doc = crate::xml::parse_document(bad_str.as_bytes())?;
+            assert_eq!(
+                extract_clixml_string(&doc),
+                None,
+                "expected CLIXML string rejection for {bad_str}"
+            );
+        }
+        for bad_err in [
+            "<Obj xmlns=\"urn:evil\"><MS><S N=\"Message\">spoof</S></MS></Obj>",
+            "<Obj><e:MS xmlns:e=\"urn:evil\"><S N=\"Message\">spoof</S></e:MS></Obj>",
+            "<Obj><MS><e:S xmlns:e=\"urn:evil\" N=\"Message\">spoof</e:S></MS></Obj>",
+            "<Obj><Props><e:Obj xmlns:e=\"urn:evil\" N=\"Exception\"><MS><S N=\"Message\">spoof</S></MS></e:Obj></Props></Obj>",
+        ] {
+            let doc = crate::xml::parse_document(bad_err.as_bytes())?;
+            assert_eq!(
+                extract_error_record_message(&doc),
+                None,
+                "expected CLIXML error rejection for {bad_err}"
+            );
+        }
+        let bad_prog = crate::xml::parse_document(
+            b"<Obj xmlns=\"urn:evil\"><MS><S N=\"Activity\">spoof</S></MS></Obj>",
+        )?;
+        assert_eq!(extract_progress_record_message(&bad_prog), None);
+        let bad_info = crate::xml::parse_document(
+            b"<Obj xmlns=\"urn:evil\"><MS><S N=\"MessageData\">spoof</S></MS></Obj>",
+        )?;
+        assert_eq!(extract_information_record_message(&bad_info), None);
 
         Ok(())
     }

@@ -17,8 +17,8 @@ use munio_execution::{
 };
 
 use crate::auth::{
-    AuthHeader, JeaEndpointPolicy, MAX_NEGOTIATE_ROUNDS, SpnegoNegState, WinRmAuthMechanism,
-    WinRmAuthProvider, inspect_spnego_neg_state, validate_auth_mechanism,
+    AuthHeader, JeaEndpointPolicy, MAX_NEGOTIATE_ROUNDS, WinRmAuthMechanism, WinRmAuthProvider,
+    validate_auth_mechanism, validate_server_negotiate_response_token,
     validate_server_negotiate_token, validate_www_authenticate_challenge,
 };
 use crate::error::WinRmError;
@@ -720,6 +720,7 @@ where
     ) -> Result<Vec<u8>, WinRmError> {
         let deadline = self.exchange_deadline()?;
         let mut auth_started = current_header.is_some();
+        let mut saw_server_token_reply = false;
         for round in 0..=MAX_NEGOTIATE_ROUNDS {
             ensure_within_exchange_deadline(self.clock.now(), deadline)?;
             let request: HttpSoapRequest = encode_http_soap_request(
@@ -761,28 +762,22 @@ where
                         "winrm peer repeated bare Negotiate challenge after authentication started",
                     ));
                 }
-                if let Some(tok) = challenge_token.as_deref() {
-                    match inspect_spnego_neg_state(tok)? {
-                        Some(SpnegoNegState::Reject) => {
-                            return Err(WinRmError::AuthFailed(
-                                "winrm peer returned SPNEGO reject negState in HTTP 401 challenge",
-                            ));
-                        }
-                        Some(SpnegoNegState::AcceptCompleted) => {
-                            return Err(WinRmError::AuthFailed(
-                                "winrm peer returned SPNEGO accept-completed negState in HTTP 401 challenge",
-                            ));
-                        }
-                        Some(SpnegoNegState::AcceptIncomplete | SpnegoNegState::RequestMic)
-                        | None => {}
-                    }
+                if let Some(tok) = challenge_token.as_ref() {
+                    let _ = validate_server_negotiate_response_token(
+                        tok.as_slice(),
+                        !saw_server_token_reply,
+                        false,
+                    )?;
+                    saw_server_token_reply = true;
                 }
                 let next_hdr = self.auth_provider.step_challenge(
                     &self.config.auth_mechanism,
                     &self.config.endpoint,
                     credential,
                     channel_binding,
-                    challenge_token.as_deref(),
+                    challenge_token
+                        .as_ref()
+                        .map(munio_custody::secret::SecretVec::as_slice),
                 )?;
                 if next_hdr.is_none() {
                     return Err(WinRmError::AuthFailed(
@@ -814,19 +809,11 @@ where
                         ));
                     };
                     let decoded_token = validate_server_negotiate_token(www_auth)?;
-                    match inspect_spnego_neg_state(&decoded_token)? {
-                        Some(SpnegoNegState::AcceptCompleted) | None => {}
-                        Some(SpnegoNegState::Reject) => {
-                            return Err(WinRmError::AuthFailed(
-                                "winrm peer returned SPNEGO reject negState in HTTP 200 mutual auth header",
-                            ));
-                        }
-                        Some(SpnegoNegState::AcceptIncomplete | SpnegoNegState::RequestMic) => {
-                            return Err(WinRmError::AuthFailed(
-                                "winrm peer returned incomplete SPNEGO negState in HTTP 200 mutual auth header",
-                            ));
-                        }
-                    }
+                    let _ = validate_server_negotiate_response_token(
+                        decoded_token.as_slice(),
+                        !saw_server_token_reply,
+                        true,
+                    )?;
                     self.auth_provider.verify_server_mutual_auth(
                         &self.config.auth_mechanism,
                         Some(decoded_token.as_slice()),
@@ -1124,7 +1111,7 @@ where
     ) -> Result<R, ExecutionError> {
         match parsed {
             Ok(result) => {
-                if session.conn_unusable {
+                if session.conn_unusable || session.reassembler.inflight_count() != 0 {
                     self.retire_untrusted_session(session);
                 } else {
                     session.poisoned = false;
@@ -2119,6 +2106,8 @@ mod tests {
             server_hostname_verified_for: Some(String::from("win01.corp.example")),
             client_cert_sha512: None,
             client_issuer_sha512: None,
+            tls12_renegotiation_disabled: None,
+            tls12_extended_master_secret: None,
         }
     }
 
@@ -5391,6 +5380,239 @@ mod tests {
                 .any(|e| e.contains("transfer/Delete"))
         );
         assert_eq!(eng_shell_cid.transport_adapter().close_calls, 1);
+
+        // 6. Client-initiator NegTokenInit, Kerberos AP-REQ, and first-reply NegTokenResp without
+        //    negState are rejected on HTTP 401 and HTTP 200; subsequent-reply NegTokenResp without
+        //    negState (after an earlier HTTP 401 AcceptIncomplete) succeeds on HTTP 200; and
+        //    direct Kerberos AP-REP is rejected on HTTP 401 but succeeds on HTTP 200.
+        let neg_init_hdr = "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=";
+        let krb_ap_req_hdr = format!(
+            "Negotiate {}",
+            crate::wsman::encode_base64_strict(&[
+                0x60, 16, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02, 0x01,
+                0x00, 0x6E, 0x01, 0x00,
+            ])
+        );
+        let krb_ap_rep_hdr = format!(
+            "Negotiate {}",
+            crate::wsman::encode_base64_strict(&[
+                0x60, 16, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02, 0x02,
+                0x00, 0x6F, 0x01, 0x00,
+            ])
+        );
+        let resp_no_state_hdr = format!(
+            "Negotiate {}",
+            crate::wsman::encode_base64_strict(&[
+                0xA1, 0x08, 0x30, 0x06, 0xA2, 0x04, 0x04, 0x02, 0xDE, 0xAD,
+            ])
+        );
+        for bad_first_401 in [
+            neg_init_hdr,
+            krb_ap_req_hdr.as_str(),
+            krb_ap_rep_hdr.as_str(),
+            resp_no_state_hdr.as_str(),
+        ] {
+            let mut eng = WinRmConnector::new(
+                make_cfg(0x96)?,
+                StubTransport::new(
+                    vec![http_raw_resp(401, Some(bad_first_401), None, &[])],
+                    pin,
+                ),
+                StubAuth::new(),
+            )?;
+            assert!(matches!(
+                eng.acquire(&appraisal, &cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+        }
+        for bad_first_200 in [
+            neg_init_hdr,
+            krb_ap_req_hdr.as_str(),
+            resp_no_state_hdr.as_str(),
+        ] {
+            let mut eng = WinRmConnector::new(
+                make_cfg(0x97)?,
+                StubTransport::new(
+                    vec![http_raw_resp(
+                        200,
+                        Some(bad_first_200),
+                        Some("application/soap+xml;charset=UTF-8"),
+                        ok_body.as_bytes(),
+                    )],
+                    pin,
+                ),
+                StubAuth::new(),
+            )?;
+            assert!(matches!(
+                eng.acquire(&appraisal, &cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+        }
+        // Subsequent-reply omitted negState on HTTP 200 after an earlier HTTP 401 continuation
+        // token succeeds cleanly per RFC 4178 §4.2.2.
+        let mut eng_subsequent = WinRmConnector::new(
+            make_cfg(0x98)?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
+        let rpid_sub = eng_subsequent.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let open_sub = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_sub,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        eng_subsequent.transport.responses = vec![
+            http_raw_resp(401, Some(VALID_SERVER_SPNEGO_CONTINUE), None, &[]),
+            http_raw_resp(
+                200,
+                Some(&resp_no_state_hdr),
+                Some("application/soap+xml;charset=UTF-8"),
+                ok_body.as_bytes(),
+            ),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_sub}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("")),
+        ];
+        let sess_sub = eng_subsequent.acquire(&appraisal, &cred)?;
+        eng_subsequent.release(sess_sub);
+
+        // Direct Kerberos AP-REP on HTTP 200 mutual-authentication completion succeeds cleanly.
+        let mut eng_krb_ap_rep = WinRmConnector::new(
+            make_cfg(0x9A)?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
+        let rpid_ap = eng_krb_ap_rep.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let open_ap = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_ap,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        eng_krb_ap_rep.transport.responses = vec![
+            http_raw_resp(
+                200,
+                Some(&krb_ap_rep_hdr),
+                Some("application/soap+xml;charset=UTF-8"),
+                ok_body.as_bytes(),
+            ),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_ap}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("")),
+        ];
+        let sess_ap = eng_krb_ap_rep.acquire(&appraisal, &cred)?;
+        eng_krb_ap_rep.release(sess_ap);
+
+        // 7. Partial uncompleted PSRP fragment left in `session.reassembler` when a pipeline
+        //    completes keeps `session.is_poisoned() == true` and retires the session so it cannot
+        //    be reused by subsequent steps.
+        let mut eng_inflight = WinRmConnector::new(
+            make_cfg(0x99)?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
+        let rpid_inf = eng_inflight.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid_inf = eng_inflight.derive_guid(b"munio-psrp-pid", 1, 3)?;
+        let cid_inf = format_dotnet_guid_upper(&pid_inf);
+        let nonce_inf = eng_inflight.derive_invocation_nonce(1, 3)?;
+        let open_inf = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_inf,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        let ev_inf = Sha512Digest::from_bytes([0x66; 64]);
+        let out_json_inf = bound_json(
+            "Munio-InvokeTypedStep",
+            "target-win-01",
+            "step-inflight",
+            &plan_digest.to_hex(),
+            &nonce_inf,
+            &[
+                ("evidence_digest", JsonValue::String(ev_inf.to_hex())),
+                ("status", JsonValue::String(String::from("applied"))),
+            ],
+        )?;
+        let out_msg_inf = encode_server_psrp_b64(
+            3,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+                rpid_inf,
+                pid_inf,
+                format!("<S>{}</S>", escape_xml_text(&out_json_inf)?),
+            )?,
+        )?;
+        let done_msg_inf = encode_server_psrp_b64(
+            4,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid_inf,
+                pid_inf,
+                String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            )?,
+        )?;
+        // Stalled START-only fragment (no END flag) appended on object_id 5 right before terminal
+        // pipeline completion.
+        let stalled_frag_b64 = crate::wsman::encode_base64_strict(
+            &crate::psrp::PsrpFragment {
+                object_id: 5,
+                fragment_id: 0,
+                flags: crate::psrp::PSRP_FLAG_START,
+                data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            }
+            .encode()?,
+        );
+        eng_inflight.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>shell-inflight</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_inf}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cid_inf}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\" CommandId=\"{cid_inf}\">{out_msg_inf}</rsp:Stream><rsp:Stream Name=\"stdout\" CommandId=\"{cid_inf}\">{stalled_frag_b64}</rsp:Stream><rsp:Stream Name=\"stdout\" CommandId=\"{cid_inf}\">{done_msg_inf}</rsp:Stream><rsp:CommandState CommandId=\"{cid_inf}\" State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done\"/></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("")),
+            soap_ok_resp(wrap_soap("")),
+        ];
+        let step_inf = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-inflight"),
+            impact_class: ImpactClass::StandardChange,
+            plan_digest,
+            sealed_refs: None,
+        };
+        let mut sess_inf = eng_inflight.acquire(&appraisal, &cred)?;
+        assert_eq!(
+            eng_inflight.execute_step(&mut sess_inf, &step_inf)?,
+            ConnectorStepResult::Applied {
+                evidence_digest: ev_inf
+            }
+        );
+        assert!(sess_inf.is_poisoned());
+        assert_eq!(eng_inflight.transport_adapter().close_calls, 1);
+        assert!(eng_inflight.execute_step(&mut sess_inf, &step_inf).is_err());
+        eng_inflight.release(sess_inf);
         Ok(())
     }
 }
