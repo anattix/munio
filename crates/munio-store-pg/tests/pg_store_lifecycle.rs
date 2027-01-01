@@ -2309,7 +2309,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
                 "SELECT ssl::text FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()",
             )?;
             assert_eq!(ssl_check.rows.len(), 1);
-            assert_eq!(ssl_check.rows[0].get_str(0)?, "t");
+            assert!(ssl_check.rows[0].get_bool(0)?);
             drop(tls_conn);
 
             // Tampered `tls-server-end-point` bytes must be rejected by live PostgreSQL.
