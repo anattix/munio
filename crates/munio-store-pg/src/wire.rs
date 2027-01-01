@@ -2,14 +2,17 @@
 //! SCRAM-SHA-256 / SCRAM-SHA-256-PLUS startup authentication, server version floor gate, and
 //! connection-pooling probe.
 //!
-//! Uses zero third-party network or SQL crates and `#![forbid(unsafe_code)]`. Plaintext TCP
-//! connections are unrepresentable: TCP connections must negotiate PostgreSQL `SSLRequest` and
-//! upgrade through a caller-supplied [`PgTlsConnector`] before sending any startup parameters or
-//! authentication payloads. All query arguments in [`PgConnection::query_params`] are transmitted
-//! through PostgreSQL's extended query protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) so
-//! runtime values are never interpolated into SQL strings.
+//! Uses zero third-party network or SQL crates and `#![forbid(unsafe_code)]`. TCP connections
+//! always negotiate PostgreSQL `SSLRequest` and delegate TLS 1.3 handshake, peer certificate /
+//! hostname verification, and optional mTLS client-certificate authentication to a caller-supplied
+//! [`PgTlsConnector`] whose trust obligations are documented on [`PgTlsConnector`] and
+//! [`VerifiedTlsSession::from_connector_attestation`]. All query arguments in
+//! [`PgConnection::query_params`] are transmitted through PostgreSQL's extended query protocol
+//! (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) so runtime values are never interpolated into SQL
+//! strings.
 
-use std::io::{Read, Write};
+use std::cmp::Ordering;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -31,8 +34,12 @@ pub const PG_SSL_REQUEST_CODE: u32 = 80_877_103;
 /// Hard maximum size in bytes for a single PostgreSQL wire frame (`4 MiB`).
 pub const PG_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// Hard cumulative response byte budget for a single query response (`16 MiB`).
+/// Hard cumulative response byte budget (including 5-byte frame headers) for a single query
+/// response (`16 MiB`).
 pub const PG_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard maximum number of backend wire frames accepted in a single query response (`25_000`).
+pub const PG_MAX_RESPONSE_FRAMES: usize = 25_000;
 
 /// Hard maximum number of rows accepted in a single query response (`10_000`).
 pub const PG_MAX_RESPONSE_ROWS: usize = 10_000;
@@ -42,6 +49,9 @@ pub const PG_DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default total wall-clock timeout budget for PostgreSQL startup and authentication handshake.
 pub const PG_DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default total wall-clock timeout budget for a single PostgreSQL query round-trip.
+pub const PG_DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Hard maximum number of backend wire frames accepted during startup before `ReadyForQuery`.
 pub const PG_MAX_STARTUP_FRAMES: usize = 64;
@@ -58,7 +68,10 @@ pub const MIN_PG_18_MINOR: u32 = 7;
 pub const MAX_SUPPORTED_PG_MAJOR: u32 = 19;
 
 /// Parsed PostgreSQL server version (`major.minor`) and prerelease status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Ordering places prerelease builds strictly below the corresponding GA release
+/// (for example `19.0-prerelease < 19.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PgServerVersion {
     /// Major release line (for example `15`, `16`, `17`, `18`, `19`).
     pub major: u32,
@@ -66,6 +79,22 @@ pub struct PgServerVersion {
     pub minor: u32,
     /// Whether the server advertised a prerelease tag (`devel`, `alpha`, `beta`, `rc`).
     pub is_prerelease: bool,
+}
+
+impl Ord for PgServerVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, !self.is_prerelease).cmp(&(
+            other.major,
+            other.minor,
+            !other.is_prerelease,
+        ))
+    }
+}
+
+impl PartialOrd for PgServerVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl PgServerVersion {
@@ -247,6 +276,17 @@ pub enum ConnectionHealth {
     Poisoned,
 }
 
+/// PostgreSQL backend transaction status reported in `ReadyForQuery` (`'Z'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgTransactionStatus {
+    /// Idle (`'I'`): not inside a transaction block.
+    Idle,
+    /// InTransaction (`'T'`): inside an active transaction block.
+    InTransaction,
+    /// FailedTransaction (`'E'`): inside a failed transaction block (only `ROLLBACK` is valid).
+    FailedTransaction,
+}
+
 /// Single row returned by a PostgreSQL query in text format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgRow {
@@ -298,11 +338,23 @@ impl PgRow {
     /// # Errors
     ///
     /// Returns [`PgStoreError::WireProtocol`] if `index` is missing, `NULL`, or not a valid `u64`.
+    /// Error messages omit the raw column contents so data values are never leaked into logs.
     pub fn get_u64(&self, index: usize) -> Result<u64, PgStoreError> {
         let raw = self.get_str(index)?;
-        raw.parse::<u64>().map_err(|err| {
-            PgStoreError::WireProtocol(format!("invalid u64 in column {index} (`{raw}`): {err}"))
-        })
+        raw.parse::<u64>()
+            .map_err(|_| PgStoreError::WireProtocol(format!("invalid u64 in column {index}")))
+    }
+
+    /// Parse non-null column `index` as an `i64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::WireProtocol`] if `index` is missing, `NULL`, or not a valid `i64`.
+    /// Error messages omit the raw column contents so data values are never leaked into logs.
+    pub fn get_i64(&self, index: usize) -> Result<i64, PgStoreError> {
+        let raw = self.get_str(index)?;
+        raw.parse::<i64>()
+            .map_err(|_| PgStoreError::WireProtocol(format!("invalid i64 in column {index}")))
     }
 
     /// Parse non-null column `index` as a PostgreSQL text boolean (`t`/`true` or `f`/`false`).
@@ -310,13 +362,14 @@ impl PgRow {
     /// # Errors
     ///
     /// Returns [`PgStoreError::WireProtocol`] if `index` is missing, `NULL`, or not a valid
-    /// PostgreSQL boolean text literal.
+    /// PostgreSQL boolean text literal. Error messages omit the raw column contents so data values
+    /// are never leaked into logs.
     pub fn get_bool(&self, index: usize) -> Result<bool, PgStoreError> {
         match self.get_str(index)? {
             "t" | "true" | "TRUE" => Ok(true),
             "f" | "false" | "FALSE" => Ok(false),
-            other => Err(PgStoreError::WireProtocol(format!(
-                "invalid boolean literal in column {index}: `{other}`"
+            _ => Err(PgStoreError::WireProtocol(format!(
+                "invalid boolean literal in column {index}"
             ))),
         }
     }
@@ -609,6 +662,9 @@ fn parse_error_field_step(rest: &[u8]) -> Result<Option<ParsedErrorField<'_>>, &
         return Err("ErrorResponse missing final NUL terminator");
     };
     if code == 0 {
+        if !after_code.is_empty() {
+            return Err("trailing bytes after ErrorResponse terminator");
+        }
         return Ok(None);
     }
     let Some(rel_nul) = after_code.iter().position(|&b| b == 0) else {
@@ -727,20 +783,96 @@ pub fn decode_data_row(payload: &[u8]) -> Result<PgRow, PgStoreError> {
     Ok(PgRow::new(columns))
 }
 
-fn decode_cstr(payload: &[u8]) -> Result<String, PgStoreError> {
+fn decode_exact_cstr(payload: &[u8]) -> Result<String, PgStoreError> {
     let Some(nul_pos) = payload.iter().position(|&b| b == 0) else {
         return Err(PgStoreError::WireProtocol(
             "unterminated C-string in wire payload".to_owned(),
         ));
     };
+    if nul_pos + 1 != payload.len() {
+        return Err(PgStoreError::WireProtocol(
+            "trailing bytes after NUL-terminated C-string in wire payload".to_owned(),
+        ));
+    }
     core::str::from_utf8(&payload[..nul_pos])
         .map(str::to_owned)
         .map_err(|err| PgStoreError::WireProtocol(format!("invalid UTF-8 in C-string: {err}")))
 }
 
-fn validate_ready_for_query(body: &[u8]) -> Result<(), PgStoreError> {
-    if body.len() == 1 && matches!(body[0], b'I' | b'T' | b'E') {
+fn decode_parameter_status(payload: &[u8]) -> Result<(String, String), PgStoreError> {
+    let Some(nul1) = payload.iter().position(|&b| b == 0) else {
+        return Err(PgStoreError::WireProtocol(
+            "malformed ParameterStatus frame".to_owned(),
+        ));
+    };
+    let name = core::str::from_utf8(&payload[..nul1]).map_err(|err| {
+        PgStoreError::WireProtocol(format!("invalid UTF-8 in ParameterStatus name: {err}"))
+    })?;
+    let val = decode_exact_cstr(&payload[nul1 + 1..])?;
+    Ok((name.to_owned(), val))
+}
+
+fn validate_empty_frame(tag: u8, payload: &[u8]) -> Result<(), PgStoreError> {
+    if payload.is_empty() {
         return Ok(());
+    }
+    Err(PgStoreError::WireProtocol(format!(
+        "unexpected non-empty payload (len={}) for control frame tag 0x{tag:02x}",
+        payload.len()
+    )))
+}
+
+fn validate_row_description(payload: &[u8]) -> Result<(), PgStoreError> {
+    if payload.len() < 2 {
+        return Err(PgStoreError::WireProtocol(
+            "truncated RowDescription field count".to_owned(),
+        ));
+    }
+    let field_count_i16 = i16::from_be_bytes([payload[0], payload[1]]);
+    let Ok(field_count) = usize::try_from(field_count_i16) else {
+        return Err(PgStoreError::WireProtocol(
+            "negative RowDescription field count".to_owned(),
+        ));
+    };
+    let mut rest = &payload[2..];
+    for _ in 0..field_count {
+        let Some(nul_pos) = rest.iter().position(|&b| b == 0) else {
+            return Err(PgStoreError::WireProtocol(
+                "unterminated column name in RowDescription".to_owned(),
+            ));
+        };
+        if core::str::from_utf8(&rest[..nul_pos]).is_err() {
+            return Err(PgStoreError::WireProtocol(
+                "invalid UTF-8 column name in RowDescription".to_owned(),
+            ));
+        }
+        // 1 NUL terminator + 18-byte fixed column metadata descriptor (table OID, attr num,
+        // type OID, type len, type mod, format code).
+        let after_field = nul_pos.checked_add(19);
+        let Some(next) = after_field.and_then(|offset| rest.get(offset..)) else {
+            return Err(PgStoreError::WireProtocol(
+                "truncated column descriptor in RowDescription".to_owned(),
+            ));
+        };
+        rest = next;
+    }
+    if !rest.is_empty() {
+        return Err(PgStoreError::WireProtocol(format!(
+            "trailing bytes in RowDescription payload ({} unread)",
+            rest.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ready_for_query(body: &[u8]) -> Result<PgTransactionStatus, PgStoreError> {
+    if body.len() == 1 {
+        match body[0] {
+            b'I' => return Ok(PgTransactionStatus::Idle),
+            b'T' => return Ok(PgTransactionStatus::InTransaction),
+            b'E' => return Ok(PgTransactionStatus::FailedTransaction),
+            _ => {}
+        }
     }
     Err(PgStoreError::WireProtocol(format!(
         "malformed ReadyForQuery payload (len={})",
@@ -753,6 +885,9 @@ fn validate_ready_for_query(body: &[u8]) -> Result<(), PgStoreError> {
 pub trait PgConnection {
     /// Return the connection's current health state.
     fn health(&self) -> ConnectionHealth;
+
+    /// Return the last PostgreSQL transaction status reported by `ReadyForQuery` (`'Z'`).
+    fn transaction_status(&self) -> PgTransactionStatus;
 
     /// Permanently mark this connection as poisoned so it can never be reused.
     fn mark_poisoned(&mut self);
@@ -789,20 +924,31 @@ pub trait PgConnection {
 /// exact same `(pg_backend_pid(), virtualtransaction)` pair via `pg_catalog.pg_locks` before
 /// rolling back (without consuming a permanent 32-bit PostgreSQL transaction ID).
 ///
-/// On mismatch, poisons `conn` and returns [`PgStoreError::StatementPoolingRefused`].
+/// Requires `conn` to be healthy and [`PgTransactionStatus::Idle`] on entry and exit. On any
+/// transport, protocol, decoding, transaction-state, or statement-pooling failure, permanently
+/// poisons `conn` before returning the error.
 ///
 /// # Errors
 ///
 /// Returns [`PgStoreError::StatementPoolingRefused`] if statement pooling is detected, or a
-/// transport/server error if the probe cannot complete.
+/// transport/wire/server error if the probe cannot complete cleanly.
 pub fn probe_connection_pooling<C: PgConnection + ?Sized>(
     conn: &mut C,
 ) -> Result<PgBouncerMode, PgStoreError> {
     if conn.health() == ConnectionHealth::Poisoned {
         return Err(PgStoreError::ConnectionPoisoned);
     }
+    if conn.transaction_status() != PgTransactionStatus::Idle {
+        conn.mark_poisoned();
+        return Err(PgStoreError::WireProtocol(
+            "connection must be idle before pooling probe".to_owned(),
+        ));
+    }
     const PROBE_SQL: &str = "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1";
-    conn.query_simple("BEGIN")?;
+    if let Err(err) = conn.query_simple("BEGIN") {
+        conn.mark_poisoned();
+        return Err(err);
+    }
     let first = conn.query_simple(PROBE_SQL);
     let second = conn.query_simple(PROBE_SQL);
     let rollback = if conn.health() == ConnectionHealth::Poisoned {
@@ -822,6 +968,12 @@ pub fn probe_connection_pooling<C: PgConnection + ?Sized>(
         conn.mark_poisoned();
         return Err(err);
     }
+    if conn.transaction_status() != PgTransactionStatus::Idle {
+        conn.mark_poisoned();
+        return Err(PgStoreError::WireProtocol(
+            "connection remained non-idle after pooling probe rollback".to_owned(),
+        ));
+    }
 
     let Some(row1) = first_res.rows.first() else {
         conn.mark_poisoned();
@@ -831,10 +983,34 @@ pub fn probe_connection_pooling<C: PgConnection + ?Sized>(
         conn.mark_poisoned();
         return Err(PgStoreError::StatementPoolingRefused);
     };
-    let pid1 = row1.get_u64(0)?;
-    let vxid1 = row1.get_str(1)?;
-    let pid2 = row2.get_u64(0)?;
-    let vxid2 = row2.get_str(1)?;
+    let pid1 = match row1.get_u64(0) {
+        Ok(v) => v,
+        Err(err) => {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+    };
+    let vxid1 = match row1.get_str(1) {
+        Ok(v) => v,
+        Err(err) => {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+    };
+    let pid2 = match row2.get_u64(0) {
+        Ok(v) => v,
+        Err(err) => {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+    };
+    let vxid2 = match row2.get_str(1) {
+        Ok(v) => v,
+        Err(err) => {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+    };
 
     if vxid1.is_empty() || pid1 != pid2 || vxid1 != vxid2 {
         conn.mark_poisoned();
@@ -843,36 +1019,204 @@ pub fn probe_connection_pooling<C: PgConnection + ?Sized>(
     Ok(PgBouncerMode::TransactionOrSession)
 }
 
-/// Caller-verified TLS session returned by a [`PgTlsConnector`] after upgrading a TCP connection
-/// that accepted PostgreSQL `SSLRequest`.
+/// Blocking stream contract capable of enforcing per-operation read and write deadlines so stalled
+/// PostgreSQL startup handshakes and queries are interrupted promptly within their total budget.
+pub trait PgTimeoutStream: Read + Write {
+    /// Configure the blocking read timeout for subsequent [`Read::read`] operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`std::io::Error`] if the underlying transport rejects the timeout.
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+
+    /// Configure the blocking write timeout for subsequent [`Write::write`] operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`std::io::Error`] if the underlying transport rejects the timeout.
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl PgTimeoutStream for TcpStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+))]
+const fn is_bsd_peer_closed_timeout_einval(
+    timeout: Option<Duration>,
+    kind: ErrorKind,
+    peer_disconnected: bool,
+) -> bool {
+    let non_zero = match timeout {
+        Some(d) => !d.is_zero(),
+        None => true,
+    };
+    non_zero && matches!(kind, ErrorKind::InvalidInput) && peer_disconnected
+}
+
+#[cfg(unix)]
+impl PgTimeoutStream for UnixStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            match UnixStream::set_read_timeout(self, timeout) {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if is_bsd_peer_closed_timeout_einval(
+                        timeout,
+                        err.kind(),
+                        self.peer_addr().is_err(),
+                    ) =>
+                {
+                    // BSD/Darwin kernels return EINVAL from setsockopt(SO_RCVTIMEO) on AF_UNIX
+                    // sockets once the peer has closed its end, even while unread response frames
+                    // (such as a server ErrorResponse or ReadyForQuery) remain buffered. Because
+                    // the peer is already disconnected, subsequent read() calls cannot block.
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        )))]
+        {
+            UnixStream::set_read_timeout(self, timeout)
+        }
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_write_timeout(self, timeout)
+    }
+}
+
+/// Attested TLS session returned by a [`PgTlsConnector`] after upgrading a TCP connection that
+/// accepted PostgreSQL `SSLRequest`.
+///
+/// # Trust Boundary
+///
+/// Because this crate uses zero third-party TLS libraries, Rust's type system alone cannot inspect
+/// an external [`PgTlsConnector`] implementation. Every caller supplying a [`PgTlsConnector`] MUST
+/// uphold the security obligations documented on [`Self::from_connector_attestation`] and
+/// [`PgTlsConnector::upgrade_tls`]; channel binding does not substitute for TLS verification in
+/// certificate-only (`VerifiedClientCertMtls`) mode.
 #[derive(Debug)]
 pub struct VerifiedTlsSession<S> {
     stream: S,
+    server_name: String,
+    client_cert_authenticated: bool,
     tls_server_end_point: Option<Vec<u8>>,
 }
 
 impl<S> VerifiedTlsSession<S> {
-    /// Construct a verified TLS session with optional RFC 5929 `tls-server-end-point` channel
-    /// binding bytes (hash of the server's verified leaf certificate).
-    #[must_use]
-    pub const fn new(stream: S, tls_server_end_point: Option<Vec<u8>>) -> Self {
-        Self {
-            stream,
-            tls_server_end_point,
+    /// Construct an attested TLS session returned by a [`PgTlsConnector`].
+    ///
+    /// # Connector Security Obligations
+    ///
+    /// Callers MUST only construct this value after:
+    /// 1. Completing an authenticated TLS handshake (TLS 1.3 preferred; never wrapping plaintext
+    ///    TCP).
+    /// 2. Verifying the server's X.509 certificate chain against trusted roots and matching the
+    ///    exact `server_name` (SAN DNS/IP).
+    /// 3. Presenting a client certificate and completing mTLS client authentication whenever
+    ///    `client_cert_authenticated` is set to `true`.
+    /// 4. Computing `tls_server_end_point` strictly from the verified peer leaf certificate per
+    ///    RFC 5929 §4.1 whenever `Some(...)` is supplied (`32..=64` non-zero digest bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidInput`] if `server_name` is empty or contains whitespace or
+    /// NUL bytes, or if `tls_server_end_point` is `Some` with a length outside `32..=64` bytes or
+    /// all-zero contents.
+    pub fn from_connector_attestation(
+        stream: S,
+        server_name: impl Into<String>,
+        client_cert_authenticated: bool,
+        tls_server_end_point: Option<Vec<u8>>,
+    ) -> Result<Self, PgStoreError> {
+        let server_name = server_name.into();
+        if server_name.is_empty()
+            || server_name.as_bytes().contains(&0)
+            || server_name.chars().any(char::is_whitespace)
+        {
+            return Err(PgStoreError::InvalidInput(
+                "TLS session server_name must be non-empty without whitespace or NUL bytes"
+                    .to_owned(),
+            ));
         }
+        if let Some(ref ep) = tls_server_end_point
+            && (!(32..=64).contains(&ep.len()) || ep.iter().all(|&b| b == 0))
+        {
+            return Err(PgStoreError::InvalidInput(
+                "tls_server_end_point must be 32..=64 non-zero digest bytes".to_owned(),
+            ));
+        }
+        Ok(Self {
+            stream,
+            server_name,
+            client_cert_authenticated,
+            tls_server_end_point,
+        })
     }
 
-    /// Consume the session and return `(stream, tls_server_end_point)`.
+    /// Return the server identity (`SNI`/SAN hostname) attested by the TLS connector.
     #[must_use]
-    pub fn into_parts(self) -> (S, Option<Vec<u8>>) {
-        (self.stream, self.tls_server_end_point)
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    /// Return whether the TLS connector attested mutual TLS client-certificate authentication.
+    #[must_use]
+    pub const fn client_cert_authenticated(&self) -> bool {
+        self.client_cert_authenticated
+    }
+
+    /// Consume the session and return
+    /// `(stream, server_name, client_cert_authenticated, tls_server_end_point)`.
+    #[must_use]
+    pub fn into_parts(self) -> (S, String, bool, Option<Vec<u8>>) {
+        (
+            self.stream,
+            self.server_name,
+            self.client_cert_authenticated,
+            self.tls_server_end_point,
+        )
     }
 }
 
 /// TLS upgrade hook invoked immediately after PostgreSQL accepts `SSLRequest` (`'S'`).
+///
+/// # Trust Obligations
+///
+/// Implementations MUST perform a real TLS handshake over `stream`, validate the server
+/// certificate chain against trusted roots for `server_name`, enforce read/write deadlines via
+/// [`PgTimeoutStream`], and set `client_cert_authenticated = true` on [`VerifiedTlsSession`] ONLY
+/// when mTLS client-certificate authentication actually succeeded.
 pub trait PgTlsConnector {
-    /// Authenticated TLS stream type.
-    type Stream: Read + Write;
+    /// Authenticated TLS stream type enforcing blocking read/write deadlines.
+    type Stream: PgTimeoutStream;
 
     /// Upgrade a raw `TcpStream` to verified TLS for `server_name`.
     ///
@@ -902,8 +1246,8 @@ pub enum PgTcpAuth {
         /// `SCRAM-SHA-256-PLUS` with `tls-server-end-point` channel binding.
         require_channel_binding: bool,
     },
-    /// Authenticate via verified mTLS client certificate (`AuthenticationOk` admitted only over a
-    /// verified TLS session).
+    /// Authenticate via verified mTLS client certificate (`AuthenticationOk` admitted only when the
+    /// [`VerifiedTlsSession`] attests `client_cert_authenticated == true`).
     VerifiedClientCertMtls,
 }
 
@@ -938,29 +1282,124 @@ enum StartupAuthMode {
     AllowAuthOk,
 }
 
-/// Pure-Rust PostgreSQL v3.0 connection over a verified TLS stream or local Unix domain socket.
-///
-/// Plaintext TCP connections are unrepresentable on this type.
+/// Pure-Rust PostgreSQL v3.0 connection over an attested TLS stream or local Unix domain socket.
 #[derive(Debug)]
-pub struct PgStreamConnection<S: Read + Write> {
+pub struct PgStreamConnection<S: PgTimeoutStream> {
     stream: S,
     health: ConnectionHealth,
+    transaction_status: PgTransactionStatus,
     backend_pid: u32,
     server_version: Option<PgServerVersion>,
     negotiated_sasl_mechanism: Option<&'static str>,
+    query_timeout: Duration,
 }
 
-const fn is_startup_budget_exhausted(elapsed: Duration, startup_timeout: Duration) -> bool {
-    elapsed.as_nanos() >= startup_timeout.as_nanos()
+fn remaining_budget(deadline: Instant, phase: &'static str) -> Result<Duration, PgStoreError> {
+    let now = Instant::now();
+    deadline
+        .checked_duration_since(now)
+        .filter(|rem| !rem.is_zero())
+        .ok_or_else(|| {
+            PgStoreError::TransportIo(format!("PostgreSQL {phase} exceeded total timeout budget"))
+        })
 }
 
-impl<S: Read + Write> PgStreamConnection<S> {
+fn write_all_stream_with_deadline<S: PgTimeoutStream>(
+    stream: &mut S,
+    mut bytes: &[u8],
+    deadline: Instant,
+    phase: &'static str,
+) -> Result<(), PgStoreError> {
+    while !bytes.is_empty() {
+        let rem = remaining_budget(deadline, phase)?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|err| PgStoreError::TransportIo(format!("set_write_timeout failed: {err}")))?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(PgStoreError::TransportIo(
+                    "write failed: write zero".to_owned(),
+                ));
+            }
+            Ok(n) => {
+                bytes = &bytes[n..];
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(PgStoreError::TransportIo(format!(
+                    "PostgreSQL {phase} exceeded total timeout budget: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(PgStoreError::TransportIo(format!("write failed: {err}")));
+            }
+        }
+    }
+    loop {
+        let rem = remaining_budget(deadline, phase)?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|err| PgStoreError::TransportIo(format!("set_write_timeout failed: {err}")))?;
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(PgStoreError::TransportIo(format!(
+                    "PostgreSQL {phase} exceeded total timeout budget: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(PgStoreError::TransportIo(format!("flush failed: {err}")));
+            }
+        }
+    }
+}
+
+fn read_exact_stream_with_deadline<S: PgTimeoutStream>(
+    stream: &mut S,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    phase: &'static str,
+    context: &'static str,
+) -> Result<(), PgStoreError> {
+    while !buf.is_empty() {
+        let rem = remaining_budget(deadline, phase)?;
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|err| PgStoreError::TransportIo(format!("set_read_timeout failed: {err}")))?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(PgStoreError::TransportIo(format!(
+                    "{context} failed: unexpected EOF"
+                )));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(PgStoreError::TransportIo(format!(
+                    "PostgreSQL {phase} exceeded total timeout budget: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(PgStoreError::TransportIo(format!(
+                    "{context} failed: {err}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl<S: PgTimeoutStream> PgStreamConnection<S> {
     /// Connect to a PostgreSQL server over TCP, negotiate `SSLRequest`, upgrade to verified TLS
     /// via `tls_connector`, perform startup authentication (`auth`), and enforce
     /// [`enforce_postgres_version_floor`].
     ///
-    /// Fails closed with [`PgStoreError::TlsRequired`] if the server refuses `SSLRequest` (`'N'`)
-    /// or sends any byte other than `'S'`.
+    /// Fails closed with [`PgStoreError::TlsRequired`] if the server refuses `SSLRequest` (`'N'`),
+    /// sends any byte other than `'S'`, or if `tls_connector` returns a session whose attested
+    /// `server_name` does not match `server_name`.
     ///
     /// # Errors
     ///
@@ -979,9 +1418,54 @@ impl<S: Read + Write> PgStreamConnection<S> {
     where
         T: PgTlsConnector<Stream = S>,
     {
-        if server_name.is_empty() {
+        Self::connect_tls_with_timeout(
+            addr,
+            server_name,
+            tls_connector,
+            user,
+            database,
+            application_name,
+            auth,
+            PG_DEFAULT_STARTUP_TIMEOUT,
+        )
+    }
+
+    /// Connect to a PostgreSQL server over TCP with an explicit wall-clock startup timeout budget,
+    /// negotiate `SSLRequest`, upgrade to verified TLS via `tls_connector`, perform startup
+    /// authentication (`auth`), and enforce [`enforce_postgres_version_floor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidInput`] if `startup_timeout` is zero or `server_name` is
+    /// invalid, or the same errors as [`Self::connect_tls`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit connection parameters preserve typed startup timeout without bundling secrets into mutable structs"
+    )]
+    pub fn connect_tls_with_timeout<T>(
+        addr: &str,
+        server_name: &str,
+        tls_connector: &T,
+        user: &str,
+        database: &str,
+        application_name: &str,
+        auth: PgTcpAuth,
+        startup_timeout: Duration,
+    ) -> Result<PgStreamConnection<T::Stream>, PgStoreError>
+    where
+        T: PgTlsConnector<Stream = S>,
+    {
+        if startup_timeout.is_zero() {
             return Err(PgStoreError::InvalidInput(
-                "TLS server_name must be non-empty".to_owned(),
+                "startup_timeout must be non-zero".to_owned(),
+            ));
+        }
+        if server_name.is_empty()
+            || server_name.as_bytes().contains(&0)
+            || server_name.chars().any(char::is_whitespace)
+        {
+            return Err(PgStoreError::InvalidInput(
+                "TLS server_name must be non-empty without whitespace or NUL bytes".to_owned(),
             ));
         }
         let addrs: Vec<_> = addr
@@ -993,10 +1477,12 @@ impl<S: Read + Write> PgStreamConnection<S> {
                 "resolve `{addr}` returned no socket addresses"
             )));
         }
+        let deadline = Instant::now() + startup_timeout;
         let mut last_err = None;
         let mut connected = None;
         for sock_addr in addrs {
-            match TcpStream::connect_timeout(&sock_addr, PG_DEFAULT_IO_TIMEOUT) {
+            let rem = remaining_budget(deadline, "startup handshake")?;
+            match TcpStream::connect_timeout(&sock_addr, rem) {
                 Ok(stream) => {
                     connected = Some(stream);
                     break;
@@ -1015,17 +1501,21 @@ impl<S: Read + Write> PgStreamConnection<S> {
                 )));
             }
         };
-        tcp.set_read_timeout(Some(PG_DEFAULT_IO_TIMEOUT))
-            .map_err(|err| PgStoreError::TransportIo(format!("set_read_timeout failed: {err}")))?;
-        tcp.set_write_timeout(Some(PG_DEFAULT_IO_TIMEOUT))
-            .map_err(|err| PgStoreError::TransportIo(format!("set_write_timeout failed: {err}")))?;
 
-        tcp.write_all(&encode_ssl_request())
-            .map_err(|err| PgStoreError::TransportIo(format!("write SSLRequest failed: {err}")))?;
+        write_all_stream_with_deadline(
+            &mut tcp,
+            &encode_ssl_request(),
+            deadline,
+            "startup handshake",
+        )?;
         let mut reply = [0u8; 1];
-        tcp.read_exact(&mut reply).map_err(|err| {
-            PgStoreError::TransportIo(format!("read SSLRequest reply failed: {err}"))
-        })?;
+        read_exact_stream_with_deadline(
+            &mut tcp,
+            &mut reply,
+            deadline,
+            "startup handshake",
+            "read SSLRequest reply",
+        )?;
         if reply[0] != b'S' {
             return Err(PgStoreError::TlsRequired(format!(
                 "PostgreSQL server rejected TLS upgrade (reply byte 0x{:02x})",
@@ -1034,17 +1524,24 @@ impl<S: Read + Write> PgStreamConnection<S> {
         }
 
         let session = tls_connector.upgrade_tls(tcp, server_name)?;
-        PgStreamConnection::from_verified_tls_stream(
+        if session.server_name() != server_name {
+            return Err(PgStoreError::TlsRequired(format!(
+                "TLS session server_name `{}` does not match requested `{server_name}`",
+                session.server_name()
+            )));
+        }
+        PgStreamConnection::from_verified_tls_stream_with_deadline(
             session,
             user,
             database,
             application_name,
             auth,
+            deadline,
         )
     }
 
     /// Perform the PostgreSQL v3.0 startup handshake, authentication, and version-floor check over
-    /// an already-verified TLS session.
+    /// an attested TLS session.
     ///
     /// # Errors
     ///
@@ -1058,7 +1555,27 @@ impl<S: Read + Write> PgStreamConnection<S> {
         application_name: &str,
         auth: PgTcpAuth,
     ) -> Result<Self, PgStoreError> {
-        let (stream, tls_server_end_point) = session.into_parts();
+        let deadline = Instant::now() + PG_DEFAULT_STARTUP_TIMEOUT;
+        Self::from_verified_tls_stream_with_deadline(
+            session,
+            user,
+            database,
+            application_name,
+            auth,
+            deadline,
+        )
+    }
+
+    fn from_verified_tls_stream_with_deadline(
+        session: VerifiedTlsSession<S>,
+        user: &str,
+        database: &str,
+        application_name: &str,
+        auth: PgTcpAuth,
+        deadline: Instant,
+    ) -> Result<Self, PgStoreError> {
+        let (stream, _server_name, client_cert_authenticated, tls_server_end_point) =
+            session.into_parts();
         let mode = match auth {
             PgTcpAuth::ScramSha256 {
                 password,
@@ -1068,9 +1585,24 @@ impl<S: Read + Write> PgStreamConnection<S> {
                 tls_server_end_point,
                 require_channel_binding,
             },
-            PgTcpAuth::VerifiedClientCertMtls => StartupAuthMode::AllowAuthOk,
+            PgTcpAuth::VerifiedClientCertMtls => {
+                if !client_cert_authenticated {
+                    return Err(PgStoreError::AuthenticationFailed(
+                        "VerifiedClientCertMtls requires a TLS session with client_cert_authenticated=true".to_owned(),
+                    ));
+                }
+                StartupAuthMode::AllowAuthOk
+            }
         };
-        Self::handshake(stream, user, database, application_name, mode)
+        Self::handshake_with_deadline(
+            stream,
+            user,
+            database,
+            application_name,
+            mode,
+            deadline,
+            PG_MAX_STARTUP_FRAMES,
+        )
     }
 
     /// Return the SASL mechanism authenticated during startup (`SCRAM-SHA-256` or
@@ -1080,43 +1612,49 @@ impl<S: Read + Write> PgStreamConnection<S> {
         self.negotiated_sasl_mechanism
     }
 
-    fn handshake(
-        stream: S,
-        user: &str,
-        database: &str,
-        application_name: &str,
-        auth_mode: StartupAuthMode,
-    ) -> Result<Self, PgStoreError> {
-        Self::handshake_with_limits(
-            stream,
-            user,
-            database,
-            application_name,
-            auth_mode,
-            PG_DEFAULT_STARTUP_TIMEOUT,
-            PG_MAX_STARTUP_FRAMES,
-        )
+    /// Return the per-query wall-clock timeout budget enforced across every query write and read.
+    #[must_use]
+    pub const fn query_timeout(&self) -> Duration {
+        self.query_timeout
     }
 
-    fn handshake_with_limits(
+    /// Configure the per-query wall-clock timeout budget enforced across every query write and
+    /// response frame read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidInput`] if `timeout` is zero.
+    pub fn set_query_timeout(&mut self, timeout: Duration) -> Result<(), PgStoreError> {
+        if timeout.is_zero() {
+            return Err(PgStoreError::InvalidInput(
+                "query_timeout must be non-zero".to_owned(),
+            ));
+        }
+        self.query_timeout = timeout;
+        Ok(())
+    }
+
+    fn handshake_with_deadline(
         stream: S,
         user: &str,
         database: &str,
         application_name: &str,
         auth_mode: StartupAuthMode,
-        startup_timeout: Duration,
+        deadline: Instant,
         max_startup_frames: usize,
     ) -> Result<Self, PgStoreError> {
         let mut conn = Self {
             stream,
             health: ConnectionHealth::Healthy,
+            transaction_status: PgTransactionStatus::Idle,
             backend_pid: 0,
             server_version: None,
             negotiated_sasl_mechanism: None,
+            query_timeout: PG_DEFAULT_QUERY_TIMEOUT,
         };
         let startup = encode_startup_message(user, database, application_name)?;
-        conn.write_all_checked(&startup)?;
-        conn.consume_startup(user, auth_mode, startup_timeout, max_startup_frames)?;
+        conn.write_all_with_deadline(&startup, deadline, "startup handshake")?;
+        conn.consume_startup(user, auth_mode, deadline, max_startup_frames)?;
         let Some(version) = conn.server_version else {
             conn.mark_poisoned();
             return Err(PgStoreError::WireProtocol(
@@ -1130,21 +1668,34 @@ impl<S: Read + Write> PgStreamConnection<S> {
         Ok(conn)
     }
 
-    fn write_all_checked(&mut self, bytes: &[u8]) -> Result<(), PgStoreError> {
-        if let Err(err) = self.stream.write_all(bytes) {
+    fn write_all_with_deadline(
+        &mut self,
+        bytes: &[u8],
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<(), PgStoreError> {
+        if let Err(err) = write_all_stream_with_deadline(&mut self.stream, bytes, deadline, phase) {
             self.health = ConnectionHealth::Poisoned;
-            return Err(PgStoreError::TransportIo(format!("write failed: {err}")));
+            return Err(err);
         }
         Ok(())
     }
 
-    fn read_frame(&mut self) -> Result<(u8, Vec<u8>), PgStoreError> {
+    fn read_frame_with_deadline(
+        &mut self,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<(u8, Vec<u8>), PgStoreError> {
         let mut header = [0u8; 5];
-        if let Err(err) = self.stream.read_exact(&mut header) {
+        if let Err(err) = read_exact_stream_with_deadline(
+            &mut self.stream,
+            &mut header,
+            deadline,
+            phase,
+            "read frame header",
+        ) {
             self.health = ConnectionHealth::Poisoned;
-            return Err(PgStoreError::TransportIo(format!(
-                "read frame header failed: {err}"
-            )));
+            return Err(err);
         }
         let (tag, body_len) = match decode_backend_frame_header(header) {
             Ok(parsed) => parsed,
@@ -1154,11 +1705,15 @@ impl<S: Read + Write> PgStreamConnection<S> {
             }
         };
         let mut body = vec![0u8; body_len];
-        if let Err(err) = self.stream.read_exact(&mut body) {
+        if let Err(err) = read_exact_stream_with_deadline(
+            &mut self.stream,
+            &mut body,
+            deadline,
+            phase,
+            "read frame body",
+        ) {
             self.health = ConnectionHealth::Poisoned;
-            return Err(PgStoreError::TransportIo(format!(
-                "read frame body failed: {err}"
-            )));
+            return Err(err);
         }
         Ok((tag, body))
     }
@@ -1167,7 +1722,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
         &mut self,
         user: &str,
         mut auth_mode: StartupAuthMode,
-        startup_timeout: Duration,
+        deadline: Instant,
         max_startup_frames: usize,
     ) -> Result<(), PgStoreError> {
         let mut scram_client: Option<ScramClient> = None;
@@ -1176,15 +1731,12 @@ impl<S: Read + Write> PgStreamConnection<S> {
         let mut auth_ok_received = false;
         let mut parsed_from_string: Option<PgServerVersion> = None;
         let mut parsed_from_num: Option<PgServerVersion> = None;
-        let started_at = Instant::now();
         let mut frames_read = 0usize;
 
         loop {
-            if is_startup_budget_exhausted(started_at.elapsed(), startup_timeout) {
+            if let Err(err) = remaining_budget(deadline, "startup handshake") {
                 self.health = ConnectionHealth::Poisoned;
-                return Err(PgStoreError::TransportIo(
-                    "PostgreSQL startup handshake exceeded total timeout budget".to_owned(),
-                ));
+                return Err(err);
             }
             if frames_read >= max_startup_frames {
                 self.health = ConnectionHealth::Poisoned;
@@ -1192,13 +1744,11 @@ impl<S: Read + Write> PgStreamConnection<S> {
                     "PostgreSQL startup handshake exceeded {max_startup_frames}-frame safety cap"
                 )));
             }
-            let (tag, body) = self.read_frame()?;
+            let (tag, body) = self.read_frame_with_deadline(deadline, "startup handshake")?;
             frames_read += 1;
-            if is_startup_budget_exhausted(started_at.elapsed(), startup_timeout) {
+            if let Err(err) = remaining_budget(deadline, "startup handshake") {
                 self.health = ConnectionHealth::Poisoned;
-                return Err(PgStoreError::TransportIo(
-                    "PostgreSQL startup handshake exceeded total timeout budget".to_owned(),
-                ));
+                return Err(err);
             }
             match tag {
                 b'R' => {
@@ -1321,7 +1871,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                             let client_first = client.client_first_message();
                             let frame =
                                 encode_sasl_initial_response(mech, client_first.as_bytes())?;
-                            self.write_all_checked(&frame)?;
+                            self.write_all_with_deadline(&frame, deadline, "startup handshake")?;
                             pending_sasl_mechanism = Some(mech);
                             scram_client = Some(client);
                         }
@@ -1349,7 +1899,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                                 }
                             };
                             let frame = encode_sasl_response(client_final.as_bytes())?;
-                            self.write_all_checked(&frame)?;
+                            self.write_all_with_deadline(&frame, deadline, "startup handshake")?;
                         }
                         12 => {
                             let Some(mut client) = scram_client.take() else {
@@ -1384,23 +1934,8 @@ impl<S: Read + Write> PgStreamConnection<S> {
                     }
                 }
                 b'S' => {
-                    let Some(nul1) = body.iter().position(|&b| b == 0) else {
-                        self.health = ConnectionHealth::Poisoned;
-                        return Err(PgStoreError::WireProtocol(
-                            "malformed ParameterStatus frame".to_owned(),
-                        ));
-                    };
-                    let name = match core::str::from_utf8(&body[..nul1]) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            self.health = ConnectionHealth::Poisoned;
-                            return Err(PgStoreError::WireProtocol(format!(
-                                "invalid UTF-8 in ParameterStatus name: {err}"
-                            )));
-                        }
-                    };
-                    let val = match decode_cstr(&body[nul1 + 1..]) {
-                        Ok(v) => v,
+                    let (name, val) = match decode_parameter_status(&body) {
+                        Ok(parsed) => parsed,
                         Err(err) => {
                             self.health = ConnectionHealth::Poisoned;
                             return Err(err);
@@ -1437,9 +1972,20 @@ impl<S: Read + Write> PgStreamConnection<S> {
                     self.backend_pid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 }
                 b'Z' => {
-                    if let Err(err) = validate_ready_for_query(&body) {
+                    let tx_status = match validate_ready_for_query(&body) {
+                        Ok(st) => st,
+                        Err(err) => {
+                            self.health = ConnectionHealth::Poisoned;
+                            return Err(err);
+                        }
+                    };
+                    self.transaction_status = tx_status;
+                    if tx_status != PgTransactionStatus::Idle {
                         self.health = ConnectionHealth::Poisoned;
-                        return Err(err);
+                        return Err(PgStoreError::WireProtocol(
+                            "PostgreSQL server ended startup in non-idle transaction state"
+                                .to_owned(),
+                        ));
                     }
                     if !auth_ok_received {
                         self.health = ConnectionHealth::Poisoned;
@@ -1478,7 +2024,12 @@ impl<S: Read + Write> PgStreamConnection<S> {
                         message: fields.message,
                     });
                 }
-                b'N' => {}
+                b'N' => {
+                    if let Err(err) = decode_error_fields(&body) {
+                        self.health = ConnectionHealth::Poisoned;
+                        return Err(err);
+                    }
+                }
                 other => {
                     self.health = ConnectionHealth::Poisoned;
                     return Err(PgStoreError::WireProtocol(format!(
@@ -1489,15 +2040,32 @@ impl<S: Read + Write> PgStreamConnection<S> {
         }
     }
 
-    fn read_query_response(&mut self) -> Result<QueryResult, PgStoreError> {
+    fn read_query_response_with_limits(
+        &mut self,
+        deadline: Instant,
+        max_frames: usize,
+    ) -> Result<QueryResult, PgStoreError> {
         let mut rows = Vec::new();
         let mut command_tag = String::new();
         let mut first_error: Option<PgStoreError> = None;
         let mut total_response_bytes = 0usize;
+        let mut frames_read = 0usize;
 
         loop {
-            let (tag, body) = self.read_frame()?;
-            total_response_bytes = total_response_bytes.saturating_add(body.len());
+            if let Err(err) = remaining_budget(deadline, "query") {
+                self.health = ConnectionHealth::Poisoned;
+                return Err(err);
+            }
+            if frames_read >= max_frames {
+                self.health = ConnectionHealth::Poisoned;
+                return Err(PgStoreError::WireProtocol(format!(
+                    "PostgreSQL query response exceeded {max_frames}-frame safety cap"
+                )));
+            }
+            let (tag, body) = self.read_frame_with_deadline(deadline, "query")?;
+            frames_read += 1;
+            total_response_bytes =
+                total_response_bytes.saturating_add(5usize.saturating_add(body.len()));
             if total_response_bytes > PG_MAX_RESPONSE_BYTES {
                 self.health = ConnectionHealth::Poisoned;
                 return Err(PgStoreError::WireProtocol(format!(
@@ -1520,7 +2088,7 @@ impl<S: Read + Write> PgStreamConnection<S> {
                         }
                     }
                 }
-                b'C' => match decode_cstr(&body) {
+                b'C' => match decode_exact_cstr(&body) {
                     Ok(tag_str) => command_tag = tag_str,
                     Err(err) => {
                         self.health = ConnectionHealth::Poisoned;
@@ -1542,18 +2110,45 @@ impl<S: Read + Write> PgStreamConnection<S> {
                     }
                 },
                 b'Z' => {
-                    if let Err(err) = validate_ready_for_query(&body) {
-                        self.health = ConnectionHealth::Poisoned;
-                        return Err(err);
-                    }
+                    let tx_status = match validate_ready_for_query(&body) {
+                        Ok(st) => st,
+                        Err(err) => {
+                            self.health = ConnectionHealth::Poisoned;
+                            return Err(err);
+                        }
+                    };
+                    self.transaction_status = tx_status;
                     if let Some(err) = first_error {
                         return Err(err);
                     }
                     return Ok(QueryResult { rows, command_tag });
                 }
-                // ParseComplete, BindComplete, RowDescription, NoData, EmptyQueryResponse,
-                // ParameterStatus, NoticeResponse, PortalSuspended.
-                b'1' | b'2' | b'T' | b'n' | b'I' | b'S' | b'N' | b's' => {}
+                // ParseComplete, BindComplete, NoData, EmptyQueryResponse, PortalSuspended must
+                // carry empty payloads.
+                b'1' | b'2' | b'n' | b'I' | b's' => {
+                    if let Err(err) = validate_empty_frame(tag, &body) {
+                        self.health = ConnectionHealth::Poisoned;
+                        return Err(err);
+                    }
+                }
+                b'T' => {
+                    if let Err(err) = validate_row_description(&body) {
+                        self.health = ConnectionHealth::Poisoned;
+                        return Err(err);
+                    }
+                }
+                b'S' => {
+                    if let Err(err) = decode_parameter_status(&body) {
+                        self.health = ConnectionHealth::Poisoned;
+                        return Err(err);
+                    }
+                }
+                b'N' => {
+                    if let Err(err) = decode_error_fields(&body) {
+                        self.health = ConnectionHealth::Poisoned;
+                        return Err(err);
+                    }
+                }
                 other => {
                     self.health = ConnectionHealth::Poisoned;
                     return Err(PgStoreError::WireProtocol(format!(
@@ -1604,13 +2199,25 @@ impl PgStreamConnection<UnixStream> {
                 require_channel_binding: false,
             },
         };
-        Self::handshake(stream, user, database, application_name, mode)
+        Self::handshake_with_deadline(
+            stream,
+            user,
+            database,
+            application_name,
+            mode,
+            Instant::now() + PG_DEFAULT_STARTUP_TIMEOUT,
+            PG_MAX_STARTUP_FRAMES,
+        )
     }
 }
 
-impl<S: Read + Write> PgConnection for PgStreamConnection<S> {
+impl<S: PgTimeoutStream> PgConnection for PgStreamConnection<S> {
     fn health(&self) -> ConnectionHealth {
         self.health
+    }
+
+    fn transaction_status(&self) -> PgTransactionStatus {
+        self.transaction_status
     }
 
     fn mark_poisoned(&mut self) {
@@ -1622,8 +2229,9 @@ impl<S: Read + Write> PgConnection for PgStreamConnection<S> {
             return Err(PgStoreError::ConnectionPoisoned);
         }
         let frame = encode_simple_query(sql)?;
-        self.write_all_checked(&frame)?;
-        self.read_query_response()
+        let deadline = Instant::now() + self.query_timeout;
+        self.write_all_with_deadline(&frame, deadline, "query")?;
+        self.read_query_response_with_limits(deadline, PG_MAX_RESPONSE_FRAMES)
     }
 
     fn query_params(
@@ -1635,8 +2243,9 @@ impl<S: Read + Write> PgConnection for PgStreamConnection<S> {
             return Err(PgStoreError::ConnectionPoisoned);
         }
         let frame = encode_extended_query(sql, params)?;
-        self.write_all_checked(&frame)?;
-        self.read_query_response()
+        let deadline = Instant::now() + self.query_timeout;
+        self.write_all_with_deadline(&frame, deadline, "query")?;
+        self.read_query_response_with_limits(deadline, PG_MAX_RESPONSE_FRAMES)
     }
 
     fn backend_pid(&self) -> u32 {
@@ -1648,8 +2257,11 @@ impl<S: Read + Write> PgConnection for PgStreamConnection<S> {
     }
 }
 
-impl<S: Read + Write> Drop for PgStreamConnection<S> {
+impl<S: PgTimeoutStream> Drop for PgStreamConnection<S> {
     fn drop(&mut self) {
+        let _ = self
+            .stream
+            .set_write_timeout(Some(Duration::from_millis(250)));
         let _ = self.stream.write_all(&encode_terminate());
     }
 }
@@ -1751,7 +2363,8 @@ mod kani_proofs {
         loop {
             match parse_error_field_step(rest) {
                 Ok(None) => {
-                    assert!(!rest.is_empty() && rest[0] == 0);
+                    assert_eq!(rest.len(), 1);
+                    assert_eq!(rest[0], 0);
                     ok = true;
                     break;
                 }
@@ -1783,6 +2396,18 @@ mod tests {
 
     struct LoopbackTlsConnector {
         end_point: Option<Vec<u8>>,
+        client_cert_authenticated: bool,
+        override_server_name: Option<String>,
+    }
+
+    impl LoopbackTlsConnector {
+        fn new(end_point: Option<Vec<u8>>, client_cert_authenticated: bool) -> Self {
+            Self {
+                end_point,
+                client_cert_authenticated,
+                override_server_name: None,
+            }
+        }
     }
 
     impl PgTlsConnector for LoopbackTlsConnector {
@@ -1791,9 +2416,15 @@ mod tests {
         fn upgrade_tls(
             &self,
             stream: TcpStream,
-            _server_name: &str,
+            server_name: &str,
         ) -> Result<VerifiedTlsSession<Self::Stream>, PgStoreError> {
-            Ok(VerifiedTlsSession::new(stream, self.end_point.clone()))
+            let attested = self.override_server_name.as_deref().unwrap_or(server_name);
+            VerifiedTlsSession::from_connector_attestation(
+                stream,
+                attested,
+                self.client_cert_authenticated,
+                self.end_point.clone(),
+            )
         }
     }
 
@@ -1992,14 +2623,41 @@ mod tests {
         assert!(decode_backend_frame_header([b'Z', 0, 0, 0, 3]).is_err());
         assert!(decode_backend_frame_header([b'Z', 0xFF, 0, 0, 0]).is_err());
 
-        assert!(validate_ready_for_query(b"I").is_ok());
-        assert!(validate_ready_for_query(b"T").is_ok());
-        assert!(validate_ready_for_query(b"E").is_ok());
+        assert_eq!(validate_ready_for_query(b"I")?, PgTransactionStatus::Idle);
+        assert_eq!(
+            validate_ready_for_query(b"T")?,
+            PgTransactionStatus::InTransaction
+        );
+        assert_eq!(
+            validate_ready_for_query(b"E")?,
+            PgTransactionStatus::FailedTransaction
+        );
         assert!(validate_ready_for_query(b"").is_err());
         assert!(validate_ready_for_query(b"X").is_err());
         assert!(validate_ready_for_query(b"II").is_err());
 
-        // ErrorResponse decoding
+        // Version ordering places prereleases strictly below GA for the same major/minor.
+        let v18_7 = PgServerVersion {
+            major: 18,
+            minor: 7,
+            is_prerelease: false,
+        };
+        let v19_pre = PgServerVersion {
+            major: 19,
+            minor: 0,
+            is_prerelease: true,
+        };
+        let v19_ga = PgServerVersion {
+            major: 19,
+            minor: 0,
+            is_prerelease: false,
+        };
+        assert!(v18_7 < v19_pre);
+        assert!(v19_pre < v19_ga);
+        assert!(v19_ga > v19_pre);
+        assert_eq!(v19_ga.cmp(&v19_ga), Ordering::Equal);
+
+        // ErrorResponse decoding (trailing bytes after terminator rejected).
         let err_payload = b"SERROR\0VFATAL\0CMU001\0Mguard mismatch\0Ddetail text\0Xignored\0\0";
         let fields = decode_error_fields(err_payload)?;
         assert_eq!(fields.severity, "ERROR");
@@ -2008,11 +2666,41 @@ mod tests {
         assert_eq!(fields.detail, "detail text");
         assert!(decode_error_fields(b"SERROR").is_err());
         assert!(decode_error_fields(b"SERROR\0").is_err());
+        assert!(decode_error_fields(b"SERROR\0\0extra").is_err());
         assert!(decode_error_fields(&[b'M', 0xFF, 0, 0]).is_err());
 
-        // DataRow decoding + typed column accessors
+        // Control frame validators.
+        assert_eq!(decode_exact_cstr(b"SELECT 1\0")?, "SELECT 1");
+        assert!(decode_exact_cstr(b"SELECT 1\0extra").is_err());
+        assert_eq!(
+            decode_parameter_status(b"client_encoding\0UTF8\0")?,
+            ("client_encoding".to_owned(), "UTF8".to_owned())
+        );
+        assert!(decode_parameter_status(b"client_encoding\0UTF8\0extra").is_err());
+        assert!(validate_empty_frame(b'1', &[]).is_ok());
+        assert!(validate_empty_frame(b'1', &[0]).is_err());
+        let mut valid_row_desc = Vec::new();
+        valid_row_desc.extend_from_slice(&1_i16.to_be_bytes());
+        valid_row_desc.extend_from_slice(b"col1\0");
+        valid_row_desc.extend_from_slice(&[0u8; 18]);
+        assert!(validate_row_description(&valid_row_desc).is_ok());
+        assert!(validate_row_description(&[0]).is_err());
+        assert!(validate_row_description(&(-1_i16).to_be_bytes()).is_err());
+        assert!(validate_row_description(&[0, 1, b'a', b'b']).is_err());
+        assert!(
+            validate_row_description(&[
+                0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_err()
+        );
+        assert!(validate_row_description(&[0, 1, b'a', 0, 0, 0]).is_err());
+        let mut trailing_row_desc = valid_row_desc.clone();
+        trailing_row_desc.push(0x99);
+        assert!(validate_row_description(&trailing_row_desc).is_err());
+
+        // DataRow decoding + typed column accessors (errors must never echo raw column values).
         let mut row_bytes = Vec::new();
-        row_bytes.extend_from_slice(&4_i16.to_be_bytes());
+        row_bytes.extend_from_slice(&5_i16.to_be_bytes());
         row_bytes.extend_from_slice(&2_i32.to_be_bytes());
         row_bytes.extend_from_slice(b"42");
         row_bytes.extend_from_slice(&(-1_i32).to_be_bytes());
@@ -2020,17 +2708,33 @@ mod tests {
         row_bytes.extend_from_slice(b"t");
         row_bytes.extend_from_slice(&5_i32.to_be_bytes());
         row_bytes.extend_from_slice(b"false");
+        row_bytes.extend_from_slice(&13_i32.to_be_bytes());
+        row_bytes.extend_from_slice(b"secret-val-99");
 
         let row = decode_data_row(&row_bytes)?;
-        assert_eq!(row.columns().len(), 4);
+        assert_eq!(row.columns().len(), 5);
         assert_eq!(row.get_u64(0)?, 42);
+        assert_eq!(row.get_i64(0)?, 42);
         assert_eq!(row.get_opt_str(1)?, None);
         assert!(row.get_str(1).is_err());
         assert!(row.get_bool(2)?);
         assert!(!row.get_bool(3)?);
         assert!(row.get_opt_str(9).is_err());
-        assert!(row.get_u64(2).is_err());
-        assert!(row.get_bool(0).is_err());
+        assert!(matches!(
+            row.get_u64(4),
+            Err(ref err) if !err.to_string().contains("secret-val-99")
+                && err.to_string().contains("column 4")
+        ));
+        assert!(matches!(
+            row.get_i64(4),
+            Err(ref err) if !err.to_string().contains("secret-val-99")
+                && err.to_string().contains("column 4")
+        ));
+        assert!(matches!(
+            row.get_bool(4),
+            Err(ref err) if !err.to_string().contains("secret-val-99")
+                && err.to_string().contains("column 4")
+        ));
 
         assert_eq!(decode_data_row(&[0, 0])?, PgRow::new(vec![]));
         assert_eq!(
@@ -2050,7 +2754,20 @@ mod tests {
 
     struct MockProbeConn {
         health: ConnectionHealth,
+        transaction_status: PgTransactionStatus,
+        post_rollback_status: PgTransactionStatus,
         responses: Vec<Result<QueryResult, PgStoreError>>,
+    }
+
+    impl MockProbeConn {
+        fn new(responses: Vec<Result<QueryResult, PgStoreError>>) -> Self {
+            Self {
+                health: ConnectionHealth::Healthy,
+                transaction_status: PgTransactionStatus::Idle,
+                post_rollback_status: PgTransactionStatus::Idle,
+                responses,
+            }
+        }
     }
 
     impl PgConnection for MockProbeConn {
@@ -2058,18 +2775,30 @@ mod tests {
             self.health
         }
 
+        fn transaction_status(&self) -> PgTransactionStatus {
+            self.transaction_status
+        }
+
         fn mark_poisoned(&mut self) {
             self.health = ConnectionHealth::Poisoned;
         }
 
-        fn query_simple(&mut self, _sql: &str) -> Result<QueryResult, PgStoreError> {
+        fn query_simple(&mut self, sql: &str) -> Result<QueryResult, PgStoreError> {
             if self.health == ConnectionHealth::Poisoned {
                 return Err(PgStoreError::ConnectionPoisoned);
             }
             if self.responses.is_empty() {
                 return Err(PgStoreError::TransportIo("exhausted mock".to_owned()));
             }
-            self.responses.remove(0)
+            let res = self.responses.remove(0);
+            if res.is_ok() {
+                if sql == "BEGIN" {
+                    self.transaction_status = PgTransactionStatus::InTransaction;
+                } else if sql == "ROLLBACK" {
+                    self.transaction_status = self.post_rollback_status;
+                }
+            }
+            res
         }
 
         fn query_params(
@@ -2103,44 +2832,111 @@ mod tests {
     #[test]
     fn probe_connection_pooling_accepts_pinned_tx_and_poisons_statement_pooling()
     -> Result<(), PgStoreError> {
-        let mut good = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some("3/9001".to_owned()),
-                ])]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some("3/9001".to_owned()),
-                ])]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut good = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut good)?,
             PgBouncerMode::TransactionOrSession
         );
         assert_eq!(good.health(), ConnectionHealth::Healthy);
+        assert_eq!(good.transaction_status(), PgTransactionStatus::Idle);
         assert_eq!(good.backend_pid(), 100);
         assert!(good.server_version().is_some());
 
-        let mut drifted = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
+        // Non-idle entry must fail closed and poison immediately.
+        let mut non_idle_entry = MockProbeConn::new(vec![]);
+        non_idle_entry.transaction_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            probe_connection_pooling(&mut non_idle_entry),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(non_idle_entry.health(), ConnectionHealth::Poisoned);
+
+        // BEGIN failure must poison the connection.
+        let mut begin_err = MockProbeConn::new(vec![Err(PgStoreError::ServerError {
+            sqlstate: "25001".to_owned(),
+            message: "begin failed".to_owned(),
+        })]);
+        assert!(matches!(
+            probe_connection_pooling(&mut begin_err),
+            Err(PgStoreError::ServerError { .. })
+        ));
+        assert_eq!(begin_err.health(), ConnectionHealth::Poisoned);
+
+        // Row decoding failure must poison the connection.
+        for bad_rows in [
+            (
+                vec![Some("not-a-pid".to_owned()), Some("3/9001".to_owned())],
+                vec![Some("4242".to_owned()), Some("3/9001".to_owned())],
+            ),
+            (
+                vec![Some("4242".to_owned()), None],
+                vec![Some("4242".to_owned()), Some("3/9001".to_owned())],
+            ),
+            (
+                vec![Some("4242".to_owned()), Some("3/9001".to_owned())],
+                vec![Some("bad-pid-2".to_owned()), Some("3/9001".to_owned())],
+            ),
+            (
+                vec![Some("4242".to_owned()), Some("3/9001".to_owned())],
+                vec![Some("4242".to_owned()), None],
+            ),
+        ] {
+            let mut bad_decode = MockProbeConn::new(vec![
                 ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some("3/9001".to_owned()),
-                ])]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4243".to_owned()),
-                    Some("4/9002".to_owned()),
-                ])]),
+                ok_rows(vec![PgRow::new(bad_rows.0)]),
+                ok_rows(vec![PgRow::new(bad_rows.1)]),
                 ok_rows(vec![]),
-            ],
-        };
+            ]);
+            assert!(matches!(
+                probe_connection_pooling(&mut bad_decode),
+                Err(PgStoreError::WireProtocol(_))
+            ));
+            assert_eq!(bad_decode.health(), ConnectionHealth::Poisoned);
+        }
+
+        // Remaining non-idle after ROLLBACK must poison the connection.
+        let mut non_idle_exit = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
+        non_idle_exit.post_rollback_status = PgTransactionStatus::FailedTransaction;
+        assert!(matches!(
+            probe_connection_pooling(&mut non_idle_exit),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(non_idle_exit.health(), ConnectionHealth::Poisoned);
+
+        let mut drifted = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4243".to_owned()),
+                Some("4/9002".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut drifted),
             Err(PgStoreError::StatementPoolingRefused)
@@ -2151,138 +2947,119 @@ mod tests {
             Err(PgStoreError::ConnectionPoisoned)
         );
 
-        let mut pid_only_drifted = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some("3/9001".to_owned()),
-                ])]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4243".to_owned()),
-                    Some("3/9001".to_owned()),
-                ])]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut pid_only_drifted = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4243".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut pid_only_drifted),
             Err(PgStoreError::StatementPoolingRefused)
         );
         assert_eq!(pid_only_drifted.health(), ConnectionHealth::Poisoned);
 
-        let mut vxid_only_drifted = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some("3/9001".to_owned()),
-                ])]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some("3/9002".to_owned()),
-                ])]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut vxid_only_drifted = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9001".to_owned()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some("3/9002".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut vxid_only_drifted),
             Err(PgStoreError::StatementPoolingRefused)
         );
         assert_eq!(vxid_only_drifted.health(), ConnectionHealth::Poisoned);
 
-        let mut empty_vxid = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some(String::new()),
-                ])]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("4242".to_owned()),
-                    Some(String::new()),
-                ])]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut empty_vxid = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some(String::new()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("4242".to_owned()),
+                Some(String::new()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut empty_vxid),
             Err(PgStoreError::StatementPoolingRefused)
         );
         assert_eq!(empty_vxid.health(), ConnectionHealth::Poisoned);
 
-        let mut query_err = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                Err(PgStoreError::TransportIo("probe fail".to_owned())),
-                ok_rows(vec![]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut query_err = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            Err(PgStoreError::TransportIo("probe fail".to_owned())),
+            ok_rows(vec![]),
+            ok_rows(vec![]),
+        ]);
         assert!(matches!(
             probe_connection_pooling(&mut query_err),
             Err(PgStoreError::TransportIo(_))
         ));
         assert_eq!(query_err.health(), ConnectionHealth::Poisoned);
 
-        let mut rollback_err = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("1".to_owned()),
-                    Some("2/1".to_owned()),
-                ])]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("1".to_owned()),
-                    Some("2/1".to_owned()),
-                ])]),
-                Err(PgStoreError::TransportIo("rollback fail".to_owned())),
-            ],
-        };
+        let mut rollback_err = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("1".to_owned()),
+                Some("2/1".to_owned()),
+            ])]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("1".to_owned()),
+                Some("2/1".to_owned()),
+            ])]),
+            Err(PgStoreError::TransportIo("rollback fail".to_owned())),
+        ]);
         assert!(matches!(
             probe_connection_pooling(&mut rollback_err),
             Err(PgStoreError::TransportIo(_))
         ));
         assert_eq!(rollback_err.health(), ConnectionHealth::Poisoned);
 
-        let mut empty_row1 = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("1".to_owned()),
-                    Some("2/1".to_owned()),
-                ])]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut empty_row1 = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("1".to_owned()),
+                Some("2/1".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut empty_row1),
             Err(PgStoreError::StatementPoolingRefused)
         );
+        assert_eq!(empty_row1.health(), ConnectionHealth::Poisoned);
 
-        let mut empty_row2 = MockProbeConn {
-            health: ConnectionHealth::Healthy,
-            responses: vec![
-                ok_rows(vec![]),
-                ok_rows(vec![PgRow::new(vec![
-                    Some("1".to_owned()),
-                    Some("2/1".to_owned()),
-                ])]),
-                ok_rows(vec![]),
-                ok_rows(vec![]),
-            ],
-        };
+        let mut empty_row2 = MockProbeConn::new(vec![
+            ok_rows(vec![]),
+            ok_rows(vec![PgRow::new(vec![
+                Some("1".to_owned()),
+                Some("2/1".to_owned()),
+            ])]),
+            ok_rows(vec![]),
+            ok_rows(vec![]),
+        ]);
         assert_eq!(
             probe_connection_pooling(&mut empty_row2),
             Err(PgStoreError::StatementPoolingRefused)
         );
+        assert_eq!(empty_row2.health(), ConnectionHealth::Poisoned);
         Ok(())
     }
 
@@ -2309,23 +3086,57 @@ mod tests {
             .collect()
     }
 
+    struct BoundedLoopbackServer {
+        addr: std::net::SocketAddr,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl BoundedLoopbackServer {
+        fn spawn<F>(handler: F) -> Result<Self, PgStoreError>
+        where
+            F: FnOnce(TcpStream) + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            let handle = thread::spawn(move || {
+                if let Ok((sock, _)) = listener.accept() {
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                    handler(sock);
+                }
+            });
+            Ok(Self {
+                addr,
+                handle: Some(handle),
+            })
+        }
+
+        fn addr_string(&self) -> String {
+            self.addr.to_string()
+        }
+    }
+
+    impl Drop for BoundedLoopbackServer {
+        fn drop(&mut self) {
+            // Wake any blocked listener.accept() immediately if the client failed before connecting.
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     #[test]
     fn tls_scram_plus_handshake_and_query_roundtrip_work_end_to_end() -> Result<(), PgStoreError> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-            .to_string();
         let password = runtime_test_ascii(24);
         let server_password = password.clone();
         let ep_bytes = vec![0xABu8; 32];
         let ep_clone = ep_bytes.clone();
 
-        let server = thread::spawn(move || {
-            let Ok((mut sock, _)) = listener.accept() else {
-                return;
-            };
+        let server = BoundedLoopbackServer::spawn(move |mut sock| {
             accept_ssl_request(&mut sock, b'S');
             read_startup(&mut sock);
 
@@ -2422,11 +3233,10 @@ mod tests {
             write_backend_frame(&mut sock, b'2', &[]);
             write_backend_frame(&mut sock, b'E', b"SERROR\0CMU001\0Mguard mismatch\0\0");
             write_backend_frame(&mut sock, b'Z', b"E");
-        });
+        })?;
 
-        let tls = LoopbackTlsConnector {
-            end_point: Some(ep_bytes),
-        };
+        let tls = LoopbackTlsConnector::new(Some(ep_bytes), false);
+        let addr = server.addr_string();
         let mut conn = PgStreamConnection::connect_tls(
             &addr,
             "pg.munio.example",
@@ -2440,6 +3250,7 @@ mod tests {
             },
         )?;
         assert_eq!(conn.backend_pid(), 1234);
+        assert_eq!(conn.transaction_status(), PgTransactionStatus::Idle);
         assert_eq!(
             conn.negotiated_sasl_mechanism(),
             Some(SASL_SCRAM_SHA_256_PLUS)
@@ -2455,6 +3266,7 @@ mod tests {
         let res = conn.query_simple("SELECT 'ok'")?;
         assert_eq!(res.command_tag, "SELECT 1");
         assert_eq!(res.rows[0].get_str(0)?, "ok");
+        assert_eq!(conn.transaction_status(), PgTransactionStatus::Idle);
 
         let err = conn.query_params("SELECT $1", &[Some("x")]);
         assert_eq!(
@@ -2464,85 +3276,78 @@ mod tests {
                 message: "guard mismatch".to_owned(),
             })
         );
+        assert_eq!(
+            conn.transaction_status(),
+            PgTransactionStatus::FailedTransaction
+        );
         drop(conn);
-        let _ = server.join();
+        drop(server);
         Ok(())
     }
 
     #[test]
     fn tls_refusal_prerelease_auth_bypass_and_decode_poisoning_fail_closed()
     -> Result<(), PgStoreError> {
-        let tls = LoopbackTlsConnector { end_point: None };
+        let tls = LoopbackTlsConnector::new(None, true);
+        let short_timeout = Duration::from_secs(2);
 
         // 1. Server refuses SSLRequest ('N') -> TlsRequired before any startup frame is sent.
         {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-                .to_string();
-            let srv = thread::spawn(move || {
-                if let Ok((mut sock, _)) = listener.accept() {
-                    accept_ssl_request(&mut sock, b'N');
-                }
-            });
-            let res = PgStreamConnection::connect_tls(
-                &addr,
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                accept_ssl_request(&mut sock, b'N');
+            })?;
+            let res = PgStreamConnection::connect_tls_with_timeout(
+                &srv.addr_string(),
                 "pg.munio.example",
                 &tls,
                 "munio_app",
                 "munio",
                 "test",
                 PgTcpAuth::VerifiedClientCertMtls,
+                short_timeout,
             );
             assert!(matches!(res, Err(PgStoreError::TlsRequired(_))));
-            let _ = srv.join();
         }
 
-        // 2. Empty server_name and invalid socket address rejected.
+        // 2. Empty, NUL-bearing, or whitespace server_name and invalid socket address rejected.
+        for bad_name in ["", "pg\0.munio.example", "pg .munio.example"] {
+            assert!(matches!(
+                PgStreamConnection::connect_tls_with_timeout(
+                    "127.0.0.1:1",
+                    bad_name,
+                    &tls,
+                    "u",
+                    "d",
+                    "a",
+                    PgTcpAuth::VerifiedClientCertMtls,
+                    short_timeout,
+                ),
+                Err(PgStoreError::InvalidInput(_))
+            ));
+        }
         assert!(matches!(
-            PgStreamConnection::connect_tls(
-                "127.0.0.1:1",
-                "",
-                &tls,
-                "u",
-                "d",
-                "a",
-                PgTcpAuth::VerifiedClientCertMtls
-            ),
-            Err(PgStoreError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            PgStreamConnection::connect_tls(
+            PgStreamConnection::connect_tls_with_timeout(
                 "not-a-valid-socket-addr",
                 "pg.munio.example",
                 &tls,
                 "u",
                 "d",
                 "a",
-                PgTcpAuth::scram_sha256(ScramSecret::new(&runtime_test_ascii(8))?)
+                PgTcpAuth::scram_sha256(ScramSecret::new(&runtime_test_ascii(8))?),
+                short_timeout,
             ),
             Err(PgStoreError::TransportIo(_))
         ));
 
         // 3. Server sends AuthenticationOk when SCRAM-SHA-256 was required -> AuthenticationFailed.
         {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-                .to_string();
-            let srv = thread::spawn(move || {
-                if let Ok((mut sock, _)) = listener.accept() {
-                    accept_ssl_request(&mut sock, b'S');
-                    read_startup(&mut sock);
-                    write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
-                }
-            });
-            let res = PgStreamConnection::connect_tls(
-                &addr,
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                accept_ssl_request(&mut sock, b'S');
+                read_startup(&mut sock);
+                write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
+            })?;
+            let res = PgStreamConnection::connect_tls_with_timeout(
+                &srv.addr_string(),
                 "pg.munio.example",
                 &tls,
                 "munio_app",
@@ -2552,64 +3357,49 @@ mod tests {
                     password: ScramSecret::new(&runtime_test_ascii(8))?,
                     require_channel_binding: false,
                 },
+                short_timeout,
             );
             assert!(matches!(res, Err(PgStoreError::AuthenticationFailed(_))));
-            let _ = srv.join();
         }
 
         // 4. Server sends MD5 auth (code 5) -> AuthenticationFailed.
         {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-                .to_string();
-            let srv = thread::spawn(move || {
-                if let Ok((mut sock, _)) = listener.accept() {
-                    accept_ssl_request(&mut sock, b'S');
-                    read_startup(&mut sock);
-                    write_backend_frame(&mut sock, b'R', &[0, 0, 0, 5, 1, 2, 3, 4]);
-                }
-            });
-            let res = PgStreamConnection::connect_tls(
-                &addr,
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                accept_ssl_request(&mut sock, b'S');
+                read_startup(&mut sock);
+                write_backend_frame(&mut sock, b'R', &[0, 0, 0, 5, 1, 2, 3, 4]);
+            })?;
+            let res = PgStreamConnection::connect_tls_with_timeout(
+                &srv.addr_string(),
                 "pg.munio.example",
                 &tls,
                 "munio_app",
                 "munio",
                 "test",
                 PgTcpAuth::VerifiedClientCertMtls,
+                short_timeout,
             );
             assert!(matches!(res, Err(PgStoreError::AuthenticationFailed(_))));
-            let _ = srv.join();
         }
 
         // 5. Prerelease 19beta1 rejected even with mTLS.
         {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-                .to_string();
-            let srv = thread::spawn(move || {
-                if let Ok((mut sock, _)) = listener.accept() {
-                    accept_ssl_request(&mut sock, b'S');
-                    read_startup(&mut sock);
-                    write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
-                    write_backend_frame(&mut sock, b'S', b"server_version\x0019beta1\0");
-                    write_backend_frame(&mut sock, b'Z', b"I");
-                }
-            });
-            let res = PgStreamConnection::connect_tls(
-                &addr,
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                accept_ssl_request(&mut sock, b'S');
+                read_startup(&mut sock);
+                write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
+                write_backend_frame(&mut sock, b'S', b"server_version\x0019beta1\0");
+                write_backend_frame(&mut sock, b'Z', b"I");
+            })?;
+            let res = PgStreamConnection::connect_tls_with_timeout(
+                &srv.addr_string(),
                 "pg.munio.example",
                 &tls,
                 "munio_app",
                 "munio",
                 "test",
                 PgTcpAuth::VerifiedClientCertMtls,
+                short_timeout,
             );
             assert!(matches!(
                 res,
@@ -2620,38 +3410,31 @@ mod tests {
                     ..
                 })
             ));
-            let _ = srv.join();
         }
 
         // 6. Malformed DataRow / ReadyForQuery poisons connection permanently.
         {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-                .to_string();
-            let srv = thread::spawn(move || {
-                if let Ok((mut sock, _)) = listener.accept() {
-                    accept_ssl_request(&mut sock, b'S');
-                    read_startup(&mut sock);
-                    write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
-                    write_backend_frame(&mut sock, b'S', b"server_version\x0017.12\0");
-                    write_backend_frame(&mut sock, b'Z', b"I");
-                    let _ = read_frontend_frame(&mut sock);
-                    // Malformed DataRow (truncated column count)
-                    write_backend_frame(&mut sock, b'D', &[0x00]);
-                }
-            });
-            let mut conn = PgStreamConnection::connect_tls(
-                &addr,
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                accept_ssl_request(&mut sock, b'S');
+                read_startup(&mut sock);
+                write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
+                write_backend_frame(&mut sock, b'S', b"server_version\x0017.12\0");
+                write_backend_frame(&mut sock, b'Z', b"I");
+                let _ = read_frontend_frame(&mut sock);
+                // Malformed DataRow (truncated column count)
+                write_backend_frame(&mut sock, b'D', &[0x00]);
+            })?;
+            let mut conn = PgStreamConnection::connect_tls_with_timeout(
+                &srv.addr_string(),
                 "pg.munio.example",
                 &tls,
                 "munio_app",
                 "munio",
                 "test",
                 PgTcpAuth::VerifiedClientCertMtls,
+                short_timeout,
             )?;
+            conn.set_query_timeout(short_timeout)?;
             assert!(matches!(
                 conn.query_simple("SELECT 1"),
                 Err(PgStoreError::WireProtocol(_))
@@ -2666,44 +3449,36 @@ mod tests {
                 Err(PgStoreError::ConnectionPoisoned)
             );
             drop(conn);
-            let _ = srv.join();
         }
 
         // 7. Malformed ReadyForQuery poisons connection permanently.
         {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
-                .to_string();
-            let srv = thread::spawn(move || {
-                if let Ok((mut sock, _)) = listener.accept() {
-                    accept_ssl_request(&mut sock, b'S');
-                    read_startup(&mut sock);
-                    write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
-                    write_backend_frame(&mut sock, b'S', b"server_version\x0017.12\0");
-                    write_backend_frame(&mut sock, b'Z', b"I");
-                    let _ = read_frontend_frame(&mut sock);
-                    write_backend_frame(&mut sock, b'Z', b"BAD");
-                }
-            });
-            let mut conn = PgStreamConnection::connect_tls(
-                &addr,
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                accept_ssl_request(&mut sock, b'S');
+                read_startup(&mut sock);
+                write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
+                write_backend_frame(&mut sock, b'S', b"server_version\x0017.12\0");
+                write_backend_frame(&mut sock, b'Z', b"I");
+                let _ = read_frontend_frame(&mut sock);
+                write_backend_frame(&mut sock, b'Z', b"BAD");
+            })?;
+            let mut conn = PgStreamConnection::connect_tls_with_timeout(
+                &srv.addr_string(),
                 "pg.munio.example",
                 &tls,
                 "munio_app",
                 "munio",
                 "test",
                 PgTcpAuth::VerifiedClientCertMtls,
+                short_timeout,
             )?;
+            conn.set_query_timeout(short_timeout)?;
             assert!(matches!(
                 conn.query_simple("SELECT 1"),
                 Err(PgStoreError::WireProtocol(_))
             ));
             assert_eq!(conn.health(), ConnectionHealth::Poisoned);
             drop(conn);
-            let _ = srv.join();
         }
         Ok(())
     }
@@ -2747,6 +3522,16 @@ mod tests {
         }
     }
 
+    impl PgTimeoutStream for MemStream {
+        fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn push_backend_frame(buf: &mut Vec<u8>, tag: u8, body: &[u8]) {
         buf.push(tag);
         let len = (body.len() + 4) as u32;
@@ -2754,12 +3539,27 @@ mod tests {
         buf.extend_from_slice(body);
     }
 
+    fn make_notice_body(total_body_len: usize) -> Vec<u8> {
+        let mut body = Vec::with_capacity(total_body_len);
+        body.push(b'M');
+        body.resize(total_body_len.saturating_sub(2), b'n');
+        body.push(0);
+        body.push(0);
+        body
+    }
+
     fn open_mem_conn(
         rx: Vec<u8>,
         end_point: Option<Vec<u8>>,
         auth: PgTcpAuth,
     ) -> Result<PgStreamConnection<MemStream>, PgStoreError> {
-        let session = VerifiedTlsSession::new(MemStream::new(rx), end_point);
+        let mtls = matches!(auth, PgTcpAuth::VerifiedClientCertMtls);
+        let session = VerifiedTlsSession::from_connector_attestation(
+            MemStream::new(rx),
+            "pg.munio.example",
+            mtls,
+            end_point,
+        )?;
         PgStreamConnection::from_verified_tls_stream(session, "munio_app", "munio", "test", auth)
     }
 
@@ -2814,18 +3614,29 @@ mod tests {
                 }
             }
 
+            impl PgTimeoutStream for SharedTxStream {
+                fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
             let mut rx = Vec::new();
             push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
             push_backend_frame(&mut rx, b'S', b"server_version\x0017.12\0");
             push_backend_frame(&mut rx, b'Z', b"I");
             let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let session = VerifiedTlsSession::new(
+            let session = VerifiedTlsSession::from_connector_attestation(
                 SharedTxStream {
                     rx: std::io::Cursor::new(rx),
                     tx: std::sync::Arc::clone(&shared_tx),
                 },
+                "pg.munio.example",
+                true,
                 None,
-            );
+            )?;
             let mut conn = PgStreamConnection::from_verified_tls_stream(
                 session,
                 "munio_app",
@@ -2958,17 +3769,26 @@ mod tests {
         {
             let mut s = MemStream::new(Vec::new());
             s.fail_write = true;
-            let session = VerifiedTlsSession::new(s, None);
-            assert!(matches!(
-                PgStreamConnection::from_verified_tls_stream(
+            let session =
+                VerifiedTlsSession::from_connector_attestation(s, "pg.munio.example", true, None)?;
+            let Err(PgStoreError::TransportIo(msg)) =
+                PgStreamConnection::from_verified_tls_stream_with_deadline(
                     session,
                     "munio_app",
                     "munio",
                     "test",
-                    PgTcpAuth::VerifiedClientCertMtls
-                ),
-                Err(PgStoreError::TransportIo(_))
-            ));
+                    PgTcpAuth::VerifiedClientCertMtls,
+                    Instant::now() + Duration::from_millis(80),
+                )
+            else {
+                return Err(PgStoreError::WireProtocol(
+                    "expected TransportIo on write failure".to_owned(),
+                ));
+            };
+            assert!(
+                msg.contains("write failed:"),
+                "expected immediate write failure, got `{msg}`"
+            );
         }
 
         // 4. SCRAM-SHA-256 negotiation & state machine negative branches.
@@ -3040,19 +3860,30 @@ mod tests {
                 }
             }
 
+            impl PgTimeoutStream for CaptureTxStream {
+                fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
             let mut rx = Vec::new();
             push_backend_frame(&mut rx, b'R', &auth10_plain);
             let mut auth11_bad = 11_i32.to_be_bytes().to_vec();
             auth11_bad.extend_from_slice(b"not-valid-scram");
             push_backend_frame(&mut rx, b'R', &auth11_bad);
             let tx = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let session = VerifiedTlsSession::new(
+            let session = VerifiedTlsSession::from_connector_attestation(
                 CaptureTxStream {
                     rx: std::io::Cursor::new(rx),
                     tx: std::sync::Arc::clone(&tx),
                 },
+                "pg.munio.example",
+                false,
                 Some(vec![1u8; 32]),
-            );
+            )?;
             assert!(matches!(
                 PgStreamConnection::from_verified_tls_stream(
                     session,
@@ -3213,22 +4044,23 @@ mod tests {
             assert_eq!(conn.health(), ConnectionHealth::Poisoned);
         }
 
-        // Byte cap: exact PG_MAX_RESPONSE_BYTES succeeds, exceeding fails closed.
+        // Byte cap: exact PG_MAX_RESPONSE_BYTES succeeds (accounting for 5-byte frame headers),
+        // exceeding fails closed.
         assert_eq!(PG_MAX_RESPONSE_BYTES, 16_777_216);
         {
             let mut q = Vec::new();
             let c_body = b"SELECT 0\0";
             let z_body = b"I";
-            let remaining = PG_MAX_RESPONSE_BYTES - c_body.len() - z_body.len();
-            let chunk_size = 4_000_000usize;
-            let full_chunks = remaining / chunk_size;
-            let tail_chunk = remaining % chunk_size;
-            let chunk = vec![b'n'; chunk_size];
+            let remaining = PG_MAX_RESPONSE_BYTES - (5 + c_body.len()) - (5 + z_body.len());
+            let chunk_frame_bytes = 3_000_000usize;
+            let full_chunks = remaining / chunk_frame_bytes;
+            let tail_frame_bytes = remaining % chunk_frame_bytes;
+            let chunk_body = make_notice_body(chunk_frame_bytes - 5);
             for _ in 0..full_chunks {
-                push_backend_frame(&mut q, b'N', &chunk);
+                push_backend_frame(&mut q, b'N', &chunk_body);
             }
-            if tail_chunk > 0 {
-                push_backend_frame(&mut q, b'N', &vec![b'n'; tail_chunk]);
+            if tail_frame_bytes > 0 {
+                push_backend_frame(&mut q, b'N', &make_notice_body(tail_frame_bytes - 5));
             }
             push_backend_frame(&mut q, b'C', c_body);
             push_backend_frame(&mut q, b'Z', z_body);
@@ -3240,7 +4072,7 @@ mod tests {
         }
         {
             let mut q = Vec::new();
-            let chunk = vec![b'a'; PG_MAX_FRAME_BYTES - 16];
+            let chunk = make_notice_body(PG_MAX_FRAME_BYTES - 16);
             for _ in 0..5 {
                 push_backend_frame(&mut q, b'N', &chunk);
             }
@@ -3383,6 +4215,65 @@ mod tests {
                 ),
                 Err(PgStoreError::TransportIo(_))
             ));
+
+            // UnixStream timeout contract: zero timeouts are rejected on both open and peer-closed
+            // sockets, while buffered bytes on a peer-closed Unix socket remain drainable on BSD/macOS.
+            let (mut client_pair, mut server_pair) =
+                UnixStream::pair().map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            assert!(
+                PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::ZERO)).is_err()
+            );
+            PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::from_secs(1)))
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            server_pair
+                .write_all(b"Z")
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            drop(server_pair);
+            assert!(
+                PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::ZERO)).is_err()
+            );
+            PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::from_secs(1)))
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            let mut drained = [0u8; 1];
+            client_pair
+                .read_exact(&mut drained)
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            assert_eq!(&drained, b"Z");
+
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+            ))]
+            {
+                assert!(is_bsd_peer_closed_timeout_einval(
+                    Some(Duration::from_secs(1)),
+                    ErrorKind::InvalidInput,
+                    true,
+                ));
+                assert!(is_bsd_peer_closed_timeout_einval(
+                    None,
+                    ErrorKind::InvalidInput,
+                    true,
+                ));
+                assert!(!is_bsd_peer_closed_timeout_einval(
+                    Some(Duration::ZERO),
+                    ErrorKind::InvalidInput,
+                    true,
+                ));
+                assert!(!is_bsd_peer_closed_timeout_einval(
+                    Some(Duration::from_secs(1)),
+                    ErrorKind::Other,
+                    true,
+                ));
+                assert!(!is_bsd_peer_closed_timeout_einval(
+                    Some(Duration::from_secs(1)),
+                    ErrorKind::InvalidInput,
+                    false,
+                ));
+            }
         }
 
         // Additional wire protocol boundary error paths (version overflow, truncated DataRow cell,
@@ -3391,7 +4282,8 @@ mod tests {
         assert!(PgServerVersion::parse_server_version_string("18.99999999999999999999").is_err());
         assert!(decode_error_fields(b"Mmissing_nul").is_err());
         assert!(decode_data_row(&[0, 2, 0, 0, 0, 5, b'a', b'b', b'c', b'd', b'e']).is_err());
-        assert!(decode_cstr(&[0xFF, 0]).is_err());
+        assert!(decode_exact_cstr(&[0xFF, 0]).is_err());
+        assert!(decode_exact_cstr(b"ok\0trailing").is_err());
 
         let dead_port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0")
@@ -3404,7 +4296,7 @@ mod tests {
         let refused = PgStreamConnection::connect_tls(
             &format!("127.0.0.1:{dead_port}"),
             "127.0.0.1",
-            &LoopbackTlsConnector { end_point: None },
+            &LoopbackTlsConnector::new(None, false),
             "munio_app",
             "munio",
             "test",
@@ -3416,17 +4308,10 @@ mod tests {
         assert!(matches!(refused, Err(PgStoreError::TransportIo(_))));
 
         // 7. Startup wall-clock timeout budget and frame-count safety cap.
-        assert!(!is_startup_budget_exhausted(
-            Duration::from_millis(9),
-            Duration::from_millis(10)
-        ));
-        assert!(is_startup_budget_exhausted(
-            Duration::from_millis(10),
-            Duration::from_millis(10)
-        ));
-        assert!(is_startup_budget_exhausted(
-            Duration::from_millis(11),
-            Duration::from_millis(10)
+        assert!(remaining_budget(Instant::now() + Duration::from_secs(1), "startup").is_ok());
+        assert!(matches!(
+            remaining_budget(Instant::now(), "startup"),
+            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("timeout budget")
         ));
 
         // 7a. Pre-read timeout budget rejects before attempting any read_frame().
@@ -3447,18 +4332,26 @@ mod tests {
                 Ok(())
             }
         }
-        let pre_timeout_err = PgStreamConnection::handshake_with_limits(
+        impl PgTimeoutStream for FailingReadStream {
+            fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let pre_timeout_err = PgStreamConnection::handshake_with_deadline(
             FailingReadStream,
             "munio_app",
             "munio",
             "test",
             StartupAuthMode::AllowAuthOk,
-            Duration::ZERO,
+            Instant::now(),
             PG_MAX_STARTUP_FRAMES,
         );
         assert!(matches!(
             pre_timeout_err,
-            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("total timeout budget")
+            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("timeout budget")
         ));
 
         // 7b. Post-read timeout budget rejects a single slow frame even when no second read occurs.
@@ -3484,9 +4377,17 @@ mod tests {
                 Ok(())
             }
         }
+        impl PgTimeoutStream for SlowSingleFrameStream {
+            fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         let mut single_ready = Vec::new();
         push_backend_frame(&mut single_ready, b'Z', b"I");
-        let post_timeout_err = PgStreamConnection::handshake_with_limits(
+        let post_timeout_err = PgStreamConnection::handshake_with_deadline(
             SlowSingleFrameStream {
                 data: std::io::Cursor::new(single_ready),
                 delay: Duration::from_millis(25),
@@ -3496,12 +4397,12 @@ mod tests {
             "munio",
             "test",
             StartupAuthMode::AllowAuthOk,
-            Duration::from_millis(5),
+            Instant::now() + Duration::from_millis(5),
             PG_MAX_STARTUP_FRAMES,
         );
         assert!(matches!(
             post_timeout_err,
-            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("total timeout budget")
+            Err(PgStoreError::TransportIo(ref msg)) if msg.contains("timeout budget")
         ));
 
         // 7c. Exact startup frame cap boundary: 3 frames allowed when max_startup_frames == 3,
@@ -3510,13 +4411,13 @@ mod tests {
         push_backend_frame(&mut three_frames, b'R', &0_i32.to_be_bytes());
         push_backend_frame(&mut three_frames, b'S', b"server_version\x0018.7\0");
         push_backend_frame(&mut three_frames, b'Z', b"I");
-        let ok_exact = PgStreamConnection::handshake_with_limits(
+        let ok_exact = PgStreamConnection::handshake_with_deadline(
             MemStream::new(three_frames),
             "munio_app",
             "munio",
             "test",
             StartupAuthMode::AllowAuthOk,
-            PG_DEFAULT_STARTUP_TIMEOUT,
+            Instant::now() + PG_DEFAULT_STARTUP_TIMEOUT,
             3,
         )?;
         assert_eq!(ok_exact.negotiated_sasl_mechanism(), None);
@@ -3526,19 +4427,469 @@ mod tests {
         push_backend_frame(&mut four_frames, b'N', b"Mnotice\0\0");
         push_backend_frame(&mut four_frames, b'S', b"server_version\x0018.7\0");
         push_backend_frame(&mut four_frames, b'Z', b"I");
-        let cap_err = PgStreamConnection::handshake_with_limits(
+        let cap_err = PgStreamConnection::handshake_with_deadline(
             MemStream::new(four_frames),
             "munio_app",
             "munio",
             "test",
             StartupAuthMode::AllowAuthOk,
-            PG_DEFAULT_STARTUP_TIMEOUT,
+            Instant::now() + PG_DEFAULT_STARTUP_TIMEOUT,
             3,
         );
         assert!(matches!(
             cap_err,
             Err(PgStoreError::WireProtocol(ref msg)) if msg.contains("3-frame safety cap")
         ));
+
+        // 8. Strict frame validation and frame-count safety cap during query responses.
+        for (label, bad_frame_tag, bad_body) in [
+            ("non-empty ParseComplete", b'1', &b"x"[..]),
+            ("non-empty BindComplete", b'2', &b"x"[..]),
+            ("non-empty NoData", b'n', &b"x"[..]),
+            ("non-empty EmptyQueryResponse", b'I', &b"x"[..]),
+            ("non-empty PortalSuspended", b's', &b"x"[..]),
+            ("truncated RowDescription", b'T', &[0u8, 1u8, b'c', 0u8][..]),
+            (
+                "invalid UTF-8 RowDescription",
+                b'T',
+                &[
+                    0u8, 1u8, 0xFF, 0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ][..],
+            ),
+            ("trailing RowDescription bytes", b'T', &[0u8, 0u8, 0x99][..]),
+            (
+                "malformed ParameterStatus in query",
+                b'S',
+                &b"missing_nul"[..],
+            ),
+            (
+                "malformed NoticeResponse in query",
+                b'N',
+                &b"Mmissing_nul"[..],
+            ),
+            (
+                "trailing bytes in CommandComplete",
+                b'C',
+                &b"SELECT 0\0extra"[..],
+            ),
+            ("invalid ReadyForQuery status byte", b'Z', &b"X"[..]),
+        ] {
+            let mut q = Vec::new();
+            push_backend_frame(&mut q, bad_frame_tag, bad_body);
+            let mut conn =
+                open_mem_conn(make_ready_rx(&q), None, PgTcpAuth::VerifiedClientCertMtls)?;
+            assert!(
+                matches!(
+                    conn.query_simple("SELECT 1"),
+                    Err(PgStoreError::WireProtocol(_))
+                ),
+                "expected WireProtocol for malformed query frame `{label}`"
+            );
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // Exact query frame cap boundary (3 allowed, 4 rejected).
+        {
+            let mut q_ok = Vec::new();
+            push_backend_frame(&mut q_ok, b'N', b"Mhi\0\0");
+            push_backend_frame(&mut q_ok, b'C', b"SELECT 0\0");
+            push_backend_frame(&mut q_ok, b'Z', b"T");
+            let mut conn = open_mem_conn(
+                make_ready_rx(&q_ok),
+                None,
+                PgTcpAuth::VerifiedClientCertMtls,
+            )?;
+            let res =
+                conn.read_query_response_with_limits(Instant::now() + PG_DEFAULT_QUERY_TIMEOUT, 3)?;
+            assert_eq!(res.command_tag, "SELECT 0");
+            assert_eq!(
+                conn.transaction_status(),
+                PgTransactionStatus::InTransaction
+            );
+        }
+        {
+            let mut q_over = Vec::new();
+            push_backend_frame(&mut q_over, b'N', b"M1\0\0");
+            push_backend_frame(&mut q_over, b'N', b"M2\0\0");
+            push_backend_frame(&mut q_over, b'C', b"SELECT 0\0");
+            push_backend_frame(&mut q_over, b'Z', b"I");
+            let mut conn = open_mem_conn(
+                make_ready_rx(&q_over),
+                None,
+                PgTcpAuth::VerifiedClientCertMtls,
+            )?;
+            assert!(matches!(
+                conn.read_query_response_with_limits(
+                    Instant::now() + PG_DEFAULT_QUERY_TIMEOUT,
+                    3,
+                ),
+                Err(PgStoreError::WireProtocol(ref msg)) if msg.contains("3-frame safety cap")
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // Non-Idle ReadyForQuery during startup is rejected fail-closed.
+        for bad_startup_status in [&b"T"[..], &b"E"[..]] {
+            let mut rx = Vec::new();
+            push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
+            push_backend_frame(&mut rx, b'S', b"server_version\x0018.7\0");
+            push_backend_frame(&mut rx, b'Z', bad_startup_status);
+            assert!(matches!(
+                open_mem_conn(rx, None, PgTcpAuth::VerifiedClientCertMtls),
+                Err(PgStoreError::WireProtocol(ref msg)) if msg.contains("non-idle")
+            ));
+        }
+
+        // 9. TLS attestation validation and mTLS enforcement.
+        assert!(matches!(
+            VerifiedTlsSession::from_connector_attestation(
+                MemStream::new(Vec::new()),
+                "",
+                false,
+                None,
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            VerifiedTlsSession::from_connector_attestation(
+                MemStream::new(Vec::new()),
+                "bad host",
+                false,
+                None,
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            VerifiedTlsSession::from_connector_attestation(
+                MemStream::new(Vec::new()),
+                "pg.munio.example",
+                false,
+                Some(vec![1u8; 8]),
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        {
+            let mut rx = Vec::new();
+            push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
+            push_backend_frame(&mut rx, b'S', b"server_version\x0018.7\0");
+            push_backend_frame(&mut rx, b'Z', b"I");
+            let no_mtls_session = VerifiedTlsSession::from_connector_attestation(
+                MemStream::new(rx),
+                "pg.munio.example",
+                false,
+                None,
+            )?;
+            assert!(matches!(
+                PgStreamConnection::from_verified_tls_stream(
+                    no_mtls_session,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgTcpAuth::VerifiedClientCertMtls,
+                ),
+                Err(PgStoreError::AuthenticationFailed(_))
+            ));
+        }
+
+        // 10. Real socket-level blocking I/O deadlines for startup and query phases.
+        {
+            let stall_srv = BoundedLoopbackServer::spawn(move |_sock| {
+                thread::sleep(Duration::from_millis(250));
+            })?;
+            let started = Instant::now();
+            let err = PgStreamConnection::connect_tls_with_timeout(
+                &stall_srv.addr_string(),
+                "127.0.0.1",
+                &LoopbackTlsConnector::new(None, true),
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+                Duration::from_millis(40),
+            );
+            assert!(matches!(err, Err(PgStoreError::TransportIo(_))));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        {
+            let query_srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                let mut ssl_req = [0u8; 8];
+                if sock.read_exact(&mut ssl_req).is_ok() {
+                    let _ = sock.write_all(b"S");
+                }
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; len.saturating_sub(4)];
+                    let _ = sock.read_exact(&mut body);
+                }
+                let mut out = Vec::new();
+                push_backend_frame(&mut out, b'R', &0_i32.to_be_bytes());
+                push_backend_frame(&mut out, b'S', b"server_version\x0018.7\0");
+                push_backend_frame(&mut out, b'Z', b"I");
+                let _ = sock.write_all(&out);
+                // Hold connection open without replying to the subsequent query.
+                thread::sleep(Duration::from_millis(250));
+            })?;
+            let mut conn = PgStreamConnection::connect_tls_with_timeout(
+                &query_srv.addr_string(),
+                "127.0.0.1",
+                &LoopbackTlsConnector::new(None, true),
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+                Duration::from_secs(2),
+            )?;
+            assert!(matches!(
+                conn.set_query_timeout(Duration::ZERO),
+                Err(PgStoreError::InvalidInput(_))
+            ));
+            conn.set_query_timeout(Duration::from_millis(40))?;
+            assert_eq!(conn.query_timeout(), Duration::from_millis(40));
+            let started = Instant::now();
+            let err = conn.query_simple("SELECT 1");
+            assert!(matches!(err, Err(PgStoreError::TransportIo(_))));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+
+        // 11. Exact RowDescription boundary, client_cert_authenticated accessor, and deadline I/O branches.
+        assert!(validate_row_description(&[0, 0]).is_ok());
+        assert!(validate_row_description(&[0]).is_err());
+
+        let mtls_yes = VerifiedTlsSession::from_connector_attestation(
+            MemStream::new(Vec::new()),
+            "pg.example",
+            true,
+            None,
+        )?;
+        assert!(mtls_yes.client_cert_authenticated());
+        let mtls_no = VerifiedTlsSession::from_connector_attestation(
+            MemStream::new(Vec::new()),
+            "pg.example",
+            false,
+            None,
+        )?;
+        assert!(!mtls_no.client_cert_authenticated());
+
+        struct ScriptedIoStream {
+            writes: std::collections::VecDeque<std::io::Result<usize>>,
+            flushes: std::collections::VecDeque<std::io::Result<()>>,
+            reads: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+            written: Vec<u8>,
+        }
+        impl Read for ScriptedIoStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.reads.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+        impl Write for ScriptedIoStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.writes.pop_front() {
+                    Some(Ok(n)) => {
+                        let take = n.min(buf.len());
+                        self.written.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => {
+                        self.written.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes.pop_front().unwrap_or(Ok(()))
+            }
+        }
+        impl PgTimeoutStream for ScriptedIoStream {
+            fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Write happy path with Interrupted retry + partial write + flush Interrupted retry.
+        {
+            let mut s = ScriptedIoStream {
+                writes: [
+                    Err(std::io::Error::new(ErrorKind::Interrupted, "eintr")),
+                    Ok(2),
+                    Ok(3),
+                ]
+                .into_iter()
+                .collect(),
+                flushes: [
+                    Err(std::io::Error::new(ErrorKind::Interrupted, "eintr")),
+                    Ok(()),
+                ]
+                .into_iter()
+                .collect(),
+                reads: std::collections::VecDeque::new(),
+                written: Vec::new(),
+            };
+            write_all_stream_with_deadline(
+                &mut s,
+                b"hello",
+                Instant::now() + Duration::from_millis(80),
+                "test phase",
+            )?;
+            assert_eq!(s.written, b"hello");
+        }
+        // Write TimedOut, WouldBlock, and non-timeout BrokenPipe error classification.
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let mut s = ScriptedIoStream {
+                writes: [Err(std::io::Error::new(kind, "slow"))]
+                    .into_iter()
+                    .collect(),
+                flushes: std::collections::VecDeque::new(),
+                reads: std::collections::VecDeque::new(),
+                written: Vec::new(),
+            };
+            let err = write_all_stream_with_deadline(
+                &mut s,
+                b"x",
+                Instant::now() + Duration::from_millis(80),
+                "write phase",
+            );
+            assert!(
+                matches!(err, Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget"))
+            );
+        }
+        {
+            let mut s = ScriptedIoStream {
+                writes: [Err(std::io::Error::new(ErrorKind::BrokenPipe, "pipe"))]
+                    .into_iter()
+                    .collect(),
+                flushes: std::collections::VecDeque::new(),
+                reads: std::collections::VecDeque::new(),
+                written: Vec::new(),
+            };
+            let err = write_all_stream_with_deadline(
+                &mut s,
+                b"x",
+                Instant::now() + Duration::from_millis(80),
+                "write phase",
+            );
+            assert!(
+                matches!(err, Err(PgStoreError::TransportIo(ref m)) if m.contains("write failed:") && !m.contains("exceeded total timeout budget"))
+            );
+        }
+        // Flush TimedOut, WouldBlock, and BrokenPipe classification.
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let mut s = ScriptedIoStream {
+                writes: [Ok(1)].into_iter().collect(),
+                flushes: [Err(std::io::Error::new(kind, "slow"))]
+                    .into_iter()
+                    .collect(),
+                reads: std::collections::VecDeque::new(),
+                written: Vec::new(),
+            };
+            let err = write_all_stream_with_deadline(
+                &mut s,
+                b"x",
+                Instant::now() + Duration::from_millis(80),
+                "flush phase",
+            );
+            assert!(
+                matches!(err, Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget"))
+            );
+        }
+        {
+            let mut s = ScriptedIoStream {
+                writes: [Ok(1)].into_iter().collect(),
+                flushes: [Err(std::io::Error::new(ErrorKind::BrokenPipe, "pipe"))]
+                    .into_iter()
+                    .collect(),
+                reads: std::collections::VecDeque::new(),
+                written: Vec::new(),
+            };
+            let err = write_all_stream_with_deadline(
+                &mut s,
+                b"x",
+                Instant::now() + Duration::from_millis(80),
+                "flush phase",
+            );
+            assert!(
+                matches!(err, Err(PgStoreError::TransportIo(ref m)) if m.contains("flush failed:") && !m.contains("exceeded total timeout budget"))
+            );
+        }
+        // Read Interrupted retry + partial read + TimedOut / WouldBlock / BrokenPipe classification.
+        {
+            let mut s = ScriptedIoStream {
+                writes: std::collections::VecDeque::new(),
+                flushes: std::collections::VecDeque::new(),
+                reads: [
+                    Err(std::io::Error::new(ErrorKind::Interrupted, "eintr")),
+                    Ok(b"ab".to_vec()),
+                    Ok(b"cd".to_vec()),
+                ]
+                .into_iter()
+                .collect(),
+                written: Vec::new(),
+            };
+            let mut out = [0u8; 4];
+            read_exact_stream_with_deadline(
+                &mut s,
+                &mut out,
+                Instant::now() + Duration::from_millis(80),
+                "read phase",
+                "read ctx",
+            )?;
+            assert_eq!(&out, b"abcd");
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let mut s = ScriptedIoStream {
+                writes: std::collections::VecDeque::new(),
+                flushes: std::collections::VecDeque::new(),
+                reads: [Err(std::io::Error::new(kind, "slow"))]
+                    .into_iter()
+                    .collect(),
+                written: Vec::new(),
+            };
+            let mut out = [0u8; 2];
+            let err = read_exact_stream_with_deadline(
+                &mut s,
+                &mut out,
+                Instant::now() + Duration::from_millis(80),
+                "read phase",
+                "read ctx",
+            );
+            assert!(
+                matches!(err, Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget"))
+            );
+        }
+        {
+            let mut s = ScriptedIoStream {
+                writes: std::collections::VecDeque::new(),
+                flushes: std::collections::VecDeque::new(),
+                reads: [Err(std::io::Error::new(ErrorKind::BrokenPipe, "pipe"))]
+                    .into_iter()
+                    .collect(),
+                written: Vec::new(),
+            };
+            let mut out = [0u8; 2];
+            let err = read_exact_stream_with_deadline(
+                &mut s,
+                &mut out,
+                Instant::now() + Duration::from_millis(80),
+                "read phase",
+                "read ctx",
+            );
+            assert!(
+                matches!(err, Err(PgStoreError::TransportIo(ref m)) if m.contains("read ctx failed:") && !m.contains("exceeded total timeout budget"))
+            );
+        }
 
         Ok(())
     }

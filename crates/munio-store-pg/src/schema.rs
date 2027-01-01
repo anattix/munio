@@ -16,9 +16,10 @@ use munio_contracts::tenancy::{
 use crate::error::PgStoreError;
 use crate::roles::{
     CoreTable, RoleOperation, RuntimeRole, VerifiedRoleConnection, admitted_operations,
+    is_role_operation_admitted,
 };
 use crate::tenant_tx::QueryTemplate;
-use crate::wire::PgConnection;
+use crate::wire::{ConnectionHealth, PgConnection, PgServerVersion, PgTransactionStatus};
 
 /// Canonical PostgreSQL schema name owning all Munio tables and guard functions.
 pub const MUNIO_SCHEMA: &str = "munio";
@@ -81,8 +82,16 @@ pub enum SchemaAdmissionViolation {
     UnadmittedSecurityDefiner(String),
     /// An admitted `SECURITY DEFINER` function body calls `set_config` or dynamic `EXECUTE`.
     AdmittedFunctionMutatesGucOrExecutesDynamicSql(String),
-    /// An admitted `SECURITY DEFINER` function omits `SET search_path = pg_catalog`.
+    /// An admitted `SECURITY DEFINER` function omits the exact canonical
+    /// `SET search_path = pg_catalog, pg_temp` clause (or resets/rebinds `search_path`).
     AdmittedFunctionMissingPinnedSearchPath(String),
+    /// A `GRANT` or `REVOKE` statement grants an unadmitted privilege, targets `PUBLIC`,
+    /// specifies `ALL`/`WITH GRANT OPTION`, grants role membership, or targets an unknown object
+    /// or grantee.
+    UnadmittedPrivilege(String),
+    /// A DDL statement references a table, policy, view, function, or privilege target without
+    /// explicit schema qualification.
+    UnqualifiedProtectedObject(String),
     /// A protected query template does not open with [`GUARD_CTE_PREFIX`].
     UnguardedProtectedQueryTemplate(usize),
     /// A protected query template opens with [`GUARD_CTE_PREFIX`] but does not gate
@@ -241,13 +250,18 @@ fn render_schema_and_tables_sql() -> String {
     out.push_str(
         "CREATE TABLE \"munio\".\"outbox_events\" (\n\
          \x20\x20tenant_id UUID NOT NULL REFERENCES \"munio\".\"tenants\" (tenant_id),\n\
-         \x20\x20event_id TEXT NOT NULL,\n\
-         \x20\x20event_kind TEXT NOT NULL,\n\
-         \x20\x20payload_digest TEXT NOT NULL,\n\
-         \x20\x20status TEXT NOT NULL,\n\
+         \x20\x20event_id TEXT NOT NULL CHECK (pg_catalog.length(event_id) > 0),\n\
+         \x20\x20event_kind TEXT NOT NULL CHECK (pg_catalog.length(event_kind) > 0),\n\
+         \x20\x20payload_digest TEXT NOT NULL CHECK (pg_catalog.length(payload_digest) > 0),\n\
+         \x20\x20status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'delivered')),\n\
          \x20\x20expires_at_unix_secs BIGINT NOT NULL,\n\
-         \x20\x20claimed_by TEXT NULL,\n\
+         \x20\x20claimed_by TEXT NULL CHECK (claimed_by IS NULL OR pg_catalog.length(claimed_by) > 0),\n\
          \x20\x20lease_expires_at_unix_secs BIGINT NULL,\n\
+         \x20\x20CHECK (\n\
+         \x20\x20\x20\x20(status = 'pending' AND claimed_by IS NULL AND lease_expires_at_unix_secs IS NULL)\n\
+         \x20\x20\x20\x20OR (status = 'claimed' AND claimed_by IS NOT NULL AND lease_expires_at_unix_secs IS NOT NULL)\n\
+         \x20\x20\x20\x20OR (status = 'delivered' AND claimed_by IS NOT NULL AND lease_expires_at_unix_secs IS NULL)\n\
+         \x20\x20),\n\
          \x20\x20PRIMARY KEY (tenant_id, event_id)\n\
          );\n",
     );
@@ -299,11 +313,19 @@ pub fn render_guc_guard_function_sql() -> String {
          ) RETURNS BOOLEAN\n\
          LANGUAGE plpgsql\n\
          SECURITY INVOKER\n\
-         SET search_path = pg_catalog\n\
+         SET search_path = pg_catalog, pg_temp\n\
          AS $$\n\
          DECLARE\n\
          \x20\x20actual_digest TEXT;\n\
          BEGIN\n\
+         \x20\x20IF expected_digest IS NULL OR expected_digest !~ '^[0-9a-f]{{64}}$'\n\
+         \x20\x20\x20\x20OR guard_salt IS NULL OR guard_salt !~ '^[0-9a-f]{{32,128}}$'\n\
+         \x20\x20\x20\x20OR stmt_seq IS NULL OR stmt_seq < 1\n\
+         \x20\x20\x20\x20OR arg_digest IS NULL OR arg_digest !~ '^[0-9a-f]{{64}}$'\n\
+         \x20\x20\x20\x20OR tx_nonce IS NULL OR tx_nonce !~ '^[0-9a-f]{{32}}$' THEN\n\
+         \x20\x20\x20\x20RAISE EXCEPTION 'munio_guc_guard invalid canonical argument'\n\
+         \x20\x20\x20\x20\x20\x20USING ERRCODE = 'MU001';\n\
+         \x20\x20END IF;\n\
          \x20\x20actual_digest := pg_catalog.encode(\n\
          \x20\x20\x20\x20pg_catalog.sha256(\n\
          \x20\x20\x20\x20\x20\x20pg_catalog.convert_to(\n\
@@ -366,7 +388,7 @@ fn render_role_grants_sql() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SqlToken {
+pub(crate) enum SqlToken {
     Word(String),
     QuotedIdent(String),
     StringLit(String),
@@ -375,61 +397,63 @@ enum SqlToken {
 }
 
 impl SqlToken {
-    fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         matches!(self, Self::Word(w) if w.eq_ignore_ascii_case(kw))
     }
 
-    fn ident_lower(&self) -> Option<String> {
+    pub(crate) fn ident_lower(&self) -> Option<String> {
         match self {
             Self::Word(s) | Self::QuotedIdent(s) => Some(s.to_ascii_lowercase()),
             Self::StringLit(_) | Self::DollarString(_) | Self::Punct(_) => None,
         }
     }
 
-    fn is_punct(&self, p: char) -> bool {
+    pub(crate) fn is_punct(&self, p: char) -> bool {
         matches!(self, Self::Punct(c) if *c == p)
     }
 }
 
+const fn is_pg_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
+}
+
+fn is_pg_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || (!ch.is_ascii() && !ch.is_whitespace())
+}
+
+fn is_pg_ident_cont(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || (!ch.is_ascii() && !ch.is_whitespace())
+}
+
 /// Detect a valid PostgreSQL dollar-quote delimiter at the start of `s`: either `$$` or
-/// `$tag$` where `tag` begins with an ASCII letter or `_` and continues with ASCII alphanumerics
-/// or `_`. Positional parameters such as `$1` are never treated as dollar-quote delimiters.
+/// `$tag$` where `tag` begins with a PostgreSQL identifier-start character and continues with
+/// PostgreSQL identifier-continuation characters excluding `$`. Positional parameters such as
+/// `$1` are never treated as dollar-quote delimiters.
 fn parse_dollar_tag(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'$') {
-        return None;
-    }
-    if bytes.get(1) == Some(&b'$') {
+    let after_open = s.strip_prefix('$')?;
+    if after_open.starts_with('$') {
         return Some(&s[..2]);
     }
-    let first_tag = *bytes.get(1)?;
-    if !(first_tag.is_ascii_alphabetic() || first_tag == b'_') {
+    let mut chars = after_open.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_pg_ident_start(first) {
         return None;
     }
-    for (i, &b) in bytes.iter().enumerate().skip(2) {
-        if b == b'$' {
-            return Some(&s[..=i]);
+    for (idx, ch) in chars {
+        if ch == '$' {
+            return Some(&s[..=idx + 1]);
         }
-        if !(b.is_ascii_alphanumeric() || b == b'_') {
+        if !is_pg_ident_cont(ch) || ch == '$' {
             return None;
         }
     }
     None
 }
 
-/// Lexical scanner for PostgreSQL DDL scripts handling `--` line comments, nested `/* ... */`
-/// block comments, double-quoted identifiers (`"..."` with `""` escapes), single-quoted and
-/// `E'...'` escape string literals, and arbitrary `$tag$...$tag$` dollar-quoted blocks.
-///
-/// Fails closed on any unterminated lexical construct.
-fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
-    let mut statements = Vec::new();
-    let mut current = Vec::new();
-    let mut rest = script;
-
-    while !rest.is_empty() {
+fn skip_pg_ws_and_comments(mut rest: &str) -> Result<&str, String> {
+    loop {
         if let Some(ch) = rest.chars().next()
-            && ch.is_ascii_whitespace()
+            && is_pg_whitespace(ch)
         {
             rest = &rest[ch.len_utf8()..];
             continue;
@@ -460,22 +484,210 @@ fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
             rest = after;
             continue;
         }
-        if let Some(mut after) = rest.strip_prefix('"') {
-            let mut ident = String::new();
-            loop {
-                let Some((chunk, tail)) = after.split_once('"') else {
-                    return Err("unterminated quoted identifier".to_owned());
+        return Ok(rest);
+    }
+}
+
+fn scan_doubled_quoted<'a>(
+    mut after: &'a str,
+    quote: char,
+    err_label: &str,
+) -> Result<(String, &'a str), String> {
+    let mut out = String::new();
+    let q_len = quote.len_utf8();
+    loop {
+        let Some((chunk, tail)) = after.split_once(quote) else {
+            return Err(format!("unterminated {err_label}"));
+        };
+        out.push_str(chunk);
+        if tail.starts_with(quote) {
+            out.push(quote);
+            after = &tail[q_len..];
+        } else {
+            return Ok((out, tail));
+        }
+    }
+}
+
+fn parse_optional_uescape(rest: &str) -> Result<(char, &str), String> {
+    let skipped = skip_pg_ws_and_comments(rest)?;
+    if skipped.len() >= 7
+        && skipped
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("uescape"))
+        && skipped[7..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_pg_ident_cont(c))
+    {
+        let after_kw = skip_pg_ws_and_comments(&skipped[7..])?;
+        let Some(after_quote) = after_kw.strip_prefix('\'') else {
+            return Err("UESCAPE requires a single-quoted escape character".to_owned());
+        };
+        let (esc_raw, tail) = scan_doubled_quoted(after_quote, '\'', "UESCAPE literal")?;
+        let mut chars = esc_raw.chars();
+        let (Some(esc), None) = (chars.next(), chars.next()) else {
+            return Err("UESCAPE literal must contain exactly one character".to_owned());
+        };
+        if esc.is_ascii_hexdigit()
+            || esc == '+'
+            || esc == '\''
+            || esc == '"'
+            || is_pg_whitespace(esc)
+            || esc == '\0'
+        {
+            return Err(format!("invalid UESCAPE character `{esc}`"));
+        }
+        return Ok((esc, tail));
+    }
+    Ok(('\\', rest))
+}
+
+fn parse_hex_digits(s: &str, count: usize) -> Result<(u32, &str), String> {
+    let Some(prefix) = s.get(..count) else {
+        return Err("truncated unicode escape sequence".to_owned());
+    };
+    if !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid hex digit in unicode escape sequence".to_owned());
+    }
+    let val = u32::from_str_radix(prefix, 16)
+        .map_err(|_| "invalid hex value in unicode escape sequence".to_owned())?;
+    Ok((val, &s[count..]))
+}
+
+fn decode_pg_unicode_escapes(raw: &str, esc: char) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(ch) = rest.chars().next() {
+        rest = &rest[ch.len_utf8()..];
+        if ch == '\0' {
+            return Err("NUL character forbidden in SQL literal/identifier".to_owned());
+        }
+        if ch != esc {
+            out.push(ch);
+            continue;
+        }
+        let Some(next) = rest.chars().next() else {
+            return Err("dangling unicode escape delimiter".to_owned());
+        };
+        if next == esc {
+            out.push(esc);
+            rest = &rest[next.len_utf8()..];
+        } else if next == '+' {
+            let (cp, tail) = parse_hex_digits(&rest[1..], 6)?;
+            if cp == 0 || (0xD800..=0xDFFF).contains(&cp) {
+                return Err("invalid unicode code point in \\+XXXXXX escape".to_owned());
+            }
+            let decoded = char::from_u32(cp)
+                .ok_or_else(|| "out-of-range unicode code point in \\+XXXXXX escape".to_owned())?;
+            out.push(decoded);
+            rest = tail;
+        } else {
+            let (unit, tail) = parse_hex_digits(rest, 4)?;
+            if unit == 0 {
+                return Err("NUL code point forbidden in unicode escape".to_owned());
+            }
+            if (0xD800..=0xDBFF).contains(&unit) {
+                let Some(after_second_esc) = tail.strip_prefix(esc) else {
+                    return Err("unpaired high surrogate in unicode escape".to_owned());
                 };
-                ident.push_str(chunk);
-                if let Some(escaped_tail) = tail.strip_prefix('"') {
-                    ident.push('"');
-                    after = escaped_tail;
-                } else {
-                    rest = tail;
-                    break;
+                let (low, tail2) = parse_hex_digits(after_second_esc, 4)?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err("invalid low surrogate in unicode escape".to_owned());
+                }
+                let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                let decoded = char::from_u32(cp)
+                    .ok_or_else(|| "invalid surrogate pair code point".to_owned())?;
+                out.push(decoded);
+                rest = tail2;
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                return Err("unpaired low surrogate in unicode escape".to_owned());
+            } else {
+                let decoded = char::from_u32(unit)
+                    .ok_or_else(|| "invalid unicode escape code point".to_owned())?;
+                out.push(decoded);
+                rest = tail;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Lexical scanner for PostgreSQL SQL scripts handling PostgreSQL whitespace (including `\x0B`
+/// and `\x0C`), `--` line comments, nested `/* ... */` block comments, double-quoted identifiers
+/// (`"..."` with `""` escapes), Unicode-escaped identifiers and strings (`U&"..."` / `U&'...'`
+/// with optional `UESCAPE 'c'`), single-quoted and `E'...'` escape string literals, PostgreSQL
+/// identifier `$` continuation (`foo$$bar$$` is one identifier, while `123$$bar$$` splits numeric
+/// and dollar-quoted tokens), and token-boundary `$tag$...$tag$` dollar-quoted blocks.
+///
+/// Fails closed on any unterminated or malformed lexical construct.
+pub(crate) fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
+    let mut statements = Vec::new();
+    let mut current = Vec::new();
+    let mut rest = script;
+
+    while !rest.is_empty() {
+        if let Some(ch) = rest.chars().next()
+            && is_pg_whitespace(ch)
+        {
+            rest = &rest[ch.len_utf8()..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = match after.split_once('\n') {
+                Some((_, tail)) => tail,
+                None => "",
+            };
+            continue;
+        }
+        if let Some(mut after) = rest.strip_prefix("/*") {
+            let mut depth = 1usize;
+            while depth > 0 {
+                if after.is_empty() {
+                    return Err("unterminated block comment".to_owned());
+                }
+                if let Some(tail) = after.strip_prefix("/*") {
+                    depth += 1;
+                    after = tail;
+                } else if let Some(tail) = after.strip_prefix("*/") {
+                    depth -= 1;
+                    after = tail;
+                } else if let Some(ch) = after.chars().next() {
+                    after = &after[ch.len_utf8()..];
                 }
             }
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest
+            .strip_prefix("U&\"")
+            .or_else(|| rest.strip_prefix("u&\""))
+        {
+            let (raw, tail) = scan_doubled_quoted(after, '"', "unicode quoted identifier")?;
+            let (esc, tail) = parse_optional_uescape(tail)?;
+            let decoded = decode_pg_unicode_escapes(&raw, esc)?;
+            current.push(SqlToken::QuotedIdent(decoded));
+            rest = tail;
+            continue;
+        }
+        if let Some(after) = rest
+            .strip_prefix("U&'")
+            .or_else(|| rest.strip_prefix("u&'"))
+        {
+            let (raw, tail) = scan_doubled_quoted(after, '\'', "unicode string literal")?;
+            let (esc, tail) = parse_optional_uescape(tail)?;
+            let decoded = decode_pg_unicode_escapes(&raw, esc)?;
+            current.push(SqlToken::StringLit(decoded));
+            rest = tail;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('"') {
+            let (ident, tail) = scan_doubled_quoted(after, '"', "quoted identifier")?;
+            if ident.contains('\0') {
+                return Err("NUL character forbidden in quoted identifier".to_owned());
+            }
             current.push(SqlToken::QuotedIdent(ident));
+            rest = tail;
             continue;
         }
         if let Some(mut after) = rest.strip_prefix("E'").or_else(|| rest.strip_prefix("e'")) {
@@ -507,22 +719,10 @@ fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
             current.push(SqlToken::StringLit(body));
             continue;
         }
-        if let Some(mut after) = rest.strip_prefix('\'') {
-            let mut body = String::new();
-            loop {
-                let Some((chunk, tail)) = after.split_once('\'') else {
-                    return Err("unterminated string literal".to_owned());
-                };
-                body.push_str(chunk);
-                if let Some(escaped_tail) = tail.strip_prefix('\'') {
-                    body.push('\'');
-                    after = escaped_tail;
-                } else {
-                    rest = tail;
-                    break;
-                }
-            }
+        if let Some(after) = rest.strip_prefix('\'') {
+            let (body, tail) = scan_doubled_quoted(after, '\'', "string literal")?;
             current.push(SqlToken::StringLit(body));
+            rest = tail;
             continue;
         }
         if rest.starts_with('$') {
@@ -558,11 +758,21 @@ fn lex_sql_script(script: &str) -> Result<Vec<Vec<SqlToken>>, String> {
                     statements.push(std::mem::take(&mut current));
                 }
                 rest = &rest[1..];
-            } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            } else if ch.is_ascii_digit() {
+                // Numeric literals stop before `$` so `123$$bar$$` yields `123` + `$$bar$$`.
                 let end = rest
                     .char_indices()
                     .skip(1)
                     .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map_or(rest.len(), |(idx, _)| idx);
+                current.push(SqlToken::Word(rest[..end].to_owned()));
+                rest = &rest[end..];
+            } else if is_pg_ident_start(ch) {
+                // Unquoted identifiers consume `$` so `foo$$bar$$` is one identifier, not a dollar quote.
+                let end = rest
+                    .char_indices()
+                    .skip(1)
+                    .find(|&(_, c)| !is_pg_ident_cont(c))
                     .map_or(rest.len(), |(idx, _)| idx);
                 current.push(SqlToken::Word(rest[..end].to_owned()));
                 rest = &rest[end..];
@@ -583,7 +793,7 @@ fn normalize_ws_lower(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_ws = true;
     for ch in input.chars() {
-        if ch.is_ascii_whitespace() {
+        if is_pg_whitespace(ch) {
             if !prev_ws {
                 out.push(' ');
                 prev_ws = true;
@@ -597,19 +807,6 @@ fn normalize_ws_lower(input: &str) -> String {
         out.pop();
     }
     out
-}
-
-fn strip_ident_quotes(raw: &str) -> &str {
-    raw.trim()
-        .trim_matches('"')
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .trim_matches('"')
-}
-
-fn targets_munio_schema(schema: Option<&str>) -> bool {
-    matches!(schema, None | Some(MUNIO_SCHEMA))
 }
 
 fn strip_kws<'a>(tokens: &'a [SqlToken], kws: &[&str]) -> Option<&'a [SqlToken]> {
@@ -649,6 +846,232 @@ fn extract_paren_tokens(tokens: &[SqlToken]) -> Option<(&[SqlToken], &[SqlToken]
         }
     }
     None
+}
+
+fn split_top_level_commas(tokens: &[SqlToken]) -> Vec<&[SqlToken]> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.is_punct('(') || tok.is_punct('[') {
+            depth += 1;
+        } else if tok.is_punct(')') || tok.is_punct(']') {
+            depth = depth.saturating_sub(1);
+        } else if tok.is_punct(',') && depth == 0 {
+            out.push(&tokens[start..idx]);
+            start = idx + 1;
+        }
+    }
+    out.push(&tokens[start..]);
+    out
+}
+
+fn parse_pg_type_tokens(tokens: &[SqlToken]) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let (base, mut rest) = if let [s, dot, t, tail @ ..] = tokens
+        && dot.is_punct('.')
+    {
+        let schema = s.ident_lower()?;
+        let ty = t.ident_lower()?;
+        if schema == "pg_catalog" {
+            canonicalize_single_pg_type(&ty, tail)?
+        } else {
+            (format!("{schema}.{ty}"), tail)
+        }
+    } else if let Some(tail) = strip_kws(tokens, &["double", "precision"]) {
+        ("double precision".to_owned(), tail)
+    } else if let Some(tail) = strip_kws(tokens, &["character", "varying"]) {
+        ("character varying".to_owned(), tail)
+    } else if let Some(tail) = strip_kws(tokens, &["bit", "varying"]) {
+        ("bit varying".to_owned(), tail)
+    } else if let Some(tail) = strip_kws(tokens, &["timestamp", "with", "time", "zone"]) {
+        ("timestamp with time zone".to_owned(), tail)
+    } else if let Some(tail) = strip_kws(tokens, &["timestamp", "without", "time", "zone"]) {
+        ("timestamp without time zone".to_owned(), tail)
+    } else if let Some(tail) = strip_kws(tokens, &["time", "with", "time", "zone"]) {
+        ("time with time zone".to_owned(), tail)
+    } else if let Some(tail) = strip_kws(tokens, &["time", "without", "time", "zone"]) {
+        ("time without time zone".to_owned(), tail)
+    } else {
+        let (first, tail) = tokens.split_first()?;
+        let ty = first.ident_lower()?;
+        canonicalize_single_pg_type(&ty, tail)?
+    };
+
+    // Optional type modifier `(...)` (dropped by PostgreSQL `oidvectortypes`).
+    if let Some((_, after_mod)) = extract_paren_tokens(rest) {
+        rest = after_mod;
+    }
+
+    // Re-check `with|without time zone` after `timestamp(6)` / `time(6)`.
+    let mut base = base;
+    if base == "timestamp without time zone" {
+        if let Some(tail) = strip_kws(rest, &["with", "time", "zone"]) {
+            base = "timestamp with time zone".to_owned();
+            rest = tail;
+        } else if let Some(tail) = strip_kws(rest, &["without", "time", "zone"]) {
+            rest = tail;
+        }
+    } else if base == "time without time zone" {
+        if let Some(tail) = strip_kws(rest, &["with", "time", "zone"]) {
+            base = "time with time zone".to_owned();
+            rest = tail;
+        } else if let Some(tail) = strip_kws(rest, &["without", "time", "zone"]) {
+            rest = tail;
+        }
+    }
+
+    // Optional array suffix (`[]`, `[N]`, `ARRAY`).
+    let mut is_array = false;
+    while !rest.is_empty() {
+        if rest[0].is_kw("array") {
+            is_array = true;
+            rest = &rest[1..];
+        } else if rest[0].is_punct('[') {
+            let close = rest.iter().position(|t| t.is_punct(']'))?;
+            is_array = true;
+            rest = rest[close..].split_first()?.1;
+        } else {
+            return None;
+        }
+    }
+    if is_array {
+        base.push_str("[]");
+    }
+    Some(base)
+}
+
+fn canonicalize_single_pg_type<'a>(
+    ty: &str,
+    tail: &'a [SqlToken],
+) -> Option<(String, &'a [SqlToken])> {
+    let canonical = match ty {
+        "int" | "int4" | "integer" => "integer",
+        "int2" | "smallint" => "smallint",
+        "int8" | "bigint" => "bigint",
+        "bool" | "boolean" => "boolean",
+        "float4" | "real" => "real",
+        "float8" => "double precision",
+        "varchar" => "character varying",
+        "char" | "bpchar" | "character" => "character",
+        "varbit" => "bit varying",
+        "decimal" | "numeric" => "numeric",
+        "timestamptz" => "timestamp with time zone",
+        "timetz" => "time with time zone",
+        "timestamp" => "timestamp without time zone",
+        "time" => "time without time zone",
+        other => return Some((other.to_owned(), tail)),
+    };
+    Some((canonical.to_owned(), tail))
+}
+
+fn canonicalize_fn_signature_from_tokens(
+    schema: &str,
+    name: &str,
+    arg_tokens: &[SqlToken],
+) -> Result<String, String> {
+    let mut canonical_args = Vec::new();
+    for raw_param in split_top_level_commas(arg_tokens) {
+        if raw_param.is_empty() {
+            return Err(format!("empty parameter slot in `{schema}.{name}`"));
+        }
+        // Strip DEFAULT ... or = ...
+        let mut depth = 0usize;
+        let mut end = raw_param.len();
+        for (idx, tok) in raw_param.iter().enumerate() {
+            if tok.is_punct('(') {
+                depth += 1;
+            } else if tok.is_punct(')') {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && (tok.is_kw("default") || tok.is_punct('=')) {
+                end = idx;
+                break;
+            }
+        }
+        let mut param = &raw_param[..end];
+        if param.is_empty() {
+            return Err(format!("missing parameter type in `{schema}.{name}`"));
+        }
+        // Parameter mode (`OUT` is excluded from PostgreSQL `proargtypes` identity).
+        if param[0].is_kw("out") {
+            continue;
+        }
+        if param[0].is_kw("in") || param[0].is_kw("inout") || param[0].is_kw("variadic") {
+            param = &param[1..];
+        }
+        if param.is_empty() {
+            return Err(format!(
+                "missing parameter type after mode in `{schema}.{name}`"
+            ));
+        }
+        let ty = if let Some(direct) = parse_pg_type_tokens(param) {
+            direct
+        } else if param.len() >= 2 && param[0].ident_lower().is_some() {
+            parse_pg_type_tokens(&param[1..])
+                .ok_or_else(|| format!("unparseable parameter type in `{schema}.{name}`"))?
+        } else {
+            return Err(format!("unparseable parameter type in `{schema}.{name}`"));
+        };
+        canonical_args.push(ty);
+    }
+    Ok(format!("{schema}.{name}({})", canonical_args.join(", ")))
+}
+
+fn canonicalize_admitted_fn_signature(raw: &str) -> Result<String, String> {
+    let stmts = lex_sql_script(raw)?;
+    if stmts.len() != 1 {
+        return Err(format!(
+            "admitted function signature `{raw}` must be a single signature"
+        ));
+    }
+    let tokens = &stmts[0];
+    let Some((Some(schema), name, rest)) = parse_qualified_name(tokens) else {
+        return Err(format!(
+            "admitted function signature `{raw}` must be schema-qualified (`schema.name(args)`)"
+        ));
+    };
+    let Some((arg_tokens, tail)) = extract_paren_tokens(rest) else {
+        return Err(format!(
+            "admitted function signature `{raw}` must include explicit argument type list `(...)`"
+        ));
+    };
+    if !tail.is_empty() {
+        return Err(format!(
+            "admitted function signature `{raw}` has unexpected trailing tokens"
+        ));
+    }
+    canonicalize_fn_signature_from_tokens(&schema, &name, arg_tokens)
+}
+
+fn canonicalize_oidvectortypes_signature(
+    schema: &str,
+    name: &str,
+    oidvectortypes: &str,
+) -> Result<String, String> {
+    let trimmed = oidvectortypes.trim();
+    if trimmed.is_empty() {
+        return Ok(format!(
+            "{}.{}()",
+            schema.to_ascii_lowercase(),
+            name.to_ascii_lowercase()
+        ));
+    }
+    let stmts = lex_sql_script(trimmed)?;
+    if stmts.len() != 1 {
+        return Err(format!(
+            "malformed oidvectortypes `{oidvectortypes}` for `{schema}.{name}`"
+        ));
+    }
+    canonicalize_fn_signature_from_tokens(
+        &schema.to_ascii_lowercase(),
+        &name.to_ascii_lowercase(),
+        &stmts[0],
+    )
 }
 
 fn render_tokens_compact(tokens: &[SqlToken]) -> String {
@@ -702,29 +1125,71 @@ fn tokens_have_security_definer(tokens: &[SqlToken]) -> bool {
         .any(|w| w[0].is_kw("security") && w[1].is_kw("definer"))
 }
 
-fn header_pins_pg_catalog_search_path(header_tokens: &[SqlToken]) -> bool {
-    for i in 0..header_tokens.len() {
-        if let Some(after_set) = strip_kws(&header_tokens[i..], &["set"])
-            && let [key, op, val, tail @ ..] = after_set
-            && key.ident_lower().as_deref() == Some("search_path")
-            && (op.is_punct('=') || op.is_kw("to"))
-            && val.ident_lower().as_deref() == Some("pg_catalog")
-            && !tail.first().is_some_and(|t| t.is_punct(','))
+/// Verify that `header_tokens` (all function header/alter tokens before any `AS` body) contains
+/// **exactly one** `SET search_path` clause pinned strictly to `pg_catalog, pg_temp`, and zero
+/// `RESET search_path`, `RESET ALL`, or `SET search_path FROM CURRENT` clauses.
+fn header_pins_pg_catalog_pg_temp_search_path(header_tokens: &[SqlToken]) -> bool {
+    let mut valid_count = 0usize;
+    let mut rest = header_tokens;
+    while let Some((head, after_head)) = rest.split_first() {
+        if head.is_kw("reset")
+            && let Some(next) = after_head.first()
+            && (next.is_kw("all") || next.ident_lower().as_deref() == Some("search_path"))
         {
-            return true;
+            return false;
         }
+        if head.is_kw("set")
+            && let Some((key, after_key)) = after_head.split_first()
+            && key.ident_lower().as_deref() == Some("search_path")
+        {
+            if let [op, first, comma, second, tail @ ..] = after_key
+                && (op.is_punct('=') || op.is_kw("to"))
+                && first.ident_lower().as_deref() == Some("pg_catalog")
+                && comma.is_punct(',')
+                && second.ident_lower().as_deref() == Some("pg_temp")
+                && !tail.first().is_some_and(|t| t.is_punct(','))
+            {
+                valid_count += 1;
+                rest = tail;
+                continue;
+            }
+            return false;
+        }
+        rest = after_head;
     }
-    false
+    valid_count == 1
 }
 
-fn proconfig_pins_pg_catalog_search_path(proconfig: &str) -> bool {
-    proconfig.lines().any(|entry| {
+/// Verify that a newline-delimited `pg_proc.proconfig` string contains **exactly one**
+/// `search_path` entry pinned strictly to `pg_catalog, pg_temp`.
+fn proconfig_pins_pg_catalog_pg_temp_search_path(proconfig: &str) -> bool {
+    let mut seen_valid = 0usize;
+    for entry in proconfig.lines() {
         let Some((key, val)) = entry.split_once('=') else {
-            return false;
+            continue;
         };
-        key.trim().eq_ignore_ascii_case("search_path")
-            && strip_ident_quotes(val.trim()).eq_ignore_ascii_case("pg_catalog")
-    })
+        if !key.trim().eq_ignore_ascii_case("search_path") {
+            continue;
+        }
+        let items: Vec<&str> = val
+            .split(',')
+            .map(|part| {
+                let t = part.trim();
+                t.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(t)
+            })
+            .collect();
+        if items.len() == 2
+            && items[0].eq_ignore_ascii_case("pg_catalog")
+            && items[1].eq_ignore_ascii_case("pg_temp")
+        {
+            seen_valid += 1;
+        } else {
+            return false;
+        }
+    }
+    seen_valid == 1
 }
 
 fn function_body_is_unsafe(body_tokens: &[SqlToken]) -> bool {
@@ -758,16 +1223,6 @@ fn extract_function_body_literal(tokens: &[SqlToken]) -> Option<&str> {
         }
     }
     None
-}
-
-fn statement_touches_protected_scope(
-    tokens: &[SqlToken],
-    protected_set: &BTreeSet<String>,
-) -> bool {
-    tokens.iter().any(|tok| {
-        tok.ident_lower()
-            .is_some_and(|ident| ident == MUNIO_SCHEMA || protected_set.contains(&ident))
-    })
 }
 
 fn tokens_match_kws(tokens: &[SqlToken], expected: &[&str]) -> bool {
@@ -828,6 +1283,328 @@ fn reset_protected_table_state(
     );
     restrictive_policies.retain(|(t, _), _| t != table);
     permissive_policies.retain(|(t, _), _| t != table);
+}
+
+fn parse_grantee_list(
+    tokens: &[SqlToken],
+    allow_public: bool,
+) -> Result<Vec<Option<RuntimeRole>>, String> {
+    if tokens.is_empty() {
+        return Err("missing grantee list".to_owned());
+    }
+    let mut grantees = Vec::new();
+    let mut expect_ident = true;
+    for tok in tokens {
+        if expect_ident {
+            let Some(ident) = tok.ident_lower() else {
+                return Err("malformed grantee identifier".to_owned());
+            };
+            if ident == "public" {
+                if !allow_public {
+                    return Err("GRANT to PUBLIC is forbidden".to_owned());
+                }
+                grantees.push(None);
+            } else {
+                let Some(role) = RuntimeRole::parse(&ident) else {
+                    return Err(format!("unadmitted grantee role `{ident}`"));
+                };
+                grantees.push(Some(role));
+            }
+            expect_ident = false;
+        } else if tok.is_punct(',') {
+            expect_ident = true;
+        } else {
+            return Err("unexpected trailing clause in grantee list".to_owned());
+        }
+    }
+    if expect_ident {
+        return Err("trailing comma in grantee list".to_owned());
+    }
+    Ok(grantees)
+}
+
+fn parse_table_grant_ops(tokens: &[SqlToken]) -> Result<Vec<RoleOperation>, String> {
+    if tokens.is_empty() {
+        return Err("missing privilege list in GRANT ON TABLE".to_owned());
+    }
+    let mut ops = Vec::new();
+    let mut expect_op = true;
+    for tok in tokens {
+        if expect_op {
+            let Some(ident) = tok.ident_lower() else {
+                return Err("malformed privilege token in GRANT ON TABLE".to_owned());
+            };
+            let op = match ident.as_str() {
+                "select" => RoleOperation::Select,
+                "insert" => RoleOperation::Insert,
+                "update" => RoleOperation::Update,
+                "delete" => RoleOperation::Delete,
+                other => {
+                    return Err(format!("unadmitted table privilege `{other}`"));
+                }
+            };
+            ops.push(op);
+            expect_op = false;
+        } else if tok.is_punct(',') {
+            expect_op = true;
+        } else {
+            return Err("unexpected token (e.g. column list) in GRANT ON TABLE".to_owned());
+        }
+    }
+    if expect_op {
+        return Err("trailing comma in GRANT ON TABLE privilege list".to_owned());
+    }
+    Ok(ops)
+}
+
+fn validate_grant_statement(
+    tokens: &[SqlToken],
+    admitted_sd_set: &BTreeSet<String>,
+    violations: &mut Vec<SchemaAdmissionViolation>,
+) {
+    let body = &tokens[1..];
+    if body.iter().any(|t| t.is_kw("with")) {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "GRANT WITH GRANT/ADMIN/INHERIT OPTION is forbidden".to_owned(),
+        ));
+        return;
+    }
+    let Some(on_pos) = body.iter().position(|t| t.is_kw("on")) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "role-membership GRANT without ON target is forbidden".to_owned(),
+        ));
+        return;
+    };
+    let priv_tokens = &body[..on_pos];
+    let after_on = &body[on_pos + 1..];
+    let Some(to_pos) = after_on.iter().position(|t| t.is_kw("to")) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "malformed GRANT statement missing TO clause".to_owned(),
+        ));
+        return;
+    };
+    let target_tokens = &after_on[..to_pos];
+    let grantee_tokens = &after_on[to_pos + 1..];
+
+    if target_tokens.first().is_some_and(|t| t.is_kw("all")) {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "GRANT ON ALL ... IN SCHEMA is forbidden".to_owned(),
+        ));
+        return;
+    }
+
+    let grantees = match parse_grantee_list(grantee_tokens, false) {
+        Ok(g) => g,
+        Err(reason) => {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(reason));
+            return;
+        }
+    };
+
+    if let Some(after_schema) = strip_kws(target_tokens, &["schema"]) {
+        if !tokens_match_kws(priv_tokens, &["usage"]) {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+                "only GRANT USAGE ON SCHEMA \"munio\" is admitted".to_owned(),
+            ));
+            return;
+        }
+        if after_schema.len() != 1 || after_schema[0].ident_lower().as_deref() != Some(MUNIO_SCHEMA)
+        {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+                "GRANT USAGE ON SCHEMA may only target schema `munio`".to_owned(),
+            ));
+        }
+        return;
+    }
+
+    if let Some(after_fn) = strip_kws(target_tokens, &["function"]) {
+        if !tokens_match_kws(priv_tokens, &["execute"]) {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+                "only GRANT EXECUTE ON FUNCTION is admitted".to_owned(),
+            ));
+            return;
+        }
+        let Some((schema_opt, fn_name, rest)) = parse_qualified_name(after_fn) else {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+                "malformed GRANT EXECUTE ON FUNCTION target".to_owned(),
+            ));
+            return;
+        };
+        let Some(schema) = schema_opt else {
+            violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                format!("GRANT EXECUTE ON FUNCTION `{fn_name}`"),
+            ));
+            return;
+        };
+        let Some((arg_tokens, tail)) = extract_paren_tokens(rest) else {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+                "GRANT EXECUTE ON FUNCTION `{schema}.{fn_name}` requires explicit signature"
+            )));
+            return;
+        };
+        if !tail.is_empty() {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+                "GRANT EXECUTE ON FUNCTION `{schema}.{fn_name}` has trailing tokens"
+            )));
+            return;
+        }
+        let sig = match canonicalize_fn_signature_from_tokens(&schema, &fn_name, arg_tokens) {
+            Ok(s) => s,
+            Err(err) => {
+                violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(err));
+                return;
+            }
+        };
+        let guard_sig = "munio.munio_guc_guard(text, text, bigint, text, text)";
+        if sig != guard_sig && !admitted_sd_set.contains(&sig) {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+                "GRANT EXECUTE on unadmitted function `{sig}`"
+            )));
+        }
+        return;
+    }
+
+    // Table grant: `GRANT <ops> ON [TABLE] "munio"."<table>" TO <roles>`
+    let table_tokens = strip_kws(target_tokens, &["table"]).unwrap_or(target_tokens);
+    let Some((schema_opt, table, tail)) = parse_qualified_name(table_tokens) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "malformed GRANT ON TABLE target".to_owned(),
+        ));
+        return;
+    };
+    if !tail.is_empty() {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "GRANT ON TABLE must target a single table".to_owned(),
+        ));
+        return;
+    }
+    let Some(schema) = schema_opt else {
+        violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+            format!("GRANT ON TABLE `{table}`"),
+        ));
+        return;
+    };
+    if schema != MUNIO_SCHEMA {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+            "GRANT ON TABLE `{schema}.{table}` outside schema `munio` is forbidden"
+        )));
+        return;
+    }
+    let Some(core_table) = CoreTable::parse(&table) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+            "GRANT ON unknown table `munio.{table}` is forbidden"
+        )));
+        return;
+    };
+    let ops = match parse_table_grant_ops(priv_tokens) {
+        Ok(o) => o,
+        Err(reason) => {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(reason));
+            return;
+        }
+    };
+    for grantee in grantees.into_iter().flatten() {
+        for &op in &ops {
+            if !is_role_operation_admitted(grantee, core_table, op) {
+                violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+                    "role `{}` is not admitted `{}` on `munio.{}`",
+                    grantee.as_str(),
+                    op.as_sql(),
+                    core_table.as_str()
+                )));
+            }
+        }
+    }
+}
+
+fn validate_revoke_statement(tokens: &[SqlToken], violations: &mut Vec<SchemaAdmissionViolation>) {
+    let body = &tokens[1..];
+    let Some(on_pos) = body.iter().position(|t| t.is_kw("on")) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "malformed REVOKE statement missing ON clause".to_owned(),
+        ));
+        return;
+    };
+    let priv_tokens = &body[..on_pos];
+    let is_all = tokens_match_kws(priv_tokens, &["all"])
+        || tokens_match_kws(priv_tokens, &["all", "privileges"]);
+    if !is_all {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "only REVOKE ALL [PRIVILEGES] is admitted".to_owned(),
+        ));
+        return;
+    }
+    let after_on = &body[on_pos + 1..];
+    let Some(from_pos) = after_on.iter().position(|t| t.is_kw("from")) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "malformed REVOKE statement missing FROM clause".to_owned(),
+        ));
+        return;
+    };
+    let target_tokens = &after_on[..from_pos];
+    let mut from_tokens = &after_on[from_pos + 1..];
+    if let Some((last, init)) = from_tokens.split_last()
+        && (last.is_kw("restrict") || last.is_kw("cascade"))
+    {
+        from_tokens = init;
+    }
+    if let Err(reason) = parse_grantee_list(from_tokens, true) {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(reason));
+        return;
+    }
+    if let Some(after_schema) = strip_kws(target_tokens, &["schema"]) {
+        if after_schema.len() != 1 || after_schema[0].ident_lower().as_deref() != Some(MUNIO_SCHEMA)
+        {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+                "REVOKE ON SCHEMA may only target schema `munio`".to_owned(),
+            ));
+        }
+        return;
+    }
+    if let Some(after_fn) = strip_kws(target_tokens, &["function"]) {
+        let Some((schema_opt, fn_name, rest)) = parse_qualified_name(after_fn) else {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+                "malformed REVOKE ON FUNCTION target".to_owned(),
+            ));
+            return;
+        };
+        let Some(schema) = schema_opt else {
+            violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                format!("REVOKE ON FUNCTION `{fn_name}`"),
+            ));
+            return;
+        };
+        let Some((_, tail)) = extract_paren_tokens(rest) else {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+                "REVOKE ON FUNCTION `{schema}.{fn_name}` requires explicit signature"
+            )));
+            return;
+        };
+        if schema != MUNIO_SCHEMA || !tail.is_empty() {
+            violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+                "REVOKE ON FUNCTION `{schema}.{fn_name}` outside `munio` or malformed"
+            )));
+        }
+        return;
+    }
+    let table_tokens = strip_kws(target_tokens, &["table"]).unwrap_or(target_tokens);
+    let Some((schema_opt, table, tail)) = parse_qualified_name(table_tokens) else {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(
+            "malformed REVOKE ON TABLE target".to_owned(),
+        ));
+        return;
+    };
+    let Some(schema) = schema_opt else {
+        violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+            format!("REVOKE ON TABLE `{table}`"),
+        ));
+        return;
+    };
+    if schema != MUNIO_SCHEMA || !tail.is_empty() || CoreTable::parse(&table).is_none() {
+        violations.push(SchemaAdmissionViolation::UnadmittedPrivilege(format!(
+            "REVOKE ON TABLE `{schema}.{table}` is not an admitted core table"
+        )));
+    }
 }
 
 /// Verify that the SQL body after [`GUARD_CTE_PREFIX`] forces unconditional evaluation of CTE `g`
@@ -971,21 +1748,28 @@ const fn table_rls_posture_core(p: TableRlsPosture) -> bool {
 }
 
 /// Statically validate a PostgreSQL DDL script and every protected query template against Munio's
-/// fail-closed schema admission rules:
+/// fail-closed positive DDL allowlist and schema admission rules:
 /// - The DDL script must lex cleanly under PostgreSQL lexical rules (`--`, nested `/* ... */`,
-///   quoted identifiers, single-quoted and `E'...'` strings, and `$tag$...$tag$` dollar quotes).
-/// - Every table in `protected_tables` has both `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL
-///   SECURITY` without any subsequent downgrade, multi-action `ALTER TABLE`, `ALTER TABLE IF
-///   EXISTS`, `DROP TABLE`, `DROP SCHEMA`, or unrecognized DDL mutation.
-/// - Every table in `protected_tables` has both an `AS RESTRICTIVE` and an `AS PERMISSIVE`
-///   `FOR ALL` policy for every role in `required_tenant_roles`.
-/// - Zero policies target `PUBLIC`, zero policies use `COALESCE` / `IS NULL OR` fallbacks, every
-///   `FOR ALL`/`FOR INSERT`/`FOR UPDATE` policy includes an explicit `WITH CHECK`, and every
-///   tenant-role policy predicate matches [`RLS_RESTRICTIVE_TENANT_PREDICATE`].
-/// - Every view specifies `WITH (security_invoker = true)` (or `on`/`1`) in its reloptions.
-/// - Every `SECURITY DEFINER` function is listed in `admitted_security_definer_fns`, pins
-///   `SET search_path = pg_catalog`, and its lexed body contains neither GUC mutation (`set_config`,
-///   `SET LOCAL`, `SET SESSION`, `SET munio.*`, `RESET`) nor dynamic `EXECUTE`.
+///   quoted identifiers, `U&"..."` / `U&'...'` + `UESCAPE`, single-quoted and `E'...'` strings,
+///   PostgreSQL `$` identifier continuation, and token-boundary `$tag$...$tag$` dollar quotes).
+/// - Strict positive DDL allowlist: only explicitly admitted `CREATE SCHEMA "munio"`,
+///   `CREATE TABLE "munio".*`, `CREATE [UNIQUE] INDEX ... ON "munio".*`, single-action
+///   `ALTER TABLE [ONLY] "munio".* ENABLE|FORCE ROW LEVEL SECURITY`, `CREATE POLICY ... ON
+///   "munio".*`, `CREATE [OR REPLACE] VIEW "munio".* WITH (security_invoker = true|on|1)`,
+///   `ALTER VIEW "munio".* SET (security_invoker = true|on|1)`, admitted `CREATE [OR REPLACE]
+///   FUNCTION`, admitted `ALTER FUNCTION`, and matrix-enforced `GRANT`/`REVOKE` statements are
+///   accepted. Every other statement (including `DROP`, `SET`, `DO`, `ALTER ROLE`, `CREATE
+///   TRIGGER`, `CREATE RULE`, `CREATE EXTENSION`, `ALTER DEFAULT PRIVILEGES`, `TRUNCATE`, DML,
+///   etc.) is rejected unconditionally.
+/// - Every table, policy, view, function, and privilege target MUST be explicitly
+///   schema-qualified (`"munio".*`); unqualified references fail closed.
+/// - Every `GRANT`/`REVOKE` is enforced against [`is_role_operation_admitted`] (rejecting
+///   `PUBLIC`, `ALL`, `WITH GRANT OPTION`, role membership grants, `ON ALL TABLES`, and unknown
+///   targets/grantees).
+/// - Every `SECURITY DEFINER` function is matched by canonical qualified signature
+///   `schema.name(type1, type2)` against `admitted_security_definer_fns`, pins exact
+///   `SET search_path = pg_catalog, pg_temp` (no `RESET`/`FROM CURRENT`/duplicate clauses), and
+///   its lexed body contains neither GUC mutation nor dynamic `EXECUTE`.
 /// - Every query template in `query_templates` opens with [`GUARD_CTE_PREFIX`], unconditionally
 ///   consumes CTE `g`, and belongs to the closed [`QueryTemplate::ALL`] registry.
 ///
@@ -1013,10 +1797,17 @@ pub fn validate_schema_admission(
         .iter()
         .map(|t| t.to_ascii_lowercase())
         .collect();
-    let admitted_sd_set: BTreeSet<String> = admitted_security_definer_fns
-        .iter()
-        .map(|f| strip_ident_quotes(f).to_ascii_lowercase())
-        .collect();
+    let mut admitted_sd_set: BTreeSet<String> = BTreeSet::new();
+    for &raw_sig in admitted_security_definer_fns {
+        match canonicalize_admitted_fn_signature(raw_sig) {
+            Ok(sig) => {
+                admitted_sd_set.insert(sig);
+            }
+            Err(reason) => {
+                violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(reason));
+            }
+        }
+    }
     let tenant_role_names: BTreeSet<&str> =
         required_tenant_roles.iter().map(|r| r.as_str()).collect();
 
@@ -1036,64 +1827,108 @@ pub fn validate_schema_admission(
             continue;
         }
 
-        // CREATE SCHEMA [IF NOT EXISTS] <schema>
-        if strip_kws(tokens, &["create", "schema"]).is_some() {
-            continue;
-        }
-
-        // GRANT ... / REVOKE ...
-        if tokens[0].is_kw("grant") || tokens[0].is_kw("revoke") {
-            continue;
-        }
-
-        // CREATE [UNIQUE] INDEX ...
-        if strip_kws(tokens, &["create", "index"]).is_some()
-            || strip_kws(tokens, &["create", "unique", "index"]).is_some()
-        {
-            continue;
-        }
-
-        // CREATE TABLE [IF NOT EXISTS] <name> (...)
-        if let Some(after_create_table) = strip_kws(tokens, &["create", "table"]) {
-            let after_opt = strip_kws(after_create_table, &["if", "not", "exists"])
-                .unwrap_or(after_create_table);
-            if let Some((schema_opt, table, _)) = parse_qualified_name(after_opt)
-                && targets_munio_schema(schema_opt.as_deref())
-            {
-                if contains_serial_pseudo_type_tokens(tokens) {
-                    violations.push(SchemaAdmissionViolation::ForbiddenSerialColumn {
-                        table: table.clone(),
-                    });
-                }
-                if protected_set.contains(&table)
-                    && (!created_protected_tables.insert(table.clone())
-                        || rls_states.contains_key(&table))
-                {
-                    reset_protected_table_state(
-                        &table,
-                        &mut rls_states,
-                        &mut restrictive_policies,
-                        &mut permissive_policies,
-                    );
-                    violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                        "re-creating protected table `{table}`"
-                    )));
-                }
+        // CREATE SCHEMA [IF NOT EXISTS] "munio"
+        if let Some(after_cs) = strip_kws(tokens, &["create", "schema"]) {
+            let after_opt = strip_kws(after_cs, &["if", "not", "exists"]).unwrap_or(after_cs);
+            if after_opt.len() != 1 || after_opt[0].ident_lower().as_deref() != Some(MUNIO_SCHEMA) {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "only `CREATE SCHEMA [IF NOT EXISTS] \"munio\"` is admitted".to_owned(),
+                ));
             }
             continue;
         }
 
-        // DROP TABLE [IF EXISTS] <name> [, ...]
+        // GRANT ... / REVOKE ...
+        if tokens[0].is_kw("grant") {
+            validate_grant_statement(tokens, &admitted_sd_set, &mut violations);
+            continue;
+        }
+        if tokens[0].is_kw("revoke") {
+            validate_revoke_statement(tokens, &mut violations);
+            continue;
+        }
+
+        // CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ON "munio"."<table>" ...
+        if let Some(after_ci) = strip_kws(tokens, &["create", "unique", "index"])
+            .or_else(|| strip_kws(tokens, &["create", "index"]))
+        {
+            if let Some(on_pos) = after_ci.iter().position(|t| t.is_kw("on"))
+                && let Some((schema_opt, table, _)) = parse_qualified_name(&after_ci[on_pos + 1..])
+            {
+                match schema_opt.as_deref() {
+                    None => violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                        format!("CREATE INDEX ON `{table}`"),
+                    )),
+                    Some(MUNIO_SCHEMA) => {}
+                    Some(other) => violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                        format!("CREATE INDEX on non-munio table `{other}.{table}`"),
+                    )),
+                }
+            } else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed CREATE INDEX statement".to_owned(),
+                ));
+            }
+            continue;
+        }
+
+        // CREATE TABLE [IF NOT EXISTS] "munio"."<table>" (...)
+        if let Some(after_create_table) = strip_kws(tokens, &["create", "table"]) {
+            let after_opt = strip_kws(after_create_table, &["if", "not", "exists"])
+                .unwrap_or(after_create_table);
+            if let Some((schema_opt, table, _)) = parse_qualified_name(after_opt) {
+                match schema_opt.as_deref() {
+                    None => {
+                        violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                            format!("CREATE TABLE `{table}`"),
+                        ));
+                    }
+                    Some(MUNIO_SCHEMA) => {
+                        if contains_serial_pseudo_type_tokens(tokens) {
+                            violations.push(SchemaAdmissionViolation::ForbiddenSerialColumn {
+                                table: table.clone(),
+                            });
+                        }
+                        if protected_set.contains(&table)
+                            && (!created_protected_tables.insert(table.clone())
+                                || rls_states.contains_key(&table))
+                        {
+                            reset_protected_table_state(
+                                &table,
+                                &mut rls_states,
+                                &mut restrictive_policies,
+                                &mut permissive_policies,
+                            );
+                            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                                "re-creating protected table `{table}`"
+                            )));
+                        }
+                    }
+                    Some(other) => {
+                        violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                            "CREATE TABLE on non-munio schema `{other}.{table}`"
+                        )));
+                    }
+                }
+            } else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed CREATE TABLE statement".to_owned(),
+                ));
+            }
+            continue;
+        }
+
+        // DROP TABLE [IF EXISTS] <name> [, ...] -> always rejected; also resets protected state
         if let Some(after_drop_table) = strip_kws(tokens, &["drop", "table"]) {
             let mut rest =
                 strip_kws(after_drop_table, &["if", "exists"]).unwrap_or(after_drop_table);
-            let mut handled_protected = false;
+            let mut emitted = false;
             while !rest.is_empty() {
                 let Some((schema_opt, table, after_name)) = parse_qualified_name(rest) else {
                     break;
                 };
-                if targets_munio_schema(schema_opt.as_deref()) && protected_set.contains(&table) {
-                    handled_protected = true;
+                if schema_opt.as_deref() == Some(MUNIO_SCHEMA) && protected_set.contains(&table) {
+                    emitted = true;
                     reset_protected_table_state(
                         &table,
                         &mut rls_states,
@@ -1112,27 +1947,15 @@ pub fn validate_schema_admission(
                     break;
                 }
             }
-            if !handled_protected && statement_touches_protected_scope(tokens, &protected_set) {
+            if !emitted {
                 violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
-                    "DROP TABLE touching munio schema".to_owned(),
+                    "DROP TABLE is forbidden".to_owned(),
                 ));
             }
             continue;
         }
 
-        // DROP SCHEMA / ALTER SCHEMA targeting munio
-        if strip_kws(tokens, &["drop", "schema"]).is_some()
-            || strip_kws(tokens, &["alter", "schema"]).is_some()
-        {
-            if statement_touches_protected_scope(tokens, &protected_set) {
-                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
-                    "DROP/ALTER SCHEMA targeting munio".to_owned(),
-                ));
-            }
-            continue;
-        }
-
-        // ALTER TABLE [IF EXISTS] [ONLY] <name> <single RLS action>
+        // ALTER TABLE [IF EXISTS] [ONLY] "munio"."<table>" <single RLS action>
         if let Some(after_alter_table) = strip_kws(tokens, &["alter", "table"]) {
             let (has_if_exists, after_ie) = match strip_kws(after_alter_table, &["if", "exists"]) {
                 Some(tail) => (true, tail),
@@ -1140,62 +1963,80 @@ pub fn validate_schema_admission(
             };
             let after_only = strip_kws(after_ie, &["only"]).unwrap_or(after_ie);
             if let Some((schema_opt, table, action)) = parse_qualified_name(after_only) {
-                if targets_munio_schema(schema_opt.as_deref()) && protected_set.contains(&table) {
-                    if has_if_exists {
-                        if tokens_contain_rls_downgrade(action) {
-                            let entry = rls_states.entry(table.clone()).or_default();
+                match schema_opt.as_deref() {
+                    None => {
+                        violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                            format!("ALTER TABLE `{table}`"),
+                        ));
+                    }
+                    Some(MUNIO_SCHEMA) if protected_set.contains(&table) => {
+                        if has_if_exists {
+                            if tokens_contain_rls_downgrade(action) {
+                                let entry = rls_states.entry(table.clone()).or_default();
+                                *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::DisableRls);
+                            }
+                            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                                "ALTER TABLE IF EXISTS on protected table `{table}`"
+                            )));
+                        } else if tokens_match_kws(action, &["enable", "row", "level", "security"])
+                        {
+                            let entry = rls_states.entry(table).or_default();
+                            *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::EnableRls);
+                        } else if tokens_match_kws(action, &["force", "row", "level", "security"]) {
+                            let entry = rls_states.entry(table).or_default();
+                            *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::ForceRls);
+                        } else if tokens_match_kws(action, &["disable", "row", "level", "security"])
+                        {
+                            let entry = rls_states.entry(table).or_default();
                             *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::DisableRls);
+                        } else if tokens_match_kws(
+                            action,
+                            &["no", "force", "row", "level", "security"],
+                        ) {
+                            let entry = rls_states.entry(table).or_default();
+                            *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::NoForceRls);
+                        } else {
+                            if tokens_contain_rls_downgrade(action) {
+                                let entry = rls_states.entry(table.clone()).or_default();
+                                *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::DisableRls);
+                            }
+                            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                                "unadmitted ALTER TABLE action on protected table `{table}`"
+                            )));
                         }
-                        violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                            "ALTER TABLE IF EXISTS on protected table `{table}`"
-                        )));
-                    } else if tokens_match_kws(action, &["enable", "row", "level", "security"]) {
-                        let entry = rls_states.entry(table).or_default();
-                        *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::EnableRls);
-                    } else if tokens_match_kws(action, &["force", "row", "level", "security"]) {
-                        let entry = rls_states.entry(table).or_default();
-                        *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::ForceRls);
-                    } else if tokens_match_kws(action, &["disable", "row", "level", "security"]) {
-                        let entry = rls_states.entry(table).or_default();
-                        *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::DisableRls);
-                    } else if tokens_match_kws(action, &["no", "force", "row", "level", "security"])
-                    {
-                        let entry = rls_states.entry(table).or_default();
-                        *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::NoForceRls);
-                    } else {
-                        if tokens_contain_rls_downgrade(action) {
-                            let entry = rls_states.entry(table.clone()).or_default();
-                            *entry = apply_ordered_rls_op(*entry, OrderedRlsOp::DisableRls);
+                    }
+                    Some(MUNIO_SCHEMA) => {
+                        if has_if_exists
+                            || !(tokens_match_kws(action, &["enable", "row", "level", "security"])
+                                || tokens_match_kws(action, &["force", "row", "level", "security"]))
+                        {
+                            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                                "unadmitted ALTER TABLE on `munio.{table}`"
+                            )));
                         }
+                    }
+                    Some(other) => {
                         violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                            "unadmitted ALTER TABLE action on protected table `{table}`"
+                            "ALTER TABLE on non-munio table `{other}.{table}`"
                         )));
                     }
-                } else if targets_munio_schema(schema_opt.as_deref())
-                    && (has_if_exists
-                        || !(tokens_match_kws(action, &["enable", "row", "level", "security"])
-                            || tokens_match_kws(action, &["force", "row", "level", "security"])))
-                {
-                    violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                        "unadmitted ALTER TABLE on `munio.{table}`"
-                    )));
                 }
-            } else if statement_touches_protected_scope(tokens, &protected_set) {
+            } else {
                 violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
-                    "malformed ALTER TABLE targeting munio".to_owned(),
+                    "malformed ALTER TABLE statement".to_owned(),
                 ));
             }
             continue;
         }
 
-        // DROP POLICY [IF EXISTS] <name> ON <table>
+        // DROP POLICY [IF EXISTS] <name> ON <table> -> always rejected
         if let Some(after_drop_policy) = strip_kws(tokens, &["drop", "policy"]) {
             let after_ie =
                 strip_kws(after_drop_policy, &["if", "exists"]).unwrap_or(after_drop_policy);
             if let Some(policy) = after_ie.first().and_then(SqlToken::ident_lower)
                 && let Some(on_pos) = after_ie.iter().position(|t| t.is_kw("on"))
                 && let Some((schema_opt, table, _)) = parse_qualified_name(&after_ie[on_pos + 1..])
-                && targets_munio_schema(schema_opt.as_deref())
+                && schema_opt.as_deref() == Some(MUNIO_SCHEMA)
                 && protected_set.contains(&table)
             {
                 let was_r = restrictive_policies
@@ -1210,17 +2051,21 @@ pub fn validate_schema_admission(
                     table,
                     policy,
                 });
+            } else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "DROP POLICY is forbidden".to_owned(),
+                ));
             }
             continue;
         }
 
-        // ALTER POLICY <name> ON <table> ...
+        // ALTER POLICY <name> ON <table> ... -> always rejected
         if let Some(after_alter_policy) = strip_kws(tokens, &["alter", "policy"]) {
             if let Some(policy) = after_alter_policy.first().and_then(SqlToken::ident_lower)
                 && let Some(on_pos) = after_alter_policy.iter().position(|t| t.is_kw("on"))
                 && let Some((schema_opt, table, _)) =
                     parse_qualified_name(&after_alter_policy[on_pos + 1..])
-                && targets_munio_schema(schema_opt.as_deref())
+                && schema_opt.as_deref() == Some(MUNIO_SCHEMA)
                 && protected_set.contains(&table)
             {
                 let was_r = restrictive_policies
@@ -1235,24 +2080,52 @@ pub fn validate_schema_admission(
                     table,
                     policy,
                 });
+            } else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "ALTER POLICY is forbidden".to_owned(),
+                ));
             }
             continue;
         }
 
-        // CREATE POLICY <name> ON <table> ...
+        // CREATE POLICY <name> ON "munio"."<table>" ...
         if let Some(after_create_policy) = strip_kws(tokens, &["create", "policy"]) {
             let Some(policy) = after_create_policy.first().and_then(SqlToken::ident_lower) else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed CREATE POLICY missing policy name".to_owned(),
+                ));
                 continue;
             };
             let Some(on_pos) = after_create_policy.iter().position(|t| t.is_kw("on")) else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed CREATE POLICY missing ON clause".to_owned(),
+                ));
                 continue;
             };
             let Some((schema_opt, table, clause_tokens)) =
                 parse_qualified_name(&after_create_policy[on_pos + 1..])
             else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed CREATE POLICY missing table name".to_owned(),
+                ));
                 continue;
             };
-            if !targets_munio_schema(schema_opt.as_deref()) || !protected_set.contains(&table) {
+            let Some(schema) = schema_opt else {
+                violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                    format!("CREATE POLICY `{policy}` ON `{table}`"),
+                ));
+                continue;
+            };
+            if schema != MUNIO_SCHEMA {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "CREATE POLICY `{policy}` on non-munio table `{schema}.{table}`"
+                )));
+                continue;
+            }
+            if !protected_set.contains(&table) {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "CREATE POLICY `{policy}` on non-protected table `munio.{table}`"
+                )));
                 continue;
             }
 
@@ -1400,39 +2273,74 @@ pub fn validate_schema_admission(
             continue;
         }
 
-        // ALTER VIEW [IF EXISTS] <name> ...
+        // ALTER VIEW [IF EXISTS] "munio"."<name>" SET (security_invoker = true|on|1)
         if let Some(after_alter_view) = strip_kws(tokens, &["alter", "view"]) {
-            let after_ie =
-                strip_kws(after_alter_view, &["if", "exists"]).unwrap_or(after_alter_view);
-            if let Some((schema_opt, view_name, rest)) = parse_qualified_name(after_ie)
-                && targets_munio_schema(schema_opt.as_deref())
-            {
-                if tokens_weaken_security_invoker(rest) {
-                    violations.push(SchemaAdmissionViolation::ViewSecurityInvokerWeakened(
-                        view_name,
-                    ));
-                } else if !rest
-                    .windows(2)
-                    .any(|w| w[0].is_kw("set") && w[1].is_punct('('))
-                    || !tokens_have_security_invoker_enabled(rest)
-                {
-                    violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                        "unadmitted ALTER VIEW on `{view_name}`"
-                    )));
+            let (has_if_exists, after_ie) = match strip_kws(after_alter_view, &["if", "exists"]) {
+                Some(tail) => (true, tail),
+                None => (false, after_alter_view),
+            };
+            if let Some((schema_opt, view_name, rest)) = parse_qualified_name(after_ie) {
+                match schema_opt.as_deref() {
+                    None => violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                        format!("ALTER VIEW `{view_name}`"),
+                    )),
+                    Some(MUNIO_SCHEMA) => {
+                        if tokens_weaken_security_invoker(rest) {
+                            violations.push(SchemaAdmissionViolation::ViewSecurityInvokerWeakened(
+                                view_name,
+                            ));
+                        } else if has_if_exists {
+                            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                                "ALTER VIEW IF EXISTS on `{view_name}`"
+                            )));
+                        } else if let Some(after_set) = strip_kws(rest, &["set"])
+                            && let Some((relopts, tail)) = extract_paren_tokens(after_set)
+                            && tail.is_empty()
+                            && tokens_have_security_invoker_enabled(relopts)
+                        {
+                            // Admitted exact `ALTER VIEW "munio"."<v>" SET (security_invoker = true|on|1)`.
+                        } else {
+                            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                                "unadmitted ALTER VIEW on `{view_name}`"
+                            )));
+                        }
+                    }
+                    Some(other) => violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                        format!("ALTER VIEW on non-munio view `{other}.{view_name}`"),
+                    )),
                 }
+            } else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed ALTER VIEW statement".to_owned(),
+                ));
             }
             continue;
         }
 
-        // CREATE [OR REPLACE] [TEMP|TEMPORARY] VIEW <name> [WITH (security_invoker = true)] AS ...
-        if tokens[0].is_kw("create")
-            && let Some(view_pos) = tokens.iter().take(5).position(|t| t.is_kw("view"))
+        // CREATE [OR REPLACE] VIEW "munio"."<name>" WITH (security_invoker = true|on|1) AS ...
+        if let Some(after_cv) = strip_kws(tokens, &["create", "or", "replace", "view"])
+            .or_else(|| strip_kws(tokens, &["create", "view"]))
         {
-            let after_view = &tokens[view_pos + 1..];
-            let (view_name, after_name) = match parse_qualified_name(after_view) {
-                Some((_, name, tail)) => (name, tail),
-                None => ("<unnamed>".to_owned(), after_view),
+            let Some((schema_opt, view_name, after_name)) = parse_qualified_name(after_cv) else {
+                violations.push(
+                    SchemaAdmissionViolation::OwnerPrivilegedViewWithoutSecurityInvoker(
+                        "<unnamed>".to_owned(),
+                    ),
+                );
+                continue;
             };
+            let Some(schema) = schema_opt else {
+                violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                    format!("CREATE VIEW `{view_name}`"),
+                ));
+                continue;
+            };
+            if schema != MUNIO_SCHEMA {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "CREATE VIEW on non-munio view `{schema}.{view_name}`"
+                )));
+                continue;
+            }
             let header_end = after_name
                 .iter()
                 .position(|t| t.is_kw("as"))
@@ -1456,50 +2364,130 @@ pub fn validate_schema_admission(
             continue;
         }
 
-        // ALTER FUNCTION <name>(...) ...
+        // ALTER FUNCTION "<schema>"."<name>"(<args>) ...
         if let Some(after_alter_fn) = strip_kws(tokens, &["alter", "function"]) {
-            if let Some((schema_opt, fn_name, _)) = parse_qualified_name(after_alter_fn)
-                && targets_munio_schema(schema_opt.as_deref())
-            {
-                if tokens_have_security_definer(tokens) && !admitted_sd_set.contains(&fn_name) {
-                    violations.push(SchemaAdmissionViolation::UnadmittedSecurityDefiner(fn_name));
-                } else if admitted_sd_set.contains(&fn_name)
-                    && !header_pins_pg_catalog_search_path(tokens)
-                {
+            let Some((schema_opt, fn_name, rest)) = parse_qualified_name(after_alter_fn) else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed ALTER FUNCTION statement".to_owned(),
+                ));
+                continue;
+            };
+            let Some(schema) = schema_opt else {
+                violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                    format!("ALTER FUNCTION `{fn_name}`"),
+                ));
+                continue;
+            };
+            let Some((arg_tokens, actions)) = extract_paren_tokens(rest) else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "ALTER FUNCTION `{schema}.{fn_name}` missing argument list"
+                )));
+                continue;
+            };
+            let canonical_sig =
+                match canonicalize_fn_signature_from_tokens(&schema, &fn_name, arg_tokens) {
+                    Ok(sig) => sig,
+                    Err(reason) => {
+                        violations.push(SchemaAdmissionViolation::UnrecognizedDdl(reason));
+                        continue;
+                    }
+                };
+            let has_forbidden_alter_clause = actions.windows(2).any(|w| {
+                (w[0].is_kw("owner") && w[1].is_kw("to"))
+                    || (w[0].is_kw("set") && w[1].is_kw("schema"))
+                    || (w[0].is_kw("rename") && w[1].is_kw("to"))
+                    || (w[0].is_kw("from") && w[1].is_kw("current"))
+            });
+            if has_forbidden_alter_clause {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "forbidden ALTER FUNCTION clause on `{canonical_sig}`"
+                )));
+                continue;
+            }
+            if tokens_have_security_definer(actions) {
+                if !admitted_sd_set.contains(&canonical_sig) {
+                    violations.push(SchemaAdmissionViolation::UnadmittedSecurityDefiner(
+                        canonical_sig,
+                    ));
+                } else if !header_pins_pg_catalog_pg_temp_search_path(actions) {
                     violations.push(
-                        SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(fn_name),
+                        SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(
+                            canonical_sig,
+                        ),
                     );
-                } else if !tokens_have_security_definer(tokens) {
-                    violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                        "unadmitted ALTER FUNCTION on `munio.{fn_name}`"
-                    )));
                 }
+            } else if admitted_sd_set.contains(&canonical_sig)
+                && !header_pins_pg_catalog_pg_temp_search_path(actions)
+            {
+                violations.push(
+                    SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(
+                        canonical_sig,
+                    ),
+                );
+            } else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "unadmitted ALTER FUNCTION on `{canonical_sig}`"
+                )));
             }
             continue;
         }
 
-        // CREATE [OR REPLACE] FUNCTION <name>(...) ...
-        if tokens[0].is_kw("create")
-            && let Some(fn_pos) = tokens.iter().take(4).position(|t| t.is_kw("function"))
+        // CREATE [OR REPLACE] FUNCTION "<schema>"."<name>"(<args>) ...
+        if let Some(after_cf) = strip_kws(tokens, &["create", "or", "replace", "function"])
+            .or_else(|| strip_kws(tokens, &["create", "function"]))
         {
-            if tokens_have_security_definer(tokens) {
-                let fn_name = parse_qualified_name(&tokens[fn_pos + 1..])
-                    .map_or_else(|| "<unnamed>".to_owned(), |(_, name, _)| name);
-                if !admitted_sd_set.contains(&fn_name) {
-                    violations.push(SchemaAdmissionViolation::UnadmittedSecurityDefiner(fn_name));
+            let Some((schema_opt, fn_name, rest)) = parse_qualified_name(after_cf) else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(
+                    "malformed CREATE FUNCTION statement".to_owned(),
+                ));
+                continue;
+            };
+            let Some(schema) = schema_opt else {
+                violations.push(SchemaAdmissionViolation::UnqualifiedProtectedObject(
+                    format!("CREATE FUNCTION `{fn_name}`"),
+                ));
+                continue;
+            };
+            let Some((arg_tokens, decl_tail)) = extract_paren_tokens(rest) else {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "CREATE FUNCTION `{schema}.{fn_name}` missing argument list"
+                )));
+                continue;
+            };
+            let canonical_sig =
+                match canonicalize_fn_signature_from_tokens(&schema, &fn_name, arg_tokens) {
+                    Ok(sig) => sig,
+                    Err(reason) => {
+                        violations.push(SchemaAdmissionViolation::UnrecognizedDdl(reason));
+                        continue;
+                    }
+                };
+            let as_pos = decl_tail.iter().position(|t| t.is_kw("as"));
+            let header_tokens = as_pos.map_or(decl_tail, |pos| &decl_tail[..pos]);
+            let trailing_tokens = as_pos
+                .and_then(|pos| decl_tail.get(pos + 2..))
+                .unwrap_or(&[]);
+            let mut combined_attrs = header_tokens.to_vec();
+            combined_attrs.extend_from_slice(trailing_tokens);
+
+            if tokens_have_security_definer(&combined_attrs) {
+                if !admitted_sd_set.contains(&canonical_sig) {
+                    violations.push(SchemaAdmissionViolation::UnadmittedSecurityDefiner(
+                        canonical_sig,
+                    ));
                 } else {
-                    if !header_pins_pg_catalog_search_path(tokens) {
+                    if !header_pins_pg_catalog_pg_temp_search_path(&combined_attrs) {
                         violations.push(
                             SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(
-                                fn_name.clone(),
+                                canonical_sig.clone(),
                             ),
                         );
                     }
-                    match extract_function_body_literal(tokens) {
+                    match extract_function_body_literal(decl_tail) {
                         None => {
                             violations.push(
                                 SchemaAdmissionViolation::AdmittedFunctionMutatesGucOrExecutesDynamicSql(
-                                    fn_name,
+                                    canonical_sig,
                                 ),
                             );
                         }
@@ -1507,7 +2495,7 @@ pub fn validate_schema_admission(
                             Err(_) => {
                                 violations.push(
                                     SchemaAdmissionViolation::AdmittedFunctionMutatesGucOrExecutesDynamicSql(
-                                        fn_name,
+                                        canonical_sig,
                                     ),
                                 );
                             }
@@ -1517,7 +2505,7 @@ pub fn validate_schema_admission(
                                 if unsafe_body {
                                     violations.push(
                                         SchemaAdmissionViolation::AdmittedFunctionMutatesGucOrExecutesDynamicSql(
-                                            fn_name,
+                                            canonical_sig,
                                         ),
                                     );
                                 }
@@ -1525,20 +2513,28 @@ pub fn validate_schema_admission(
                         },
                     }
                 }
+            } else if schema != MUNIO_SCHEMA {
+                violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+                    "CREATE FUNCTION on non-munio function `{canonical_sig}`"
+                )));
+            } else if !header_pins_pg_catalog_pg_temp_search_path(&combined_attrs) {
+                violations.push(
+                    SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(
+                        canonical_sig,
+                    ),
+                );
             }
             continue;
         }
 
-        // Fail closed on any unrecognized DDL/command targeting schema `munio` or a protected table.
-        if statement_touches_protected_scope(tokens, &protected_set) {
-            let head = tokens
-                .first()
-                .and_then(SqlToken::ident_lower)
-                .unwrap_or_else(|| "<unknown>".to_owned());
-            violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
-                "unrecognized statement `{head}` targeting protected scope"
-            )));
-        }
+        // Strict positive DDL allowlist: fail closed unconditionally on EVERY unrecognized statement.
+        let head = tokens
+            .first()
+            .and_then(SqlToken::ident_lower)
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        violations.push(SchemaAdmissionViolation::UnrecognizedDdl(format!(
+            "unadmitted DDL/SQL statement `{head}`"
+        )));
     }
 
     let mut restrictive_roles: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1650,29 +2646,474 @@ fn pg_decompiled_predicate_is_canonical(expr: &str) -> bool {
     normalize_ws_lower(expr) == normalize_ws_lower(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED)
 }
 
-/// Verify the live installed PostgreSQL catalog (`pg_class`, `pg_policy`, `pg_proc`) in schema
-/// `munio` on a verified connection:
-/// - Every table in `protected_tables` has both `relrowsecurity = true` and
+/// Type-state proof that a PostgreSQL connection has passed BOTH runtime role posture
+/// verification ([`VerifiedRoleConnection`]) AND live installed catalog RLS posture verification
+/// ([`verify_installed_catalog_rls_posture`]).
+///
+/// [`crate::tenant_tx::TenantTx`] and all PostgreSQL persistence stores require a
+/// [`VerifiedCatalogConnection`] so runtime code can never execute tenant queries against an
+/// unverified or drifted catalog.
+pub struct VerifiedCatalogConnection<C: PgConnection> {
+    inner: VerifiedRoleConnection<C>,
+}
+
+impl<C: PgConnection> VerifiedCatalogConnection<C> {
+    /// Verify the live installed PostgreSQL catalog on `conn` and promote it into a
+    /// [`VerifiedCatalogConnection`]. Poisons `conn` on any verification or wire failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::CatalogVerificationFailed`], [`PgStoreError::ConnectionPoisoned`],
+    /// or a wire/server error.
+    pub fn verify(
+        mut conn: VerifiedRoleConnection<C>,
+        protected_tables: &[&str],
+        required_tenant_roles: &[RuntimeRole],
+        admitted_security_definer_fns: &[&str],
+    ) -> Result<Self, PgStoreError> {
+        verify_installed_catalog_rls_posture(
+            &mut conn,
+            protected_tables,
+            required_tenant_roles,
+            admitted_security_definer_fns,
+        )?;
+        Ok(Self { inner: conn })
+    }
+
+    /// Re-verify the live installed PostgreSQL catalog on an existing
+    /// [`VerifiedCatalogConnection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::verify`].
+    pub fn reverify(
+        &mut self,
+        protected_tables: &[&str],
+        required_tenant_roles: &[RuntimeRole],
+        admitted_security_definer_fns: &[&str],
+    ) -> Result<(), PgStoreError> {
+        verify_installed_catalog_rls_posture(
+            &mut self.inner,
+            protected_tables,
+            required_tenant_roles,
+            admitted_security_definer_fns,
+        )
+    }
+
+    /// Return the authenticated and posture-verified runtime role.
+    #[must_use]
+    pub const fn role(&self) -> RuntimeRole {
+        self.inner.role()
+    }
+
+    /// Return current connection health.
+    #[must_use]
+    pub fn health(&self) -> ConnectionHealth {
+        self.inner.health()
+    }
+
+    /// Return the latest server-reported PostgreSQL transaction status.
+    #[must_use]
+    pub fn transaction_status(&self) -> PgTransactionStatus {
+        self.inner.transaction_status()
+    }
+
+    /// Return PostgreSQL backend PID.
+    #[must_use]
+    pub fn backend_pid(&self) -> u32 {
+        self.inner.backend_pid()
+    }
+
+    /// Return negotiated PostgreSQL server version.
+    #[must_use]
+    pub fn server_version(&self) -> Option<PgServerVersion> {
+        self.inner.server_version()
+    }
+
+    /// Borrow the underlying connection read-only.
+    #[must_use]
+    pub fn connection(&self) -> &C {
+        self.inner.connection()
+    }
+
+    /// Borrow the underlying [`VerifiedRoleConnection`] read-only.
+    #[must_use]
+    pub const fn verified_role(&self) -> &VerifiedRoleConnection<C> {
+        &self.inner
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut C {
+        self.inner.conn_mut()
+    }
+
+    /// Unwrap back into the underlying [`VerifiedRoleConnection`].
+    #[must_use]
+    pub fn into_verified_role(self) -> VerifiedRoleConnection<C> {
+        self.inner
+    }
+}
+
+/// Canonical dedicated PostgreSQL schema-migration role name (`munio_migrator`).
+///
+/// Separate from every [`RuntimeRole`]: runtime roles never hold `CREATE` on schema `munio` or
+/// own schema objects, while `munio_migrator` owns DDL installation without superuser,
+/// `BYPASSRLS`, `CREATEROLE`, `CREATEDB`, or `REPLICATION` privileges.
+pub const MIGRATOR_ROLE_NAME: &str = "munio_migrator";
+
+/// Live PostgreSQL posture query verifying `munio_migrator` identity and least-privilege flags.
+pub const MIGRATOR_POSTURE_CHECK_SQL: &str = "SELECT current_user::text, session_user::text, \
+     r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication \
+     FROM pg_catalog.pg_roles r WHERE r.rolname = current_user";
+
+/// Type-level proof that a PostgreSQL connection has passed server version floor enforcement,
+/// statement-pooling refusal probing, and live [`MIGRATOR_ROLE_NAME`] identity/privilege posture
+/// verification.
+///
+/// Only constructible via [`Self::establish`], making DDL installation with unverified or runtime
+/// role connections unrepresentable.
+pub struct VerifiedMigratorConnection<C: PgConnection> {
+    conn: C,
+}
+
+impl<C: PgConnection> VerifiedMigratorConnection<C> {
+    /// Verify `conn` as a least-privileged [`MIGRATOR_ROLE_NAME`] connection suitable for atomic
+    /// admitted DDL installation.
+    ///
+    /// On any failure, `conn` is marked poisoned before returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::UnsupportedServerVersion`],
+    /// [`PgStoreError::StatementPoolingRefused`], [`PgStoreError::AuthenticationFailed`],
+    /// [`PgStoreError::WireProtocol`], [`PgStoreError::TransportIo`], or
+    /// [`PgStoreError::ServerError`].
+    pub fn establish(mut conn: C) -> Result<Self, PgStoreError> {
+        if conn.health() == ConnectionHealth::Poisoned {
+            return Err(PgStoreError::ConnectionPoisoned);
+        }
+        if conn.transaction_status() != PgTransactionStatus::Idle {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "connection must be Idle before migrator posture verification".to_owned(),
+            ));
+        }
+        let Some(version) = conn.server_version() else {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "missing PostgreSQL server_version on migrator connection".to_owned(),
+            ));
+        };
+        if let Err(err) = crate::wire::enforce_postgres_version_floor(version) {
+            conn.mark_poisoned();
+            return Err(err);
+        }
+        match crate::wire::probe_connection_pooling(&mut conn) {
+            Ok(crate::wire::PgBouncerMode::TransactionOrSession) => {}
+            Ok(crate::wire::PgBouncerMode::StatementPooling) => {
+                conn.mark_poisoned();
+                return Err(PgStoreError::StatementPoolingRefused);
+            }
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        }
+        let posture_res = match conn.query_simple(MIGRATOR_POSTURE_CHECK_SQL) {
+            Ok(res) => res,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let Some(row) = posture_res.rows.first() else {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "migrator posture query returned no rows".to_owned(),
+            ));
+        };
+        let current_user = match row.get_str(0) {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        let session_user = match row.get_str(1) {
+            Ok(v) => v,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        if current_user != MIGRATOR_ROLE_NAME || session_user != MIGRATOR_ROLE_NAME {
+            conn.mark_poisoned();
+            return Err(PgStoreError::AuthenticationFailed(format!(
+                "expected migrator role `{MIGRATOR_ROLE_NAME}` (observed current_user=`{current_user}`, session_user=`{session_user}`)"
+            )));
+        }
+        for (idx, flag_name) in [
+            (2usize, "rolsuper"),
+            (3, "rolbypassrls"),
+            (4, "rolcreaterole"),
+            (5, "rolcreatedb"),
+            (6, "rolreplication"),
+        ] {
+            let flag = match row
+                .get_str(idx)
+                .and_then(|v| crate::roles::parse_pg_bool(v, flag_name))
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    conn.mark_poisoned();
+                    return Err(err);
+                }
+            };
+            if flag {
+                conn.mark_poisoned();
+                return Err(PgStoreError::AuthenticationFailed(format!(
+                    "migrator role `{MIGRATOR_ROLE_NAME}` must not hold `{flag_name}=true`"
+                )));
+            }
+        }
+        let members_res = match conn.query_simple(RuntimeRole::member_roles_check_sql()) {
+            Ok(res) => res,
+            Err(err) => {
+                conn.mark_poisoned();
+                return Err(err);
+            }
+        };
+        if members_res.rows.is_empty() {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "migrator role membership query returned no rows".to_owned(),
+            ));
+        }
+        for mrow in &members_res.rows {
+            let member = match mrow.get_str(0) {
+                Ok(v) if !v.is_empty() => v,
+                Ok(_) => {
+                    conn.mark_poisoned();
+                    return Err(PgStoreError::WireProtocol(
+                        "migrator role membership query returned empty role name".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    conn.mark_poisoned();
+                    return Err(err);
+                }
+            };
+            if member != MIGRATOR_ROLE_NAME {
+                conn.mark_poisoned();
+                return Err(PgStoreError::AuthenticationFailed(format!(
+                    "migrator role `{MIGRATOR_ROLE_NAME}` holds forbidden role membership `{member}`"
+                )));
+            }
+        }
+        if conn.transaction_status() != PgTransactionStatus::Idle {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "migrator connection left non-Idle after posture verification".to_owned(),
+            ));
+        }
+        Ok(Self { conn })
+    }
+
+    /// Return current connection health.
+    #[must_use]
+    pub fn health(&self) -> ConnectionHealth {
+        self.conn.health()
+    }
+
+    /// Return the latest server-reported PostgreSQL transaction status.
+    #[must_use]
+    pub fn transaction_status(&self) -> PgTransactionStatus {
+        self.conn.transaction_status()
+    }
+
+    /// Return PostgreSQL backend PID.
+    #[must_use]
+    pub fn backend_pid(&self) -> u32 {
+        self.conn.backend_pid()
+    }
+
+    /// Return negotiated PostgreSQL server version.
+    #[must_use]
+    pub fn server_version(&self) -> Option<PgServerVersion> {
+        self.conn.server_version()
+    }
+
+    /// Borrow the underlying connection read-only.
+    #[must_use]
+    pub fn connection(&self) -> &C {
+        &self.conn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn_mut(&mut self) -> &mut C {
+        &mut self.conn
+    }
+
+    /// Consume the proof and return the underlying connection.
+    #[must_use]
+    pub fn into_inner(self) -> C {
+        self.conn
+    }
+}
+
+/// Statically admit `sql_script` via [`validate_schema_admission`] and execute it atomically
+/// inside a transaction using a posture-verified [`VerifiedMigratorConnection`].
+///
+/// # Errors
+///
+/// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::SchemaAdmissionFailed`] before
+/// touching the database if static admission fails, or a wire/server error (rolling back and
+/// poisoning the connection on any execution failure).
+pub fn install_admitted_ddl_script<C: PgConnection>(
+    conn: &mut VerifiedMigratorConnection<C>,
+    sql_script: &str,
+    protected_tables: &[&str],
+    required_tenant_roles: &[RuntimeRole],
+    admitted_security_definer_fns: &[&str],
+    query_templates: &[&str],
+) -> Result<(), PgStoreError> {
+    if conn.health() == ConnectionHealth::Poisoned {
+        return Err(PgStoreError::ConnectionPoisoned);
+    }
+    if conn.transaction_status() != PgTransactionStatus::Idle {
+        conn.conn.mark_poisoned();
+        return Err(PgStoreError::WireProtocol(
+            "DDL installation requires an idle connection outside any transaction block".to_owned(),
+        ));
+    }
+    validate_schema_admission(
+        sql_script,
+        protected_tables,
+        required_tenant_roles,
+        admitted_security_definer_fns,
+        query_templates,
+    )?;
+
+    let raw = &mut conn.conn;
+    if let Err(err) = raw.query_simple("BEGIN") {
+        raw.mark_poisoned();
+        return Err(err);
+    }
+    if let Err(err) = raw.query_simple(sql_script) {
+        if raw.health() == ConnectionHealth::Healthy {
+            let _ = raw.query_simple("ROLLBACK");
+        }
+        raw.mark_poisoned();
+        return Err(err);
+    }
+    match raw.query_simple("COMMIT") {
+        Ok(res) => {
+            if res.command_tag != "COMMIT" || raw.transaction_status() != PgTransactionStatus::Idle
+            {
+                raw.mark_poisoned();
+                return Err(PgStoreError::WireProtocol(
+                    "DDL installation COMMIT did not complete cleanly in Idle state".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            raw.mark_poisoned();
+            Err(err)
+        }
+    }
+}
+
+/// Build, statically admit, and install [`CanonicalPgSchema`] atomically on a verified
+/// [`VerifiedMigratorConnection`].
+///
+/// # Errors
+///
+/// Returns the same errors as [`CanonicalPgSchema::build`] and [`install_admitted_ddl_script`].
+pub fn install_admitted_schema<C: PgConnection>(
+    conn: &mut VerifiedMigratorConnection<C>,
+) -> Result<CanonicalPgSchema, PgStoreError> {
+    let schema = CanonicalPgSchema::build()?;
+    let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+    let templates: Vec<&str> = QueryTemplate::ALL.iter().map(|t| t.sql()).collect();
+    install_admitted_ddl_script(
+        conn,
+        schema.full_ddl(),
+        &tables,
+        RuntimeRole::TENANT_RUNTIME_ROLES,
+        &[],
+        &templates,
+    )?;
+    Ok(schema)
+}
+
+/// Verify the live installed PostgreSQL catalog (`pg_class`, `pg_policy`, `pg_proc`) on an idle,
+/// posture-verified connection:
+/// - Connection must be healthy and in [`PgTransactionStatus::Idle`] before and after inspection
+///   (poisons on any violation or wire error).
+/// - Every table in `protected_tables` in schema `munio` has both `relrowsecurity = true` and
 ///   `relforcerowsecurity = true`.
 /// - Zero policies target `PUBLIC`, zero policies contain fallback predicates, every non-SELECT
 ///   policy carries a non-empty `WITH CHECK` expression, and every `(table, role)` pair in
 ///   `protected_tables x required_tenant_roles` has both a restrictive and a permissive policy
 ///   with canonical `munio.tenant_id` predicates.
-/// - Every view in `munio` enables `security_invoker = true` (or `on`).
-/// - Every `SECURITY DEFINER` function in `munio` appears in `admitted_security_definer_fns`.
+/// - Every view in `munio` enables `security_invoker = true` (or `on`/`1`).
+/// - Every `SECURITY DEFINER` function across ALL non-system schemas (`n.nspname NOT IN
+///   ('pg_catalog', 'information_schema')`) matches a canonical qualified signature
+///   `schema.name(args)` in `admitted_security_definer_fns`, pins exact
+///   `search_path=pg_catalog, pg_temp` in `proconfig`, and has a clean lexed `prosrc`.
 ///
 /// # Errors
 ///
-/// Returns [`PgStoreError::CatalogVerificationFailed`] listing every catalog violation, or a
-/// transport/server error if catalog inspection fails.
+/// Returns [`PgStoreError::CatalogVerificationFailed`] listing every catalog violation,
+/// [`PgStoreError::ConnectionPoisoned`], or a transport/server error (poisoning `conn`).
 pub fn verify_installed_catalog_rls_posture<C: PgConnection>(
     conn: &mut VerifiedRoleConnection<C>,
     protected_tables: &[&str],
     required_tenant_roles: &[RuntimeRole],
     admitted_security_definer_fns: &[&str],
 ) -> Result<(), PgStoreError> {
-    let mut issues = Vec::new();
+    if conn.health() == ConnectionHealth::Poisoned {
+        return Err(PgStoreError::ConnectionPoisoned);
+    }
     let raw = conn.conn_mut();
+    if raw.transaction_status() != PgTransactionStatus::Idle {
+        raw.mark_poisoned();
+        return Err(PgStoreError::WireProtocol(
+            "catalog verification requires an idle connection outside any transaction block"
+                .to_owned(),
+        ));
+    }
+
+    let result = verify_installed_catalog_inner(
+        raw,
+        protected_tables,
+        required_tenant_roles,
+        admitted_security_definer_fns,
+    );
+    match result {
+        Ok(()) => {
+            if raw.transaction_status() != PgTransactionStatus::Idle {
+                raw.mark_poisoned();
+                return Err(PgStoreError::WireProtocol(
+                    "catalog verification left connection in non-idle transaction state".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            raw.mark_poisoned();
+            Err(err)
+        }
+    }
+}
+
+fn verify_installed_catalog_inner<C: PgConnection>(
+    raw: &mut C,
+    protected_tables: &[&str],
+    required_tenant_roles: &[RuntimeRole],
+    admitted_security_definer_fns: &[&str],
+) -> Result<(), PgStoreError> {
+    let mut issues = Vec::new();
 
     // 1. Check table RLS enable + force posture.
     let rel_res = raw.query_simple(
@@ -1818,29 +3259,45 @@ pub fn verify_installed_catalog_rls_posture<C: PgConnection>(
         }
     }
 
-    // 4. Check SECURITY DEFINER functions in schema munio (allowlist, pinned search_path, body).
-    let admitted_sd: BTreeSet<String> = admitted_security_definer_fns
-        .iter()
-        .map(|f| strip_ident_quotes(f).to_ascii_lowercase())
-        .collect();
+    // 4. Check SECURITY DEFINER functions across ALL non-system schemas by canonical signature.
+    let mut admitted_sd: BTreeSet<String> = BTreeSet::new();
+    for &raw_sig in admitted_security_definer_fns {
+        match canonicalize_admitted_fn_signature(raw_sig) {
+            Ok(sig) => {
+                admitted_sd.insert(sig);
+            }
+            Err(reason) => issues.push(reason),
+        }
+    }
     let fn_res = raw.query_simple(
-        "SELECT p.proname::text, COALESCE(p.prosrc, ''), COALESCE(array_to_string(p.proconfig, E'\\n'), '') \
+        "SELECT n.nspname::text, p.proname::text, pg_catalog.oidvectortypes(p.proargtypes)::text, \
+                COALESCE(p.prosrc, ''), COALESCE(array_to_string(p.proconfig, E'\\n'), '') \
          FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname = 'munio' AND p.prosecdef",
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND p.prosecdef",
     )?;
     for row in &fn_res.rows {
-        let fn_name = row.get_str(0)?.to_ascii_lowercase();
-        let prosrc = row.get_str(1)?;
-        let proconfig = row.get_str(2)?;
-        if !admitted_sd.contains(&fn_name) {
+        let nspname = row.get_str(0)?;
+        let proname = row.get_str(1)?;
+        let argtypes = row.get_str(2)?;
+        let prosrc = row.get_str(3)?;
+        let proconfig = row.get_str(4)?;
+        let canonical_sig = match canonicalize_oidvectortypes_signature(nspname, proname, argtypes)
+        {
+            Ok(sig) => sig,
+            Err(reason) => {
+                issues.push(reason);
+                continue;
+            }
+        };
+        if !admitted_sd.contains(&canonical_sig) {
             issues.push(format!(
-                "unadmitted SECURITY DEFINER function `munio.{fn_name}`"
+                "unadmitted SECURITY DEFINER function `{canonical_sig}`"
             ));
         } else {
-            if !proconfig_pins_pg_catalog_search_path(proconfig) {
+            if !proconfig_pins_pg_catalog_pg_temp_search_path(proconfig) {
                 issues.push(format!(
-                    "admitted SECURITY DEFINER function `munio.{fn_name}` lacks pinned search_path=pg_catalog"
+                    "admitted SECURITY DEFINER function `{canonical_sig}` lacks pinned search_path=pg_catalog, pg_temp"
                 ));
             }
             let unsafe_body = match lex_sql_script(prosrc) {
@@ -1849,7 +3306,7 @@ pub fn verify_installed_catalog_rls_posture<C: PgConnection>(
             };
             if unsafe_body {
                 issues.push(format!(
-                    "admitted SECURITY DEFINER function `munio.{fn_name}` body mutates GUC or executes dynamic SQL"
+                    "admitted SECURITY DEFINER function `{canonical_sig}` body mutates GUC or executes dynamic SQL"
                 ));
             }
         }
@@ -2011,8 +3468,8 @@ mod tests {
     fn static_schema_admission_rejects_every_forbidden_mutation() -> Result<(), PgStoreError> {
         let schema = CanonicalPgSchema::build()?;
         let base = schema.full_ddl();
-        let tables = ["tenants"];
-        let roles = [RuntimeRole::App];
+        let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+        let roles = RuntimeRole::TENANT_RUNTIME_ROLES.to_vec();
 
         // 1. Missing FORCE ROW LEVEL SECURITY (also verifies MissingPermissivePolicy is NOT falsely emitted).
         let no_force = base.replace(
@@ -2124,38 +3581,77 @@ mod tests {
             validate_schema_admission(&good_view, &tables, &roles, &[], &[])?;
         }
 
-        // 7. Unadmitted SECURITY DEFINER function, admitted clean function (pinned search_path),
-        //    missing search_path, & admitted functions calling set_config / SET LOCAL / SET SESSION /
-        //    SET munio.* / RESET / EXECUTE across dollar-tagged, single-quoted, and E'...' bodies.
+        // 7. Unadmitted SECURITY DEFINER function, admitted clean function (pinned search_path =
+        //    pg_catalog, pg_temp), missing/incomplete search_path, overload mismatch, & admitted
+        //    functions calling set_config / SET LOCAL / SET SESSION / SET munio.* / RESET /
+        //    EXECUTE across dollar-tagged, single-quoted, and E'...' bodies.
         let good_sd = format!(
-            "{base}\nCREATE FUNCTION \"munio\".\"clean_fn\"() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RETURN 1; END; $$;\n"
+            "{base}\nCREATE FUNCTION \"munio\".\"clean_fn\"() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN 1; END; $$;\n"
         );
-        validate_schema_admission(&good_sd, &tables, &roles, &["clean_fn"], &[])?;
+        validate_schema_admission(&good_sd, &tables, &roles, &["munio.clean_fn()"], &[])?;
+
+        // Overload with different argument list MUST be rejected when only munio.clean_fn() is admitted.
+        let overload_sd = format!(
+            "{base}\nCREATE FUNCTION \"munio\".\"clean_fn\"(x integer) RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN x; END; $$;\n"
+        );
+        assert!(matches!(
+            validate_schema_admission(&overload_sd, &tables, &roles, &["munio.clean_fn()"], &[]),
+            Err(PgStoreError::SchemaAdmissionFailed(ref v))
+                if v.contains(&SchemaAdmissionViolation::UnadmittedSecurityDefiner(
+                    "munio.clean_fn(integer)".to_owned()
+                ))
+        ));
 
         let missing_search_path_sd = format!(
             "{base}\nCREATE FUNCTION \"munio\".\"clean_fn\"() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN 1; END; $$;\n"
         );
         assert!(matches!(
-            validate_schema_admission(&missing_search_path_sd, &tables, &roles, &["clean_fn"], &[]),
+            validate_schema_admission(
+                &missing_search_path_sd,
+                &tables,
+                &roles,
+                &["munio.clean_fn()"],
+                &[],
+            ),
             Err(PgStoreError::SchemaAdmissionFailed(ref v))
                 if v.contains(&SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(
-                    "clean_fn".to_owned()
+                    "munio.clean_fn()".to_owned()
+                ))
+        ));
+
+        // search_path = pg_catalog alone (without pg_temp) is rejected.
+        let partial_search_path_sd = format!(
+            "{base}\nCREATE FUNCTION \"munio\".\"clean_fn\"() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RETURN 1; END; $$;\n"
+        );
+        assert!(matches!(
+            validate_schema_admission(
+                &partial_search_path_sd,
+                &tables,
+                &roles,
+                &["munio.clean_fn()"],
+                &[],
+            ),
+            Err(PgStoreError::SchemaAdmissionFailed(ref v))
+                if v.contains(&SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(
+                    "munio.clean_fn()".to_owned()
                 ))
         ));
 
         let bad_sd = format!(
-            "{base}\nCREATE FUNCTION \"munio\".\"evil_fn\"() RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN PERFORM set_config('munio.tenant_id', 'x', true); END; $$;\n"
+            "{base}\nCREATE FUNCTION \"munio\".\"evil_fn\"() RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN PERFORM set_config('munio.tenant_id', 'x', true); END; $$;\n"
         );
         assert!(matches!(
             validate_schema_admission(&bad_sd, &tables, &roles, &[], &[]),
             Err(PgStoreError::SchemaAdmissionFailed(ref v))
-                if v.contains(&SchemaAdmissionViolation::UnadmittedSecurityDefiner("evil_fn".to_owned()))
+                if v.contains(&SchemaAdmissionViolation::UnadmittedSecurityDefiner(
+                    "munio.evil_fn()".to_owned()
+                ))
         ));
         assert!(matches!(
-            validate_schema_admission(&bad_sd, &tables, &roles, &["evil_fn"], &[]),
+            validate_schema_admission(&bad_sd, &tables, &roles, &["munio.evil_fn()"], &[]),
             Err(PgStoreError::SchemaAdmissionFailed(ref v))
                 if v.contains(&SchemaAdmissionViolation::AdmittedFunctionMutatesGucOrExecutesDynamicSql(
-                    "evil_fn".to_owned()
+                    "munio.evil_fn()".to_owned()
                 ))
         ));
         for (fn_name, body_decl) in [
@@ -2178,20 +3674,21 @@ mod tests {
             ),
             ("dyn_fn", "AS $$ BEGIN EXECUTE 'SELECT 1'; END; $$"),
         ] {
+            let sig = format!("munio.{fn_name}()");
             let sql = format!(
-                "{base}\nCREATE FUNCTION \"munio\".\"{fn_name}\"() RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog {body_decl};\n"
+                "{base}\nCREATE FUNCTION \"munio\".\"{fn_name}\"() RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp {body_decl};\n"
             );
             assert!(
                 matches!(
-                    validate_schema_admission(&sql, &tables, &roles, &[fn_name], &[]),
+                    validate_schema_admission(&sql, &tables, &roles, &[sig.as_str()], &[]),
                     Err(PgStoreError::SchemaAdmissionFailed(ref v))
                         if v.contains(
                             &SchemaAdmissionViolation::AdmittedFunctionMutatesGucOrExecutesDynamicSql(
-                                fn_name.to_owned()
+                                sig.clone()
                             )
                         )
                 ),
-                "expected AdmittedFunctionMutatesGucOrExecutesDynamicSql for `{fn_name}`"
+                "expected AdmittedFunctionMutatesGucOrExecutesDynamicSql for `{sig}`"
             );
         }
 
@@ -2296,17 +3793,53 @@ mod tests {
                     policy: "rls_p_tenants_munio_app".to_owned(),
                 })
         ));
-        // Policies targeting foreign schemas or unprotected tables are ignored.
-        let benign_foreign_policies = format!(
-            "{base}\n\
-             DROP POLICY p_ext ON other_schema.tenants;\n\
-             DROP POLICY p_unp ON munio.unprotected_scratch;\n\
-             ALTER POLICY p_ext ON other_schema.tenants USING (true);\n\
-             ALTER POLICY p_unp ON munio.unprotected_scratch USING (true);\n\
-             CREATE POLICY p_ext ON other_schema.tenants TO PUBLIC USING (true);\n\
-             CREATE POLICY p_unp ON munio.unprotected_scratch TO PUBLIC USING (true);\n"
-        );
-        validate_schema_admission(&benign_foreign_policies, &tables, &roles, &[], &[])?;
+        // Under the strict positive DDL allowlist, policies targeting foreign schemas,
+        // unprotected tables, or unqualified protected tables MUST be rejected.
+        for forbidden_pol in [
+            "DROP POLICY p_ext ON other_schema.tenants;",
+            "DROP POLICY p_unp ON munio.unprotected_scratch;",
+            "ALTER POLICY p_ext ON other_schema.tenants USING (true);",
+            "CREATE POLICY p_ext ON other_schema.tenants TO PUBLIC USING (true);",
+            "CREATE POLICY p_unqual ON tenants AS PERMISSIVE FOR ALL TO munio_app USING (true) WITH CHECK (true);",
+        ] {
+            let sql = format!("{base}\n{forbidden_pol}\n");
+            assert!(
+                matches!(
+                    validate_schema_admission(&sql, &tables, &roles, &[], &[]),
+                    Err(PgStoreError::SchemaAdmissionFailed(_))
+                ),
+                "expected fail-closed rejection for `{forbidden_pol}`"
+            );
+        }
+
+        // Strict GRANT/REVOKE enforcement against the role-privilege matrix and unqualified/
+        // non-allowlisted DDL rejection (DO, SET search_path, CREATE TRIGGER, CREATE RULE).
+        for forbidden_stmt in [
+            "GRANT SELECT ON TABLE \"munio\".\"tenants\" TO PUBLIC;",
+            "GRANT ALL ON TABLE \"munio\".\"tenants\" TO \"munio_app\";",
+            "GRANT DELETE ON TABLE \"munio\".\"trust_floor_versions\" TO \"munio_app\";",
+            "GRANT SELECT ON TABLE \"munio\".\"tenants\" TO \"munio_app\" WITH GRANT OPTION;",
+            "GRANT \"munio_app\" TO \"munio_resolver\";",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA \"munio\" TO \"munio_app\";",
+            "GRANT SELECT ON TABLE tenants TO \"munio_app\";",
+            "ALTER TABLE tenants DISABLE ROW LEVEL SECURITY;",
+            "SET search_path = public;",
+            "DO $$ BEGIN PERFORM 1; END; $$;",
+            "CREATE RULE r_bypass AS ON SELECT TO \"munio\".\"tenants\" DO INSTEAD NOTHING;",
+            "CREATE TRIGGER t_bypass BEFORE INSERT ON \"munio\".\"tenants\" EXECUTE FUNCTION \"munio\".\"munio_guc_guard\"();",
+            "CREATE FUNCTION \"public\".\"sneaky\"() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 1; $$;",
+            "ALTER FUNCTION \"munio\".\"munio_guc_guard\"(TEXT, TEXT, BIGINT, TEXT, TEXT) OWNER TO \"munio_app\";",
+            "ALTER FUNCTION \"munio\".\"munio_guc_guard\"(TEXT, TEXT, BIGINT, TEXT, TEXT) SET SCHEMA public;",
+        ] {
+            let sql = format!("{base}\n{forbidden_stmt}\n");
+            assert!(
+                matches!(
+                    validate_schema_admission(&sql, &tables, &roles, &[], &[]),
+                    Err(PgStoreError::SchemaAdmissionFailed(_))
+                ),
+                "expected fail-closed rejection for `{forbidden_stmt}`"
+            );
+        }
 
         for weaken_sql in [
             "ALTER VIEW \"munio\".\"v_tenants\" RESET (security_invoker);",
@@ -2358,7 +3891,7 @@ mod tests {
             validate_schema_admission(&altered_fn, &tables, &roles, &[], &[]),
             Err(PgStoreError::SchemaAdmissionFailed(ref v))
                 if v.contains(&SchemaAdmissionViolation::UnadmittedSecurityDefiner(
-                    "munio_guc_guard".to_owned()
+                    "munio.munio_guc_guard(text, text, bigint, text, text)".to_owned()
                 ))
         ));
         let serial_tbl =
@@ -2477,16 +4010,69 @@ mod tests {
         assert_eq!(parse_dollar_tag("$1"), None);
         assert_eq!(parse_dollar_tag("$bad-tag$"), None);
 
-        assert!(proconfig_pins_pg_catalog_search_path(
+        // PG-19 lexical edge cases: identifier `$` continuation (`foo$$bar$$`), numeric-followed
+        // dollar string (`123$$bar$$`), Unicode-escaped identifiers/strings (`U&"..."`/`UESCAPE`),
+        // surrogate pairs, NUL rejection, and `\x0B`/`\x0C` whitespace.
+        let id_dollar = lex_sql_script("SELECT foo$$bar$$;\x0B\x0CSELECT 123$$bar$$;")
+            .map_err(PgStoreError::WireProtocol)?;
+        assert_eq!(id_dollar.len(), 2);
+        assert_eq!(
+            id_dollar[0],
+            vec![
+                SqlToken::Word("SELECT".to_owned()),
+                SqlToken::Word("foo$$bar$$".to_owned()),
+            ]
+        );
+        assert_eq!(
+            id_dollar[1],
+            vec![
+                SqlToken::Word("SELECT".to_owned()),
+                SqlToken::Word("123".to_owned()),
+                SqlToken::DollarString("bar".to_owned()),
+            ]
+        );
+        let uesc = lex_sql_script(
+            r#"SELECT U&"t\0065nants", U&"t!0065nants" UESCAPE '!', U&'a\+01F680\D83D\DE80';"#,
+        )
+        .map_err(PgStoreError::WireProtocol)?;
+        assert_eq!(uesc.len(), 1);
+        assert_eq!(uesc[0][1], SqlToken::QuotedIdent("tenants".to_owned()));
+        assert_eq!(uesc[0][3], SqlToken::QuotedIdent("tenants".to_owned()));
+        assert_eq!(
+            uesc[0][5],
+            SqlToken::StringLit("a\u{1F680}\u{1F680}".to_owned())
+        );
+        for bad_u in [
+            r#"SELECT U&"bad\0000";"#,
+            r#"SELECT U&"bad\D83D";"#,
+            r#"SELECT U&"bad\DE80";"#,
+            r#"SELECT U&"bad\D83D\0041";"#,
+            r#"SELECT U&"bad\0065" UESCAPE 'a';"#,
+            r#"SELECT U&"bad\0065" UESCAPE '!!';"#,
+            r#"SELECT U&"unterminated"#,
+        ] {
+            assert!(
+                lex_sql_script(bad_u).is_err(),
+                "expected lexer error for `{bad_u}`"
+            );
+        }
+
+        assert!(proconfig_pins_pg_catalog_pg_temp_search_path(
+            "search_path=pg_catalog, pg_temp"
+        ));
+        assert!(proconfig_pins_pg_catalog_pg_temp_search_path(
+            "work_mem=4MB\nsearch_path=\"pg_catalog\", \"pg_temp\""
+        ));
+        assert!(!proconfig_pins_pg_catalog_pg_temp_search_path(
             "search_path=pg_catalog"
         ));
-        assert!(proconfig_pins_pg_catalog_search_path(
-            "work_mem=4MB\nsearch_path=\"pg_catalog\""
-        ));
-        assert!(!proconfig_pins_pg_catalog_search_path(
+        assert!(!proconfig_pins_pg_catalog_pg_temp_search_path(
             "search_path=pg_catalog, public"
         ));
-        assert!(!proconfig_pins_pg_catalog_search_path(""));
+        assert!(!proconfig_pins_pg_catalog_pg_temp_search_path(
+            "search_path=pg_catalog, pg_temp\nsearch_path=public"
+        ));
+        assert!(!proconfig_pins_pg_catalog_pg_temp_search_path(""));
 
         let unsafe_body = lex_sql_script("BEGIN SET munio.tenant_id = 'x'; END;")
             .map_err(PgStoreError::WireProtocol)?;
@@ -2660,13 +4246,16 @@ mod tests {
 
     struct CatalogStubConn {
         health: crate::wire::ConnectionHealth,
+        tx_status: PgTransactionStatus,
         responses: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
     }
 
     impl CatalogStubConn {
-        fn with_catalog_responses(
-            catalog: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
+        fn with_role_and_responses(
+            role: RuntimeRole,
+            extra: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
         ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
+            let role_name = role.as_str().to_owned();
             let mut responses = vec![
                 Ok(crate::wire::QueryResult::default()),
                 Ok(crate::wire::QueryResult {
@@ -2686,8 +4275,8 @@ mod tests {
                 Ok(crate::wire::QueryResult::default()),
                 Ok(crate::wire::QueryResult {
                     rows: vec![crate::wire::PgRow::new(vec![
-                        Some("munio_app".to_owned()),
-                        Some("munio_app".to_owned()),
+                        Some(role_name.clone()),
+                        Some(role_name.clone()),
                         Some("f".to_owned()),
                         Some("f".to_owned()),
                         Some("f".to_owned()),
@@ -2700,7 +4289,7 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 }),
                 Ok(crate::wire::QueryResult {
-                    rows: vec![crate::wire::PgRow::new(vec![Some("munio_app".to_owned())])],
+                    rows: vec![crate::wire::PgRow::new(vec![Some(role_name)])],
                     command_tag: "SELECT 1".to_owned(),
                 }),
                 Ok(crate::wire::QueryResult {
@@ -2708,20 +4297,78 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 }),
             ];
-            responses.extend(catalog);
+            responses.extend(extra);
             VerifiedRoleConnection::establish(
                 Self {
                     health: crate::wire::ConnectionHealth::Healthy,
+                    tx_status: PgTransactionStatus::Idle,
                     responses,
                 },
-                RuntimeRole::App,
+                role,
             )
+        }
+
+        fn with_catalog_responses(
+            catalog: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
+        ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
+            Self::with_role_and_responses(RuntimeRole::App, catalog)
+        }
+
+        fn with_migrator_responses(
+            extra: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
+        ) -> Result<VerifiedMigratorConnection<Self>, PgStoreError> {
+            let mut responses = vec![
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("700".to_owned()),
+                        Some("3/10".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("700".to_owned()),
+                        Some("3/10".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some(MIGRATOR_ROLE_NAME.to_owned()),
+                        Some(MIGRATOR_ROLE_NAME.to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![Some(
+                        MIGRATOR_ROLE_NAME.to_owned(),
+                    )])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+            ];
+            responses.extend(extra);
+            VerifiedMigratorConnection::establish(Self {
+                health: crate::wire::ConnectionHealth::Healthy,
+                tx_status: PgTransactionStatus::Idle,
+                responses,
+            })
         }
     }
 
     impl crate::wire::PgConnection for CatalogStubConn {
         fn health(&self) -> crate::wire::ConnectionHealth {
             self.health
+        }
+
+        fn transaction_status(&self) -> PgTransactionStatus {
+            self.tx_status
         }
 
         fn mark_poisoned(&mut self) {
@@ -2772,7 +4419,7 @@ mod tests {
 
         // 1. Happy path: protected tables enabled+forced, restrictive+permissive canonical policies,
         // unprotected table skipped, security_invoker views (true/on/1), admitted SECURITY DEFINER fn.
-        let mut healthy = CatalogStubConn::with_catalog_responses(vec![
+        let healthy = CatalogStubConn::with_catalog_responses(vec![
             Ok(crate::wire::QueryResult {
                 rows: vec![
                     crate::wire::PgRow::new(vec![
@@ -2857,9 +4504,11 @@ mod tests {
             }),
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![
+                    Some("munio".to_owned()),
                     Some("munio_resolve_tenant_context".to_owned()),
+                    Some(String::new()),
                     Some("BEGIN RETURN 1; END;".to_owned()),
-                    Some("search_path=pg_catalog".to_owned()),
+                    Some("search_path=pg_catalog, pg_temp".to_owned()),
                 ])],
                 command_tag: "SELECT 1".to_owned(),
             }),
@@ -2872,12 +4521,120 @@ mod tests {
                 command_tag: "SELECT 1".to_owned(),
             }),
         ])?;
-        verify_installed_catalog_rls_posture(
-            &mut healthy,
+        let verified_cat = VerifiedCatalogConnection::verify(
+            healthy,
             &["tenants", "audit_events"],
             &[RuntimeRole::App],
-            &["munio_resolve_tenant_context"],
+            &["munio.munio_resolve_tenant_context()"],
         )?;
+        assert_eq!(verified_cat.role(), RuntimeRole::App);
+        assert_eq!(
+            verified_cat.health(),
+            crate::wire::ConnectionHealth::Healthy
+        );
+        assert_eq!(verified_cat.transaction_status(), PgTransactionStatus::Idle);
+        assert_eq!(verified_cat.backend_pid(), 700);
+        assert!(verified_cat.server_version().is_some());
+        assert_eq!(verified_cat.verified_role().role(), RuntimeRole::App);
+        assert_eq!(verified_cat.connection().backend_pid(), 700);
+        let _back = verified_cat.into_verified_role();
+
+        // Non-idle connection MUST be rejected and poisoned by verify_installed_catalog_rls_posture.
+        let mut non_idle = CatalogStubConn::with_catalog_responses(vec![])?;
+        non_idle.conn_mut().tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            verify_installed_catalog_rls_posture(&mut non_idle, &[], &[], &[]),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(non_idle.health(), crate::wire::ConnectionHealth::Poisoned);
+
+        // VerifiedMigratorConnection rejects wrong role / superuser / BYPASSRLS / extra membership,
+        // and install_admitted_schema enforces Idle state, static admission, and atomic BEGIN/DDL/COMMIT.
+        let wrong_role_raw = CatalogStubConn {
+            health: crate::wire::ConnectionHealth::Healthy,
+            tx_status: PgTransactionStatus::Idle,
+            responses: vec![
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("700".to_owned()),
+                        Some("3/10".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("700".to_owned()),
+                        Some("3/10".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("munio_app".to_owned()),
+                        Some("munio_app".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+            ],
+        };
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(wrong_role_raw),
+            Err(PgStoreError::AuthenticationFailed(_))
+        ));
+
+        let mut mig_non_idle = CatalogStubConn::with_migrator_responses(vec![])?;
+        assert_eq!(mig_non_idle.backend_pid(), 700);
+        assert!(mig_non_idle.server_version().is_some());
+        assert_eq!(mig_non_idle.connection().backend_pid(), 700);
+        mig_non_idle.conn_mut().tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            install_admitted_schema(&mut mig_non_idle),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(
+            mig_non_idle.health(),
+            crate::wire::ConnectionHealth::Poisoned
+        );
+        let _unwrapped = mig_non_idle.into_inner();
+
+        let mut mig_ok = CatalogStubConn::with_migrator_responses(vec![
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "BEGIN".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "COMMIT".to_owned(),
+            }),
+        ])?;
+        let installed = install_admitted_schema(&mut mig_ok)?;
+        assert_eq!(installed.tenant_ddls().len(), 42);
+        assert_eq!(mig_ok.health(), crate::wire::ConnectionHealth::Healthy);
+
+        let mut mig_fail = CatalogStubConn::with_migrator_responses(vec![
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "BEGIN".to_owned(),
+            }),
+            Err(PgStoreError::TransportIo("ddl fail".to_owned())),
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "ROLLBACK".to_owned(),
+            }),
+        ])?;
+        assert!(matches!(
+            install_admitted_schema(&mut mig_fail),
+            Err(PgStoreError::TransportIo(_))
+        ));
+        assert_eq!(mig_fail.health(), crate::wire::ConnectionHealth::Poisoned);
 
         // 2. Drifted catalog exercising every single violation branch.
         let mut drifted = CatalogStubConn::with_catalog_responses(vec![
@@ -2949,12 +4706,23 @@ mod tests {
             Ok(crate::wire::QueryResult {
                 rows: vec![
                     crate::wire::PgRow::new(vec![
+                        Some("public".to_owned()),
                         Some("rogue_definer".to_owned()),
+                        Some(String::new()),
                         Some("BEGIN RETURN 1; END;".to_owned()),
-                        Some("search_path=pg_catalog".to_owned()),
+                        Some("search_path=pg_catalog, pg_temp".to_owned()),
                     ]),
                     crate::wire::PgRow::new(vec![
+                        Some("munio".to_owned()),
                         Some("munio_resolve_tenant_context".to_owned()),
+                        Some("integer".to_owned()),
+                        Some("BEGIN RETURN 1; END;".to_owned()),
+                        Some("search_path=pg_catalog, pg_temp".to_owned()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("munio".to_owned()),
+                        Some("munio_resolve_tenant_context".to_owned()),
+                        Some(String::new()),
                         Some(
                             "BEGIN PERFORM set_config('munio.tenant_id', 'x', true); END;"
                                 .to_owned(),
@@ -2962,7 +4730,7 @@ mod tests {
                         Some("search_path=pg_catalog, public".to_owned()),
                     ]),
                 ],
-                command_tag: "SELECT 2".to_owned(),
+                command_tag: "SELECT 3".to_owned(),
             }),
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![Some("f".to_owned())])],
@@ -2977,13 +4745,14 @@ mod tests {
             &mut drifted,
             &["tenants", "audit_events"],
             &[RuntimeRole::App],
-            &["munio_resolve_tenant_context"],
+            &["munio.munio_resolve_tenant_context()"],
         );
         let Err(PgStoreError::CatalogVerificationFailed(issues)) = err else {
             return Err(PgStoreError::WireProtocol(
                 "expected CatalogVerificationFailed".to_owned(),
             ));
         };
+        assert_eq!(drifted.health(), crate::wire::ConnectionHealth::Poisoned);
         for expected in [
             "missing from catalog",
             "relrowsecurity=false",
@@ -2998,8 +4767,9 @@ mod tests {
             "missing restrictive policy",
             "missing permissive policy",
             "lacks security_invoker=true",
-            "unadmitted SECURITY DEFINER function",
-            "lacks pinned search_path=pg_catalog",
+            "unadmitted SECURITY DEFINER function `public.rogue_definer()`",
+            "unadmitted SECURITY DEFINER function `munio.munio_resolve_tenant_context(integer)`",
+            "lacks pinned search_path=pg_catalog, pg_temp",
             "body mutates GUC or executes dynamic SQL",
             "canonical RLS posture check failed for `munio.tenants` role `munio_app`",
         ] {
@@ -3028,9 +4798,11 @@ mod tests {
             Ok(crate::wire::QueryResult::default()),
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![
+                    Some("munio".to_owned()),
                     Some("munio_resolve_tenant_context".to_owned()),
+                    Some(String::new()),
                     Some("BEGIN SELECT 'unterminated".to_owned()),
-                    Some("search_path=pg_catalog".to_owned()),
+                    Some("search_path=pg_catalog, pg_temp".to_owned()),
                 ])],
                 command_tag: "SELECT 1".to_owned(),
             }),
@@ -3039,7 +4811,7 @@ mod tests {
             &mut bad_prosrc,
             &[],
             &[],
-            &["munio_resolve_tenant_context"],
+            &["munio.munio_resolve_tenant_context()"],
         );
         assert!(matches!(
             bad_prosrc_err,
@@ -3070,7 +4842,9 @@ mod tests {
         assert!(render_tokens_compact(&lexed_edges[0]).contains("$$body$$"));
         assert!(lex_sql_script("SELECT E'abc\\").is_err());
         assert_eq!(normalize_ws_lower("  foo   bar  "), "foo bar");
-        assert!(!proconfig_pins_pg_catalog_search_path("no_equals_entry"));
+        assert!(!proconfig_pins_pg_catalog_pg_temp_search_path(
+            "no_equals_entry"
+        ));
         assert!(extract_paren_tokens(&lexed_edges[0]).is_none());
         let unclosed_paren = lex_sql_script("(a").map_err(PgStoreError::WireProtocol)?;
         assert!(extract_paren_tokens(&unclosed_paren[0]).is_none());
@@ -3086,38 +4860,30 @@ mod tests {
             let mut stmts = lex_sql_script(sql).map_err(PgStoreError::WireProtocol)?;
             Ok(stmts.pop().unwrap_or_default())
         };
-        assert!(header_pins_pg_catalog_search_path(&lex1(
+        assert!(header_pins_pg_catalog_pg_temp_search_path(&lex1(
+            "SET search_path = pg_catalog, pg_temp"
+        )?));
+        assert!(header_pins_pg_catalog_pg_temp_search_path(&lex1(
+            "SET search_path TO pg_catalog, pg_temp"
+        )?));
+        assert!(!header_pins_pg_catalog_pg_temp_search_path(&lex1(
             "SET search_path = pg_catalog"
         )?));
-        assert!(header_pins_pg_catalog_search_path(&lex1(
-            "SET search_path TO pg_catalog"
+        assert!(!header_pins_pg_catalog_pg_temp_search_path(&lex1(
+            "SET work_mem = pg_catalog, pg_temp"
         )?));
-        assert!(!header_pins_pg_catalog_search_path(&lex1(
-            "SET work_mem = pg_catalog"
+        assert!(!header_pins_pg_catalog_pg_temp_search_path(&lex1(
+            "SET search_path FROM CURRENT"
         )?));
-        assert!(!header_pins_pg_catalog_search_path(&lex1(
-            "SET search_path FROM pg_catalog"
+        assert!(!header_pins_pg_catalog_pg_temp_search_path(&lex1(
+            "SET search_path = pg_catalog, pg_temp RESET search_path"
         )?));
-        assert!(!header_pins_pg_catalog_search_path(&lex1(
-            "SET search_path = public"
+        assert!(!header_pins_pg_catalog_pg_temp_search_path(&lex1(
+            "SET search_path = pg_catalog, pg_temp SET search_path = public"
         )?));
-        assert!(!header_pins_pg_catalog_search_path(&lex1(
+        assert!(!header_pins_pg_catalog_pg_temp_search_path(&lex1(
             "SET search_path = pg_catalog, public"
         )?));
-
-        let scope_set: BTreeSet<String> = ["tenants".to_owned()].into_iter().collect();
-        assert!(!statement_touches_protected_scope(
-            &lex1("SELECT 1 FROM public.other")?,
-            &scope_set
-        ));
-        assert!(statement_touches_protected_scope(
-            &lex1("SELECT 1 FROM munio.other")?,
-            &scope_set
-        ));
-        assert!(statement_touches_protected_scope(
-            &lex1("SELECT 1 FROM tenants")?,
-            &scope_set
-        ));
 
         assert!(tokens_contain_rls_downgrade(&lex1(
             "DISABLE ROW LEVEL SECURITY"
@@ -3210,19 +4976,17 @@ mod tests {
             "tenant_id = munio.munio_resolve_tenant_context()"
         )?));
 
-        // Positive admission script exercising CREATE UNIQUE INDEX, DROP TABLE public.* RESTRICT,
-        // ALTER TABLE public.tenants (non-munio schema), ALTER TABLE munio.aux_table ENABLE RLS,
-        // CREATE OR REPLACE VIEW WITH (security_invoker = true), ALTER VIEW SET (security_invoker = true),
-        // and ALTER FUNCTION on admitted SECURITY DEFINER with pinned search_path.
+        // Positive admission script exercising CREATE UNIQUE INDEX, CREATE TABLE munio.aux_table,
+        // ALTER TABLE munio.aux_table ENABLE RLS, CREATE OR REPLACE VIEW WITH (security_invoker =
+        // true), ALTER VIEW SET (security_invoker = true), and ALTER FUNCTION on admitted SECURITY
+        // DEFINER with pinned search_path = pg_catalog, pg_temp.
         let valid_extended = format!(
             "CREATE UNIQUE INDEX idx_u_tenants ON munio.tenants (tenant_id);\n\
-             DROP TABLE public.scratch RESTRICT;\n\
-             ALTER TABLE public.tenants ADD COLUMN scratch int;\n\
              CREATE TABLE munio.aux_table (id bigint PRIMARY KEY);\n\
              ALTER TABLE munio.aux_table ENABLE ROW LEVEL SECURITY;\n\
              CREATE OR REPLACE VIEW munio.v_ok WITH (security_invoker = true) AS SELECT 1;\n\
              ALTER VIEW munio.v_ok SET (security_invoker = true);\n\
-             ALTER FUNCTION munio.munio_resolve_tenant_context() SECURITY DEFINER SET search_path = pg_catalog;\n\
+             ALTER FUNCTION munio.munio_resolve_tenant_context() SECURITY DEFINER SET search_path = pg_catalog, pg_temp;\n\
              CREATE TABLE IF NOT EXISTS munio.tenants (tenant_id uuid PRIMARY KEY);\n\
              ALTER TABLE munio.tenants ENABLE ROW LEVEL SECURITY;\n\
              ALTER TABLE munio.tenants FORCE ROW LEVEL SECURITY;\n\
@@ -3234,7 +4998,7 @@ mod tests {
             &valid_extended,
             &["tenants"],
             &[RuntimeRole::App],
-            &["munio_resolve_tenant_context"],
+            &["munio.munio_resolve_tenant_context()"],
             &[],
         )?;
 
@@ -3256,7 +5020,7 @@ mod tests {
         )));
         assert!(!drop_protected_v.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnrecognizedDdl(m) if m == "DROP TABLE touching munio schema"
+            SchemaAdmissionViolation::UnrecognizedDdl(m) if m == "DROP TABLE is forbidden"
         )));
 
         let Err(PgStoreError::SchemaAdmissionFailed(recreate_v)) = validate_schema_admission(
@@ -3321,16 +5085,16 @@ CREATE OR REPLACE VIEW () AS SELECT 1;
 ALTER FUNCTION munio.unadmitted_fn() SECURITY DEFINER;
 ALTER FUNCTION munio.munio_resolve_tenant_context() RESET search_path;
 ALTER FUNCTION munio.aux_fn() COST 10;
-CREATE FUNCTION munio.munio_resolve_tenant_context() RETURNS void SECURITY DEFINER SET search_path = pg_catalog LANGUAGE sql;
-CREATE FUNCTION munio.munio_resolve_tenant_context() RETURNS void SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 'unterminated $$;
-CREATE FUNCTION munio.munio_resolve_tenant_context() RETURNS void SECURITY DEFINER SET search_path = pg_catalog AS $$ SET search_path = public; $$;
+CREATE FUNCTION munio.munio_resolve_tenant_context() RETURNS void SECURITY DEFINER SET search_path = pg_catalog, pg_temp LANGUAGE sql;
+CREATE FUNCTION munio.munio_resolve_tenant_context() RETURNS void SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 'unterminated $$;
+CREATE FUNCTION munio.munio_resolve_tenant_context() RETURNS void SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SET search_path = public; $$;
 TRUNCATE munio.tenants;
 "#;
         let Err(PgStoreError::SchemaAdmissionFailed(extra_violations)) = validate_schema_admission(
             extra_ddl,
             &["tenants"],
             &[RuntimeRole::App],
-            &["munio_resolve_tenant_context"],
+            &["munio.munio_resolve_tenant_context()"],
             &[],
         ) else {
             return Err(PgStoreError::WireProtocol(
@@ -3339,11 +5103,11 @@ TRUNCATE munio.tenants;
         };
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnrecognizedDdl(m) if m.contains("unrecognized statement `create`")
+            SchemaAdmissionViolation::UnrecognizedDdl(m) if m.contains("unadmitted DDL/SQL statement `create`")
         )));
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnrecognizedDdl(m) if m == "DROP TABLE touching munio schema"
+            SchemaAdmissionViolation::UnrecognizedDdl(m) if m == "DROP TABLE is forbidden"
         )));
         assert!(extra_violations.iter().any(|v| matches!(
             v,
@@ -3388,15 +5152,15 @@ TRUNCATE munio.tenants;
         )));
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnadmittedSecurityDefiner(name) if name == "unadmitted_fn"
+            SchemaAdmissionViolation::UnadmittedSecurityDefiner(name) if name == "munio.unadmitted_fn()"
         )));
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(name) if name == "munio_resolve_tenant_context"
+            SchemaAdmissionViolation::AdmittedFunctionMissingPinnedSearchPath(name) if name == "munio.munio_resolve_tenant_context()"
         )));
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnrecognizedDdl(m) if m == "unadmitted ALTER FUNCTION on `munio.aux_fn`"
+            SchemaAdmissionViolation::UnrecognizedDdl(m) if m == "unadmitted ALTER FUNCTION on `munio.aux_fn()`"
         )));
         assert!(
             extra_violations
@@ -3404,19 +5168,902 @@ TRUNCATE munio.tenants;
                 .filter(|v| matches!(
                     v,
                     SchemaAdmissionViolation::AdmittedFunctionMutatesGucOrExecutesDynamicSql(name)
-                        if name == "munio_resolve_tenant_context"
+                        if name == "munio.munio_resolve_tenant_context()"
                 ))
                 .count()
                 >= 3
         );
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("DROP/ALTER SCHEMA")
+            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("unadmitted DDL/SQL statement `drop`")
         )));
         assert!(extra_violations.iter().any(|v| matches!(
             v,
-            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("unrecognized statement `truncate`")
+            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("unadmitted DDL/SQL statement `alter`")
         )));
+        assert!(extra_violations.iter().any(|v| matches!(
+            v,
+            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("unadmitted DDL/SQL statement `truncate`")
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn lexer_comments_and_unicode_escapes_cover_every_error_and_surrogate_branch() {
+        assert_eq!(skip_pg_ws_and_comments("  -- line\n  ok"), Ok("ok"));
+        assert_eq!(skip_pg_ws_and_comments("-- eof-only"), Ok(""));
+        assert_eq!(
+            skip_pg_ws_and_comments("/* outer /* inner */ outer */tail"),
+            Ok("tail")
+        );
+        assert!(skip_pg_ws_and_comments("/* unterminated /* nested */").is_err());
+
+        assert_eq!(parse_dollar_tag("$1bad$"), None);
+        assert_eq!(parse_dollar_tag("$unclosed"), None);
+
+        assert!(parse_optional_uescape(" UESCAPE !").is_err());
+        assert!(parse_optional_uescape(" UESCAPE ''").is_err());
+        assert!(parse_optional_uescape(" UESCAPE 'ab'").is_err());
+        assert!(parse_optional_uescape(" UESCAPE 'a'").is_err());
+        assert!(parse_optional_uescape(" UESCAPE '+'").is_err());
+        assert!(parse_optional_uescape(" UESCAPE ''''").is_err());
+        assert!(parse_optional_uescape(" UESCAPE '\"'").is_err());
+        assert!(parse_optional_uescape(" UESCAPE ' '").is_err());
+        assert!(parse_optional_uescape(" UESCAPE '\0'").is_err());
+        assert_eq!(
+            parse_optional_uescape(" UESCAPE '!' rest"),
+            Ok(('!', " rest"))
+        );
+
+        assert!(parse_hex_digits("ab", 4).is_err());
+        assert!(parse_hex_digits("zzzz", 4).is_err());
+        assert_eq!(parse_hex_digits("0041z", 4), Ok((0x41, "z")));
+
+        assert!(decode_pg_unicode_escapes("a\0b", '\\').is_err());
+        assert!(decode_pg_unicode_escapes("abc\\", '\\').is_err());
+        assert_eq!(
+            decode_pg_unicode_escapes("a\\\\b", '\\'),
+            Ok("a\\b".to_owned())
+        );
+        assert_eq!(
+            decode_pg_unicode_escapes("\\+000041", '\\'),
+            Ok("A".to_owned())
+        );
+        assert!(decode_pg_unicode_escapes("\\+000000", '\\').is_err());
+        assert!(decode_pg_unicode_escapes("\\+00D800", '\\').is_err());
+        assert!(decode_pg_unicode_escapes("\\+FFFFFF", '\\').is_err());
+        assert!(decode_pg_unicode_escapes("\\0000", '\\').is_err());
+        assert_eq!(
+            decode_pg_unicode_escapes("\\D83D\\DE00", '\\'),
+            Ok("\u{1F600}".to_owned())
+        );
+        assert!(decode_pg_unicode_escapes("\\D83Dx", '\\').is_err());
+        assert!(decode_pg_unicode_escapes("\\D83D\\0041", '\\').is_err());
+        assert!(decode_pg_unicode_escapes("\\DE00", '\\').is_err());
+        assert_eq!(
+            decode_pg_unicode_escapes("\\0041", '\\'),
+            Ok("A".to_owned())
+        );
+
+        assert!(lex_sql_script("SELECT U&'!0041' UESCAPE '!';").is_ok());
+        let dotted = lex_sql_script("munio.();");
+        assert!(dotted.is_ok());
+        if let Ok(stmts) = dotted {
+            assert!(parse_qualified_name(&stmts[0]).is_none());
+        }
+    }
+
+    #[test]
+    fn pg_type_and_function_signature_canonicalization_covers_all_aliases_and_errors() {
+        assert_eq!(parse_pg_type_tokens(&[]), None);
+        for (raw, expected) in [
+            ("pg_catalog.int4", "integer"),
+            ("custom.my_enum", "custom.my_enum"),
+            ("double precision", "double precision"),
+            ("character varying(64)", "character varying"),
+            ("bit varying(8)", "bit varying"),
+            ("timestamp with time zone", "timestamp with time zone"),
+            ("timestamp without time zone", "timestamp without time zone"),
+            ("time with time zone", "time with time zone"),
+            ("time without time zone", "time without time zone"),
+            ("timestamp(6) with time zone", "timestamp with time zone"),
+            (
+                "timestamp(6) without time zone",
+                "timestamp without time zone",
+            ),
+            ("time(6) with time zone", "time with time zone"),
+            ("time(6) without time zone", "time without time zone"),
+            ("int2", "smallint"),
+            ("int8", "bigint"),
+            ("bool", "boolean"),
+            ("float4", "real"),
+            ("float8", "double precision"),
+            ("varchar(32)", "character varying"),
+            ("bpchar(4)", "character"),
+            ("varbit(4)", "bit varying"),
+            ("decimal(10, 2)", "numeric"),
+            ("timestamptz", "timestamp with time zone"),
+            ("timetz", "time with time zone"),
+            ("text[]", "text[]"),
+            ("text ARRAY", "text[]"),
+            ("int[3]", "integer[]"),
+        ] {
+            let lexed = lex_sql_script(raw);
+            assert!(lexed.is_ok(), "failed to lex `{raw}`");
+            if let Ok(stmts) = lexed {
+                assert_eq!(
+                    parse_pg_type_tokens(&stmts[0]).as_deref(),
+                    Some(expected),
+                    "type mismatch for `{raw}`"
+                );
+            }
+        }
+        if let Ok(stmts) = lex_sql_script("int4 trailing") {
+            assert_eq!(parse_pg_type_tokens(&stmts[0]), None);
+        }
+
+        // Function signature canonicalization (modes, defaults with nested parens, OUT omitted, errors).
+        assert_eq!(
+            canonicalize_admitted_fn_signature(
+                "munio.f(IN a int4 DEFAULT coalesce(1, 2), OUT ignored text, INOUT b varchar(8) = 'x', VARIADIC c timestamptz[])"
+            ),
+            Ok("munio.f(integer, character varying, timestamp with time zone[])".to_owned())
+        );
+        for bad_sig in [
+            "munio.f(); munio.g()",
+            "unqualified(int4)",
+            "munio.no_parens",
+            "munio.trailing(int4) extra",
+            "munio.empty_slot(int4, )",
+            "munio.default_only(= 1)",
+            "munio.mode_only(IN)",
+            "munio.bad_named(p int4 extra)",
+            "munio.bad_tok(())",
+        ] {
+            assert!(
+                canonicalize_admitted_fn_signature(bad_sig).is_err(),
+                "expected error for `{bad_sig}`"
+            );
+        }
+        assert_eq!(
+            canonicalize_oidvectortypes_signature("Munio", "EmptyFn", "   "),
+            Ok("munio.emptyfn()".to_owned())
+        );
+        assert!(canonicalize_oidvectortypes_signature("munio", "f", "int4; text").is_err());
+        assert_eq!(
+            canonicalize_oidvectortypes_signature("munio", "f", "int4, text"),
+            Ok("munio.f(integer, text)".to_owned())
+        );
+    }
+
+    #[test]
+    fn grant_and_revoke_validators_reject_every_malformed_or_excessive_privilege() {
+        assert!(parse_grantee_list(&[], false).is_err());
+        for bad_sql in [
+            "GRANT SELECT ON munio.tenants TO ();",
+            "GRANT SELECT ON munio.tenants TO PUBLIC;",
+            "GRANT SELECT ON munio.tenants TO rogue_role;",
+            "GRANT SELECT ON munio.tenants TO munio_app extra;",
+            "GRANT SELECT ON munio.tenants TO munio_app,;",
+            "GRANT SELECT ON munio.tenants TO munio_app WITH GRANT OPTION;",
+            "GRANT munio_app TO munio_readonly;",
+            "GRANT SELECT ON munio.tenants;",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA munio TO munio_app;",
+            "GRANT CREATE ON SCHEMA munio TO munio_app;",
+            "GRANT USAGE ON SCHEMA public TO munio_app;",
+            "GRANT ALL ON FUNCTION munio.munio_guc_guard(text, text, bigint, text, text) TO munio_app;",
+            "GRANT EXECUTE ON FUNCTION () TO munio_app;",
+            "GRANT EXECUTE ON FUNCTION munio_guc_guard(text) TO munio_app;",
+            "GRANT EXECUTE ON FUNCTION munio.munio_guc_guard TO munio_app;",
+            "GRANT EXECUTE ON FUNCTION munio.munio_guc_guard(text) extra TO munio_app;",
+            "GRANT EXECUTE ON FUNCTION munio.munio_guc_guard(()) TO munio_app;",
+            "GRANT EXECUTE ON FUNCTION munio.unadmitted_fn(text) TO munio_app;",
+            "GRANT SELECT ON () TO munio_app;",
+            "GRANT SELECT ON munio.tenants, munio.sites TO munio_app;",
+            "GRANT SELECT ON tenants TO munio_app;",
+            "GRANT SELECT ON public.tenants TO munio_app;",
+            "GRANT SELECT ON munio.unknown_table TO munio_app;",
+            "GRANT ON munio.tenants TO munio_app;",
+            "GRANT () ON munio.tenants TO munio_app;",
+            "GRANT TRUNCATE ON munio.tenants TO munio_app;",
+            "GRANT SELECT (id) ON munio.tenants TO munio_app;",
+            "GRANT SELECT, ON munio.tenants TO munio_app;",
+            "GRANT DELETE ON munio.tenants TO munio_readonly;",
+            "REVOKE ALL FROM PUBLIC;",
+            "REVOKE SELECT ON munio.tenants FROM PUBLIC;",
+            "REVOKE ALL ON munio.tenants;",
+            "REVOKE ALL ON munio.tenants FROM rogue_role;",
+            "REVOKE ALL ON SCHEMA public FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION () FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION f() FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION munio.f FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION public.f() FROM PUBLIC;",
+            "REVOKE ALL ON TABLE () FROM PUBLIC;",
+            "REVOKE ALL ON TABLE tenants FROM PUBLIC;",
+            "REVOKE ALL ON TABLE public.tenants FROM PUBLIC;",
+            "REVOKE ALL ON TABLE munio.unknown_table FROM PUBLIC;",
+        ] {
+            assert!(
+                matches!(
+                    validate_schema_admission(bad_sql, &[], &[], &[], &[]),
+                    Err(PgStoreError::SchemaAdmissionFailed(ref v)) if !v.is_empty()
+                ),
+                "expected admission failure for `{bad_sql}`"
+            );
+        }
+
+        // Valid REVOKE with RESTRICT/CASCADE suffix and GRANT UPDATE/DELETE on admitted table pass.
+        let valid_privs = "\
+            REVOKE ALL PRIVILEGES ON SCHEMA \"munio\" FROM PUBLIC RESTRICT;\n\
+            REVOKE ALL ON FUNCTION \"munio\".\"munio_guc_guard\"(text, text, bigint, text, text) FROM PUBLIC CASCADE;\n\
+            REVOKE ALL ON TABLE \"munio\".\"tenants\" FROM PUBLIC;\n\
+            GRANT UPDATE, DELETE ON TABLE \"munio\".\"tenants\" TO munio_app;\n\
+            GRANT EXECUTE ON FUNCTION \"munio\".\"admitted_fn\"(integer) TO munio_app;\n";
+        assert!(
+            validate_schema_admission(valid_privs, &[], &[], &["munio.admitted_fn(int4)"], &[])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_schema_admission_covers_remaining_ddl_branches() {
+        let script = "\
+            CREATE SCHEMA other;\n\
+            CREATE INDEX idx_bad ON ();\n\
+            CREATE INDEX idx_unqual ON tenants (id);\n\
+            CREATE INDEX idx_other ON public.tenants (id);\n\
+            CREATE TABLE () (id int);\n\
+            CREATE TABLE unqual_tbl (id int);\n\
+            CREATE TABLE public.other_tbl (id int);\n\
+            CREATE TABLE munio.tenants (id uuid);\n\
+            CREATE TABLE munio.tenants (id uuid);\n\
+            ALTER VIEW () SET (security_invoker = true);\n\
+            ALTER VIEW unqual_v SET (security_invoker = true);\n\
+            ALTER VIEW public.other_v SET (security_invoker = true);\n\
+            CREATE VIEW unqual_cv AS SELECT 1;\n\
+            CREATE VIEW public.other_cv WITH (security_invoker = true) AS SELECT 1;\n\
+            CREATE VIEW munio.good_v WITH (security_invoker = true) AS SELECT 1;\n\
+            ALTER FUNCTION () COST 1;\n\
+            ALTER FUNCTION unqual_f() COST 1;\n\
+            ALTER FUNCTION munio.no_args COST 1;\n\
+            ALTER FUNCTION munio.bad_args(()) COST 1;\n\
+            ALTER FUNCTION munio.admitted_sd() OWNER TO munio_app;\n\
+            ALTER FUNCTION munio.admitted_sd() SET SCHEMA public;\n\
+            ALTER FUNCTION munio.admitted_sd() RENAME TO other_sd;\n\
+            ALTER FUNCTION munio.admitted_sd() SET search_path FROM CURRENT;\n\
+            ALTER FUNCTION munio.admitted_sd() SECURITY DEFINER;\n\
+            CREATE FUNCTION () RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;
+            CREATE FUNCTION unqual_cf() RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;
+            CREATE FUNCTION munio.no_args_cf RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;
+            CREATE FUNCTION munio.bad_args_cf(()) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;
+            CREATE FUNCTION public.invoker_cf() RETURNS void SET search_path = pg_catalog, pg_temp LANGUAGE sql AS $$ SELECT 1 $$;
+            CREATE FUNCTION munio.unpinned_invoker_cf() RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;
+        ";
+        let res = validate_schema_admission(
+            script,
+            &["tenants"],
+            &[RuntimeRole::App],
+            &["unqualified_admitted()", "munio.admitted_sd()"],
+            &[],
+        );
+        assert!(matches!(
+            res,
+            Err(PgStoreError::SchemaAdmissionFailed(ref v)) if v.len() >= 20
+        ));
+    }
+
+    #[test]
+    fn verified_migrator_and_catalog_connection_guard_every_error_and_accessor()
+    -> Result<(), PgStoreError> {
+        struct FlexConn {
+            health: crate::wire::ConnectionHealth,
+            tx_status: PgTransactionStatus,
+            tx_status_after_empty: Option<PgTransactionStatus>,
+            version: Option<crate::wire::PgServerVersion>,
+            responses: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
+        }
+
+        impl FlexConn {
+            fn base_migrator(
+                responses: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
+            ) -> Self {
+                Self {
+                    health: crate::wire::ConnectionHealth::Healthy,
+                    tx_status: PgTransactionStatus::Idle,
+                    tx_status_after_empty: None,
+                    version: Some(crate::wire::PgServerVersion {
+                        major: 17,
+                        minor: 12,
+                        is_prerelease: false,
+                    }),
+                    responses,
+                }
+            }
+        }
+
+        impl crate::wire::PgConnection for FlexConn {
+            fn health(&self) -> crate::wire::ConnectionHealth {
+                self.health
+            }
+
+            fn transaction_status(&self) -> PgTransactionStatus {
+                self.tx_status
+            }
+
+            fn mark_poisoned(&mut self) {
+                self.health = crate::wire::ConnectionHealth::Poisoned;
+            }
+
+            fn query_simple(
+                &mut self,
+                _sql: &str,
+            ) -> Result<crate::wire::QueryResult, PgStoreError> {
+                if self.health == crate::wire::ConnectionHealth::Poisoned {
+                    return Err(PgStoreError::ConnectionPoisoned);
+                }
+                if self.responses.is_empty() {
+                    return Err(PgStoreError::TransportIo("exhausted".to_owned()));
+                }
+                let out = self.responses.remove(0);
+                if self.responses.is_empty()
+                    && let Some(next_tx) = self.tx_status_after_empty
+                {
+                    self.tx_status = next_tx;
+                }
+                out
+            }
+
+            fn query_params(
+                &mut self,
+                _sql: &str,
+                _params: &[Option<&str>],
+            ) -> Result<crate::wire::QueryResult, PgStoreError> {
+                self.query_simple("")
+            }
+
+            fn backend_pid(&self) -> u32 {
+                701
+            }
+
+            fn server_version(&self) -> Option<crate::wire::PgServerVersion> {
+                self.version
+            }
+        }
+
+        let pooling_ok = || {
+            vec![
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("701".to_owned()),
+                        Some("3/10".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult {
+                    rows: vec![crate::wire::PgRow::new(vec![
+                        Some("701".to_owned()),
+                        Some("3/10".to_owned()),
+                    ])],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(crate::wire::QueryResult::default()),
+            ]
+        };
+
+        // 1. Pre-query establish failures.
+        let mut poisoned = FlexConn::base_migrator(Vec::new());
+        poisoned.health = crate::wire::ConnectionHealth::Poisoned;
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(poisoned),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+
+        let mut non_idle = FlexConn::base_migrator(Vec::new());
+        non_idle.tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(non_idle),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        let mut no_ver = FlexConn::base_migrator(Vec::new());
+        no_ver.version = None;
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(no_ver),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        let mut old_ver = FlexConn::base_migrator(Vec::new());
+        old_ver.version = Some(crate::wire::PgServerVersion {
+            major: 14,
+            minor: 9,
+            is_prerelease: false,
+        });
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(old_ver),
+            Err(PgStoreError::UnsupportedServerVersion { .. })
+        ));
+
+        // 2. Pooling probe statement-pooling and query error.
+        let stmt_pool = FlexConn::base_migrator(vec![
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("701".to_owned()),
+                    Some("3/10".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("999".to_owned()),
+                    Some("3/11".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult::default()),
+        ]);
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(stmt_pool),
+            Err(PgStoreError::StatementPoolingRefused)
+        ));
+
+        let pool_err =
+            FlexConn::base_migrator(vec![Err(PgStoreError::TransportIo("pool err".to_owned()))]);
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(pool_err),
+            Err(PgStoreError::TransportIo(_))
+        ));
+
+        // 3. Posture query errors, empty rows, missing columns, wrong role, forbidden flags, bad bool.
+        let mut r = pooling_ok();
+        r.push(Err(PgStoreError::TransportIo("posture err".to_owned())));
+        assert!(VerifiedMigratorConnection::establish(FlexConn::base_migrator(r)).is_err());
+
+        let mut r = pooling_ok();
+        r.push(Ok(crate::wire::QueryResult::default()));
+        assert!(VerifiedMigratorConnection::establish(FlexConn::base_migrator(r)).is_err());
+
+        for bad_row in [
+            vec![None, Some(MIGRATOR_ROLE_NAME.to_owned())],
+            vec![Some(MIGRATOR_ROLE_NAME.to_owned()), None],
+            vec![
+                Some("munio_app".to_owned()),
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+            ],
+            vec![
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some("maybe".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+            ],
+            vec![
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some("t".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+            ],
+        ] {
+            let mut r = pooling_ok();
+            r.push(Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(bad_row)],
+                command_tag: "SELECT 1".to_owned(),
+            }));
+            assert!(VerifiedMigratorConnection::establish(FlexConn::base_migrator(r)).is_err());
+        }
+
+        // 4. Members query error, empty rows, empty role name, NULL role name, forbidden role, non-idle after.
+        let valid_posture_row = || {
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some(MIGRATOR_ROLE_NAME.to_owned()),
+                    Some(MIGRATOR_ROLE_NAME.to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            })
+        };
+
+        for member_res in [
+            Err(PgStoreError::TransportIo("members err".to_owned())),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some(String::new())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![None])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some("munio_app".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+        ] {
+            let mut r = pooling_ok();
+            r.push(valid_posture_row());
+            r.push(member_res);
+            assert!(VerifiedMigratorConnection::establish(FlexConn::base_migrator(r)).is_err());
+        }
+
+        let mut r = pooling_ok();
+        r.push(valid_posture_row());
+        r.push(Ok(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![Some(
+                MIGRATOR_ROLE_NAME.to_owned(),
+            )])],
+            command_tag: "SELECT 1".to_owned(),
+        }));
+        let mut left_non_idle = FlexConn::base_migrator(r);
+        left_non_idle.tx_status_after_empty = Some(PgTransactionStatus::InTransaction);
+        assert!(matches!(
+            VerifiedMigratorConnection::establish(left_non_idle),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        // 5. Happy migrator accessors + install_admitted_ddl_script error branches.
+        let mut mig = CatalogStubConn::with_migrator_responses(vec![])?;
+        assert_eq!(mig.health(), crate::wire::ConnectionHealth::Healthy);
+        assert_eq!(mig.transaction_status(), PgTransactionStatus::Idle);
+        assert_eq!(mig.backend_pid(), 700);
+        assert!(mig.server_version().is_some());
+        assert_eq!(mig.connection().backend_pid(), 700);
+        mig.conn_mut().tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            install_admitted_ddl_script(&mut mig, "CREATE SCHEMA \"munio\";", &[], &[], &[], &[]),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert!(matches!(
+            install_admitted_ddl_script(&mut mig, "CREATE SCHEMA \"munio\";", &[], &[], &[], &[]),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+        let _inner = mig.into_inner();
+
+        let mut mig_begin_err = CatalogStubConn::with_migrator_responses(vec![Err(
+            PgStoreError::TransportIo("begin fail".to_owned()),
+        )])?;
+        assert!(
+            install_admitted_ddl_script(
+                &mut mig_begin_err,
+                "CREATE SCHEMA \"munio\";",
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut mig_ddl_err = CatalogStubConn::with_migrator_responses(vec![
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "BEGIN".to_owned(),
+            }),
+            Err(PgStoreError::ServerError {
+                sqlstate: "42P01".to_owned(),
+                message: "ddl err".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "ROLLBACK".to_owned(),
+            }),
+        ])?;
+        assert!(
+            install_admitted_ddl_script(
+                &mut mig_ddl_err,
+                "CREATE SCHEMA \"munio\";",
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+
+        let mut mig_bad_commit_tag = CatalogStubConn::with_migrator_responses(vec![
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "BEGIN".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "ROLLBACK".to_owned(),
+            }),
+        ])?;
+        assert!(matches!(
+            install_admitted_ddl_script(
+                &mut mig_bad_commit_tag,
+                "CREATE SCHEMA \"munio\";",
+                &[],
+                &[],
+                &[],
+                &[]
+            ),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        let mut mig_commit_err = CatalogStubConn::with_migrator_responses(vec![
+            Ok(crate::wire::QueryResult {
+                rows: Vec::new(),
+                command_tag: "BEGIN".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult::default()),
+            Err(PgStoreError::TransportIo("commit fail".to_owned())),
+        ])?;
+        assert!(
+            install_admitted_ddl_script(
+                &mut mig_commit_err,
+                "CREATE SCHEMA \"munio\";",
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+
+        // 6. VerifiedCatalogConnection::reverify + accessors + verify_installed_catalog_rls_posture guards.
+        let empty_catalog = || {
+            vec![
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+            ]
+        };
+        let mut cat_resps = empty_catalog();
+        cat_resps.extend(empty_catalog());
+        let role_conn = CatalogStubConn::with_catalog_responses(cat_resps)?;
+        let mut verified = VerifiedCatalogConnection::verify(role_conn, &[], &[], &[])?;
+        assert_eq!(verified.role(), RuntimeRole::App);
+        assert_eq!(verified.health(), crate::wire::ConnectionHealth::Healthy);
+        assert_eq!(verified.transaction_status(), PgTransactionStatus::Idle);
+        assert_eq!(verified.backend_pid(), 700);
+        assert!(verified.server_version().is_some());
+        assert_eq!(verified.connection().backend_pid(), 700);
+        assert_eq!(verified.verified_role().role(), RuntimeRole::App);
+        verified.reverify(&[], &[], &[])?;
+
+        let mut raw_role = verified.into_verified_role();
+        raw_role.conn_mut().tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            verify_installed_catalog_rls_posture(&mut raw_role, &[], &[], &[]),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert!(matches!(
+            verify_installed_catalog_rls_posture(&mut raw_role, &[], &[], &[]),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+
+        // Catalog verification leaving non-idle fails closed.
+        let mut non_idle_after_cat = FlexConn::base_migrator(vec![
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("701".to_owned()),
+                    Some("3/10".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("701".to_owned()),
+                    Some("3/10".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("munio_app".to_owned()),
+                    Some("munio_app".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some("munio_app".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some("0".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
+        ]);
+        non_idle_after_cat.tx_status_after_empty = Some(PgTransactionStatus::InTransaction);
+        let mut rc = VerifiedRoleConnection::establish(non_idle_after_cat, RuntimeRole::App)?;
+        assert!(matches!(
+            verify_installed_catalog_rls_posture(&mut rc, &[], &[], &[]),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+
+        // Additional boundary checks catching identifier, UESCAPE, signature, DDL, migrator, and rollback guards.
+        assert!(is_pg_ident_start('é'));
+        assert!(!is_pg_ident_start('\u{00A0}'));
+        assert!(is_pg_ident_cont('é'));
+        assert!(!is_pg_ident_cont('\u{00A0}'));
+        assert!(lex_sql_script("U&'a' UESCAPE ' '").is_err());
+        assert!(lex_sql_script("U&'a' UESCAPE '\0'").is_err());
+        assert!(lex_sql_script(r"U&'\aéé'").is_err());
+        assert_eq!(
+            canonicalize_admitted_fn_signature("munio.f(a numeric(1 = 2))"),
+            Ok("munio.f(numeric)".to_owned())
+        );
+        assert!(canonicalize_admitted_fn_signature("munio.bad_tok('x' int4)").is_err());
+
+        for bad_schema in [
+            r#"CREATE SCHEMA "other";"#,
+            r#"CREATE SCHEMA "munio" AUTHORIZATION munio_migrator;"#,
+        ] {
+            let Err(PgStoreError::SchemaAdmissionFailed(v)) =
+                validate_schema_admission(bad_schema, &[], &[], &[], &[])
+            else {
+                return Err(PgStoreError::WireProtocol(format!(
+                    "expected SchemaAdmission error for `{bad_schema}`"
+                )));
+            };
+            assert!(
+                v.iter()
+                    .any(|e| matches!(e, SchemaAdmissionViolation::UnrecognizedDdl(_))),
+                "expected UnrecognizedDdl for `{bad_schema}`, got {v:?}"
+            );
+        }
+
+        // Non-munio DROP TABLE must not reset protected munio.tenants RLS state.
+        let schema = CanonicalPgSchema::build()?;
+        let table_names: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+        let mut with_other_drop = schema.full_ddl().to_owned();
+        with_other_drop.push_str(r#"DROP TABLE "other"."tenants";"#);
+        let Err(PgStoreError::SchemaAdmissionFailed(drop_v)) = validate_schema_admission(
+            &with_other_drop,
+            &table_names,
+            RuntimeRole::TENANT_RUNTIME_ROLES,
+            &[],
+            &[],
+        ) else {
+            return Err(PgStoreError::WireProtocol(
+                "expected SchemaAdmission error for non-munio DROP TABLE".to_owned(),
+            ));
+        };
+        assert!(
+            !drop_v
+                .iter()
+                .any(|e| matches!(e, SchemaAdmissionViolation::MissingEnableRls(_))),
+            "non-munio DROP TABLE must not reset munio.tenants RLS state: {drop_v:?}"
+        );
+        assert!(drop_v.iter().any(|e| matches!(
+            e,
+            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg == "DROP TABLE is forbidden"
+        )));
+
+        // Forbidden ALTER FUNCTION clauses on an admitted SECURITY DEFINER function.
+        let admitted_fn = ["munio.admitted_fn(text)"];
+        for clause in [
+            "OWNER TO rogue",
+            "SET SCHEMA public",
+            "RENAME TO evil",
+            "SET search_path FROM CURRENT",
+        ] {
+            let ddl = format!(
+                "ALTER FUNCTION \"munio\".\"admitted_fn\"(text) SECURITY DEFINER SET search_path = pg_catalog, pg_temp {clause};"
+            );
+            let Err(PgStoreError::SchemaAdmissionFailed(v)) =
+                validate_schema_admission(&ddl, &[], &[], &admitted_fn, &[])
+            else {
+                return Err(PgStoreError::WireProtocol(format!(
+                    "expected SchemaAdmission error for `{clause}`"
+                )));
+            };
+            assert!(
+                v.iter().any(|e| matches!(
+                    e,
+                    SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("forbidden ALTER FUNCTION clause")
+                )),
+                "expected forbidden ALTER FUNCTION clause for `{clause}`, got {v:?}"
+            );
+        }
+        let Err(PgStoreError::SchemaAdmissionFailed(unadm_alter)) = validate_schema_admission(
+            r#"ALTER FUNCTION "munio"."other"() SECURITY DEFINER SET search_path TO pg_catalog, pg_temp SET foo = from bar;"#,
+            &[],
+            &[],
+            &admitted_fn,
+            &[],
+        ) else {
+            return Err(PgStoreError::WireProtocol(
+                "expected SchemaAdmission error for unadmitted ALTER FUNCTION".to_owned(),
+            ));
+        };
+        assert!(
+            unadm_alter
+                .iter()
+                .any(|e| matches!(e, SchemaAdmissionViolation::UnadmittedSecurityDefiner(_)))
+        );
+        assert!(!unadm_alter.iter().any(|e| matches!(
+            e,
+            SchemaAdmissionViolation::UnrecognizedDdl(msg) if msg.contains("forbidden ALTER FUNCTION clause")
+        )));
+
+        // Trailing SECURITY DEFINER after `AS $$ ... $$` when `AS` is past token index 2 (`pos + 2 != pos * 2`).
+        let Err(PgStoreError::SchemaAdmissionFailed(trailing_sd)) = validate_schema_admission(
+            r#"CREATE FUNCTION "munio"."trailing_sd"() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'ok'; END; $$ SECURITY DEFINER SET search_path = pg_catalog, pg_temp;"#,
+            &[],
+            &[],
+            &admitted_fn,
+            &[],
+        ) else {
+            return Err(PgStoreError::WireProtocol(
+                "expected SchemaAdmission error for trailing SECURITY DEFINER".to_owned(),
+            ));
+        };
+        assert!(
+            trailing_sd
+                .iter()
+                .any(|e| matches!(e, SchemaAdmissionViolation::UnadmittedSecurityDefiner(_)))
+        );
+
+        // Migrator establish rejects session_user mismatch even when current_user matches, and classifies empty member as WireProtocol.
+        {
+            let mut r = pooling_ok();
+            r.push(Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some(MIGRATOR_ROLE_NAME.to_owned()),
+                    Some("rogue".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }));
+            assert!(matches!(
+                VerifiedMigratorConnection::establish(FlexConn::base_migrator(r)),
+                Err(PgStoreError::AuthenticationFailed(_))
+            ));
+        }
+        {
+            let mut r = pooling_ok();
+            r.push(valid_posture_row());
+            r.push(Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some(String::new())])],
+                command_tag: "SELECT 1".to_owned(),
+            }));
+            assert!(matches!(
+                VerifiedMigratorConnection::establish(FlexConn::base_migrator(r)),
+                Err(PgStoreError::WireProtocol(_))
+            ));
+        }
+
+        // install_admitted_ddl_script issues ROLLBACK when the connection is still healthy.
+        assert!(mig_ddl_err.into_inner().responses.is_empty());
+
         Ok(())
     }
 }

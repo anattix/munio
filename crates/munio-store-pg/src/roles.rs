@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 
 use crate::error::PgStoreError;
 use crate::wire::{
-    ConnectionHealth, PgBouncerMode, PgConnection, PgServerVersion, enforce_postgres_version_floor,
-    probe_connection_pooling,
+    ConnectionHealth, PgBouncerMode, PgConnection, PgServerVersion, PgTransactionStatus,
+    enforce_postgres_version_floor, probe_connection_pooling,
 };
 
 /// Normative PostgreSQL runtime roles registered for Munio server processes.
@@ -216,6 +216,20 @@ impl CoreTable {
             Self::OutboxEvents => "outbox_events",
             Self::IdempotencyOutcomes => "idempotency_outcomes",
             Self::DurableReceipts => "durable_receipts",
+        }
+    }
+
+    /// Parse a canonical core table name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "tenants" => Some(Self::Tenants),
+            "trust_floor_versions" => Some(Self::TrustFloorVersions),
+            "trust_floor_restore_fences" => Some(Self::TrustFloorRestoreFences),
+            "outbox_events" => Some(Self::OutboxEvents),
+            "idempotency_outcomes" => Some(Self::IdempotencyOutcomes),
+            "durable_receipts" => Some(Self::DurableReceipts),
+            _ => None,
         }
     }
 }
@@ -448,12 +462,12 @@ pub fn verify_role_posture(
     Ok(())
 }
 
-fn parse_pg_bool(raw: &str, field: &str) -> Result<bool, PgStoreError> {
+pub(crate) fn parse_pg_bool(raw: &str, field: &str) -> Result<bool, PgStoreError> {
     match raw {
         "t" | "true" | "TRUE" | "1" => Ok(true),
         "f" | "false" | "FALSE" | "0" => Ok(false),
-        other => Err(PgStoreError::WireProtocol(format!(
-            "invalid boolean value `{other}` for posture column `{field}`"
+        _ => Err(PgStoreError::WireProtocol(format!(
+            "invalid boolean value for posture column `{field}`"
         ))),
     }
 }
@@ -485,6 +499,12 @@ impl<C: PgConnection> VerifiedRoleConnection<C> {
     pub fn establish(mut conn: C, expected_role: RuntimeRole) -> Result<Self, PgStoreError> {
         if conn.health() == ConnectionHealth::Poisoned {
             return Err(PgStoreError::ConnectionPoisoned);
+        }
+        if conn.transaction_status() != PgTransactionStatus::Idle {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "connection must be Idle before role posture verification".to_owned(),
+            ));
         }
         let Some(version) = conn.server_version() else {
             conn.mark_poisoned();
@@ -676,6 +696,12 @@ impl<C: PgConnection> VerifiedRoleConnection<C> {
             conn.mark_poisoned();
             return Err(err);
         }
+        if conn.transaction_status() != PgTransactionStatus::Idle {
+            conn.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "connection must return to Idle after role posture verification".to_owned(),
+            ));
+        }
 
         Ok(Self {
             conn,
@@ -699,6 +725,12 @@ impl<C: PgConnection> VerifiedRoleConnection<C> {
     #[must_use]
     pub fn health(&self) -> ConnectionHealth {
         self.conn.health()
+    }
+
+    /// Last PostgreSQL `ReadyForQuery` transaction status observed on this connection.
+    #[must_use]
+    pub fn transaction_status(&self) -> PgTransactionStatus {
+        self.conn.transaction_status()
     }
 
     /// PostgreSQL backend process ID for guard-journal correlation.
@@ -1022,6 +1054,8 @@ mod tests {
 
     struct PostureStubConn {
         health: ConnectionHealth,
+        tx_status: PgTransactionStatus,
+        tx_status_after_last: Option<PgTransactionStatus>,
         version: Option<PgServerVersion>,
         responses: Vec<Result<crate::wire::QueryResult, PgStoreError>>,
     }
@@ -1032,6 +1066,8 @@ mod tests {
             let ok = QueryResult::default();
             Self {
                 health: ConnectionHealth::Healthy,
+                tx_status: PgTransactionStatus::Idle,
+                tx_status_after_last: None,
                 version: Some(PgServerVersion {
                     major: 17,
                     minor: 12,
@@ -1091,6 +1127,10 @@ mod tests {
             self.health
         }
 
+        fn transaction_status(&self) -> PgTransactionStatus {
+            self.tx_status
+        }
+
         fn mark_poisoned(&mut self) {
             self.health = ConnectionHealth::Poisoned;
         }
@@ -1102,7 +1142,13 @@ mod tests {
             if self.responses.is_empty() {
                 return Ok(crate::wire::QueryResult::default());
             }
-            self.responses.remove(0)
+            let res = self.responses.remove(0);
+            if self.responses.is_empty()
+                && let Some(after) = self.tx_status_after_last
+            {
+                self.tx_status = after;
+            }
+            res
         }
 
         fn query_params(
@@ -1131,9 +1177,24 @@ mod tests {
         )?;
         assert_eq!(verified.role(), RuntimeRole::App);
         assert_eq!(verified.health(), ConnectionHealth::Healthy);
+        assert_eq!(verified.transaction_status(), PgTransactionStatus::Idle);
         assert_eq!(verified.backend_pid(), 1024);
         assert_eq!(verified.server_version().map(|v| v.major), Some(17));
         assert_eq!(verified.connection().backend_pid(), 1024);
+
+        // Non-Idle connection before or after posture queries fails closed.
+        let mut in_tx = PostureStubConn::healthy_for(RuntimeRole::App);
+        in_tx.tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            VerifiedRoleConnection::establish(in_tx, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        let mut left_failed = PostureStubConn::healthy_for(RuntimeRole::App);
+        left_failed.tx_status_after_last = Some(PgTransactionStatus::FailedTransaction);
+        assert!(matches!(
+            VerifiedRoleConnection::establish(left_failed, RuntimeRole::App),
+            Err(PgStoreError::WireProtocol(_))
+        ));
 
         // Missing server version -> WireProtocol.
         let mut no_ver = PostureStubConn::healthy_for(RuntimeRole::App);
@@ -1195,10 +1256,14 @@ mod tests {
             Err(PgStoreError::RolePostureViolation { .. })
         ));
 
-        // Invalid bool parsing rejected.
+        // Invalid bool parsing rejected without echoing raw cell contents.
         assert!(parse_pg_bool("true", "f")?);
         assert!(!parse_pg_bool("FALSE", "f")?);
-        assert!(parse_pg_bool("maybe", "f").is_err());
+        let bool_err = parse_pg_bool("secret-token-xyz", "f");
+        assert!(matches!(
+            bool_err,
+            Err(PgStoreError::WireProtocol(ref msg)) if !msg.contains("secret-token-xyz")
+        ));
         Ok(())
     }
 

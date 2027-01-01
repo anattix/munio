@@ -12,7 +12,9 @@ use munio_contracts::ports::{
     AnchorAckRecord, AnchorAckState, DurableReceiptStore, FloorCheckpoint, FloorReader,
     PendingAdvance, ReceiptId, ReceiptRecord,
 };
-use munio_contracts::tenancy::ContextGucStatement;
+use munio_contracts::tenancy::{
+    ContextGucStatement, RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
+};
 use munio_crypto::digest::try_sha256;
 use munio_kernel::trust::{
     AdvanceOutcome, AnchoredCheckpoint, AssertedReplayChain, RestoreAnchorRead, RestoreDecision,
@@ -22,19 +24,25 @@ use munio_store_pg::error::{
     SQLSTATE_UNIQUE_VIOLATION,
 };
 use munio_store_pg::floor_store::{
-    IdempotencyOutcomeRecord, MAX_SERIALIZATION_RETRIES, OutboxEventRecord, PgDurableReceiptStore,
-    PgIdempotencyStore, PgMonotonicFloorStore, PgOutboxStore, PgStoreContext, RestoreFenceState,
+    IdempotencyOutcomeRecord, MAX_SERIALIZATION_RETRIES, NewOutboxEvent, OutboxEventStatus,
+    PgDurableReceiptStore, PgIdempotencyStore, PgMonotonicFloorStore, PgOutboxStore,
+    PgStoreContext, RestoreFenceState,
 };
 use munio_store_pg::guc_audit::{
     EVENT_GUC_REBIND_DETECTED, GuardAuditSink, GuardJournalEntry, GuardLogRecord,
-    GuardReconciliationViolation, reconcile_guard_journal,
+    GuardReconciliationViolation, parse_and_reconcile_guard_logs, reconcile_guard_journal,
 };
 use munio_store_pg::roles::{CoreTable, RuntimeRole, VerifiedRoleConnection};
-use munio_store_pg::schema::{CanonicalPgSchema, validate_schema_admission};
+use munio_store_pg::schema::{
+    CanonicalPgSchema, MIGRATOR_POSTURE_CHECK_SQL, MIGRATOR_ROLE_NAME, VerifiedCatalogConnection,
+    VerifiedMigratorConnection, install_admitted_schema, validate_schema_admission,
+};
 use munio_store_pg::tenant_tx::{
     QueryTemplate, TenantTx, TxIsolation, compute_salted_context_digest, encode_hex_lower,
 };
-use munio_store_pg::wire::{ConnectionHealth, PgConnection, PgRow, PgServerVersion, QueryResult};
+use munio_store_pg::wire::{
+    ConnectionHealth, PgConnection, PgRow, PgServerVersion, PgTransactionStatus, QueryResult,
+};
 use munio_tenancy::error::TenancyError;
 use munio_tenancy::identity::{
     ActionScope, AuthAssurance, IdentityVerifier, IssuerId, OrgScope, PrincipalBinding,
@@ -190,6 +198,7 @@ struct FaultHooks {
 /// Deterministic in-memory PostgreSQL RLS + `munio_guc_guard` connection for testing.
 struct MockRlsConn {
     role: RuntimeRole,
+    migrator: bool,
     backend_pid: u32,
     health: ConnectionHealth,
     shared: Arc<Mutex<SharedDb>>,
@@ -205,6 +214,7 @@ impl MockRlsConn {
     fn new(shared: Arc<Mutex<SharedDb>>, role: RuntimeRole) -> Self {
         Self {
             role,
+            migrator: false,
             backend_pid: 4242,
             health: ConnectionHealth::Healthy,
             shared,
@@ -217,11 +227,33 @@ impl MockRlsConn {
         }
     }
 
+    fn migrator(shared: Arc<Mutex<SharedDb>>) -> Self {
+        Self {
+            migrator: true,
+            ..Self::new(shared, RuntimeRole::App)
+        }
+    }
+
+    fn active_role_name(&self) -> &'static str {
+        if self.migrator {
+            MIGRATOR_ROLE_NAME
+        } else {
+            self.role.as_str()
+        }
+    }
+
     fn verified(
         shared: Arc<Mutex<SharedDb>>,
         role: RuntimeRole,
-    ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
-        VerifiedRoleConnection::establish(Self::new(shared, role), role)
+    ) -> Result<VerifiedCatalogConnection<Self>, PgStoreError> {
+        let role_verified = VerifiedRoleConnection::establish(Self::new(shared, role), role)?;
+        let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+        VerifiedCatalogConnection::verify(
+            role_verified,
+            &tables,
+            RuntimeRole::TENANT_RUNTIME_ROLES,
+            &[],
+        )
     }
 
     fn current_tenant_guc(&self) -> Result<&str, PgStoreError> {
@@ -506,8 +538,7 @@ impl MockRlsConn {
             let event_id = params[6].unwrap_or("").to_owned();
             let kind = params[7].unwrap_or("").to_owned();
             let digest = params[8].unwrap_or("").to_owned();
-            let status = params[9].unwrap_or("").to_owned();
-            let exp: i64 = params[10]
+            let exp: i64 = params[9]
                 .unwrap_or("0")
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid expires_at".to_owned()))?;
@@ -516,7 +547,7 @@ impl MockRlsConn {
                 OutboxRow {
                     kind,
                     payload_digest: digest,
-                    status,
+                    status: "pending".to_owned(),
                     expires_at: exp,
                     claimed_by: None,
                     lease_expires_at: None,
@@ -732,6 +763,14 @@ impl PgConnection for MockRlsConn {
         self.health
     }
 
+    fn transaction_status(&self) -> PgTransactionStatus {
+        if self.in_tx {
+            PgTransactionStatus::InTransaction
+        } else {
+            PgTransactionStatus::Idle
+        }
+    }
+
     fn mark_poisoned(&mut self) {
         self.health = ConnectionHealth::Poisoned;
     }
@@ -740,8 +779,85 @@ impl PgConnection for MockRlsConn {
         if self.health == ConnectionHealth::Poisoned {
             return Err(PgStoreError::ConnectionPoisoned);
         }
+        if sql.contains("AS rls_posture_valid") {
+            return Ok(QueryResult {
+                rows: vec![PgRow::new(vec![Some("t".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            });
+        }
+        if sql.contains("FROM pg_catalog.pg_class c") && sql.contains("c.relkind IN ('r', 'p')") {
+            let rows = CoreTable::ALL
+                .iter()
+                .map(|t| {
+                    PgRow::new(vec![
+                        Some(t.as_str().to_owned()),
+                        Some("t".to_owned()),
+                        Some("t".to_owned()),
+                    ])
+                })
+                .collect();
+            return Ok(QueryResult {
+                rows,
+                command_tag: "SELECT".to_owned(),
+            });
+        }
+        if sql.contains("FROM pg_catalog.pg_policy p") {
+            let mut rows = Vec::new();
+            for &table in CoreTable::ALL {
+                for &role in RuntimeRole::TENANT_RUNTIME_ROLES {
+                    for (perm, suffix) in [("f", "rls_restrictive"), ("t", "rls_permissive")] {
+                        rows.push(PgRow::new(vec![
+                            Some(table.as_str().to_owned()),
+                            Some(format!("{}_{}_{}", table.as_str(), role.as_str(), suffix)),
+                            Some(perm.to_owned()),
+                            Some("*".to_owned()),
+                            Some(role.as_str().to_owned()),
+                            Some(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED.to_owned()),
+                            Some(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED.to_owned()),
+                        ]));
+                    }
+                }
+            }
+            return Ok(QueryResult {
+                rows,
+                command_tag: "SELECT".to_owned(),
+            });
+        }
+        if sql.contains("FROM pg_catalog.pg_class c") && sql.contains("c.relkind = 'v'") {
+            return Ok(QueryResult {
+                rows: Vec::new(),
+                command_tag: "SELECT 0".to_owned(),
+            });
+        }
+        if sql.contains("FROM pg_catalog.pg_proc p") && sql.contains("p.prosecdef") {
+            return Ok(QueryResult {
+                rows: Vec::new(),
+                command_tag: "SELECT 0".to_owned(),
+            });
+        }
+        if sql.contains("CREATE SCHEMA IF NOT EXISTS \"munio\"") {
+            return Ok(QueryResult {
+                rows: Vec::new(),
+                command_tag: "CREATE SCHEMA".to_owned(),
+            });
+        }
+        if sql == MIGRATOR_POSTURE_CHECK_SQL {
+            let r = self.active_role_name().to_owned();
+            return Ok(QueryResult {
+                rows: vec![PgRow::new(vec![
+                    Some(r.clone()),
+                    Some(r),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            });
+        }
         if sql == RuntimeRole::posture_check_sql() {
-            let r = self.role.as_str().to_owned();
+            let r = self.active_role_name().to_owned();
             return Ok(QueryResult {
                 rows: vec![PgRow::new(vec![
                     Some(r.clone()),
@@ -760,7 +876,7 @@ impl PgConnection for MockRlsConn {
         }
         if sql == RuntimeRole::member_roles_check_sql() {
             return Ok(QueryResult {
-                rows: vec![PgRow::new(vec![Some(self.role.as_str().to_owned())])],
+                rows: vec![PgRow::new(vec![Some(self.active_role_name().to_owned())])],
                 command_tag: "SELECT 1".to_owned(),
             });
         }
@@ -1610,15 +1726,12 @@ fn receipt_pagination_outbox_leases_and_idempotency_enforce_contracts() -> Resul
         MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?,
         ctx_outbox_app,
     )?;
-    let ev = OutboxEventRecord {
+    let ev = NewOutboxEvent {
         tenant_id: ta.clone(),
         event_id: "evt-1".to_owned(),
         event_kind: "policy.applied".to_owned(),
         payload_digest: sha512(0x55).to_hex(),
-        status: "pending".to_owned(),
         expires_at_unix_secs: 500,
-        claimed_by: None,
-        lease_expires_at_unix_secs: None,
     };
     outbox_app.enqueue(&ev)?;
     assert!(matches!(
@@ -1648,7 +1761,7 @@ fn receipt_pagination_outbox_leases_and_idempotency_enforce_contracts() -> Resul
     // Worker A leases evt-1 at t=100 for 30s (expires at t=130).
     let claimed_a = worker_a.claim_pending("worker-a", 100, 30, 10)?;
     assert_eq!(claimed_a.len(), 1);
-    assert_eq!(claimed_a[0].status, "claimed");
+    assert_eq!(claimed_a[0].status, OutboxEventStatus::Claimed);
     assert_eq!(claimed_a[0].claimed_by.as_deref(), Some("worker-a"));
     assert_eq!(claimed_a[0].lease_expires_at_unix_secs, Some(130));
 
@@ -1728,6 +1841,28 @@ fn canonical_schema_and_all_closed_templates_pass_admission() -> Result<(), PgSt
         &[],
         &templates,
     )?;
+
+    // VerifiedMigratorConnection installs the statically admitted canonical schema atomically,
+    // while non-migrator runtime roles are rejected fail-closed before DDL execution.
+    let shared = Arc::new(Mutex::new(SharedDb::default()));
+    assert!(matches!(
+        VerifiedMigratorConnection::establish(MockRlsConn::new(
+            Arc::clone(&shared),
+            RuntimeRole::App
+        )),
+        Err(PgStoreError::AuthenticationFailed(_))
+    ));
+    let mut migrator_conn = VerifiedMigratorConnection::establish(MockRlsConn::migrator(shared))?;
+    let installed = install_admitted_schema(&mut migrator_conn)?;
+    assert_eq!(installed.full_ddl(), schema.full_ddl());
+
+    // Fail-closed guard log parsing surfaces corrupted guard log lines during reconciliation.
+    let malformed_line = "{\"error_severity\":\"LOG\",\"message\":\"munio_guc_guard pid=4242 xid=not-hex seq=1 ctx=bad arg=bad\"}";
+    let violations = parse_and_reconcile_guard_logs(&[], &[malformed_line]);
+    assert!(matches!(
+        violations.as_slice(),
+        [GuardReconciliationViolation::MalformedGuardLogLine { line_number: 1, .. }]
+    ));
     Ok(())
 }
 
@@ -1748,12 +1883,12 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     use std::collections::BTreeSet;
     use std::time::Duration;
 
-    use munio_store_pg::guc_audit::parse_guard_log_line;
+    use munio_store_pg::guc_audit::{GuardLogParseOutcome, classify_guard_log_line};
     use munio_store_pg::schema::verify_installed_catalog_rls_posture;
     use munio_store_pg::scram::{SASL_SCRAM_SHA_256_PLUS, ScramSecret};
     use munio_store_pg::wire::{
-        PgBouncerMode, PgStreamConnection, PgTcpAuth, PgUnixAuth, VerifiedTlsSession,
-        enforce_postgres_version_floor, probe_connection_pooling,
+        PgBouncerMode, PgStreamConnection, PgTcpAuth, PgTimeoutStream, PgUnixAuth,
+        VerifiedTlsSession, enforce_postgres_version_floor, probe_connection_pooling,
     };
 
     #[derive(Debug)]
@@ -1824,6 +1959,16 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
                 Some(stdin) => stdin.flush(),
                 None => Ok(()),
             }
+        }
+    }
+
+    impl PgTimeoutStream for OpenSslTlsStream {
+        fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
@@ -1909,26 +2054,43 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         let _ = admin_conn.query_simple(&seed)?;
     }
 
-    let connect_verified = |role: RuntimeRole| -> Result<VerifiedRoleConnection<_>, PgStoreError> {
-        let raw = PgStreamConnection::connect_unix_socket(
-            std::path::Path::new(&socket_path),
-            role.as_str(),
-            &database,
-            "munio-live-runtime",
-            PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
-        )?;
-        VerifiedRoleConnection::establish(raw, role)
-    };
+    let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+    let connect_verified =
+        |role: RuntimeRole| -> Result<VerifiedCatalogConnection<_>, PgStoreError> {
+            let raw = PgStreamConnection::connect_unix_socket(
+                std::path::Path::new(&socket_path),
+                role.as_str(),
+                &database,
+                "munio-live-runtime",
+                PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
+            )?;
+            let role_conn = VerifiedRoleConnection::establish(raw, role)?;
+            VerifiedCatalogConnection::verify(
+                role_conn,
+                &tables,
+                RuntimeRole::TENANT_RUNTIME_ROLES,
+                &[],
+            )
+        };
 
     // 1. Live PostgreSQL catalog RLS verification using verified non-owner `munio_app` connection.
-    let mut catalog_conn = connect_verified(RuntimeRole::App)?;
-    let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+    let mut role_conn = VerifiedRoleConnection::establish(
+        PgStreamConnection::connect_unix_socket(
+            std::path::Path::new(&socket_path),
+            RuntimeRole::App.as_str(),
+            &database,
+            "munio-live-catalog",
+            PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
+        )?,
+        RuntimeRole::App,
+    )?;
     verify_installed_catalog_rls_posture(
-        &mut catalog_conn,
+        &mut role_conn,
         &tables,
         RuntimeRole::TENANT_RUNTIME_ROLES,
         &[],
     )?;
+    drop(role_conn);
 
     let mut clean_pids = BTreeSet::new();
     let mut clean_journal: Vec<GuardJournalEntry> = Vec::new();
@@ -2089,15 +2251,12 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
             salt_bytes(0x84),
         )?,
     )?;
-    ob_app.enqueue(&OutboxEventRecord {
+    ob_app.enqueue(&NewOutboxEvent {
         tenant_id: ta.clone(),
         event_id: "live-evt-1".to_owned(),
         event_kind: "policy.applied".to_owned(),
         payload_digest: sha512(0x41).to_hex(),
-        status: "pending".to_owned(),
         expires_at_unix_secs: 500,
-        claimed_by: None,
-        lease_expires_at_unix_secs: None,
     })?;
     clean_journal.extend(ob_app.drain_journal()?);
 
@@ -2244,11 +2403,19 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
                 matched_logs.clear();
                 mu001_log_count = 0;
                 for line in contents.lines() {
-                    if let Some(rec) = parse_guard_log_line(line) {
-                        if clean_pids.contains(&rec.backend_pid) {
-                            matched_logs.push(rec);
-                        } else if rec.backend_pid == mu001_pid {
-                            mu001_log_count += 1;
+                    match classify_guard_log_line(line) {
+                        GuardLogParseOutcome::Ignored => {}
+                        GuardLogParseOutcome::GuardRecord(rec) => {
+                            if clean_pids.contains(&rec.backend_pid) {
+                                matched_logs.push(rec);
+                            } else if rec.backend_pid == mu001_pid {
+                                mu001_log_count += 1;
+                            }
+                        }
+                        GuardLogParseOutcome::Malformed(reason) => {
+                            return Err(PgStoreError::WireProtocol(format!(
+                                "malformed munio_guc_guard log line in {log_path}: {reason}"
+                            )));
                         }
                     }
                 }
@@ -2295,7 +2462,12 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
 
             let tls_stream = OpenSslTlsStream::connect(&tls_addr, &ca_path)?;
             let mut tls_conn = PgStreamConnection::from_verified_tls_stream(
-                VerifiedTlsSession::new(tls_stream, Some(end_point)),
+                VerifiedTlsSession::from_connector_attestation(
+                    tls_stream,
+                    "localhost",
+                    false,
+                    Some(end_point),
+                )?,
                 RuntimeRole::App.as_str(),
                 &database,
                 "munio-live-tls-plus",
@@ -2315,7 +2487,12 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
             // Tampered `tls-server-end-point` bytes must be rejected by live PostgreSQL.
             let bad_stream = OpenSslTlsStream::connect(&tls_addr, &ca_path)?;
             let bad_res = PgStreamConnection::from_verified_tls_stream(
-                VerifiedTlsSession::new(bad_stream, Some(vec![0xFFu8; 32])),
+                VerifiedTlsSession::from_connector_attestation(
+                    bad_stream,
+                    "localhost",
+                    false,
+                    Some(vec![0xFFu8; 32]),
+                )?,
                 RuntimeRole::App.as_str(),
                 &database,
                 "munio-live-tls-plus-bad",

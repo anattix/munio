@@ -11,19 +11,21 @@
 //! - [`wire`]: Pure-Rust PostgreSQL v3.0 wire protocol codec (`#![forbid(unsafe_code)]`, zero
 //!   third-party network or SQL crates), GA-only security patch floor enforcement
 //!   (`15.20+`, `16.16+`, `17.12+`, `18.7+`, `19.0+` — prerelease tags refused), statement-pooling
-//!   probe, and [`wire::PgConnection`] / [`wire::PgStreamConnection`] (TLS-only over TCP plus
-//!   Unix domain socket support; plaintext TCP is unrepresentable).
+//!   probe, deadline-bounded blocking I/O, and [`wire::PgConnection`] / [`wire::PgStreamConnection`]
+//!   (TCP `SSLRequest` + caller-supplied [`wire::PgTlsConnector`] plus local Unix domain socket
+//!   support).
 //! - [`roles`]: Normative seven-role tenant runtime register plus pre-context `munio_resolver`,
 //!   least-privilege table-operation matrix, transitive role-membership and schema/table ownership
 //!   verification, and type-state [`roles::VerifiedRoleConnection`].
 //! - [`schema`]: Single canonical pre-`v0.1.0` schema (`munio` schema, 6 core tables, 42
 //!   per-role `TenantRlsDdl` bundles, `ResolverRlsDdl`, and length-framed `munio.munio_guc_guard`)
-//!   plus ordered static DDL admission and live PostgreSQL catalog RLS verification.
-//! - [`tenant_tx`]: Type-state [`tenant_tx::TenantTx`] requiring [`roles::VerifiedRoleConnection`],
-//!   verifying clean 8-GUC session baselines before `BEGIN`, binding all 8 canonical
-//!   `ContextGucStatement::ALL` GUCs, executing only closed [`tenant_tx::QueryTemplate`]
-//!   statements that consume `g.ok`, tracking post-binding savepoints, re-verifying all 8 GUCs
-//!   before `COMMIT`, and poisoning on drop.
+//!   plus default-deny static DDL admission, admitted DDL installation, live PostgreSQL catalog
+//!   RLS verification, and type-state [`schema::VerifiedCatalogConnection`].
+//! - [`tenant_tx`]: Type-state [`tenant_tx::TenantTx`] requiring
+//!   [`schema::VerifiedCatalogConnection`], verifying idle connection state and clean 8-GUC
+//!   session baselines before `BEGIN`, binding all 8 canonical `ContextGucStatement::ALL` GUCs,
+//!   executing only closed [`tenant_tx::QueryTemplate`] statements that consume `g.ok`, tracking
+//!   post-binding savepoints, re-verifying all 8 GUCs before `COMMIT`, and poisoning on drop.
 //! - [`guc_audit`]: Out-of-band `security.rls.guc_rebind_detected` and
 //!   `security.rls.guc_audit_coverage_lost` alerts, `pg_stat_statements` shape auditing, durable
 //!   [`guc_audit::GuardAuditSink`], PostgreSQL `RAISE LOG` line parsing, and 1-to-1 per-statement

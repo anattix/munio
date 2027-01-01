@@ -1,5 +1,5 @@
-//! PostgreSQL persistence stores built exclusively on [`TenantTx`] and posture-verified
-//! [`VerifiedRoleConnection`] instances:
+//! PostgreSQL persistence stores built exclusively on [`TenantTx`] and catalog-verified
+//! [`VerifiedCatalogConnection`] instances:
 //! - [`PgMonotonicFloorStore`] implementing [`FloorReader`] with anchor-first two-phase
 //!   verification via [`munio_kernel::trust::commit_advance`], bounded `SERIALIZABLE` retry,
 //!   idempotent anchored reconciliation, and persistent restore-admission execution fencing in
@@ -27,7 +27,8 @@ use munio_tenancy::identity::{ActionScope, ResolvedTenantContext};
 
 use crate::error::{PgStoreError, SQLSTATE_UNIQUE_VIOLATION};
 use crate::guc_audit::{GuardAuditSink, GuardJournalEntry};
-use crate::roles::{RuntimeRole, VerifiedRoleConnection};
+use crate::roles::RuntimeRole;
+use crate::schema::VerifiedCatalogConnection;
 use crate::tenant_tx::{
     MAX_GUARD_SALT_LEN, MIN_GUARD_SALT_LEN, QueryTemplate, TenantTx, TxIsolation,
 };
@@ -128,7 +129,7 @@ impl PgStoreContext {
 
     fn begin_tx<'conn, C: PgConnection>(
         &self,
-        conn: &'conn mut VerifiedRoleConnection<C>,
+        conn: &'conn mut VerifiedCatalogConnection<C>,
         isolation: TxIsolation,
         audit_sink: &'conn GuardAuditSink,
     ) -> Result<TenantTx<'conn, C>, PgStoreError> {
@@ -155,7 +156,7 @@ impl PgStoreContext {
 }
 
 fn verify_conn_role<C: PgConnection>(
-    conn: &VerifiedRoleConnection<C>,
+    conn: &VerifiedCatalogConnection<C>,
     ctx: &PgStoreContext,
 ) -> Result<(), PgStoreError> {
     if conn.role() != ctx.role() {
@@ -172,8 +173,8 @@ fn verify_conn_role<C: PgConnection>(
 }
 
 fn decode_sha512_hex(raw: &str) -> Result<Sha512Digest, PgStoreError> {
-    Sha512Digest::from_hex(raw).map_err(|err| {
-        PgStoreError::WireProtocol(format!("invalid SHA-512 hex digest `{raw}`: {err}"))
+    Sha512Digest::from_hex(raw).map_err(|_| {
+        PgStoreError::WireProtocol("invalid SHA-512 hex digest column value".to_owned())
     })
 }
 
@@ -181,9 +182,9 @@ fn parse_pg_bool(raw: &str) -> Result<bool, PgStoreError> {
     match raw {
         "t" | "true" | "TRUE" | "1" => Ok(true),
         "f" | "false" | "FALSE" | "0" => Ok(false),
-        other => Err(PgStoreError::WireProtocol(format!(
-            "invalid boolean column value `{other}`"
-        ))),
+        _ => Err(PgStoreError::WireProtocol(
+            "invalid boolean column value".to_owned(),
+        )),
     }
 }
 
@@ -192,7 +193,7 @@ fn lock_conn<C>(mutex: &Mutex<C>) -> Result<std::sync::MutexGuard<'_, C>, PgStor
 }
 
 fn run_in_tx<C, T, F>(
-    conn_mutex: &Mutex<VerifiedRoleConnection<C>>,
+    conn_mutex: &Mutex<VerifiedCatalogConnection<C>>,
     ctx: &PgStoreContext,
     isolation: TxIsolation,
     audit_sink: &GuardAuditSink,
@@ -247,19 +248,19 @@ pub struct RestoreFenceState {
 /// `SERIALIZABLE` retry, idempotent anchored reconciliation, and persistent restore-admission
 /// execution fencing.
 pub struct PgMonotonicFloorStore<C: PgConnection> {
-    conn: Mutex<VerifiedRoleConnection<C>>,
+    conn: Mutex<VerifiedCatalogConnection<C>>,
     ctx: PgStoreContext,
     audit_sink: GuardAuditSink,
 }
 
 impl<C: PgConnection> PgMonotonicFloorStore<C> {
-    /// Construct a new [`PgMonotonicFloorStore`] bound to a posture-verified `conn` and `ctx`.
+    /// Construct a new [`PgMonotonicFloorStore`] bound to a catalog-verified `conn` and `ctx`.
     ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::RolePostureViolation`] if `conn.role() != ctx.role()`.
     pub fn try_new(
-        conn: VerifiedRoleConnection<C>,
+        conn: VerifiedCatalogConnection<C>,
         ctx: PgStoreContext,
     ) -> Result<Self, PgStoreError> {
         verify_conn_role(&conn, &ctx)?;
@@ -710,8 +711,8 @@ fn list_receipts_page_in_tx<C: PgConnection>(
     let mut last_seq: Option<u64> = None;
     for row in &res.rows {
         let seq = row.get_u64(0)?;
-        let receipt_id = ReceiptId::parse(row.get_str(1)?).map_err(|err| {
-            PgStoreError::WireProtocol(format!("invalid persisted receipt_id: {err}"))
+        let receipt_id = ReceiptId::parse(row.get_str(1)?).map_err(|_| {
+            PgStoreError::WireProtocol("invalid persisted receipt_id column value".to_owned())
         })?;
         let floor_epoch = row.get_u64(2)?;
         let payload_digest = decode_sha512_hex(row.get_str(3)?)?;
@@ -733,19 +734,19 @@ fn list_receipts_page_in_tx<C: PgConnection>(
 
 /// PostgreSQL tenant-scoped durable idempotent receipt store built on [`TenantTx`].
 pub struct PgDurableReceiptStore<C: PgConnection> {
-    conn: Mutex<VerifiedRoleConnection<C>>,
+    conn: Mutex<VerifiedCatalogConnection<C>>,
     ctx: PgStoreContext,
     audit_sink: GuardAuditSink,
 }
 
 impl<C: PgConnection> PgDurableReceiptStore<C> {
-    /// Construct a new [`PgDurableReceiptStore`] bound to a posture-verified `conn` and `ctx`.
+    /// Construct a new [`PgDurableReceiptStore`] bound to a catalog-verified `conn` and `ctx`.
     ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::RolePostureViolation`] if `conn.role() != ctx.role()`.
     pub fn try_new(
-        conn: VerifiedRoleConnection<C>,
+        conn: VerifiedCatalogConnection<C>,
         ctx: PgStoreContext,
     ) -> Result<Self, PgStoreError> {
         verify_conn_role(&conn, &ctx)?;
@@ -915,6 +916,61 @@ impl<C: PgConnection> DurableReceiptStore for PgDurableReceiptStore<C> {
     }
 }
 
+/// Closed delivery lifecycle state of a transactional outbox event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxEventStatus {
+    /// Queued for worker claim (`status = 'pending'`).
+    Pending,
+    /// Leased to a worker (`status = 'claimed'`).
+    Claimed,
+    /// Acknowledged delivered (`status = 'delivered'`).
+    Delivered,
+}
+
+impl OutboxEventStatus {
+    /// Canonical PostgreSQL text literal stored in `munio.outbox_events.status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Claimed => "claimed",
+            Self::Delivered => "delivered",
+        }
+    }
+
+    /// Parse a canonical PostgreSQL `munio.outbox_events.status` column value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::WireProtocol`] if the persisted status is unrecognized.
+    pub fn parse(raw: &str) -> Result<Self, PgStoreError> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "claimed" => Ok(Self::Claimed),
+            "delivered" => Ok(Self::Delivered),
+            _ => Err(PgStoreError::WireProtocol(
+                "invalid outbox_events.status column value".to_owned(),
+            )),
+        }
+    }
+}
+
+/// Input payload for enqueueing a new transactional outbox event (always persisted with
+/// `status = 'pending'`, `claimed_by = NULL`, and `lease_expires_at_unix_secs = NULL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOutboxEvent {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Stable event identifier within the tenant.
+    pub event_id: String,
+    /// Domain event kind name.
+    pub event_kind: String,
+    /// Canonical payload digest hex string.
+    pub payload_digest: String,
+    /// Retention expiry Unix timestamp in seconds.
+    pub expires_at_unix_secs: i64,
+}
+
 /// Transactional outbox event persisted in `munio.outbox_events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEventRecord {
@@ -926,8 +982,8 @@ pub struct OutboxEventRecord {
     pub event_kind: String,
     /// Canonical payload digest hex string.
     pub payload_digest: String,
-    /// Delivery status (`pending`, `claimed`, or `delivered`).
-    pub status: String,
+    /// Delivery status ([`OutboxEventStatus`]).
+    pub status: OutboxEventStatus,
     /// Retention expiry Unix timestamp in seconds.
     pub expires_at_unix_secs: i64,
     /// Worker identifier holding the active lease, if claimed.
@@ -940,19 +996,19 @@ pub struct OutboxEventRecord {
 /// `munio_worker_outbox` atomically leases and marks delivered, `munio_worker_retention` purges
 /// expired entries).
 pub struct PgOutboxStore<C: PgConnection> {
-    conn: Mutex<VerifiedRoleConnection<C>>,
+    conn: Mutex<VerifiedCatalogConnection<C>>,
     ctx: PgStoreContext,
     audit_sink: GuardAuditSink,
 }
 
 impl<C: PgConnection> PgOutboxStore<C> {
-    /// Construct a new [`PgOutboxStore`] bound to a posture-verified `conn` and `ctx`.
+    /// Construct a new [`PgOutboxStore`] bound to a catalog-verified `conn` and `ctx`.
     ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::RolePostureViolation`] if `conn.role() != ctx.role()`.
     pub fn try_new(
-        conn: VerifiedRoleConnection<C>,
+        conn: VerifiedCatalogConnection<C>,
         ctx: PgStoreContext,
     ) -> Result<Self, PgStoreError> {
         verify_conn_role(&conn, &ctx)?;
@@ -978,16 +1034,22 @@ impl<C: PgConnection> PgOutboxStore<C> {
         self.audit_sink.drain()
     }
 
-    /// Enqueue a new outbox event inside a [`TenantTx`].
+    /// Enqueue a new outbox event inside a [`TenantTx`]. The database insert always sets
+    /// `status = 'pending'`, `claimed_by = NULL`, and `lease_expires_at_unix_secs = NULL`.
     ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::InvalidInput`], [`PgStoreError::RoleOperationDenied`], or a storage
     /// error.
-    pub fn enqueue(&mut self, event: &OutboxEventRecord) -> Result<(), PgStoreError> {
-        if &event.tenant_id != self.ctx.tenant_id() || event.event_id.is_empty() {
+    pub fn enqueue(&mut self, event: &NewOutboxEvent) -> Result<(), PgStoreError> {
+        if &event.tenant_id != self.ctx.tenant_id()
+            || event.event_id.is_empty()
+            || event.event_kind.is_empty()
+            || event.payload_digest.is_empty()
+        {
             return Err(PgStoreError::InvalidInput(
-                "invalid outbox event tenant_id or empty event_id".to_owned(),
+                "invalid outbox event tenant_id or empty event_id/event_kind/payload_digest"
+                    .to_owned(),
             ));
         }
         run_in_tx(
@@ -1004,7 +1066,6 @@ impl<C: PgConnection> PgOutboxStore<C> {
                         Some(event.event_id.as_str()),
                         Some(event.event_kind.as_str()),
                         Some(event.payload_digest.as_str()),
-                        Some(event.status.as_str()),
                         Some(exp.as_str()),
                     ],
                 )?;
@@ -1059,18 +1120,18 @@ impl<C: PgConnection> PgOutboxStore<C> {
                 )?;
                 let mut out = Vec::with_capacity(res.rows.len());
                 for row in &res.rows {
-                    let exp_raw = row.get_str(4)?;
-                    let expires_at_unix_secs = exp_raw.parse::<i64>().map_err(|err| {
-                        PgStoreError::WireProtocol(format!(
-                            "invalid expires_at_unix_secs `{exp_raw}`: {err}"
-                        ))
+                    let status = OutboxEventStatus::parse(row.get_str(3)?)?;
+                    let expires_at_unix_secs = row.get_str(4)?.parse::<i64>().map_err(|_| {
+                        PgStoreError::WireProtocol(
+                            "invalid expires_at_unix_secs column value".to_owned(),
+                        )
                     })?;
                     let claimed_by = row.get_opt_str(5)?.map(str::to_owned);
                     let lease_expires_at_unix_secs = match row.get_opt_str(6)? {
-                        Some(raw) => Some(raw.parse::<i64>().map_err(|err| {
-                            PgStoreError::WireProtocol(format!(
-                                "invalid lease_expires_at_unix_secs `{raw}`: {err}"
-                            ))
+                        Some(raw) => Some(raw.parse::<i64>().map_err(|_| {
+                            PgStoreError::WireProtocol(
+                                "invalid lease_expires_at_unix_secs column value".to_owned(),
+                            )
                         })?),
                         None => None,
                     };
@@ -1079,7 +1140,7 @@ impl<C: PgConnection> PgOutboxStore<C> {
                         event_id: row.get_str(0)?.to_owned(),
                         event_kind: row.get_str(1)?.to_owned(),
                         payload_digest: row.get_str(2)?.to_owned(),
-                        status: row.get_str(3)?.to_owned(),
+                        status,
                         expires_at_unix_secs,
                         claimed_by,
                         lease_expires_at_unix_secs,
@@ -1167,19 +1228,19 @@ pub struct IdempotencyOutcomeRecord {
 
 /// PostgreSQL idempotency ledger store built on [`TenantTx`].
 pub struct PgIdempotencyStore<C: PgConnection> {
-    conn: Mutex<VerifiedRoleConnection<C>>,
+    conn: Mutex<VerifiedCatalogConnection<C>>,
     ctx: PgStoreContext,
     audit_sink: GuardAuditSink,
 }
 
 impl<C: PgConnection> PgIdempotencyStore<C> {
-    /// Construct a new [`PgIdempotencyStore`] bound to a posture-verified `conn` and `ctx`.
+    /// Construct a new [`PgIdempotencyStore`] bound to a catalog-verified `conn` and `ctx`.
     ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::RolePostureViolation`] if `conn.role() != ctx.role()`.
     pub fn try_new(
-        conn: VerifiedRoleConnection<C>,
+        conn: VerifiedCatalogConnection<C>,
         ctx: PgStoreContext,
     ) -> Result<Self, PgStoreError> {
         verify_conn_role(&conn, &ctx)?;
@@ -1304,7 +1365,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::wire::{ConnectionHealth, PgRow, PgServerVersion, QueryResult};
+    use crate::roles::VerifiedRoleConnection;
+    use crate::wire::{ConnectionHealth, PgRow, PgServerVersion, PgTransactionStatus, QueryResult};
 
     struct StubVerifier;
     impl IdentityVerifier for StubVerifier {
@@ -1382,8 +1444,8 @@ mod tests {
         fn with_results(
             role: RuntimeRole,
             template_results: Vec<Result<QueryResult, PgStoreError>>,
-        ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
-            VerifiedRoleConnection::establish(
+        ) -> Result<VerifiedCatalogConnection<Self>, PgStoreError> {
+            let role_verified = VerifiedRoleConnection::establish(
                 Self {
                     role,
                     health: ConnectionHealth::Healthy,
@@ -1393,13 +1455,22 @@ mod tests {
                     template_results,
                 },
                 role,
-            )
+            )?;
+            VerifiedCatalogConnection::verify(role_verified, &[], &[], &[])
         }
     }
 
     impl PgConnection for MiniPgConn {
         fn health(&self) -> ConnectionHealth {
             self.health
+        }
+
+        fn transaction_status(&self) -> PgTransactionStatus {
+            if self.in_tx {
+                PgTransactionStatus::InTransaction
+            } else {
+                PgTransactionStatus::Idle
+            }
         }
 
         fn mark_poisoned(&mut self) {
@@ -1409,17 +1480,6 @@ mod tests {
         fn query_simple(&mut self, sql: &str) -> Result<QueryResult, PgStoreError> {
             if self.health == ConnectionHealth::Poisoned {
                 return Err(PgStoreError::ConnectionPoisoned);
-            }
-            if sql
-                == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
-            {
-                return Ok(QueryResult {
-                    rows: vec![PgRow::new(vec![
-                        Some("404".to_owned()),
-                        Some("3/5001".to_owned()),
-                    ])],
-                    command_tag: "SELECT 1".to_owned(),
-                });
             }
             if sql == RuntimeRole::posture_check_sql() {
                 let r = self.role.as_str().to_owned();
@@ -1448,6 +1508,23 @@ mod tests {
             if sql == RuntimeRole::ownership_check_sql() {
                 return Ok(QueryResult {
                     rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                    command_tag: "SELECT 1".to_owned(),
+                });
+            }
+            if sql.contains("FROM pg_catalog.pg_class c")
+                || sql.contains("FROM pg_catalog.pg_policy p")
+                || (sql.contains("FROM pg_catalog.pg_proc p") && sql.contains("p.prosecdef"))
+            {
+                return Ok(QueryResult::default());
+            }
+            if sql
+                == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
+            {
+                return Ok(QueryResult {
+                    rows: vec![PgRow::new(vec![
+                        Some("404".to_owned()),
+                        Some("3/5001".to_owned()),
+                    ])],
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
@@ -1604,7 +1681,33 @@ mod tests {
         );
         assert!(parse_pg_bool("t")?);
         assert!(!parse_pg_bool("f")?);
-        assert!(parse_pg_bool("maybe").is_err());
+        let bool_err = parse_pg_bool("secret-bool-value");
+        assert!(
+            matches!(bool_err, Err(PgStoreError::WireProtocol(ref m)) if !m.contains("secret-bool-value"))
+        );
+        let hex_err = decode_sha512_hex("secret-digest-value");
+        assert!(
+            matches!(hex_err, Err(PgStoreError::WireProtocol(ref m)) if !m.contains("secret-digest-value"))
+        );
+        assert_eq!(OutboxEventStatus::Pending.as_str(), "pending");
+        assert_eq!(OutboxEventStatus::Claimed.as_str(), "claimed");
+        assert_eq!(OutboxEventStatus::Delivered.as_str(), "delivered");
+        assert_eq!(
+            OutboxEventStatus::parse("pending")?,
+            OutboxEventStatus::Pending
+        );
+        assert_eq!(
+            OutboxEventStatus::parse("claimed")?,
+            OutboxEventStatus::Claimed
+        );
+        assert_eq!(
+            OutboxEventStatus::parse("delivered")?,
+            OutboxEventStatus::Delivered
+        );
+        let bad_status = OutboxEventStatus::parse("secret-status");
+        assert!(
+            matches!(bad_status, Err(PgStoreError::WireProtocol(ref m)) if !m.contains("secret-status"))
+        );
         assert!(matches!(
             map_floor_write_err(PgStoreError::ServerError {
                 sqlstate: SQLSTATE_UNIQUE_VIOLATION.to_owned(),
@@ -1798,15 +1901,32 @@ mod tests {
             outbox_ctx.clone(),
         )?;
         assert!(matches!(
-            outbox.enqueue(&OutboxEventRecord {
+            outbox.enqueue(&NewOutboxEvent {
                 tenant_id: other_tenant.clone(),
                 event_id: "ev-1".to_owned(),
                 event_kind: "k".to_owned(),
                 payload_digest: "d".to_owned(),
-                status: "pending".to_owned(),
                 expires_at_unix_secs: 100,
-                claimed_by: None,
-                lease_expires_at_unix_secs: None,
+            }),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            outbox.enqueue(&NewOutboxEvent {
+                tenant_id: ctx.tenant_id().clone(),
+                event_id: "ev-1".to_owned(),
+                event_kind: String::new(),
+                payload_digest: "d".to_owned(),
+                expires_at_unix_secs: 100,
+            }),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            outbox.enqueue(&NewOutboxEvent {
+                tenant_id: ctx.tenant_id().clone(),
+                event_id: "ev-1".to_owned(),
+                event_kind: "k".to_owned(),
+                payload_digest: String::new(),
+                expires_at_unix_secs: 100,
             }),
             Err(PgStoreError::InvalidInput(_))
         ));

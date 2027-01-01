@@ -13,10 +13,9 @@ use munio_tenancy::identity::{ActionScope, ResolvedTenantContext};
 
 use crate::error::{PgStoreError, SQLSTATE_GUC_GUARD_MISMATCH, SQLSTATE_SERIALIZATION_FAILURE};
 use crate::guc_audit::{GuardAuditSink, GuardJournalEntry, GucRebindAlert};
-use crate::roles::{
-    CoreTable, RoleOperation, RuntimeRole, VerifiedRoleConnection, is_role_operation_admitted,
-};
-use crate::wire::{ConnectionHealth, PgConnection, QueryResult};
+use crate::roles::{CoreTable, RoleOperation, RuntimeRole, is_role_operation_admitted};
+use crate::schema::{SqlToken, VerifiedCatalogConnection, lex_sql_script};
+use crate::wire::{ConnectionHealth, PgConnection, PgTransactionStatus, QueryResult};
 
 /// Minimum required guard salt length in bytes (`16` bytes / 128 bits).
 pub const MIN_GUARD_SALT_LEN: usize = 16;
@@ -229,9 +228,9 @@ impl QueryTemplate {
             | Self::UpdateTenantLifecycle => 3,
             Self::InsertReceipt => 4,
             Self::UpsertRestoreFence
+            | Self::InsertOutboxEvent
             | Self::ClaimPendingOutboxEvents
             | Self::InsertIdempotencyOutcome => 5,
-            Self::InsertOutboxEvent => 6,
         }
     }
 
@@ -292,8 +291,8 @@ impl QueryTemplate {
             Self::InsertOutboxEvent => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  INSERT INTO \"munio\".\"outbox_events\" \
-                 (tenant_id, event_id, event_kind, payload_digest, status, expires_at_unix_secs) \
-                 SELECT $6::uuid, $7, $8, $9, $10, $11::bigint FROM g WHERE g.ok"
+                 (tenant_id, event_id, event_kind, payload_digest, status, claimed_by, lease_expires_at_unix_secs, expires_at_unix_secs) \
+                 SELECT $6::uuid, $7, $8, $9, 'pending', NULL, NULL, $10::bigint FROM g WHERE g.ok"
             }
             Self::ClaimPendingOutboxEvents => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok), \
@@ -358,53 +357,57 @@ impl QueryTemplate {
 /// Reject SQL containing forbidden cross-transaction session-state carriers (`SET SESSION`,
 /// `LISTEN`, `WITH HOLD`, `CREATE TEMP` / `CREATE TEMPORARY`, or session-scoped advisory locks).
 ///
+/// Uses the PostgreSQL SQL lexer (`lex_sql_script`) so comments, quoted identifiers,
+/// `U&"..."` Unicode-escaped identifiers, and spaced schema qualifiers (`pg_catalog . ...`)
+/// cannot evade detection, while benign string literals do not cause false positives. Fails
+/// closed on unlexable SQL.
+///
 /// # Errors
 ///
-/// Returns [`PgStoreError::ForbiddenSessionCarrier`] if any forbidden carrier is detected.
+/// Returns [`PgStoreError::ForbiddenSessionCarrier`] if any forbidden carrier is detected or if
+/// `sql` cannot be lexed cleanly.
 pub fn reject_forbidden_session_carrier(sql: &str) -> Result<(), PgStoreError> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    for ch in sql.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-            cur.push(ch.to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            tokens.push(core::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
+    let statements =
+        lex_sql_script(sql).map_err(|_| PgStoreError::ForbiddenSessionCarrier("unlexable SQL"))?;
 
-    for (idx, tok) in tokens.iter().enumerate() {
-        let next = tokens.get(idx + 1).map(String::as_str);
-        if tok == "listen" {
-            return Err(PgStoreError::ForbiddenSessionCarrier("LISTEN"));
-        }
-        if tok == "set" && next == Some("session") {
-            return Err(PgStoreError::ForbiddenSessionCarrier("SET SESSION"));
-        }
-        if tok == "with" && next == Some("hold") {
-            return Err(PgStoreError::ForbiddenSessionCarrier("WITH HOLD"));
-        }
-        if tok == "create" && matches!(next, Some("temp" | "temporary")) {
-            return Err(PgStoreError::ForbiddenSessionCarrier("TEMP TABLE"));
-        }
-        if matches!(
-            tok.as_str(),
-            "pg_advisory_lock"
-                | "pg_advisory_lock_shared"
-                | "pg_try_advisory_lock"
-                | "pg_try_advisory_lock_shared"
-                | "pg_advisory_unlock"
-                | "pg_advisory_unlock_shared"
-                | "pg_advisory_unlock_all"
-        ) || tok.ends_with(".pg_advisory_lock")
-            || tok.ends_with(".pg_try_advisory_lock")
-            || tok.ends_with(".pg_advisory_unlock")
-        {
-            return Err(PgStoreError::ForbiddenSessionCarrier(
-                "session advisory lock",
-            ));
+    for stmt in &statements {
+        for (idx, tok) in stmt.iter().enumerate() {
+            let ident = match tok {
+                SqlToken::Word(w) | SqlToken::QuotedIdent(w) => w.to_ascii_lowercase(),
+                SqlToken::StringLit(_) | SqlToken::DollarString(_) | SqlToken::Punct(_) => {
+                    continue;
+                }
+            };
+            let next_ident = stmt.get(idx + 1).and_then(|t| match t {
+                SqlToken::Word(w) | SqlToken::QuotedIdent(w) => Some(w.to_ascii_lowercase()),
+                SqlToken::StringLit(_) | SqlToken::DollarString(_) | SqlToken::Punct(_) => None,
+            });
+            if ident == "listen" {
+                return Err(PgStoreError::ForbiddenSessionCarrier("LISTEN"));
+            }
+            if ident == "set" && next_ident.as_deref() == Some("session") {
+                return Err(PgStoreError::ForbiddenSessionCarrier("SET SESSION"));
+            }
+            if ident == "with" && next_ident.as_deref() == Some("hold") {
+                return Err(PgStoreError::ForbiddenSessionCarrier("WITH HOLD"));
+            }
+            if ident == "create" && matches!(next_ident.as_deref(), Some("temp" | "temporary")) {
+                return Err(PgStoreError::ForbiddenSessionCarrier("TEMP TABLE"));
+            }
+            if matches!(
+                ident.as_str(),
+                "pg_advisory_lock"
+                    | "pg_advisory_lock_shared"
+                    | "pg_try_advisory_lock"
+                    | "pg_try_advisory_lock_shared"
+                    | "pg_advisory_unlock"
+                    | "pg_advisory_unlock_shared"
+                    | "pg_advisory_unlock_all"
+            ) {
+                return Err(PgStoreError::ForbiddenSessionCarrier(
+                    "session advisory lock",
+                ));
+            }
         }
     }
     Ok(())
@@ -583,11 +586,12 @@ pub fn pre_commit_guc_reread_sql() -> String {
     format!("SELECT {}", cols.join(", "))
 }
 
-/// Type-state PostgreSQL transaction bound to a verified [`VerifiedRoleConnection`] and
+/// Type-state PostgreSQL transaction bound to a verified [`VerifiedCatalogConnection`] and
 /// [`ResolvedTenantContext`].
 ///
 /// Guarantees:
-/// 1. Only a posture-verified [`VerifiedRoleConnection`] can open a [`TenantTx`].
+/// 1. Only a role- and catalog-verified [`VerifiedCatalogConnection`] in
+///    [`PgTransactionStatus::Idle`] state can open a [`TenantTx`].
 /// 2. Session baseline across ALL 8 canonical `munio.*` GUCs is verified empty (`NULL` or `''`)
 ///    before `BEGIN`.
 /// 3. All 8 canonical GUCs from [`ContextGucStatement::ALL`] are bound via fixed transaction-local
@@ -603,7 +607,7 @@ pub fn pre_commit_guc_reread_sql() -> String {
 ///    permanently poisons the underlying connection so cancelled or abandoned transactions never
 ///    leak state.
 pub struct TenantTx<'conn, C: PgConnection> {
-    conn: &'conn mut VerifiedRoleConnection<C>,
+    conn: &'conn mut VerifiedCatalogConnection<C>,
     role: RuntimeRole,
     tenant_id: TenantId,
     tx_backend_pid: u32,
@@ -620,7 +624,7 @@ pub struct TenantTx<'conn, C: PgConnection> {
 
 impl<'conn, C: PgConnection> TenantTx<'conn, C> {
     /// Open a tenant-scoped PostgreSQL transaction bound to `context` for `(action, target_org_unit)`
-    /// on a posture-verified `conn` under `isolation`.
+    /// on a catalog-verified `conn` under `isolation`.
     ///
     /// # Errors
     ///
@@ -632,9 +636,9 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
     /// - [`PgStoreError::NonEmptySessionBaseline`] if ANY of the 8 canonical `munio.*` GUCs is
     ///   non-empty before `BEGIN` (poisons `conn`).
     /// - [`PgStoreError::ServerError`] / [`PgStoreError::TransportIo`] / [`PgStoreError::WireProtocol`]
-    ///   if transaction startup or GUC binding fails (poisons `conn`).
+    ///   if `conn` is not idle or transaction startup / GUC binding fails (poisons `conn`).
     pub fn begin(
-        conn: &'conn mut VerifiedRoleConnection<C>,
+        conn: &'conn mut VerifiedCatalogConnection<C>,
         context: &ResolvedTenantContext,
         action: &ActionScope,
         target_org_unit: Option<&OrgUnitId>,
@@ -659,7 +663,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
     ///
     /// Returns the same errors as [`Self::begin`].
     pub fn begin_with_audit_sink(
-        conn: &'conn mut VerifiedRoleConnection<C>,
+        conn: &'conn mut VerifiedCatalogConnection<C>,
         context: &ResolvedTenantContext,
         action: &ActionScope,
         target_org_unit: Option<&OrgUnitId>,
@@ -697,6 +701,13 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         let context_digest_hex = compute_salted_context_digest(&guard_salt_hex, &bindings)?;
 
         let raw = conn.conn_mut();
+        if raw.transaction_status() != PgTransactionStatus::Idle {
+            raw.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(
+                "TenantTx::begin requires an idle connection outside any transaction block"
+                    .to_owned(),
+            ));
+        }
 
         // Baseline check BEFORE BEGIN: ALL 8 canonical `munio.*` GUCs must be NULL or empty.
         let baseline_sql = pre_commit_guc_reread_sql();
@@ -1253,10 +1264,14 @@ mod tests {
             "SELECT 1; LISTEN",
             "LISTEN tenant_events",
             "SET SESSION work_mem = '8MB'",
+            "SET /* comment */ SESSION work_mem = '8MB'",
             "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
             "CREATE TEMP TABLE scratch (id int)",
             "CREATE TEMPORARY TABLE scratch (id int)",
             "SELECT pg_advisory_lock(42)",
+            "SELECT \"pg_advisory_lock\"(42)",
+            "SELECT U&\"pg_advisory_\\006Cock\"(42)",
+            "SELECT pg_catalog . pg_advisory_lock(42)",
             "SELECT pg_advisory_lock_shared(42)",
             "SELECT pg_try_advisory_lock(42)",
             "SELECT pg_try_advisory_lock_shared(42)",
@@ -1266,6 +1281,7 @@ mod tests {
             "SELECT pg_catalog.pg_advisory_lock(42)",
             "SELECT pg_catalog.pg_try_advisory_lock(42)",
             "SELECT pg_catalog.pg_advisory_unlock(42)",
+            "SELECT 'unterminated",
         ] {
             assert!(
                 matches!(
@@ -1278,6 +1294,7 @@ mod tests {
 
         assert!(reject_forbidden_session_carrier("SELECT pg_advisory_xact_lock(42)").is_ok());
         assert!(reject_forbidden_session_carrier("SELECT 1").is_ok());
+        assert!(reject_forbidden_session_carrier("SELECT 'LISTEN pg_advisory_lock'").is_ok());
         assert!(
             reject_forbidden_session_carrier("CREATE INDEX idx ON munio.tenants (tenant_id)")
                 .is_ok()
@@ -1364,6 +1381,7 @@ mod tests {
     struct ScriptConn {
         role: RuntimeRole,
         health: ConnectionHealth,
+        tx_status: PgTransactionStatus,
         reject_poisoned_wire_calls: bool,
         pid_responses: Vec<Result<QueryResult, PgStoreError>>,
         simple: Vec<Result<QueryResult, PgStoreError>>,
@@ -1379,6 +1397,7 @@ mod tests {
             Self {
                 role,
                 health: ConnectionHealth::Healthy,
+                tx_status: PgTransactionStatus::Idle,
                 reject_poisoned_wire_calls: true,
                 pid_responses: Vec::new(),
                 simple,
@@ -1390,6 +1409,10 @@ mod tests {
     impl PgConnection for ScriptConn {
         fn health(&self) -> ConnectionHealth {
             self.health
+        }
+
+        fn transaction_status(&self) -> PgTransactionStatus {
+            self.tx_status
         }
 
         fn mark_poisoned(&mut self) {
@@ -1405,17 +1428,6 @@ mod tests {
                         "unexpected wire call on poisoned connection".to_owned(),
                     ))
                 };
-            }
-            if sql
-                == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
-            {
-                return Ok(QueryResult {
-                    rows: vec![PgRow::new(vec![
-                        Some("707".to_owned()),
-                        Some("3/5001".to_owned()),
-                    ])],
-                    command_tag: "SELECT 1".to_owned(),
-                });
             }
             if sql == RuntimeRole::posture_check_sql() {
                 let r = self.role.as_str().to_owned();
@@ -1444,6 +1456,23 @@ mod tests {
             if sql == RuntimeRole::ownership_check_sql() {
                 return Ok(QueryResult {
                     rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                    command_tag: "SELECT 1".to_owned(),
+                });
+            }
+            if sql.contains("FROM pg_catalog.pg_class c")
+                || sql.contains("FROM pg_catalog.pg_policy p")
+                || (sql.contains("FROM pg_catalog.pg_proc p") && sql.contains("p.prosecdef"))
+            {
+                return Ok(QueryResult::default());
+            }
+            if sql
+                == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
+            {
+                return Ok(QueryResult {
+                    rows: vec![PgRow::new(vec![
+                        Some("707".to_owned()),
+                        Some("3/5001".to_owned()),
+                    ])],
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
@@ -1499,13 +1528,17 @@ mod tests {
         role: RuntimeRole,
         simple: Vec<Result<QueryResult, PgStoreError>>,
         params: Vec<Result<QueryResult, PgStoreError>>,
-    ) -> Result<VerifiedRoleConnection<ScriptConn>, PgStoreError> {
+    ) -> Result<VerifiedCatalogConnection<ScriptConn>, PgStoreError> {
         let mut full_simple = vec![
             Ok(QueryResult::default()), // BEGIN (pool probe)
             Ok(QueryResult::default()), // ROLLBACK (pool probe)
         ];
         full_simple.extend(simple);
-        VerifiedRoleConnection::establish(ScriptConn::new(role, full_simple, params), role)
+        let role_verified = crate::roles::VerifiedRoleConnection::establish(
+            ScriptConn::new(role, full_simple, params),
+            role,
+        )?;
+        VerifiedCatalogConnection::verify(role_verified, &[], &[], &[])
     }
 
     fn empty_baseline_result() -> Result<QueryResult, PgStoreError> {
@@ -1613,6 +1646,22 @@ mod tests {
             ),
             Err(PgStoreError::ConnectionPoisoned)
         ));
+
+        // 1b. Non-idle connection refused and poisoned before touching baseline or BEGIN.
+        let mut non_idle = verify_script(RuntimeRole::App, vec![], vec![])?;
+        non_idle.conn_mut().tx_status = PgTransactionStatus::InTransaction;
+        assert!(matches!(
+            TenantTx::begin(
+                &mut non_idle,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            ),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert_eq!(non_idle.health(), ConnectionHealth::Poisoned);
 
         // 2. Non-tenant role refused.
         let mut resolver_conn = verify_script(RuntimeRole::Resolver, vec![], vec![])?;
