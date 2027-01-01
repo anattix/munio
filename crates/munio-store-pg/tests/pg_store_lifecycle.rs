@@ -1772,6 +1772,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
                     "s_client",
                     "-quiet",
                     "-no_ign_eof",
+                    "-nocommands",
                     "-connect",
                     addr,
                     "-starttls",
