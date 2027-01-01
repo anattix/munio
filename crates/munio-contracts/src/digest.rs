@@ -542,6 +542,16 @@ pub const CAS_NODE_SHA512_DIGEST_PROFILE: &str = "munio:cas:node:sha512:v1";
 /// Domain-separation prefix for chunked CAS protocol Merkle interior-node SHA-512 digests.
 pub const DOMAIN_CAS_NODE_SHA512: &[u8] = b"munio:cas:node:sha512:v1\0";
 
+/// Canonical profile identifier for canonical MCJ-1 SSH fixed-adapter response evidence SHA-512
+/// digests (domain tag without trailing NUL).
+pub const SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE: &str =
+    "munio:connector-ssh:adapter-evidence:mcj1:sha512:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 SSH fixed-adapter response evidence SHA-512
+/// digests.
+pub const DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512: &[u8] =
+    b"munio:connector-ssh:adapter-evidence:mcj1:sha512:v1\0";
+
 /// Canonical profile identifier for non-protected application `mne2` recipient envelope public
 /// headers (domain tag without trailing NUL).
 pub const APP_UNPROTECTED_ENVELOPE_HEADER_PROFILE: &str = "munio:app:envelope-class:unprotected:v1";
@@ -937,6 +947,11 @@ pub const DOMAIN_CAS_FILE_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_
 /// Validated [`DomainTag`] for chunked CAS protocol Merkle interior-node SHA-512 digests.
 pub const DOMAIN_CAS_NODE_SHA512_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_NODE_SHA512);
 
+/// Validated [`DomainTag`] for canonical MCJ-1 SSH fixed-adapter response evidence SHA-512
+/// digests.
+pub const DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512);
+
 /// Validated [`DomainTag`] for non-protected application `mne2` recipient envelope public headers.
 pub const DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER);
@@ -1040,6 +1055,7 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_CAS_CHUNK_SHA512_TAG,
     DOMAIN_CAS_FILE_SHA512_TAG,
     DOMAIN_CAS_NODE_SHA512_TAG,
+    DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
     DOMAIN_APP_UNPROTECTED_ENVELOPE_HEADER_TAG,
     DOMAIN_APP_CLEAR_TENANT_ID_TAG,
     DOMAIN_APP_CLEAR_PRINCIPAL_ID_TAG,
@@ -1924,6 +1940,14 @@ mod tests {
                 profile: CAS_NODE_SHA512_DIGEST_PROFILE,
                 prefix: DOMAIN_CAS_NODE_SHA512,
                 tag: DOMAIN_CAS_NODE_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512",
+                tag_name: "DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG",
+                profile: SSH_ADAPTER_EVIDENCE_DIGEST_PROFILE,
+                prefix: DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512,
+                tag: DOMAIN_SSH_ADAPTER_EVIDENCE_SHA512_TAG,
             },
             RegisteredDomain {
                 profile_name: "APP_UNPROTECTED_ENVELOPE_HEADER_PROFILE",
