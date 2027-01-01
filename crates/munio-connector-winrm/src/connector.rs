@@ -6134,4 +6134,190 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn orphan_tracking_all_failure_paths_and_json_root_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let cert_auth = WinRmAuthMechanism::ClientCertificate(crate::auth::ClientCertBinding {
+            cert_sha512: cred.material_digest(),
+            issuer_sha512: Sha512Digest::from_bytes([0x67; 64]),
+        });
+        let make_transport = |responses: Vec<Vec<u8>>| {
+            let mut t = StubTransport::new(responses, pin);
+            t.client_cert_obs =
+                Some((cred.material_digest(), Sha512Digest::from_bytes([0x67; 64])));
+            t
+        };
+
+        // 1. Create exchange failure after transmission records an unknown-id orphaned shell.
+        let mut t_create_fail = make_transport(Vec::new());
+        t_create_fail.fail_connection_lost_at = Some(1);
+        let mut eng_create_fail = WinRmConnector::new(
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                cert_auth.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                SecretBytes::from_array([0x68; 32]),
+            )?,
+            t_create_fail,
+            StubAuth::new(),
+        )?;
+        assert!(eng_create_fail.acquire(&appraisal, &cred).is_err());
+        assert_eq!(eng_create_fail.orphaned_shells().len(), 1);
+        assert_eq!(eng_create_fail.orphaned_shells()[0].shell_id, None);
+        assert_eq!(
+            eng_create_fail.orphaned_shells()[0].reason,
+            "create_exchange_failed_after_transmission"
+        );
+
+        // 2. Runspace open failure with unusable connection skips Delete and records orphan.
+        let mut t_open_drop = make_transport(vec![soap_ok_resp(wrap_soap(
+            "<rsp:Shell><rsp:ShellId>sh-open-conn-drop</rsp:ShellId></rsp:Shell>",
+        ))]);
+        t_open_drop.fail_connection_lost_at = Some(2);
+        let mut eng_open_drop = WinRmConnector::new(
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                cert_auth.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                SecretBytes::from_array([0x69; 32]),
+            )?,
+            t_open_drop,
+            StubAuth::new(),
+        )?;
+        assert!(eng_open_drop.acquire(&appraisal, &cred).is_err());
+        assert_eq!(eng_open_drop.transport.seen_envelopes.len(), 2);
+        assert_eq!(eng_open_drop.orphaned_shells().len(), 1);
+        assert_eq!(
+            eng_open_drop.orphaned_shells()[0].shell_id.as_deref(),
+            Some("sh-open-conn-drop")
+        );
+        assert_eq!(
+            eng_open_drop.orphaned_shells()[0].reason,
+            "runspace_open_failed_conn_unusable"
+        );
+
+        // 3. Shell-level ReceiveResponse with non-stdout stream fails closed, and failed Delete
+        //    records runspace_open_failed_delete_failed.
+        let mut eng_open_del_fail = WinRmConnector::new(
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                cert_auth.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                SecretBytes::from_array([0x6A; 32]),
+            )?,
+            make_transport(vec![
+                soap_ok_resp(wrap_soap(
+                    "<rsp:Shell><rsp:ShellId>sh-open-del-fail</rsp:ShellId></rsp:Shell>",
+                )),
+                soap_ok_resp(wrap_soap(
+                    "<rsp:ReceiveResponse><rsp:Stream Name=\"stderr\">AAAA</rsp:Stream></rsp:ReceiveResponse>",
+                )),
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            ]),
+            StubAuth::new(),
+        )?;
+        assert!(eng_open_del_fail.acquire(&appraisal, &cred).is_err());
+        assert_eq!(eng_open_del_fail.orphaned_shells().len(), 1);
+        assert_eq!(
+            eng_open_del_fail.orphaned_shells()[0].shell_id.as_deref(),
+            Some("sh-open-del-fail")
+        );
+        assert_eq!(
+            eng_open_del_fail.orphaned_shells()[0].reason,
+            "runspace_open_failed_delete_failed"
+        );
+
+        // 4. Retiring an untrusted session when Delete fails records retire_delete_failed.
+        let mut eng_retire_fail = WinRmConnector::new(
+            WinRmConnectorConfig::new(
+                ep,
+                cert_auth,
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                DEFAULT_MAX_RECEIVE_ROUNDS,
+                SecretBytes::from_array([0x6B; 32]),
+            )?,
+            make_transport(Vec::new()),
+            StubAuth::new(),
+        )?;
+        let rpid = eng_retire_fail.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid = eng_retire_fail.derive_guid(b"munio-psrp-pid", 1, 3)?;
+        let cid = format_dotnet_guid_upper(&pid);
+        let cap_b64 = encode_server_psrp_b64(
+            1,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
+        )?;
+        let open_b64 = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        eng_retire_fail.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>sh-retire-del-fail</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_b64}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_b64}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cid}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(
+                "<rsp:ReceiveResponse><rsp:CommandState State=\"http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running\"/></rsp:ReceiveResponse>",
+            )),
+            soap_ok_resp(wrap_soap("<rsp:SignalResponse/>")),
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ];
+        let step_input = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-orphan-retire"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+        let mut sess = eng_retire_fail.acquire(&appraisal, &cred)?;
+        assert_eq!(
+            eng_retire_fail.execute_step(&mut sess, &step_input)?,
+            ConnectorStepResult::ConnectionLost
+        );
+        assert!(sess.is_poisoned());
+        assert_eq!(eng_retire_fail.orphaned_shells().len(), 1);
+        assert_eq!(
+            eng_retire_fail.orphaned_shells()[0].shell_id.as_deref(),
+            Some("sh-retire-del-fail")
+        );
+        assert_eq!(
+            eng_retire_fail.orphaned_shells()[0].reason,
+            "retire_delete_failed"
+        );
+        eng_retire_fail.release(sess);
+
+        // 5. require_single_json_object rejects non-object JSON roots and malformed JSON.
+        assert!(require_single_json_object(&[String::from("[1,2]")]).is_err());
+        assert!(require_single_json_object(&[String::from("{malformed")]).is_err());
+        assert!(require_single_json_object(&[]).is_err());
+
+        Ok(())
+    }
 }

@@ -2891,9 +2891,30 @@ pub(crate) mod tests {
             secret_resp.www_authenticate(),
             Some("Negotiate AAAA, Kerberos BBBB")
         );
+        assert_eq!(
+            secret_resp
+                .www_authenticate
+                .as_ref()
+                .map(SecretVec::capacity),
+            Some("Negotiate AAAA, Kerberos BBBB".len())
+        );
+        let single_auth_resp = decode_http_soap_response(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate AAAA\r\nContent-Length: 0\r\n\r\n",
+        )?;
+        assert_eq!(
+            single_auth_resp
+                .www_authenticate
+                .as_ref()
+                .map(SecretVec::capacity),
+            Some("Negotiate AAAA".len())
+        );
         let body_secret = secret_resp.into_body();
         assert_eq!(body_secret.as_slice(), b"<secret/>");
         assert_eq!(body_secret.capacity(), 9);
+
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let req = encode_http_soap_request(&ep, "/wsman", None, b"<s:Envelope/>")?;
+        assert_eq!(req.bytes.capacity(), req.as_bytes().len());
 
         Ok(())
     }

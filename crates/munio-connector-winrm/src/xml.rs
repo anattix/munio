@@ -1918,6 +1918,22 @@ mod tests {
                 .zip(ns_doc.root.children[3].namespace_uri.as_ref())
                 .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
         );
+        assert_eq!(
+            validate_xml_input_bytes_with_bom_policy(b"\xEF\xBB\xBF<a/>", 1024, false),
+            Err(WinRmError::Xml(
+                "unexpected leading UTF-8 BOM in XML document"
+            ))
+        );
+        assert_eq!(
+            validate_xml_input_bytes_with_bom_policy(b"\xEF\xBB\xBF<a/>", 1024, true),
+            Ok("<a/>")
+        );
+        assert_eq!(
+            parse_document_without_bom(b"\xEF\xBB\xBF<a/>").err(),
+            Some(WinRmError::Xml(
+                "unexpected leading UTF-8 BOM in XML document"
+            ))
+        );
         Ok(())
     }
 }
@@ -2010,29 +2026,41 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_xml_parser_enforces_byte_limit_utf8_and_rejects_doctype() {
-        // `parse_document_with_budget` unconditionally runs `validate_xml_input_bytes` at entry
-        // and `validate_xml_root_opening_token` before `parse_element`. Proving universal
-        // symbolic rejection on both entry gates keeps CBMC symex linear while guaranteeing
-        // fail-closed rejection before any element allocation.
+        // `parse_document_with_budget` unconditionally runs
+        // `validate_xml_input_bytes_with_bom_policy` at entry and
+        // `validate_xml_root_opening_token` before `parse_element`. Proving universal symbolic
+        // rejection on both entry gates keeps CBMC symex linear while guaranteeing fail-closed
+        // rejection before any element allocation.
 
         // 1. Tight byte limit of 5 unconditionally rejects any 6-byte input.
         let b0: u8 = kani::any();
+        let allow_bom: bool = kani::any();
         let oversized = [b'<', b0, b'/', b'>', b' ', b' '];
-        assert!(validate_xml_input_bytes(&oversized, 5).is_err());
+        assert!(validate_xml_input_bytes_with_bom_policy(&oversized, 5, allow_bom).is_err());
 
         // 2. Non-UTF-8 2-byte sequences are unconditionally rejected fail-closed.
         let tail: u8 = kani::any();
         let bad_utf8 = [0xFF, tail];
-        assert!(validate_xml_input_bytes(&bad_utf8, 5).is_err());
+        assert!(validate_xml_input_bytes_with_bom_policy(&bad_utf8, 5, allow_bom).is_err());
 
         // 3. Illegal ASCII control characters are rejected; legal ASCII `<a` passes input check.
         let ctrl: u8 = kani::any();
         kani::assume(ctrl < 0x80);
         let pair = [b'<', ctrl];
-        let input_res = validate_xml_input_bytes(&pair, 3);
+        let input_res = validate_xml_input_bytes_with_bom_policy(&pair, 3, allow_bom);
         assert_eq!(input_res.is_ok(), is_valid_xml_char(char::from(ctrl)));
         kani::cover!(input_res.is_ok());
         kani::cover!(input_res.is_err());
+
+        // 4. BOM policy: leading UTF-8 BOM is rejected when `allow_bom == false` and accepted
+        //    once when `allow_bom == true`; duplicate BOM is always rejected.
+        let bom_ok = [0xEF, 0xBB, 0xBF, b'<', b'a'];
+        assert_eq!(
+            validate_xml_input_bytes_with_bom_policy(&bom_ok, 5, allow_bom).is_ok(),
+            allow_bom
+        );
+        let dup_bom = [0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF];
+        assert!(validate_xml_input_bytes_with_bom_policy(&dup_bom, 6, allow_bom).is_err());
 
         // 4. Root-opening token guard unconditionally rejects missing `<`, `<!` (DOCTYPE/ENTITY/
         //    CDATA), and `<?` processing instructions, and NCNameStart accepts only ASCII
