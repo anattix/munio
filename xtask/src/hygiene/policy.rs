@@ -404,6 +404,100 @@ pub(crate) fn validate_cooldown_projection(
     }
 }
 
+/// Parse `[coverage.xtask_glue].paths` from `ci/gates.toml` using the shared strict TOML parser.
+pub(crate) fn parse_xtask_glue_paths(gates_toml: &str) -> Result<Vec<String>, String> {
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let doc = parse_toml_document(gates_toml)
+        .map_err(|err| format!("invalid-xtask-glue-paths: {err}"))?;
+    let Some(TomlValue::Table(coverage)) = doc.get("coverage") else {
+        return Err("missing-xtask-glue-paths".to_owned());
+    };
+    let Some(TomlValue::Table(xtask_glue)) = coverage.get("xtask_glue") else {
+        return Err("missing-xtask-glue-paths".to_owned());
+    };
+    let Some(paths_val) = xtask_glue.get("paths") else {
+        return Err("missing-xtask-glue-paths".to_owned());
+    };
+    let TomlValue::Array(items) = paths_val else {
+        return Err("invalid-xtask-glue-paths: expected string array".to_owned());
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let TomlValue::String(s) = item else {
+            return Err("invalid-xtask-glue-paths: non-string path entry".to_owned());
+        };
+        paths.push(s.clone());
+    }
+    if paths.is_empty() {
+        return Err("missing-xtask-glue-paths".to_owned());
+    }
+    Ok(paths)
+}
+
+fn is_valid_codeowners_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with('!')
+        && pattern
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '#')
+}
+
+fn is_valid_github_user_or_org(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.len() <= 39
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !part.contains("--")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn is_valid_github_team_slug(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+}
+
+fn is_valid_codeowners_email(owner: &str) -> bool {
+    let Some((local, domain)) = owner.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() {
+        return false;
+    }
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'));
+    let mut label_count = 0usize;
+    let domain_ok = domain.split('.').all(|label| {
+        label_count += 1;
+        let bytes = label.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    });
+    local_ok && domain_ok && label_count >= 2
+}
+
+fn is_valid_codeowners_owner(owner: &str) -> bool {
+    if let Some(rest) = owner.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((org, team)) => {
+                is_valid_github_user_or_org(org) && is_valid_github_team_slug(team)
+            }
+            None => is_valid_github_user_or_org(rest),
+        }
+    } else {
+        is_valid_codeowners_email(owner)
+    }
+}
+
 /// Deterministically render `.github/CODEOWNERS` from `governance/ownership.toml`.
 pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> {
     use crate::toml_doc::{TomlValue, parse_toml_document};
@@ -415,7 +509,7 @@ pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> 
     };
     let default_handle = match default_tbl.get("github_handle") {
         None => return Err("codeowners-missing-default-handle".to_owned()),
-        Some(TomlValue::String(h)) if !h.is_empty() => h,
+        Some(TomlValue::String(h)) if is_valid_codeowners_owner(h) => h,
         Some(_) => return Err("codeowners-invalid-default-handle".to_owned()),
     };
 
@@ -434,12 +528,12 @@ pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> 
             };
             let pattern = match entry.get("pattern") {
                 None => return Err("codeowners-incomplete-path-entry".to_owned()),
-                Some(TomlValue::String(s)) if !s.is_empty() => s,
+                Some(TomlValue::String(s)) if is_valid_codeowners_pattern(s) => s,
                 Some(_) => return Err("codeowners-invalid-path-value".to_owned()),
             };
             let handle = match entry.get("github_handle") {
                 None => return Err("codeowners-incomplete-path-entry".to_owned()),
-                Some(TomlValue::String(s)) if !s.is_empty() => s,
+                Some(TomlValue::String(s)) if is_valid_codeowners_owner(s) => s,
                 Some(_) => return Err("codeowners-invalid-path-value".to_owned()),
             };
             lines.push(format!("{pattern} {handle}"));

@@ -1592,38 +1592,6 @@ pub(crate) struct ValidatedGovernanceException {
     pub(crate) dependency_age: Option<ValidatedDependencyAgeException>,
 }
 
-fn is_valid_rustsec_advisory(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix("RUSTSEC-") else {
-        return false;
-    };
-    let Some((year, num)) = rest.split_once('-') else {
-        return false;
-    };
-    year.len() == 4
-        && year.bytes().all(|b| b.is_ascii_digit())
-        && num.len() == 4
-        && num.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_valid_dependency_age_package(raw: &str) -> bool {
-    let mut bytes = raw.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn is_valid_dependency_age_version(raw: &str) -> bool {
-    let mut bytes = raw.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    first.is_ascii_digit()
-        && !raw.contains("..")
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-}
-
 fn resolve_security_authorizer(
     raw: &str,
     identities: &crate::evidence::IdentityRegistry,
@@ -1669,15 +1637,15 @@ fn validate_dependency_age_fields(
     }
     let package = draft
         .package
-        .filter(|s| is_valid_dependency_age_package(s))
+        .filter(|s| crate::deps_age::is_valid_crate_name(s))
         .ok_or_else(|| "invalid-dependency-age-package".to_owned())?;
     let version = draft
         .version
-        .filter(|s| is_valid_dependency_age_version(s))
+        .filter(|s| crate::deps_age::is_valid_crate_version(s))
         .ok_or_else(|| "invalid-dependency-age-version".to_owned())?;
     let advisory = draft
         .advisory
-        .filter(|s| is_valid_rustsec_advisory(s))
+        .filter(|s| crate::deps_age::is_valid_rustsec_advisory(s))
         .ok_or_else(|| "invalid-dependency-age-advisory".to_owned())?;
     let raw_approved_by = draft
         .approved_by
@@ -1937,9 +1905,12 @@ fn finalize_governance_exception(
 /// unrelated standard exception `review_by` deadlines.
 ///
 /// Not-yet-active (`today_utc < issued_at`) and expired (`expires < today_utc`) `dependency-age`
-/// exceptions in the base document are omitted as inactive so out-of-window entries do not grant
-/// exemptions or break unrelated pull requests, whereas malformed entries, unknown `kind` values,
-/// duplicate IDs, unregistered approvers, invalid windows, or malformed renewal pairs fail closed.
+/// exceptions in the base document are omitted as inactive strictly for base-revision
+/// dependency-age evaluation so out-of-window entries do not grant exemptions or break unrelated
+/// pull requests, whereas malformed entries, unknown `kind` values, duplicate IDs, unregistered
+/// approvers, invalid windows, or malformed renewal pairs fail closed. Full repository exception
+/// lifecycle housekeeping (`future-dependency-age-exception` / `expired-dependency-age-exception`)
+/// remains enforced separately by [`validate_governance_exceptions`] inside `cargo xtask policy-check`.
 pub(crate) fn extract_active_dependency_age_exceptions(
     exceptions_toml: &str,
     identities_toml: &str,
@@ -7722,9 +7693,9 @@ expires = \"2026-09-10\"
         );
 
         // Package name validation distinguishes `_` from other punctuation.
-        assert!(is_valid_dependency_age_package("my_crate-1"));
-        assert!(!is_valid_dependency_age_package("my.crate"));
-        assert!(!is_valid_dependency_age_package(""));
+        assert!(crate::deps_age::is_valid_crate_name("my_crate-1"));
+        assert!(!crate::deps_age::is_valid_crate_name("my.crate"));
+        assert!(!crate::deps_age::is_valid_crate_name(""));
 
         // Every standard-exception-only field is forbidden on a `dependency-age` exception.
         for extra_field in [

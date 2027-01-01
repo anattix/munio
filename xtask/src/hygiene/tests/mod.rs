@@ -79,9 +79,9 @@ use super::policy::{
     DEFAULT_RULES_REL_PATH, MAX_CANONICAL_TERM_BYTES, MAX_CANONICAL_TERM_SEGMENTS,
     TextHygienePolicy, canonical_cooldown_duration, contains_domain_suffix_checked,
     is_hostname_right_boundary, load_pinned_text_hygiene_rules, load_text_hygiene_rules,
-    parse_text_hygiene_rules, pinned_baseline_policy, plan_dependency_updates, render_codeowners,
-    validate_codeowners_drift, validate_cooldown_projection, validate_glue_ownership,
-    validate_no_internal_endpoints,
+    parse_text_hygiene_rules, parse_xtask_glue_paths, pinned_baseline_policy,
+    plan_dependency_updates, render_codeowners, validate_codeowners_drift,
+    validate_cooldown_projection, validate_glue_ownership, validate_no_internal_endpoints,
 };
 use super::ratios::{
     MAX_RATIO_CONTEXT_BYTES, clamp_ratio_context_windows, contains_any_ratio_score_checked,

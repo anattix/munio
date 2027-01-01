@@ -5,9 +5,10 @@ use super::super::policy::pinned_baseline_policy;
 use super::{
     DEFAULT_RULES_REL_PATH, MAX_HYGIENE_FILE_BYTES, TextHygienePolicy, canonical_cooldown_duration,
     create_private_temp_dir, load_pinned_text_hygiene_rules, load_text_hygiene_rules,
-    parse_text_hygiene_rules, plan_dependency_updates, read_regular_file_utf8_bounded_with_hook,
-    read_text, render_codeowners, synthetic_policy, try_sha256_hex, validate_codeowners_drift,
-    validate_cooldown_projection, validate_glue_ownership, validate_no_internal_endpoints,
+    parse_text_hygiene_rules, parse_xtask_glue_paths, plan_dependency_updates,
+    read_regular_file_utf8_bounded_with_hook, read_text, render_codeowners, synthetic_policy,
+    try_sha256_hex, validate_codeowners_drift, validate_cooldown_projection,
+    validate_glue_ownership, validate_no_internal_endpoints,
     validate_public_neutrality_with_policy, validate_text_neutrality_with_policy,
 };
 
@@ -148,6 +149,138 @@ admitted_crates = []
             "[default]\ngithub_handle = \"@a\"\n[[paths]]\npattern = \"/ci/\"\ngithub_handle = \"\"\n"
         ),
         Err("codeowners-invalid-path-value".to_owned())
+    );
+
+    // Valid user, org/team, max-length (39-char) GitHub handles, and single email owners.
+    let max_len_handle = format!("@{}", "a".repeat(39));
+    let rich_ownership = format!(
+        "\
+[default]
+github_handle = \"@anattix/maintainers_core-1\"
+
+[[paths]]
+pattern = \"/ci/\"
+github_handle = \"{max_len_handle}\"
+
+[[paths]]
+pattern = \"/docs/\"
+github_handle = \"security.team_1%ops+2-a@sub-1.example.com\"
+"
+    );
+    let rendered = render_codeowners(&rich_ownership);
+    assert_eq!(
+        rendered,
+        Ok(format!(
+            "\
+# GENERATED from governance/ownership.toml — do not edit manually.
+* @anattix/maintainers_core-1
+/ci/ {max_len_handle}
+/docs/ security.team_1%ops+2-a@sub-1.example.com"
+        ))
+    );
+
+    // Reject newline/control/comment/whitespace/negation injection and malformed owners in both
+    // `[default].github_handle` and `[[paths]]` fields.
+    let over_max_handle = format!("@{}", "a".repeat(40));
+    for bad_owner in [
+        "@a\\n* @attacker",
+        "@a\\r* @attacker",
+        "@a @attacker",
+        "@a#comment",
+        "@",
+        "@-bad",
+        "@bad-",
+        "@bad--name",
+        "@bad_name",
+        &over_max_handle,
+        "@org/",
+        "@org/-team",
+        "@org/team/extra",
+        "@org/team!",
+        "plain-word",
+        "@example.com",
+        "user@localhost",
+        "user@a@b.com",
+        "user@.example.com",
+        "user@example-.com",
+        "user@-example.com",
+        "user@ex_ample.com",
+        "user!@example.com",
+        "user@example.com * @attacker",
+    ] {
+        let default_toml = format!("[default]\ngithub_handle = \"{bad_owner}\"\n");
+        assert_eq!(
+            render_codeowners(&default_toml),
+            Err("codeowners-invalid-default-handle".to_owned()),
+            "expected invalid default owner {bad_owner:?}"
+        );
+        let path_toml = format!(
+            "[default]\ngithub_handle = \"@a\"\n[[paths]]\npattern = \"/ci/\"\ngithub_handle = \"{bad_owner}\"\n"
+        );
+        assert_eq!(
+            render_codeowners(&path_toml),
+            Err("codeowners-invalid-path-value".to_owned()),
+            "expected invalid path owner {bad_owner:?}"
+        );
+    }
+
+    for bad_pattern in [
+        "!/ci/",
+        "/ci/ /xtask/",
+        "/ci/\\n* @attacker",
+        "/ci/\\r* @attacker",
+        "/ci/\\u0007",
+        "/ci/#comment",
+    ] {
+        let path_toml = format!(
+            "[default]\ngithub_handle = \"@a\"\n[[paths]]\npattern = \"{bad_pattern}\"\ngithub_handle = \"@a\"\n"
+        );
+        assert_eq!(
+            render_codeowners(&path_toml),
+            Err("codeowners-invalid-path-value".to_owned()),
+            "expected invalid path pattern {bad_pattern:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_xtask_glue_paths_validates_strict_toml_structure() {
+    assert_eq!(
+        parse_xtask_glue_paths(
+            "[coverage.xtask_glue]\npaths = [\"xtask/src/main.rs\", \"xtask/src/lib.rs\"]\n"
+        ),
+        Ok(vec![
+            "xtask/src/main.rs".to_owned(),
+            "xtask/src/lib.rs".to_owned()
+        ])
+    );
+    assert!(
+        parse_xtask_glue_paths("not = [valid")
+            .is_err_and(|e| e.starts_with("invalid-xtask-glue-paths:"))
+    );
+    assert_eq!(
+        parse_xtask_glue_paths("schema_version = 1\n"),
+        Err("missing-xtask-glue-paths".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths("[coverage]\nowner = \"lead\"\n"),
+        Err("missing-xtask-glue-paths".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths("[coverage.xtask_glue]\nowner = \"lead\"\n"),
+        Err("missing-xtask-glue-paths".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths("[coverage.xtask_glue]\npaths = []\n"),
+        Err("missing-xtask-glue-paths".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths("[coverage.xtask_glue]\npaths = \"xtask/src/main.rs\"\n"),
+        Err("invalid-xtask-glue-paths: expected string array".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths("[coverage.xtask_glue]\npaths = [123]\n"),
+        Err("invalid-xtask-glue-paths: non-string path entry".to_owned())
     );
 }
 

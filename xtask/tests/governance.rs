@@ -11292,7 +11292,7 @@ fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_
     fs::write(&gates_path, &bad_glue_array).map_err(|e| format!("write gates.toml: {e}"))?;
     assert_eq!(
         xtask::run(["hygiene", "--root", seed_str]).map_err(|e| e.reason().to_owned()),
-        Err("invalid-xtask-glue-paths: invalid-toml-array".to_owned())
+        Err("invalid-xtask-glue-paths: expected string array".to_owned())
     );
     fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
     run_policy_check_clean_env(seed_str)?;
