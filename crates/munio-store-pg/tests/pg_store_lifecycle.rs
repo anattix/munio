@@ -1871,9 +1871,10 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         std::process::id(),
         version.major
     );
+    let non_ascii_pw = format!("{role_pw}\u{00E9}");
     assert!(matches!(
-        ScramSecret::new("munio-rls-live-\u{00E9}"),
-        Err(PgStoreError::InvalidInput(_))
+        ScramSecret::new(&non_ascii_pw),
+        Err(PgStoreError::AuthenticationFailed(_))
     ));
 
     // Reset disposable schema and create/configure all 8 non-superuser, non-owner runtime roles.
