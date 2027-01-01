@@ -83,6 +83,27 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Linux privileged host adapter backend and local IPC transport (`munio-host-linux`, `xtask`, `ci/gates.toml`, `governance/exceptions.toml`, `supply-chain/config.toml`):**
   - Added the `#![forbid(unsafe_code)]` `munio-host-linux` crate implementing `munio_host::HostStepBackend` for all seven typed host actions (`InspectFacts`, `ManageFile`, `ApplyPolicySetting`, `ManageService`, `ManagePackage`, `ScheduleReboot`, and `VerifyPostcondition`), fail-closed Linux path/mode/identifier/sysctl confinement (supporting dot- and slash-separated `sysctl(8)` encodings), deterministic Linux `os-release` (`/etc/os-release` with `/usr/lib/os-release` fallback), `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/sys/kernel/random/boot_id`, `/sys/class/net`, and security-posture evidence parsers, monotonic deadline-bounded Unix domain socket IPC and `SO_PEERCRED` peer-identity validation, and target-gated Linux OS adapters using safe `rustix` (`O_PATH | O_NOFOLLOW` leaf verification, `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` and `ENOSYS`/`EPERM` fallback to dirfd-anchored `O_NOFOLLOW` `openat`, trusted ancestor-walk directory authority checks, sysroot-confined fact and sysfs symlink traversal, owner-only `0600` staged creation with POSIX access ACL clearing and `fchown`-before-`fchmod` ordering, live atomic `EnsurePresent` via a `LinuxContentSource` seam with `linux-managed-file-too-large` bounded replacement, confined `EnsureAbsent` removal with post-mutation durability failure evidence preservation, live `InspectFacts` / `FileDigest` / `BootGeneration`, and explicit fail-closed errors for unattached service, package, policy, and reboot runners).
   - Added four bounded Kani proofs covering Linux managed-root confinement, `/proc/sys` sysctl path mapping, file mode bit restrictions, and IPC timeout/`SO_PEERCRED` bounds, and extended `xtask` dependency firewalls to isolate `munio-host-linux` from management-plane surfaces, trust-anchor, and management stores while enforcing per-crate `rustix` feature ceilings.
+- **Agent and CAS wire protocol crate and protobuf schemas (`munio-agent-proto`, `munio-contracts`, `api/proto/munio/{agent,cas}/v1/*.proto`, `xtask`, `ci/gates.toml`, `.github/workflows/ci.yml`, `governance/ownership.toml`):**
+  - Added `no_std + alloc` crate `munio-agent-proto` (`#![forbid(unsafe_code)]`) implementing
+    transport-independent gRPC 5-byte length-prefixed framing with strict identity-only compression,
+    linear partition-invariant bounded streaming decode, and transport binding selection
+    (`H3MunioGrpcV1` / `H2GrpcV1`), canonical Proto3 varint and wire encoding with strict-schema
+    unknown-tag rejection and canonical ascending tag order enforcement on Munio carriers
+    (`CanonicalCarrier` / `ErrorCarrier` / `ResponseCarrier` / `CasChunkCarrier` /
+    `CasChunkResponseCarrier`) and bounded accept-and-strip interoperability handling on standard
+    `ProtobufAny` / `GoogleRpcStatus` trailers, domain-separated metadata-bound carrier digests
+    with negotiated `CryptoProfile`-bound digest admission (`HybridDefenseInDepth` admits
+    SHA-256/SHA-512; `Cnsa2_0` admits SHA-512 only) through a shared preimage hasher, strict
+    `WireCounter` and authenticated `AgentHello` / `AgentNegotiation` structural crypto assurance
+    derivation with canonical `negotiated_critical_extensions` acknowledgment and caller-verified
+    exception/profile-selection digest references, bounded work-stream and monotonic receipt-window
+    trackers, relay hop-envelope verification, centralized domain-separated SHA-256/SHA-512 CAS
+    chunk/file/Merkle digests (`CasDigest`, `VerifiedCasManifest`, `VerifiedCasMerkleNode`
+    level-checked tree composition, unbound-versus-manifest-bound CAS chunk verification,
+    trust-boundary tenant-scoped holder- and audience-bound, issuer-checked capability scopes, and
+    overflow-preserving fail-closed peer-quarantine saturation), workspace dependency firewall and
+    `no_std` cross-target CI enforcement in `xtask`, structural protobuf schema drift tests,
+    deterministic generative decoder invariant tests, and nine bounded Kani harnesses.
 - **Telemetry export pipeline, cardinality-guarded metrics, and OCSF bridges (`munio-telemetry`):**
   - Added `crates/munio-telemetry` providing pinned OTLP `1.12.0` (`OtlpGrpc` binary Protobuf
     with gRPC framing, `OtlpHttp`, `GrafanaLokiOtlp` relying on native OTLP log attributes for
