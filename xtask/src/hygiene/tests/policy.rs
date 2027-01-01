@@ -68,6 +68,28 @@ fn cooldown_projection_accepts_valid_and_rejects_mismatches() {
         ),
         Err("dependency-cooldown-projection-mismatch".to_owned())
     );
+    assert_eq!(
+        validate_cooldown_projection(
+            cfg_7,
+            "[dependency_updates]\nminimum_publish_age_days = -1\n"
+        ),
+        Err("dependency-cooldown-projection-mismatch".to_owned())
+    );
+    assert_eq!(
+        validate_cooldown_projection(cfg_7, "[dependency_updates\n"),
+        Err("invalid-gates-toml".to_owned())
+    );
+    assert_eq!(
+        validate_cooldown_projection("[registry\n", gates_7),
+        Err("invalid-cargo-config-toml".to_owned())
+    );
+    assert_eq!(
+        validate_cooldown_projection(
+            "[registry]\nglobal-min-publish-age = \"7 days\"\n",
+            "dependency_updates = { minimum_publish_age_days = 7 }\n"
+        ),
+        Ok(())
+    );
 }
 
 #[test]
@@ -118,6 +140,12 @@ admitted_crates = []
     assert_eq!(
         render_codeowners(
             "[default]\ngithub_handle = \"@a\"\n[[paths]]\npattern = \"\"\ngithub_handle = \"@a\"\n"
+        ),
+        Err("codeowners-invalid-path-value".to_owned())
+    );
+    assert_eq!(
+        render_codeowners(
+            "[default]\ngithub_handle = \"@a\"\n[[paths]]\npattern = \"/ci/\"\ngithub_handle = \"\"\n"
         ),
         Err("codeowners-invalid-path-value".to_owned())
     );
@@ -758,6 +786,84 @@ fn read_regular_file_utf8_bounded_rejects_symlinks_and_concurrent_file_swaps() -
     assert!(
         vanished_err.starts_with("io-error:"),
         "expected io-error for vanished file, got: {vanished_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_hygiene_with_policy_rejects_missing_malformed_and_empty_xtask_glue_paths()
+-> Result<(), String> {
+    let dir = create_private_temp_dir("munio-hygiene-glue-paths")?;
+    let root = &dir.0;
+    fs::create_dir_all(root.join(".cargo")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("ci")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("governance")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join(".github")).map_err(|e| e.to_string())?;
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[registry]\nglobal-min-publish-age = \"7 days\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("governance/ownership.toml"),
+        "[default]\nowner = \"lead\"\ngithub_handle = \"@romainwager\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        root.join(".github/CODEOWNERS"),
+        "# GENERATED from governance/ownership.toml — do not edit manually.\n* @romainwager\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let policy = synthetic_policy();
+
+    // Missing [coverage.xtask_glue] paths key.
+    fs::write(
+        root.join("ci/gates.toml"),
+        "[dependency_updates]\nminimum_publish_age_days = 7\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        super::super::run_hygiene_with_policy(root, &policy),
+        Err("missing-xtask-glue-paths".to_owned())
+    );
+
+    // Malformed non-array value for [coverage.xtask_glue] paths.
+    fs::write(
+        root.join("ci/gates.toml"),
+        "[dependency_updates]\nminimum_publish_age_days = 7\n\n[coverage.xtask_glue]\npaths = \"xtask/src/main.rs\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let non_array_err = super::super::run_hygiene_with_policy(root, &policy)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        non_array_err.starts_with("invalid-xtask-glue-paths:"),
+        "expected invalid-xtask-glue-paths for non-array value, got: {non_array_err}"
+    );
+
+    // Malformed non-string element inside [coverage.xtask_glue] paths array.
+    fs::write(
+        root.join("ci/gates.toml"),
+        "[dependency_updates]\nminimum_publish_age_days = 7\n\n[coverage.xtask_glue]\npaths = [123]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let non_str_err = super::super::run_hygiene_with_policy(root, &policy)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        non_str_err.starts_with("invalid-xtask-glue-paths:"),
+        "expected invalid-xtask-glue-paths for non-string element, got: {non_str_err}"
+    );
+
+    // Empty [coverage.xtask_glue] paths array.
+    fs::write(
+        root.join("ci/gates.toml"),
+        "[dependency_updates]\nminimum_publish_age_days = 7\n\n[coverage.xtask_glue]\npaths = []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        super::super::run_hygiene_with_policy(root, &policy),
+        Err("missing-xtask-glue-paths".to_owned())
     );
     Ok(())
 }

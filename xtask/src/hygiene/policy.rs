@@ -365,28 +365,6 @@ pub(crate) fn canonical_cooldown_duration(days: u64) -> Option<String> {
     }
 }
 
-/// Extract a TOML value for `key` within a specific `[section]` header.
-pub(crate) fn find_toml_value<'a>(toml_text: &'a str, section: &str, key: &str) -> Option<&'a str> {
-    let mut current_section = "";
-    for raw_line in toml_text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            current_section = inner.trim();
-            continue;
-        }
-        if current_section == section
-            && let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == key
-        {
-            return Some(rhs.trim());
-        }
-    }
-    None
-}
-
 /// Strip matching double quotes from a TOML string literal.
 pub(crate) fn unquote_toml_string(raw: &str) -> Option<&str> {
     raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
@@ -397,18 +375,29 @@ pub(crate) fn validate_cooldown_projection(
     cargo_config_toml: &str,
     gates_toml: &str,
 ) -> Result<(), String> {
-    let days_raw = find_toml_value(gates_toml, "dependency_updates", "minimum_publish_age_days")
-        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    let days = days_raw
-        .parse::<u64>()
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let gates_doc = parse_toml_document(gates_toml).map_err(|_| "invalid-gates-toml".to_owned())?;
+    let Some(TomlValue::Table(dep_updates)) = gates_doc.get("dependency_updates") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    let Some(TomlValue::Integer(raw_days)) = dep_updates.get("minimum_publish_age_days") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    let days = u64::try_from(*raw_days)
         .map_err(|_| "dependency-cooldown-projection-mismatch".to_owned())?;
     let expected = canonical_cooldown_duration(days)
         .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    let actual_raw = find_toml_value(cargo_config_toml, "registry", "global-min-publish-age")
-        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    let actual = unquote_toml_string(actual_raw)
-        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    if actual == expected {
+
+    let cfg_doc = parse_toml_document(cargo_config_toml)
+        .map_err(|_| "invalid-cargo-config-toml".to_owned())?;
+    let Some(TomlValue::Table(registry)) = cfg_doc.get("registry") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    let Some(TomlValue::String(actual)) = registry.get("global-min-publish-age") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    if *actual == expected {
         Ok(())
     } else {
         Err("dependency-cooldown-projection-mismatch".to_owned())
@@ -417,82 +406,46 @@ pub(crate) fn validate_cooldown_projection(
 
 /// Deterministically render `.github/CODEOWNERS` from `governance/ownership.toml`.
 pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> {
-    let default_handle_raw = find_toml_value(ownership_toml, "default", "github_handle")
-        .ok_or_else(|| "codeowners-missing-default-handle".to_owned())?;
-    let default_handle = unquote_toml_string(default_handle_raw)
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "codeowners-invalid-default-handle".to_owned())?;
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let doc = parse_toml_document(ownership_toml)
+        .map_err(|_| "codeowners-invalid-default-handle".to_owned())?;
+    let Some(TomlValue::Table(default_tbl)) = doc.get("default") else {
+        return Err("codeowners-missing-default-handle".to_owned());
+    };
+    let default_handle = match default_tbl.get("github_handle") {
+        None => return Err("codeowners-missing-default-handle".to_owned()),
+        Some(TomlValue::String(h)) if !h.is_empty() => h,
+        Some(_) => return Err("codeowners-invalid-default-handle".to_owned()),
+    };
 
     let mut lines = vec![
         "# GENERATED from governance/ownership.toml — do not edit manually.".to_owned(),
         format!("* {default_handle}"),
     ];
 
-    let mut in_path = false;
-    let mut current_pattern: Option<String> = None;
-    let mut current_handle: Option<String> = None;
-
-    for raw_line in ownership_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "[[paths]]" {
-            flush_path_entry(
-                &mut lines,
-                in_path,
-                current_pattern.take(),
-                current_handle.take(),
-            )?;
-            in_path = true;
-            continue;
-        }
-        if line
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .is_some()
-        {
-            flush_path_entry(
-                &mut lines,
-                in_path,
-                current_pattern.take(),
-                current_handle.take(),
-            )?;
-            in_path = false;
-            continue;
-        }
-        if in_path && let Some((lhs, rhs)) = line.split_once('=') {
-            let key = lhs.trim();
-            let val = unquote_toml_string(rhs.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "codeowners-invalid-path-value".to_owned())?;
-            if key == "pattern" {
-                current_pattern = Some(val.to_owned());
-            } else if key == "github_handle" {
-                current_handle = Some(val.to_owned());
-            }
+    if let Some(paths_val) = doc.get("paths") {
+        let TomlValue::Array(paths) = paths_val else {
+            return Err("codeowners-invalid-path-value".to_owned());
+        };
+        for entry_val in paths {
+            let TomlValue::Table(entry) = entry_val else {
+                return Err("codeowners-invalid-path-value".to_owned());
+            };
+            let pattern = match entry.get("pattern") {
+                None => return Err("codeowners-incomplete-path-entry".to_owned()),
+                Some(TomlValue::String(s)) if !s.is_empty() => s,
+                Some(_) => return Err("codeowners-invalid-path-value".to_owned()),
+            };
+            let handle = match entry.get("github_handle") {
+                None => return Err("codeowners-incomplete-path-entry".to_owned()),
+                Some(TomlValue::String(s)) if !s.is_empty() => s,
+                Some(_) => return Err("codeowners-invalid-path-value".to_owned()),
+            };
+            lines.push(format!("{pattern} {handle}"));
         }
     }
-    flush_path_entry(&mut lines, in_path, current_pattern, current_handle)?;
     Ok(lines.join("\n"))
-}
-
-pub(super) fn flush_path_entry(
-    lines: &mut Vec<String>,
-    in_path: bool,
-    pattern: Option<String>,
-    handle: Option<String>,
-) -> Result<(), String> {
-    if !in_path {
-        return Ok(());
-    }
-    match (pattern, handle) {
-        (Some(p), Some(h)) => {
-            lines.push(format!("{p} {h}"));
-            Ok(())
-        }
-        _ => Err("codeowners-incomplete-path-entry".to_owned()),
-    }
 }
 
 /// Verify `.github/CODEOWNERS` matches the deterministic projection of `governance/ownership.toml`.

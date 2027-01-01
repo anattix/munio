@@ -25,19 +25,24 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     consolidated UTC civil-date and RFC 3339 timestamp helpers.
   - Added the decoupled `cargo xtask deps-age` subcommand supporting
     `--provision --diff-base <rev> --pubtimes-out <path> [--pubtimes-sha256-out <path>]` and
-    `--check --diff-base <rev> [--offline] [--pubtimes-file <path> [--pubtimes-sha256 <64-hex>]]`
-    so CI can separate online publish-time provisioning from offline (`network = "none"`) gate
-    evaluation with atomic snapshot writes and SHA-256 digest binding. Both phases diff
-    `diff_base:Cargo.lock` against `HEAD:Cargo.lock` first, reject git and alternate-registry
-    sources fail-closed, restrict `--offline` evaluation strictly to the verified publish-time
-    snapshot, and verify RustSec `[versions].patched` SemVer version ranges before admitting a
-    `dependency-age` exemption (CI workflow and `ci/gates.toml` gate-table wiring follow once
-    `xtask deps-age` is available on the trusted base branch).
-  - Migrated `governance/exceptions.toml` validation onto the shared `toml_doc` parser, enforced
-    `[dependency_updates].minimum_publish_age_days` inside `cargo xtask policy-check`, and extended
-    exception validation to support time-bounded (`<= 14` days, `issued_at <= today <= expires`),
-    RustSec-backed `kind = "dependency-age"` exceptions authorized by registered security
-    authorizers with independent two-person renewal enforcement.
+    `--check --offline --diff-base <rev> --pubtimes-file <path> --pubtimes-sha256 <64-hex>
+    [--advisory-db <path>]` so CI strictly separates online authoritative `crates.io` publish-time
+    provisioning from offline (`network = "none"`) gate evaluation with atomic snapshot writes and
+    mandatory SHA-256 digest binding. Both phases pin `--diff-base` once to an immutable 40-hex
+    Git commit OID, diff `<base_oid>:Cargo.lock` against `HEAD:Cargo.lock` first, reject git and
+    alternate-registry sources fail-closed, evaluate publish times strictly from the verified
+    snapshot, and verify RustSec `[versions].patched` SemVer version ranges against `--advisory-db`
+    or an unambiguous single `CARGO_HOME` advisory database before admitting a `dependency-age`
+    exemption (CI workflow and `ci/gates.toml` gate-table wiring follow once `xtask deps-age` is
+    available on the trusted base branch).
+  - Migrated `governance/exceptions.toml`, `governance/identities.toml`, `governance/ownership.toml`,
+    cooldown projection, registered role checks, and `[gates.*]` network policy validation onto the
+    shared `toml_doc` parser, enforced `[dependency_updates].minimum_publish_age_days` inside
+    `cargo xtask policy-check`, and extended exception validation to enforce inclusive 14-day
+    (`1..=14` UTC calendar days) RustSec-backed `kind = "dependency-age"` exceptions with full
+    cross-entry renewal-chain validation (existing predecessor, identical `(package, version,
+    advisory)`, at most one renewal and 28 cumulative UTC days, no cycles or forked renewals, and
+    independent two-person approval distinct from both the renewal and predecessor approvers).
 - **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
   and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
   - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,

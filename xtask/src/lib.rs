@@ -205,17 +205,19 @@ fn run_deps_age(args: &[String]) -> Result<(), XtaskError> {
             .map_err(XtaskError::new)
         }
         cli::DepsAgeMode::Check {
-            offline,
             pubtimes_file,
             pubtimes_sha256,
+            advisory_db,
         } => {
-            let resolved_pubtimes = pubtimes_file.map(|p| cli::resolve_input_path(&parsed.root, p));
+            let resolved_pubtimes = cli::resolve_input_path(&parsed.root, pubtimes_file);
+            let resolved_advisory_db =
+                advisory_db.map(|p| cli::resolve_input_path(&parsed.root, p));
             deps_age::run_deps_age_check(
                 &parsed.root,
                 parsed.diff_base,
-                offline,
-                resolved_pubtimes.as_deref(),
+                &resolved_pubtimes,
                 pubtimes_sha256,
+                resolved_advisory_db.as_deref(),
             )
             .map_err(XtaskError::new)
         }

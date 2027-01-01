@@ -1,21 +1,23 @@
 //! Dependency minimum publish-age intake gate (`xtask deps-age`).
 //!
-//! Supports two decoupled phases so CI can preserve strict offline evaluation (`network = "none"`):
+//! Supports two strictly decoupled phases so CI preserves offline evaluation (`network = "none"`)
+//! and authoritative publish-time provenance:
 //!
-//! - `--provision --diff-base <rev> --pubtimes-out <path> [--pubtimes-sha256-out <path>]`: diffs
-//!   `diff_base:Cargo.lock` against `HEAD:Cargo.lock`, short-circuits with zero network calls when
-//!   unchanged, resolves publish timestamps for newly added or version-changed crates.io registry
-//!   packages from local `CARGO_HOME` sparse index caches or `crates.io`, and atomically writes a
+//! - `--provision --diff-base <rev> --pubtimes-out <path> [--pubtimes-sha256-out <path>]`: pins
+//!   `--diff-base` once to an immutable 40-hex Git commit OID, diffs `<base_oid>:Cargo.lock`
+//!   against `HEAD:Cargo.lock`, short-circuits with zero network calls when unchanged, resolves
+//!   publish timestamps for newly added or version-changed crates.io registry packages strictly
+//!   from the authoritative `crates.io` API over HTTPS (`TLS >= 1.2`), and atomically writes a
 //!   canonical JSON publish-time snapshot (plus an optional lowercase SHA-256 digest file).
-//! - `--check --diff-base <rev> [--offline] [--pubtimes-file <path> [--pubtimes-sha256 <64-hex>]]`:
-//!   verifies `--pubtimes-sha256` against `--pubtimes-file` when supplied, diffs
-//!   `diff_base:Cargo.lock` against `HEAD:Cargo.lock` and short-circuits when unchanged, reads
-//!   policy thresholds and active `kind = "dependency-age"` exceptions strictly from `diff_base`,
-//!   verifies any matching exception against the local `CARGO_HOME/advisory-dbs` RustSec database
-//!   (including `[versions].patched` SemVer range matching), and enforces
-//!   `[dependency_updates].minimum_publish_age_days`. Under `--offline`, publish-time lookup reads
-//!   strictly from the verified `--pubtimes-file` snapshot and never consults mutable
-//!   `CARGO_HOME` registry caches.
+//! - `--check --offline --diff-base <rev> --pubtimes-file <path> --pubtimes-sha256 <64-hex>
+//!   [--advisory-db <path>]`: verifies `--pubtimes-sha256` against `--pubtimes-file` upfront,
+//!   pins `--diff-base` once to an immutable 40-hex Git commit OID, diffs `<base_oid>:Cargo.lock`
+//!   against `HEAD:Cargo.lock` and short-circuits when unchanged, reads policy thresholds and
+//!   validated `kind = "dependency-age"` exceptions strictly from `<base_oid>`, verifies any
+//!   matching exception against the explicit `--advisory-db` path or an unambiguous single
+//!   `CARGO_HOME/advisory-dbs/advisory-db-*` RustSec database (including `[versions].patched`
+//!   SemVer range matching), and enforces `[dependency_updates].minimum_publish_age_days` using
+//!   only the verified publish-time snapshot.
 //!
 //! CI workflow and `ci/gates.toml` gate-table wiring intentionally land in the follow-up CI
 //! integration change once `xtask deps-age` is present on the trusted base branch, ensuring the
@@ -534,19 +536,17 @@ pub(crate) fn parse_pubtimes_snapshot_json(
 
 fn read_pubtimes_snapshot_file(
     path: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
 ) -> Result<BTreeMap<(String, String), u64>, String> {
     let meta = fs::symlink_metadata(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
     if !meta.file_type().is_file() || meta.len() > MAX_PUBTIMES_SNAPSHOT_BYTES {
         return Err("invalid-pubtimes-file".to_owned());
     }
     let raw = fs::read_to_string(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
-    if let Some(expected) = expected_sha256 {
-        let actual = try_sha256_hex(raw.as_bytes())
-            .map_err(|_| "pubtimes-snapshot-digest-mismatch".to_owned())?;
-        if actual != expected {
-            return Err("pubtimes-snapshot-digest-mismatch".to_owned());
-        }
+    let actual = try_sha256_hex(raw.as_bytes())
+        .map_err(|_| "pubtimes-snapshot-digest-mismatch".to_owned())?;
+    if actual != expected_sha256 {
+        return Err("pubtimes-snapshot-digest-mismatch".to_owned());
     }
     parse_pubtimes_snapshot_json(&raw)
 }
@@ -713,11 +713,12 @@ pub(crate) fn parse_rustsec_advisory_metadata(
     })
 }
 
-/// Verify that `advisory` exists in the local `<CARGO_HOME>/advisory-dbs/advisory-db-*` RustSec
-/// database, is not withdrawn, declares `[advisory].id == advisory` and
-/// `[advisory].package == package`, and lists a `[versions].patched` SemVer range satisfied by
-/// `version`.
+/// Verify that `advisory` exists in either the explicit `--advisory-db` directory or an
+/// unambiguous single `<CARGO_HOME>/advisory-dbs/advisory-db-*` RustSec database, is not
+/// withdrawn, declares `[advisory].id == advisory` and `[advisory].package == package`, and lists
+/// a `[versions].patched` SemVer range satisfied by `version`.
 pub(crate) fn verify_rustsec_advisory_for_package(
+    advisory_db: Option<&Path>,
     cargo_home: Option<&Path>,
     package: &str,
     version: &str,
@@ -735,101 +736,65 @@ pub(crate) fn verify_rustsec_advisory_for_package(
     }
     let parsed_version = parse_semver(version)
         .map_err(|_| format!("dependency-age-advisory-mismatch: {advisory} {package}"))?;
-    let Some(home) = cargo_home else {
-        return Err(format!(
-            "dependency-age-advisory-unverified: {advisory} {package}"
-        ));
-    };
-    let dbs_root = home.join("advisory-dbs");
-    let entries = fs::read_dir(&dbs_root)
-        .map_err(|_| format!("dependency-age-advisory-unverified: {advisory} {package}"))?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name.starts_with("advisory-db-"))
-        })
-        .collect();
-    dirs.sort();
-    for db_dir in dirs {
-        let candidate = db_dir
-            .join("crates")
-            .join(package)
-            .join(format!("{advisory}.md"));
-        let Ok(markdown) = fs::read_to_string(&candidate) else {
-            continue;
-        };
-        let meta = parse_rustsec_advisory_metadata(&markdown)
-            .map_err(|_| format!("dependency-age-advisory-mismatch: {advisory} {package}"))?;
-        if meta.id == advisory
-            && meta.package == package
-            && meta.patched.iter().any(|req| req.matches(&parsed_version))
-        {
-            return Ok(());
+    let db_dir = if let Some(explicit_db) = advisory_db {
+        if !fs::metadata(explicit_db).is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!(
+                "dependency-age-advisory-unverified: {advisory} {package}"
+            ));
         }
-        return Err(format!(
-            "dependency-age-advisory-mismatch: {advisory} {package}"
-        ));
+        explicit_db.to_path_buf()
+    } else {
+        let Some(home) = cargo_home else {
+            return Err(format!(
+                "dependency-age-advisory-unverified: {advisory} {package}"
+            ));
+        };
+        let dbs_root = home.join("advisory-dbs");
+        let entries = fs::read_dir(&dbs_root)
+            .map_err(|_| format!("dependency-age-advisory-unverified: {advisory} {package}"))?;
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.starts_with("advisory-db-"))
+            })
+            .collect();
+        dirs.sort();
+        match dirs.as_slice() {
+            [] => {
+                return Err(format!(
+                    "dependency-age-advisory-unverified: {advisory} {package}"
+                ));
+            }
+            [only] => only.clone(),
+            _ => {
+                return Err(format!(
+                    "dependency-age-advisory-db-ambiguous: {advisory} {package}"
+                ));
+            }
+        }
+    };
+    let candidate = db_dir
+        .join("crates")
+        .join(package)
+        .join(format!("{advisory}.md"));
+    let markdown = fs::read_to_string(&candidate)
+        .map_err(|_| format!("dependency-age-advisory-unverified: {advisory} {package}"))?;
+    let meta = parse_rustsec_advisory_metadata(&markdown)
+        .map_err(|_| format!("dependency-age-advisory-mismatch: {advisory} {package}"))?;
+    if meta.id == advisory
+        && meta.package == package
+        && meta.patched.iter().any(|req| req.matches(&parsed_version))
+    {
+        return Ok(());
     }
     Err(format!(
-        "dependency-age-advisory-unverified: {advisory} {package}"
+        "dependency-age-advisory-mismatch: {advisory} {package}"
     ))
-}
-
-/// Compute Cargo's sparse index relative path for `crate_name`.
-pub(crate) fn sparse_index_rel_path(crate_name: &str) -> Result<PathBuf, String> {
-    if !is_valid_crate_name(crate_name) {
-        return Err("invalid-crate-name".to_owned());
-    }
-    let lower = crate_name.to_ascii_lowercase();
-    let rel = match lower.len() {
-        1 => PathBuf::from("1").join(&lower),
-        2 => PathBuf::from("2").join(&lower),
-        3 => PathBuf::from("3").join(&lower[..1]).join(&lower),
-        _ => PathBuf::from(&lower[..2]).join(&lower[2..4]).join(&lower),
-    };
-    Ok(rel)
-}
-
-/// Extract the Unix `pubtime` for `(crate_name, version)` from a Cargo sparse index cache blob
-/// (NUL-separated binary `.cache` file or newline-delimited sparse index JSON lines).
-pub(crate) fn parse_sparse_index_pubtime(
-    raw_bytes: &[u8],
-    crate_name: &str,
-    version: &str,
-) -> Option<u64> {
-    for chunk in raw_bytes.split(|&b| b == 0 || b == b'\n') {
-        let Ok(text) = std::str::from_utf8(chunk) else {
-            continue;
-        };
-        let trimmed = text.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(JsonValue::Object(obj)) = parse_json_strict(trimmed) else {
-            continue;
-        };
-        let name_matches = matches!(
-            obj.get("name"),
-            Some(JsonValue::String(name)) if name.eq_ignore_ascii_case(crate_name)
-        );
-        let vers_matches = matches!(
-            obj.get("vers"),
-            Some(JsonValue::String(vers)) if vers == version
-        );
-        if name_matches
-            && vers_matches
-            && let Some(JsonValue::String(pubtime)) = obj.get("pubtime")
-            && let Ok(ts) = parse_rfc3339_utc_unix(pubtime)
-        {
-            return Some(ts);
-        }
-    }
-    None
 }
 
 /// Build the strict HTTPS crates.io API URL for a single crate version.
@@ -875,38 +840,6 @@ pub(crate) fn parse_crates_io_version_created_at(body: &str) -> Result<u64, Stri
     parse_rfc3339_utc_unix(created_at).map_err(|_| "dependency-publish-age-unknown".to_owned())
 }
 
-/// Resolve a crate version's publish timestamp from any sparse index cache under `cargo_home`.
-pub(crate) fn lookup_pubtime_in_cargo_home(
-    cargo_home: &Path,
-    crate_name: &str,
-    version: &str,
-) -> Option<u64> {
-    let rel = sparse_index_rel_path(crate_name).ok()?;
-    let index_root = cargo_home.join("registry").join("index");
-    let entries = fs::read_dir(&index_root).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name.starts_with("index.crates.io-"))
-        })
-        .collect();
-    dirs.sort();
-    for index_dir in dirs {
-        let cache_file = index_dir.join(".cache").join(&rel);
-        if let Ok(bytes) = fs::read(&cache_file)
-            && let Some(ts) = parse_sparse_index_pubtime(&bytes, crate_name, version)
-        {
-            return Some(ts);
-        }
-    }
-    None
-}
-
 fn fetch_crates_io_pubtime_with_bin(
     curl_bin: &Path,
     crate_name: &str,
@@ -926,16 +859,13 @@ fn fetch_crates_io_pubtime_with_bin(
     parse_crates_io_version_created_at(&body)
 }
 
-fn read_git_file_at_rev_with_bin(
-    git_bin: &Path,
-    repo_root: &Path,
-    rev: &str,
-    rel_path: &str,
-    err_code: &'static str,
-) -> Result<String, String> {
-    let spec = format!("{rev}:{rel_path}");
-    let output = Command::new(git_bin)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+fn is_canonical_commit_oid(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hardened_git_command(git_bin: &Path, repo_root: &Path) -> Command {
+    let mut cmd = Command::new(git_bin);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_NO_LAZY_FETCH", "1")
         .arg("-c")
@@ -948,7 +878,47 @@ fn read_git_file_at_rev_with_bin(
         .arg("protocol.ext.allow=never")
         .arg("--no-replace-objects")
         .arg("-C")
-        .arg(repo_root)
+        .arg(repo_root);
+    cmd
+}
+
+/// Resolve `rev` once to a canonical 40-character lowercase hexadecimal Git commit OID so all
+/// subsequent object reads share one immutable commit revision.
+pub(crate) fn resolve_git_commit_oid_with_bin(
+    git_bin: &Path,
+    repo_root: &Path,
+    rev: &str,
+) -> Result<String, String> {
+    crate::cli::validate_git_rev_arg(rev).map_err(|_| "invalid-diff-base-commit".to_owned())?;
+    let peel = format!("{rev}^{{commit}}");
+    let output = hardened_git_command(git_bin, repo_root)
+        .arg("rev-parse")
+        .arg("--verify")
+        .arg("--end-of-options")
+        .arg(&peel)
+        .output()
+        .map_err(|_| "invalid-diff-base-commit".to_owned())?;
+    if !output.status.success() {
+        return Err("invalid-diff-base-commit".to_owned());
+    }
+    let stdout =
+        String::from_utf8(output.stdout).map_err(|_| "invalid-diff-base-commit".to_owned())?;
+    let oid = stdout.trim();
+    if !is_canonical_commit_oid(oid) {
+        return Err("invalid-diff-base-commit".to_owned());
+    }
+    Ok(oid.to_owned())
+}
+
+fn read_git_file_at_rev_with_bin(
+    git_bin: &Path,
+    repo_root: &Path,
+    rev: &str,
+    rel_path: &str,
+    err_code: &'static str,
+) -> Result<String, String> {
+    let spec = format!("{rev}:{rel_path}");
+    let output = hardened_git_command(git_bin, repo_root)
         .arg("show")
         .arg(&spec)
         .output()
@@ -961,7 +931,7 @@ fn read_git_file_at_rev_with_bin(
 
 fn diff_changed_registry_packages_with_bin(
     repo_root: &Path,
-    diff_base: &str,
+    base_oid: &str,
     git_bin: &Path,
 ) -> Result<Vec<(String, String)>, String> {
     let head_lock_toml = read_git_file_at_rev_with_bin(
@@ -974,7 +944,7 @@ fn diff_changed_registry_packages_with_bin(
     let base_lock_toml = read_git_file_at_rev_with_bin(
         git_bin,
         repo_root,
-        diff_base,
+        base_oid,
         "Cargo.lock",
         "git-diff-base-cargo-lock-unavailable",
     )?;
@@ -1049,20 +1019,18 @@ fn resolve_cargo_home_path() -> Option<PathBuf> {
 
 /// Execute `xtask deps-age --provision` to atomically write a publish-time snapshot (and optional
 /// SHA-256 digest file) for added/changed crates.io registry packages between `diff_base` and
-/// `HEAD`.
+/// `HEAD`, resolving publish times strictly from the authoritative `crates.io` API.
 pub(crate) fn run_deps_age_provision(
     repo_root: &Path,
     diff_base: &str,
     pubtimes_out: &Path,
     pubtimes_sha256_out: Option<&Path>,
 ) -> Result<(), String> {
-    let cargo_home = resolve_cargo_home_path();
     run_deps_age_provision_with_bins(
         repo_root,
         diff_base,
         pubtimes_out,
         pubtimes_sha256_out,
-        cargo_home.as_deref(),
         Path::new("git"),
         Path::new("curl"),
     )
@@ -1073,20 +1041,14 @@ fn run_deps_age_provision_with_bins(
     diff_base: &str,
     pubtimes_out: &Path,
     pubtimes_sha256_out: Option<&Path>,
-    cargo_home: Option<&Path>,
     git_bin: &Path,
     curl_bin: &Path,
 ) -> Result<(), String> {
-    let changed = diff_changed_registry_packages_with_bin(repo_root, diff_base, git_bin)?;
+    let base_oid = resolve_git_commit_oid_with_bin(git_bin, repo_root, diff_base)?;
+    let changed = diff_changed_registry_packages_with_bin(repo_root, &base_oid, git_bin)?;
     let mut pubtimes = BTreeMap::new();
     for (name, version) in &changed {
-        let ts = if let Some(home) = cargo_home
-            && let Some(cached) = lookup_pubtime_in_cargo_home(home, name, version)
-        {
-            cached
-        } else {
-            fetch_crates_io_pubtime_with_bin(curl_bin, name, version)?
-        };
+        let ts = fetch_crates_io_pubtime_with_bin(curl_bin, name, version)?;
         let _ = pubtimes.insert((name.clone(), version.clone()), ts);
     }
     let digest = write_pubtimes_snapshot_file(pubtimes_out, &pubtimes)?;
@@ -1097,15 +1059,15 @@ fn run_deps_age_provision_with_bins(
     Ok(())
 }
 
-/// Execute `xtask deps-age --check` against `repo_root` and `diff_base` using the live system
-/// clock, optional pre-provisioned publish-time snapshot (with optional SHA-256 verification), and
-/// local `CARGO_HOME` RustSec advisory caches.
+/// Execute offline `xtask deps-age --check` against `repo_root` and `diff_base` using the live
+/// system clock, mandatory digest-verified publish-time snapshot, and either an explicit
+/// `--advisory-db` path or an unambiguous single `CARGO_HOME` RustSec advisory database.
 pub(crate) fn run_deps_age_check(
     repo_root: &Path,
     diff_base: &str,
-    offline: bool,
-    pubtimes_file: Option<&Path>,
-    pubtimes_sha256: Option<&str>,
+    pubtimes_file: &Path,
+    pubtimes_sha256: &str,
+    advisory_db: Option<&Path>,
 ) -> Result<(), String> {
     let as_of_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1116,44 +1078,39 @@ pub(crate) fn run_deps_age_check(
         repo_root,
         diff_base,
         as_of_unix,
-        offline,
         pubtimes_file,
         pubtimes_sha256,
+        advisory_db,
         cargo_home.as_deref(),
         Path::new("git"),
-        Path::new("curl"),
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dependency-injected test seam keeps git, curl, clock, cache, digest, and snapshot paths explicit"
+    reason = "dependency-injected test seam keeps git, clock, advisory DB, cache, digest, and snapshot paths explicit"
 )]
 fn run_deps_age_check_with_bins(
     repo_root: &Path,
     diff_base: &str,
     as_of_unix: u64,
-    offline: bool,
-    pubtimes_file: Option<&Path>,
-    pubtimes_sha256: Option<&str>,
+    pubtimes_file: &Path,
+    pubtimes_sha256: &str,
+    advisory_db: Option<&Path>,
     cargo_home: Option<&Path>,
     git_bin: &Path,
-    curl_bin: &Path,
 ) -> Result<(), String> {
-    // When `--pubtimes-sha256` is supplied, verify the snapshot digest upfront even if `Cargo.lock`
-    // is unchanged so tampered snapshots are never silently accepted.
-    let mut preloaded_pubtimes = match (pubtimes_file, pubtimes_sha256) {
-        (Some(path), Some(expected_sha)) => {
-            Some(read_pubtimes_snapshot_file(path, Some(expected_sha))?)
-        }
-        (None, Some(_)) => return Err("pubtimes-sha256-requires-pubtimes-file".to_owned()),
-        _ => None,
-    };
+    // Always verify the snapshot SHA-256 digest upfront even if `Cargo.lock` is unchanged so
+    // tampered snapshots are never silently accepted.
+    let preloaded_pubtimes = read_pubtimes_snapshot_file(pubtimes_file, pubtimes_sha256)?;
 
-    // Diff `diff_base:Cargo.lock` against `HEAD:Cargo.lock` FIRST so changes with no added or
-    // version-changed registry dependencies short-circuit without reading base governance files
-    // or touching any network or publish-time cache.
-    let changed = diff_changed_registry_packages_with_bin(repo_root, diff_base, git_bin)?;
+    // Resolve `diff_base` once to an immutable 40-hex commit OID and reuse it across every base
+    // object read to prevent ref-update TOCTOU and non-commit rev-spec injection.
+    let base_oid = resolve_git_commit_oid_with_bin(git_bin, repo_root, diff_base)?;
+
+    // Diff `<base_oid>:Cargo.lock` against `HEAD:Cargo.lock` FIRST so changes with no added or
+    // version-changed registry dependencies short-circuit without reading base governance files.
+    let changed = diff_changed_registry_packages_with_bin(repo_root, &base_oid, git_bin)?;
     if changed.is_empty() {
         return Ok(());
     }
@@ -1162,13 +1119,13 @@ fn run_deps_age_check_with_bins(
         .map_err(|_| "system-clock-overflow".to_owned())?;
     let as_of_date = civil_from_unix_days(as_of_days);
 
-    // Read policy thresholds and active `dependency-age` exceptions strictly from `diff_base`
+    // Read policy thresholds and active `dependency-age` exceptions strictly from `<base_oid>`
     // so a candidate PR cannot self-approve a bypass or weaken `minimum_publish_age_days` in the
     // same change that introduces a freshly published crate.
     let gates_toml = read_git_file_at_rev_with_bin(
         git_bin,
         repo_root,
-        diff_base,
+        &base_oid,
         "ci/gates.toml",
         "git-diff-base-governance-unavailable",
     )?;
@@ -1177,25 +1134,19 @@ fn run_deps_age_check_with_bins(
     let exceptions_toml = read_git_file_at_rev_with_bin(
         git_bin,
         repo_root,
-        diff_base,
+        &base_oid,
         "governance/exceptions.toml",
         "git-diff-base-governance-unavailable",
     )?;
     let identities_toml = read_git_file_at_rev_with_bin(
         git_bin,
         repo_root,
-        diff_base,
+        &base_oid,
         "governance/identities.toml",
         "git-diff-base-governance-unavailable",
     )?;
     let active_dep_exceptions =
         extract_active_dependency_age_exceptions(&exceptions_toml, &identities_toml, as_of_date)?;
-
-    if preloaded_pubtimes.is_none()
-        && let Some(path) = pubtimes_file
-    {
-        preloaded_pubtimes = Some(read_pubtimes_snapshot_file(path, None)?);
-    }
 
     evaluate_dependency_publish_ages(
         &changed,
@@ -1203,26 +1154,13 @@ fn run_deps_age_check_with_bins(
         as_of_unix,
         &active_dep_exceptions,
         |package, version, advisory| {
-            verify_rustsec_advisory_for_package(cargo_home, package, version, advisory)
+            verify_rustsec_advisory_for_package(advisory_db, cargo_home, package, version, advisory)
         },
         |name, version| {
-            if offline {
-                return preloaded_pubtimes
-                    .as_ref()
-                    .and_then(|map| map.get(&(name.to_owned(), version.to_owned())).copied())
-                    .ok_or_else(|| "dependency-publish-age-unknown".to_owned());
-            }
-            if let Some(map) = preloaded_pubtimes.as_ref()
-                && let Some(&ts) = map.get(&(name.to_owned(), version.to_owned()))
-            {
-                return Ok(ts);
-            }
-            if let Some(home) = cargo_home
-                && let Some(ts) = lookup_pubtime_in_cargo_home(home, name, version)
-            {
-                return Ok(ts);
-            }
-            fetch_crates_io_pubtime_with_bin(curl_bin, name, version)
+            preloaded_pubtimes
+                .get(&(name.to_owned(), version.to_owned()))
+                .copied()
+                .ok_or_else(|| "dependency-publish-age-unknown".to_owned())
         },
     )
 }
@@ -1571,8 +1509,9 @@ registry+https://github.com/rust-lang/crates.io-index"""
         let dir = TempDir::new("munio-deps-age-snapshot-io")?;
         let subdir = dir.path().join("subdir");
         fs::create_dir_all(&subdir).map_err(|e| e.to_string())?;
+        let zero_sha = "0000000000000000000000000000000000000000000000000000000000000000";
         assert_eq!(
-            read_pubtimes_snapshot_file(&subdir, None),
+            read_pubtimes_snapshot_file(&subdir, zero_sha),
             Err("invalid-pubtimes-file".to_owned())
         );
         assert_eq!(
@@ -1587,7 +1526,7 @@ registry+https://github.com/rust-lang/crates.io-index"""
             Err("invalid-pubtimes-out".to_owned())
         );
         assert_eq!(
-            read_pubtimes_snapshot_file(&dir.path().join("missing.json"), None),
+            read_pubtimes_snapshot_file(&dir.path().join("missing.json"), zero_sha),
             Err("invalid-pubtimes-file".to_owned())
         );
 
@@ -1595,14 +1534,11 @@ registry+https://github.com/rust-lang/crates.io-index"""
         let empty_digest = write_pubtimes_snapshot_file(&file, &BTreeMap::new())?;
         assert_eq!(empty_digest.len(), 64);
         assert_eq!(
-            read_pubtimes_snapshot_file(&file, Some(&empty_digest)),
+            read_pubtimes_snapshot_file(&file, &empty_digest),
             Ok(BTreeMap::new())
         );
         assert_eq!(
-            read_pubtimes_snapshot_file(
-                &file,
-                Some("0000000000000000000000000000000000000000000000000000000000000000")
-            ),
+            read_pubtimes_snapshot_file(&file, zero_sha),
             Err("pubtimes-snapshot-digest-mismatch".to_owned())
         );
         #[cfg(unix)]
@@ -1621,7 +1557,7 @@ registry+https://github.com/rust-lang/crates.io-index"""
         let updated_digest = write_pubtimes_snapshot_file(&file, &updated)?;
         assert_ne!(updated_digest, empty_digest);
         assert_eq!(
-            read_pubtimes_snapshot_file(&file, Some(&updated_digest)),
+            read_pubtimes_snapshot_file(&file, &updated_digest),
             Ok(updated)
         );
         let leftover_tmps: Vec<String> = fs::read_dir(dir.path())
@@ -1649,8 +1585,9 @@ registry+https://github.com/rust-lang/crates.io-index"""
         exact_max.push_str(suffix);
         let max_file = dir.path().join("exact-max.json");
         fs::write(&max_file, &exact_max).map_err(|e| e.to_string())?;
+        let exact_max_sha = try_sha256_hex(exact_max.as_bytes()).map_err(|e| e.to_string())?;
         assert_eq!(
-            read_pubtimes_snapshot_file(&max_file, None),
+            read_pubtimes_snapshot_file(&max_file, &exact_max_sha),
             Ok(BTreeMap::new())
         );
 
@@ -1658,8 +1595,9 @@ registry+https://github.com/rust-lang/crates.io-index"""
         let mut over_max = exact_max;
         over_max.push(' ');
         fs::write(&over_max_file, &over_max).map_err(|e| e.to_string())?;
+        let over_max_sha = try_sha256_hex(over_max.as_bytes()).map_err(|e| e.to_string())?;
         assert_eq!(
-            read_pubtimes_snapshot_file(&over_max_file, None),
+            read_pubtimes_snapshot_file(&over_max_file, &over_max_sha),
             Err("invalid-pubtimes-file".to_owned())
         );
 
@@ -1668,7 +1606,7 @@ registry+https://github.com/rust-lang/crates.io-index"""
             let link = dir.path().join("link.json");
             std::os::unix::fs::symlink(&file, &link).map_err(|e| e.to_string())?;
             assert_eq!(
-                read_pubtimes_snapshot_file(&link, None),
+                read_pubtimes_snapshot_file(&link, &updated_digest),
                 Err("invalid-pubtimes-file".to_owned())
             );
             assert_eq!(
@@ -1727,25 +1665,42 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         );
 
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "fresh", "2.0.0", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(None, None, "fresh", "2.0.0", "RUSTSEC-2026-0042"),
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0042 fresh".to_owned())
         );
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "../bad", "2.0.0", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(None, None, "../bad", "2.0.0", "RUSTSEC-2026-0042"),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 ../bad".to_owned())
         );
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "fresh", "2.0.0", "CVE-2026-0042"),
+            verify_rustsec_advisory_for_package(None, None, "fresh", "2.0.0", "CVE-2026-0042"),
             Err("dependency-age-advisory-mismatch: CVE-2026-0042 fresh".to_owned())
         );
         assert_eq!(
-            verify_rustsec_advisory_for_package(None, "fresh", "bad-ver", "RUSTSEC-2026-0042"),
+            verify_rustsec_advisory_for_package(
+                None,
+                None,
+                "fresh",
+                "bad-ver",
+                "RUSTSEC-2026-0042"
+            ),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 fresh".to_owned())
         );
 
         let dir = TempDir::new("munio-deps-age-advisory-db")?;
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                Some(&dir.path().join("nonexistent-db")),
+                None,
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0042"
+            ),
+            Err("dependency-age-advisory-unverified: RUSTSEC-2026-0042 fresh".to_owned())
+        );
+        assert_eq!(
+            verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "2.0.0",
@@ -1759,6 +1714,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         fs::write(other_dir.join("RUSTSEC-2026-0042.md"), valid_md).map_err(|e| e.to_string())?;
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "2.0.0",
@@ -1767,19 +1723,20 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0042 fresh".to_owned())
         );
 
-        let db_dir = dir
-            .path()
-            .join("advisory-dbs/advisory-db-test/crates/fresh");
+        let db_root = dir.path().join("advisory-dbs/advisory-db-test");
+        let db_dir = db_root.join("crates/fresh");
         fs::create_dir_all(&db_dir).map_err(|e| e.to_string())?;
         fs::write(db_dir.join("RUSTSEC-2026-0042.md"), valid_md).map_err(|e| e.to_string())?;
         // Patched versions match; unpatched versions fail closed.
         verify_rustsec_advisory_for_package(
+            None,
             Some(dir.path()),
             "fresh",
             "2.0.0",
             "RUSTSEC-2026-0042",
         )?;
         verify_rustsec_advisory_for_package(
+            None,
             Some(dir.path()),
             "fresh",
             "1.5.2",
@@ -1787,6 +1744,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         )?;
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "1.5.1",
@@ -1796,12 +1754,25 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         );
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "1.6.0",
                 "RUSTSEC-2026-0042"
             ),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0042 fresh".to_owned())
+        );
+
+        // Missing advisory file inside the single valid DB fails closed as unverified.
+        assert_eq!(
+            verify_rustsec_advisory_for_package(
+                None,
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-9999"
+            ),
+            Err("dependency-age-advisory-unverified: RUSTSEC-2026-9999 fresh".to_owned())
         );
 
         // Unpatched advisory (`patched = []`) never grants an exemption.
@@ -1812,6 +1783,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         .map_err(|e| e.to_string())?;
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "2.0.0",
@@ -1827,6 +1799,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         .map_err(|e| e.to_string())?;
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "2.0.0",
@@ -1842,6 +1815,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         .map_err(|e| e.to_string())?;
         assert_eq!(
             verify_rustsec_advisory_for_package(
+                None,
                 Some(dir.path()),
                 "fresh",
                 "2.0.0",
@@ -1850,66 +1824,30 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0044 fresh".to_owned())
         );
 
-        Ok(())
-    }
-
-    #[test]
-    fn sparse_index_paths_and_cache_lookup_cover_all_name_lengths() -> Result<(), String> {
-        assert_eq!(sparse_index_rel_path("a")?, PathBuf::from("1/a"));
-        assert_eq!(sparse_index_rel_path("ab")?, PathBuf::from("2/ab"));
-        assert_eq!(sparse_index_rel_path("Abc")?, PathBuf::from("3/a/abc"));
-        assert_eq!(
-            sparse_index_rel_path("BitFlags")?,
-            PathBuf::from("bi/tf/bitflags")
-        );
-        assert_eq!(
-            sparse_index_rel_path("my-crate")?,
-            PathBuf::from("my/-c/my-crate")
-        );
-        assert_eq!(
-            sparse_index_rel_path("my_crate")?,
-            PathBuf::from("my/_c/my_crate")
-        );
-        for bad in ["", "1bad", "bad/name", "bad..name"] {
-            assert_eq!(
-                sparse_index_rel_path(bad),
-                Err("invalid-crate-name".to_owned())
-            );
-        }
-
-        let dir = TempDir::new("munio-deps-age-cache")?;
-        let other_cache_dir = dir
+        // Multiple `advisory-db-*` directories under CARGO_HOME fail closed as ambiguous unless an
+        // explicit `--advisory-db` path is provided.
+        let second_db_dir = dir
             .path()
-            .join("registry/index/other-registry/.cache/bi/tf");
-        fs::create_dir_all(&other_cache_dir).map_err(|e| e.to_string())?;
-        let mut blob = Vec::new();
-        blob.extend_from_slice(b"\x03\x02etag\x00");
-        blob.extend_from_slice(b"2.13.1\x00{\"name\":\"bitflags\",\"vers\":\"2.13.1\",\"pubtime\":\"2026-09-01T00:00:00Z\"}\x00");
-        blob.extend_from_slice(b"2.13.2\x00{\"name\":\"bitflags\",\"vers\":\"2.13.2\",\"pubtime\":\"2026-09-10T01:11:38Z\"}\x00");
-        fs::write(other_cache_dir.join("bitflags"), &blob).map_err(|e| e.to_string())?;
+            .join("advisory-dbs/advisory-db-stale/crates/fresh");
+        fs::create_dir_all(&second_db_dir).map_err(|e| e.to_string())?;
         assert_eq!(
-            lookup_pubtime_in_cargo_home(dir.path(), "bitflags", "2.13.2"),
-            None
+            verify_rustsec_advisory_for_package(
+                None,
+                Some(dir.path()),
+                "fresh",
+                "2.0.0",
+                "RUSTSEC-2026-0042"
+            ),
+            Err("dependency-age-advisory-db-ambiguous: RUSTSEC-2026-0042 fresh".to_owned())
         );
+        verify_rustsec_advisory_for_package(
+            Some(&db_root),
+            Some(dir.path()),
+            "fresh",
+            "2.0.0",
+            "RUSTSEC-2026-0042",
+        )?;
 
-        let cache_dir = dir
-            .path()
-            .join("registry/index/index.crates.io-1949cf8c6b5b557f/.cache/bi/tf");
-        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-        fs::write(cache_dir.join("bitflags"), &blob).map_err(|e| e.to_string())?;
-
-        assert_eq!(
-            lookup_pubtime_in_cargo_home(dir.path(), "bitflags", "2.13.2"),
-            Some(1_789_002_698)
-        );
-        assert_eq!(
-            lookup_pubtime_in_cargo_home(dir.path(), "bitflags", "9.9.9"),
-            None
-        );
-        assert_eq!(
-            lookup_pubtime_in_cargo_home(dir.path(), "other", "1.0.0"),
-            None
-        );
         Ok(())
     }
 
@@ -2214,6 +2152,36 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
             ),
             Err("git-head-cargo-lock-unavailable".to_owned())
         );
+
+        // Commit OID resolution accepts canonical 40-char lowercase hex and rejects invalid OIDs
+        // or malformed rev args.
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let oid_git = dir.path().join("fake-git-oid.sh");
+        write_executable_script(
+            &oid_git,
+            format!("#!/bin/sh\nprintf '{oid}\\n'\n").as_bytes(),
+        )?;
+        assert_eq!(
+            resolve_git_commit_oid_with_bin(&oid_git, dir.path(), "origin/main"),
+            Ok(oid.to_owned())
+        );
+        assert_eq!(
+            resolve_git_commit_oid_with_bin(&oid_git, dir.path(), "HEAD:Cargo.lock"),
+            Err("invalid-diff-base-commit".to_owned())
+        );
+        let bad_oid_git = dir.path().join("fake-git-bad-oid.sh");
+        write_executable_script(
+            &bad_oid_git,
+            b"#!/bin/sh\nprintf '0123456789ABCDEF0123456789abcdef01234567\\n'\n",
+        )?;
+        assert_eq!(
+            resolve_git_commit_oid_with_bin(&bad_oid_git, dir.path(), "origin/main"),
+            Err("invalid-diff-base-commit".to_owned())
+        );
+        assert_eq!(
+            resolve_git_commit_oid_with_bin(&fail_git, dir.path(), "origin/main"),
+            Err("invalid-diff-base-commit".to_owned())
+        );
         Ok(())
     }
 
@@ -2266,16 +2234,16 @@ ignored = \"value\"
             Ok(BTreeSet::from([("alpha".to_owned(), "1.0.0".to_owned())]))
         );
 
-        let mut blob = Vec::new();
-        blob.extend_from_slice(&[0xff, 0xfe, 0]);
-        blob.extend_from_slice(b"{not-valid-json\0");
-        blob.extend_from_slice(
-            br#"{"name":"alpha","vers":"1.0.0","pubtime":"2026-09-10T01:11:38Z"}"#,
-        );
-        assert_eq!(
-            parse_sparse_index_pubtime(&blob, "alpha", "1.0.0"),
-            Some(1_789_002_698)
-        );
+        assert!(is_canonical_commit_oid(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(!is_canonical_commit_oid("0123456789abcdef"));
+        assert!(!is_canonical_commit_oid(
+            "0123456789ABCDEF0123456789abcdef01234567"
+        ));
+        assert!(!is_canonical_commit_oid(
+            "0123456789abcdef0123456789abcdef0123456g"
+        ));
     }
 
     #[cfg(unix)]
@@ -2351,15 +2319,16 @@ version = \"0.1.0\"
 advisory = \"RUSTSEC-2026-0009\"
 approved_by = \"sec_01\"
 issued_at = \"2026-08-01\"
-expires = \"2026-08-15\"
+expires = \"2026-08-14\"
 ";
         fs::write(&base_exc_file, base_exc_with_unrelated_and_expired)
             .map_err(|e| e.to_string())?;
         fs::write(&base_id_file, identities).map_err(|e| e.to_string())?;
 
+        let pinned_oid = "1111111111111111111111111111111111111111";
         let fake_git = dir.path().join("fake-git.sh");
         let fake_git_body = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  HEAD:Cargo.lock) [ -f \"{}\" ] && cat \"{}\" || exit 1 ;;\n  *:Cargo.lock) cat \"{}\" ;;\n  *:ci/gates.toml) cat \"{}\" ;;\n  *:governance/exceptions.toml) cat \"{}\" ;;\n  *:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *^{{commit}}) printf '{pinned_oid}\\n' ;;\n  HEAD:Cargo.lock) [ -f \"{}\" ] && cat \"{}\" || exit 1 ;;\n  {pinned_oid}:Cargo.lock) cat \"{}\" ;;\n  {pinned_oid}:ci/gates.toml) cat \"{}\" ;;\n  {pinned_oid}:governance/exceptions.toml) cat \"{}\" ;;\n  {pinned_oid}:governance/identities.toml) cat \"{}\" ;;\n  *) exit 1 ;;\nesac\n",
             head_lock_file.display(),
             head_lock_file.display(),
             base_lock_file.display(),
@@ -2383,14 +2352,13 @@ expires = \"2026-08-15\"
         let snapshot = dir.path().join("pubtimes.json");
         let snapshot_sha = dir.path().join("pubtimes.sha256");
 
-        // 1. Provision fetches publish time via curl (cache miss) and atomically writes both the
-        // canonical snapshot and its SHA-256 digest file.
+        // 1. Provision fetches publish time strictly from crates.io (via curl) and atomically
+        // writes both the canonical snapshot and its SHA-256 digest file.
         run_deps_age_provision_with_bins(
             &repo,
             "HEAD~1",
             &snapshot,
             Some(&snapshot_sha),
-            Some(&cargo_home),
             &fake_git,
             &fake_curl,
         )?;
@@ -2407,24 +2375,22 @@ expires = \"2026-08-15\"
             &repo,
             "HEAD~1",
             sep_10,
-            true,
-            Some(&snapshot),
-            Some(&expected_sha),
+            &snapshot,
+            &expected_sha,
+            None,
             Some(&cargo_home),
             &fake_git,
-            &fail_curl,
         )?;
         assert_eq!(
             run_deps_age_check_with_bins(
                 &repo,
                 "HEAD~1",
                 sep_05,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
@@ -2436,32 +2402,18 @@ expires = \"2026-08-15\"
                 &repo,
                 "HEAD~1",
                 sep_10,
-                true,
-                Some(&snapshot),
-                Some(wrong_sha),
+                &snapshot,
+                wrong_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("pubtimes-snapshot-digest-mismatch".to_owned())
         );
-        assert_eq!(
-            run_deps_age_check_with_bins(
-                &repo,
-                "HEAD~1",
-                sep_10,
-                true,
-                None,
-                Some(&expected_sha),
-                Some(&cargo_home),
-                &fake_git,
-                &fail_curl,
-            ),
-            Err("pubtimes-sha256-requires-pubtimes-file".to_owned())
-        );
 
-        // 2. Populated CARGO_HOME sparse index cache satisfies `--provision` and ONLINE `--check`,
-        // but STRICTLY NOT `--offline --check` (which must only trust the verified snapshot).
+        // 2. Populated CARGO_HOME sparse index cache is ignored by BOTH `--provision` and
+        // `--check`: `--provision` fails if crates.io is unreachable, and `--check` fails if the
+        // verified snapshot does not contain the crate.
         let cache_dir = cargo_home.join("registry/index/index.crates.io-test/.cache/fr/es");
         fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
         fs::write(
@@ -2469,83 +2421,37 @@ expires = \"2026-08-15\"
             br#"{"name":"fresh","vers":"2.0.0","pubtime":"2026-09-01T00:00:00Z"}"#,
         )
         .map_err(|e| e.to_string())?;
-        let cached_snap = dir.path().join("cached-pubtimes.json");
-        run_deps_age_provision_with_bins(
-            &repo,
-            "HEAD~1",
-            &cached_snap,
-            None,
-            Some(&cargo_home),
-            &fake_git,
-            &fail_curl,
-        )?;
-        // Offline without snapshot MUST fail closed even when CARGO_HOME sparse cache has entry!
+        let failed_snap = dir.path().join("failed-pubtimes.json");
         assert_eq!(
-            run_deps_age_check_with_bins(
+            run_deps_age_provision_with_bins(
                 &repo,
                 "HEAD~1",
-                sep_10,
-                true,
+                &failed_snap,
                 None,
-                None,
-                Some(&cargo_home),
                 &fake_git,
                 &fail_curl,
             ),
             Err("dependency-publish-age-unknown".to_owned())
         );
-        // Offline with empty snapshot MUST ALSO fail closed even when CARGO_HOME cache has entry!
         let empty_snap = dir.path().join("empty-pubtimes.json");
-        let _ = write_pubtimes_snapshot_file(&empty_snap, &BTreeMap::new())?;
+        let empty_sha = write_pubtimes_snapshot_file(&empty_snap, &BTreeMap::new())?;
         assert_eq!(
             run_deps_age_check_with_bins(
                 &repo,
                 "HEAD~1",
                 sep_10,
-                true,
-                Some(&empty_snap),
+                &empty_snap,
+                &empty_sha,
                 None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-publish-age-unknown".to_owned())
-        );
-        // Online `--check` (non-offline) uses snapshot -> CARGO_HOME sparse cache -> curl.
-        run_deps_age_check_with_bins(
-            &repo,
-            "HEAD~1",
-            sep_10,
-            false,
-            None,
-            None,
-            Some(&cargo_home),
-            &fake_git,
-            &fail_curl,
-        )?;
-        run_deps_age_check_with_bins(
-            &repo,
-            "HEAD~1",
-            sep_10,
-            false,
-            Some(&snapshot),
-            None,
-            None,
-            &fake_git,
-            &fail_curl,
-        )?;
-        run_deps_age_check_with_bins(
-            &repo, "HEAD~1", sep_10, false, None, None, None, &fake_git, &fake_curl,
-        )?;
-        assert_eq!(
-            run_deps_age_check_with_bins(
-                &repo, "HEAD~1", sep_05, false, None, None, None, &fake_git, &fake_curl,
-            ),
-            Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
 
         // 3. Base exception window (`issued_at <= as_of_date <= expires`) and RustSec
-        // `[versions].patched` SemVer verification.
+        // `[versions].patched` SemVer verification (both single CARGO_HOME DB and explicit
+        // `--advisory-db`).
         let dep_age_exc = "\
 schema_version = 1
 
@@ -2572,12 +2478,11 @@ expires = \"2026-09-06\"
                 &repo,
                 "HEAD~1",
                 sep_05,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
@@ -2589,19 +2494,19 @@ expires = \"2026-09-06\"
                 &repo,
                 "HEAD~1",
                 sep_05,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-age-advisory-unverified: RUSTSEC-2026-0001 fresh".to_owned())
         );
 
         // Base exception WITH RustSec advisory whose `[versions].patched` does NOT cover 2.0.0
         // fails closed.
-        let adv_dir = cargo_home.join("advisory-dbs/advisory-db-test/crates/fresh");
+        let adv_root = cargo_home.join("advisory-dbs/advisory-db-test");
+        let adv_dir = adv_root.join("crates/fresh");
         fs::create_dir_all(&adv_dir).map_err(|e| e.to_string())?;
         fs::write(
             adv_dir.join("RUSTSEC-2026-0001.md"),
@@ -2613,12 +2518,11 @@ expires = \"2026-09-06\"
                 &repo,
                 "HEAD~1",
                 sep_05,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-age-advisory-mismatch: RUSTSEC-2026-0001 fresh".to_owned())
         );
@@ -2641,12 +2545,11 @@ expires = \"2026-09-06\"
                 &repo,
                 "HEAD~1",
                 sep_02,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
@@ -2655,12 +2558,11 @@ expires = \"2026-09-06\"
                 &repo,
                 "HEAD~1",
                 active_ts,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             )?;
         }
         assert_eq!(
@@ -2668,18 +2570,28 @@ expires = \"2026-09-06\"
                 &repo,
                 "HEAD~1",
                 sep_07,
-                true,
-                Some(&snapshot),
-                Some(&expected_sha),
+                &snapshot,
+                &expected_sha,
+                None,
                 Some(&cargo_home),
                 &fake_git,
-                &fail_curl,
             ),
             Err("dependency-publish-age: fresh 2.0.0".to_owned())
         );
+        // Explicit `--advisory-db` works even when `cargo_home` is absent.
+        run_deps_age_check_with_bins(
+            &repo,
+            "HEAD~1",
+            sep_05,
+            &snapshot,
+            &expected_sha,
+            Some(&adv_root),
+            None,
+            &fake_git,
+        )?;
 
         // 4. Unchanged `HEAD:Cargo.lock` short-circuits cleanly without reading base governance,
-        // while still rejecting a tampered `--pubtimes-sha256` if supplied.
+        // while still rejecting a tampered `--pubtimes-sha256`.
         fs::write(&base_exc_file, "corrupt = [[\n").map_err(|e| e.to_string())?;
         fs::write(&head_lock_file, base_lock).map_err(|e| e.to_string())?;
         let unchanged_snap = dir.path().join("unchanged-pubtimes.json");
@@ -2689,7 +2601,6 @@ expires = \"2026-09-06\"
             "HEAD~1",
             &unchanged_snap,
             Some(&unchanged_sha),
-            None,
             &fake_git,
             &fail_curl,
         )?;
@@ -2705,24 +2616,22 @@ expires = \"2026-09-06\"
             &repo,
             "HEAD~1",
             sep_05,
-            true,
-            Some(&unchanged_snap),
-            Some(&unchanged_digest),
+            &unchanged_snap,
+            &unchanged_digest,
+            None,
             None,
             &fake_git,
-            &fail_curl,
         )?;
         assert_eq!(
             run_deps_age_check_with_bins(
                 &repo,
                 "HEAD~1",
                 sep_05,
-                true,
-                Some(&unchanged_snap),
-                Some(wrong_sha),
+                &unchanged_snap,
+                wrong_sha,
+                None,
                 None,
                 &fake_git,
-                &fail_curl,
             ),
             Err("pubtimes-snapshot-digest-mismatch".to_owned())
         );
@@ -2731,7 +2640,14 @@ expires = \"2026-09-06\"
         fs::remove_file(&head_lock_file).map_err(|e| e.to_string())?;
         assert_eq!(
             run_deps_age_check_with_bins(
-                &repo, "HEAD~1", sep_05, true, None, None, None, &fake_git, &fail_curl,
+                &repo,
+                "HEAD~1",
+                sep_05,
+                &unchanged_snap,
+                &unchanged_digest,
+                None,
+                None,
+                &fake_git,
             ),
             Err("git-head-cargo-lock-unavailable".to_owned())
         );
@@ -2743,13 +2659,15 @@ expires = \"2026-09-06\"
     fn run_deps_age_entry_points_fail_closed_outside_git_repo() -> Result<(), String> {
         let dir = TempDir::new("munio-deps-age-nogit")?;
         let out = dir.path().join("pubtimes.json");
+        let snap = dir.path().join("valid-pubtimes.json");
+        let snap_sha = write_pubtimes_snapshot_file(&snap, &BTreeMap::new())?;
         assert_eq!(
-            run_deps_age_check(dir.path(), "HEAD", true, None, None),
-            Err("git-head-cargo-lock-unavailable".to_owned())
+            run_deps_age_check(dir.path(), "HEAD", &snap, &snap_sha, None),
+            Err("invalid-diff-base-commit".to_owned())
         );
         assert_eq!(
             run_deps_age_provision(dir.path(), "HEAD", &out, None),
-            Err("git-head-cargo-lock-unavailable".to_owned())
+            Err("invalid-diff-base-commit".to_owned())
         );
 
         // Semver numeric components reject explicit `+` signs and empty segments.

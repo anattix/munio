@@ -826,14 +826,28 @@ fn split_inline_table_fields(table: &str) -> Vec<&str> {
 }
 
 fn parse_registered_roles(identities_toml: &str) -> Result<Option<Vec<String>>, String> {
-    let Some(roles_body) = extract_toml_array(identities_toml, "roles", "registered")
-        .map_err(|err| format!("invalid-registered-roles: {err}"))?
-    else {
+    let doc = crate::toml_doc::parse_toml_document(identities_toml)
+        .map_err(|err| format!("invalid-registered-roles: {err}"))?;
+    let Some(roles_val) = doc.get("roles") else {
         return Ok(None);
     };
-    parse_string_list(&roles_body)
-        .map(Some)
-        .map_err(|err| format!("invalid-registered-roles: {err}"))
+    let crate::toml_doc::TomlValue::Table(roles) = roles_val else {
+        return Err("invalid-registered-roles: invalid-toml-array".to_owned());
+    };
+    let Some(registered_val) = roles.get("registered") else {
+        return Ok(None);
+    };
+    let crate::toml_doc::TomlValue::Array(items) = registered_val else {
+        return Err("invalid-registered-roles: invalid-toml-array".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let crate::toml_doc::TomlValue::String(s) = item else {
+            return Err("invalid-registered-roles: invalid-toml-string-list".to_owned());
+        };
+        out.push(s.clone());
+    }
+    Ok(Some(out))
 }
 
 /// Validate that `[release_provenance].verifier_args` never combines `--signer-repo` and `--signer-workflow`.
@@ -855,6 +869,36 @@ pub(crate) fn validate_release_provenance(gatekeeper_toml: &str) -> Result<(), S
     }
 }
 
+fn validate_toml_owners(
+    val: &crate::toml_doc::TomlValue,
+    registered: &[String],
+) -> Result<(), String> {
+    match val {
+        crate::toml_doc::TomlValue::Table(map) => {
+            for (k, v) in map {
+                if k == "owner" {
+                    let crate::toml_doc::TomlValue::String(owner) = v else {
+                        return Err("unmapped-governance-role".to_owned());
+                    };
+                    if !registered.iter().any(|r| r == owner) {
+                        return Err("unmapped-governance-role".to_owned());
+                    }
+                } else {
+                    validate_toml_owners(v, registered)?;
+                }
+            }
+            Ok(())
+        }
+        crate::toml_doc::TomlValue::Array(items) => {
+            for item in items {
+                validate_toml_owners(item, registered)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Validate that every `owner = "..."` in `ci/gates.toml` maps to a role in `governance/identities.toml`.
 pub(crate) fn validate_registered_roles(
     gates_toml: &str,
@@ -862,20 +906,9 @@ pub(crate) fn validate_registered_roles(
 ) -> Result<(), String> {
     let registered = parse_registered_roles(identities_toml)?
         .ok_or_else(|| "unmapped-governance-role".to_owned())?;
-
-    for raw_line in gates_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == "owner"
-        {
-            let owner = unquote_toml_string(rhs.trim())
-                .ok_or_else(|| "unmapped-governance-role".to_owned())?;
-            if !registered.iter().any(|r| r == owner) {
-                return Err("unmapped-governance-role".to_owned());
-            }
-        }
-    }
-    Ok(())
+    let doc = crate::toml_doc::parse_toml_document(gates_toml)
+        .map_err(|_| "unmapped-governance-role".to_owned())?;
+    validate_toml_owners(&crate::toml_doc::TomlValue::Table(doc), &registered)
 }
 
 const METADATA_PUBLISHER_ALLOWED_PERMISSIONS: &[&str] = &[
@@ -1454,57 +1487,37 @@ fn validate_pr_hygiene_gates_for_policy(
 /// policy (`"none"` or `"declared-mirror"`) and, when present, a recognized
 /// `provisioning_network` policy (`"none"` or `"declared-mirror"`).
 pub(crate) fn validate_gate_network_declarations(gates_toml: &str) -> Result<(), String> {
-    let mut current_gate: Option<String> = None;
-    let mut saw_network = false;
-    let mut gate_count = 0usize;
+    let doc = crate::toml_doc::parse_toml_document(gates_toml)
+        .map_err(|_| "invalid-gate-network-policy".to_owned())?;
+    let Some(crate::toml_doc::TomlValue::Table(gates)) = doc.get("gates") else {
+        return Err("missing-gate-network-policy".to_owned());
+    };
+    if gates.is_empty() {
+        return Err("missing-gate-network-policy".to_owned());
+    }
 
-    let check_policy_val = |val: &str| -> Result<(), String> {
-        let parsed =
-            unquote_toml_string(val).ok_or_else(|| "invalid-gate-network-policy".to_owned())?;
-        if matches!(parsed, "none" | "declared-mirror") {
+    let check_policy_val = |val: &crate::toml_doc::TomlValue| -> Result<(), String> {
+        let crate::toml_doc::TomlValue::String(parsed) = val else {
+            return Err("invalid-gate-network-policy".to_owned());
+        };
+        if matches!(parsed.as_str(), "none" | "declared-mirror") {
             Ok(())
         } else {
             Err("invalid-gate-network-policy".to_owned())
         }
     };
 
-    for raw_line in gates_toml.lines() {
-        let line = crate::evidence::strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
+    for gate_val in gates.values() {
+        let crate::toml_doc::TomlValue::Table(gate_tbl) = gate_val else {
+            return Err("missing-gate-network-policy".to_owned());
+        };
+        let Some(network_val) = gate_tbl.get("network") else {
+            return Err("missing-gate-network-policy".to_owned());
+        };
+        check_policy_val(network_val)?;
+        if let Some(prov_val) = gate_tbl.get("provisioning_network") {
+            check_policy_val(prov_val)?;
         }
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if current_gate.take().is_some() && !saw_network {
-                return Err("missing-gate-network-policy".to_owned());
-            }
-            saw_network = false;
-            if header.starts_with("gates.") {
-                current_gate = Some(header.to_owned());
-                gate_count = gate_count.saturating_add(1);
-            }
-            continue;
-        }
-        if current_gate.is_none() {
-            continue;
-        }
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            match lhs.trim() {
-                "network" => {
-                    check_policy_val(rhs.trim())?;
-                    saw_network = true;
-                }
-                "provisioning_network" => {
-                    check_policy_val(rhs.trim())?;
-                }
-                _ => {}
-            }
-        }
-    }
-    if current_gate.is_some() && !saw_network {
-        return Err("missing-gate-network-policy".to_owned());
-    }
-    if gate_count == 0 {
-        return Err("missing-gate-network-policy".to_owned());
     }
     Ok(())
 }
@@ -1530,6 +1543,7 @@ pub(crate) fn parse_iso_date_ymd(raw: &str) -> Result<(u32, u32, u32), String> {
 }
 
 const MAX_DEPENDENCY_AGE_EXCEPTION_DAYS: u64 = 14;
+const MAX_DEPENDENCY_AGE_CUMULATIVE_DAYS: u64 = MAX_DEPENDENCY_AGE_EXCEPTION_DAYS * 2;
 
 #[derive(Default)]
 struct GovernanceExceptionDraft {
@@ -1642,9 +1656,7 @@ fn validate_dependency_age_fields(
     id: String,
     draft: GovernanceExceptionDraft,
     identities: &crate::evidence::IdentityRegistry,
-    today_utc: (u32, u32, u32),
-    omit_outside_active_window: bool,
-) -> Result<Option<ValidatedDependencyAgeException>, String> {
+) -> Result<ValidatedDependencyAgeException, String> {
     if draft.status.is_some()
         || draft.owner.is_some()
         || draft.scope.is_some()
@@ -1683,8 +1695,10 @@ fn validate_dependency_age_fields(
         .map_err(|_| "invalid-governance-exception-date".to_owned())?;
     let expires_days = crate::toml_doc::days_from_civil_utc(expires.0, expires.1, expires.2)
         .map_err(|_| "invalid-governance-exception-date".to_owned())?;
-    if expires_days <= issued_days
-        || (expires_days - issued_days) > MAX_DEPENDENCY_AGE_EXCEPTION_DAYS
+    // Active window `[issued_at, expires]` is inclusive of both UTC endpoints, so valid
+    // windows span 1..=14 inclusive UTC calendar days (`0 <= expires_days - issued_days < 14`).
+    if expires_days < issued_days
+        || (expires_days - issued_days) >= MAX_DEPENDENCY_AGE_EXCEPTION_DAYS
     {
         return Err("invalid-dependency-age-exception-window".to_owned());
     }
@@ -1703,19 +1717,7 @@ fn validate_dependency_age_fields(
         }
         _ => return Err("incomplete-dependency-age-renewal".to_owned()),
     };
-    if today_utc < issued_at {
-        if omit_outside_active_window {
-            return Ok(None);
-        }
-        return Err("future-dependency-age-exception".to_owned());
-    }
-    if expires < today_utc {
-        if omit_outside_active_window {
-            return Ok(None);
-        }
-        return Err("expired-dependency-age-exception".to_owned());
-    }
-    Ok(Some(ValidatedDependencyAgeException {
+    Ok(ValidatedDependencyAgeException {
         id,
         package,
         version,
@@ -1725,7 +1727,77 @@ fn validate_dependency_age_fields(
         expires,
         renewed_from,
         renewal_approved_by,
-    }))
+    })
+}
+
+/// Validate cross-entry invariants across all `kind = "dependency-age"` exceptions before any
+/// active-window filtering:
+/// - At most one unchained root exception per `(package, version)` pair.
+/// - Every `renewed_from` references an existing `dependency-age` predecessor with identical
+///   `(package, version, advisory)`.
+/// - At most one renewal per root (`pred.renewed_from.is_none()`, which also makes cycles
+///   impossible) and at most one renewal child per predecessor (no forked renewals).
+/// - Temporal progression (`entry.issued_at >= pred.issued_at && entry.expires > pred.expires`)
+///   and cumulative inclusive span `<= 28` UTC calendar days across root..renewal.
+/// - Two-person independence against both the renewal's `approved_by` and the predecessor's
+///   `approved_by` after alias canonicalization.
+///
+/// Returns a map from superseded predecessor ID to its renewal child's `expires` date.
+fn validate_dependency_age_renewal_chains(
+    entries: &[ValidatedDependencyAgeException],
+) -> Result<BTreeMap<String, (u32, u32, u32)>, String> {
+    let mut by_id: BTreeMap<&str, &ValidatedDependencyAgeException> = BTreeMap::new();
+    for entry in entries {
+        let _ = by_id.insert(entry.id.as_str(), entry);
+    }
+    let mut seen_roots: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut superseded: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new();
+
+    for entry in entries {
+        let Some(pred_id) = entry.renewed_from.as_deref() else {
+            if !seen_roots.insert((entry.package.as_str(), entry.version.as_str())) {
+                return Err("duplicate-dependency-age-exception".to_owned());
+            }
+            continue;
+        };
+        let Some(pred) = by_id.get(pred_id).copied() else {
+            return Err("invalid-dependency-age-renewal".to_owned());
+        };
+        if pred.renewed_from.is_some() {
+            return Err("dependency-age-renewal-limit-exceeded".to_owned());
+        }
+        if superseded
+            .insert(pred_id.to_owned(), entry.expires)
+            .is_some()
+        {
+            return Err("duplicate-dependency-age-renewal".to_owned());
+        }
+        if pred.package != entry.package
+            || pred.version != entry.version
+            || pred.advisory != entry.advisory
+        {
+            return Err("invalid-dependency-age-renewal".to_owned());
+        }
+        if entry.issued_at < pred.issued_at || entry.expires <= pred.expires {
+            return Err("invalid-dependency-age-renewal".to_owned());
+        }
+        let root_issued_days = crate::toml_doc::days_from_civil_utc(
+            pred.issued_at.0,
+            pred.issued_at.1,
+            pred.issued_at.2,
+        )
+        .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+        let renewal_expires_days =
+            crate::toml_doc::days_from_civil_utc(entry.expires.0, entry.expires.1, entry.expires.2)
+                .map_err(|_| "invalid-governance-exception-date".to_owned())?;
+        if (renewal_expires_days - root_issued_days) >= MAX_DEPENDENCY_AGE_CUMULATIVE_DAYS {
+            return Err("invalid-dependency-age-exception-window".to_owned());
+        }
+        if entry.renewal_approved_by.as_deref() == Some(pred.approved_by.as_str()) {
+            return Err("dependency-age-renewal-same-approver".to_owned());
+        }
+    }
+    Ok(superseded)
 }
 
 fn parse_vet_exemption_spec(raw: &str) -> Result<(String, String), String> {
@@ -1770,9 +1842,7 @@ fn finalize_governance_exception(
                 cached_identities.insert(parsed)
             }
         };
-        let dep_age =
-            validate_dependency_age_fields(id.clone(), draft, identities, today_utc, false)?
-                .ok_or_else(|| "invalid-dependency-age-exception-window".to_owned())?;
+        let dep_age = validate_dependency_age_fields(id.clone(), draft, identities)?;
         return Ok(ValidatedGovernanceException {
             id,
             status: "accepted".to_owned(),
@@ -1895,7 +1965,7 @@ pub(crate) fn extract_active_dependency_age_exceptions(
     };
     let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
     let mut seen_ids = BTreeSet::new();
-    let mut active = Vec::new();
+    let mut all_dep_age = Vec::new();
     for entry_val in entries {
         let TomlValue::Table(table) = entry_val else {
             return Err("malformed-governance-exception".to_owned());
@@ -1942,10 +2012,13 @@ pub(crate) fn extract_active_dependency_age_exceptions(
                 cached_identities.insert(parsed)
             }
         };
-        if let Some(exc) = validate_dependency_age_fields(id, draft, identities, today_utc, true)? {
-            active.push(exc);
-        }
+        all_dep_age.push(validate_dependency_age_fields(id, draft, identities)?);
     }
+    let _ = validate_dependency_age_renewal_chains(&all_dep_age)?;
+    let active = all_dep_age
+        .into_iter()
+        .filter(|exc| exc.issued_at <= today_utc && today_utc <= exc.expires)
+        .collect();
     Ok(active)
 }
 
@@ -2057,6 +2130,25 @@ pub(crate) fn validate_governance_exceptions(
             &mut seen_ids,
             today_utc,
         )?);
+    }
+
+    let dep_age_entries: Vec<ValidatedDependencyAgeException> = validated
+        .iter()
+        .filter_map(|v| v.dependency_age.clone())
+        .collect();
+    let superseded = validate_dependency_age_renewal_chains(&dep_age_entries)?;
+    for dep_age in &dep_age_entries {
+        if today_utc < dep_age.issued_at {
+            return Err("future-dependency-age-exception".to_owned());
+        }
+        if dep_age.expires < today_utc {
+            let is_validly_superseded = superseded
+                .get(&dep_age.id)
+                .is_some_and(|renewal_expires| *renewal_expires >= today_utc);
+            if !is_validly_superseded {
+                return Err("expired-dependency-age-exception".to_owned());
+            }
+        }
     }
     Ok(validated)
 }
@@ -3591,6 +3683,10 @@ mod tests {
             Err("unmapped-governance-role".to_owned())
         );
         assert_eq!(
+            validate_registered_roles("[[items]]\nowner = \"ghost\"\n", identities),
+            Err("unmapped-governance-role".to_owned())
+        );
+        assert_eq!(
             validate_registered_roles(gates_ok, "[principals]\n"),
             Err("unmapped-governance-role".to_owned())
         );
@@ -5103,7 +5199,7 @@ mod broken_cfg;
                 "[gates.sample]\nowner = \"lead\"\n",
                 "[roles]\nregistered = [\"lead\"] extra\n"
             ),
-            Err("invalid-registered-roles: invalid-toml-array".to_owned())
+            Err("invalid-registered-roles: malformed-toml".to_owned())
         );
         assert_eq!(
             validate_governance_exceptions(
@@ -5112,7 +5208,7 @@ mod broken_cfg;
                 "[roles]\nregistered = [\"lead\"] extra\n",
                 (2026, 12, 28)
             ),
-            Err("invalid-registered-roles: invalid-toml-array".to_owned())
+            Err("invalid-registered-roles: malformed-toml".to_owned())
         );
     }
     #[test]
@@ -5299,7 +5395,7 @@ mod broken_cfg;
                 "[gates.sample]\nowner = \"lead\"\n",
                 "[roles]\nregistered = [\"lead\", \"bad\\q\"]\n"
             ),
-            Err("invalid-registered-roles: invalid-toml-string-list".to_owned())
+            Err("invalid-registered-roles: malformed-toml".to_owned())
         );
         assert_eq!(
             validate_governance_exceptions(
@@ -5308,7 +5404,7 @@ mod broken_cfg;
                 "[roles]\nregistered = [\"bad\\q\"]\n",
                 (2026, 12, 28)
             ),
-            Err("invalid-registered-roles: invalid-toml-string-list".to_owned())
+            Err("invalid-registered-roles: malformed-toml".to_owned())
         );
         assert_eq!(
             validate_governance_exceptions(
@@ -7214,10 +7310,10 @@ version = \"2.13.2-rc.1+build\"
 advisory = \"RUSTSEC-2026-0042\"
 approved_by = \"sec1@example.org\"
 issued_at = \"2026-09-01\"
-expires = \"2026-09-15\"
+expires = \"2026-09-14\"
 ";
         let validated =
-            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 15))?;
+            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 14))?;
         assert_eq!(validated.len(), 1);
         assert_eq!(
             validated[0].dependency_age,
@@ -7228,14 +7324,50 @@ expires = \"2026-09-15\"
                 advisory: "RUSTSEC-2026-0042".to_owned(),
                 approved_by: "sec_01".to_owned(),
                 issued_at: (2026, 9, 1),
-                expires: (2026, 9, 15),
+                expires: (2026, 9, 14),
                 renewed_from: None,
                 renewal_approved_by: None,
             })
         );
 
+        // Single-day inclusive window (`issued_at == expires`, 1 active UTC calendar day) is valid.
+        let one_day_dep = "\
+schema_version = 1
+
+[[exceptions]]
+id = \"dep-age-1d\"
+kind = \"dependency-age\"
+package = \"bitflags\"
+version = \"2.13.2\"
+advisory = \"RUSTSEC-2026-0042\"
+approved_by = \"sec_01\"
+issued_at = \"2026-09-10\"
+expires = \"2026-09-10\"
+";
+        assert_eq!(
+            validate_governance_exceptions(Path::new("."), one_day_dep, identities, (2026, 9, 10))?
+                .len(),
+            1
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(one_day_dep, identities, (2026, 9, 10))?.len(),
+            1
+        );
+
+        // Valid single renewal referencing an existing root predecessor with cumulative span
+        // `2026-09-01..=2026-09-28` (exact 28 inclusive UTC calendar days).
         let renewed = "\
 schema_version = 1
+
+[[exceptions]]
+id = \"dep-age-1\"
+kind = \"dependency-age\"
+package = \"bitflags\"
+version = \"2.13.2\"
+advisory = \"RUSTSEC-2026-0042\"
+approved_by = \"sec_01\"
+issued_at = \"2026-09-01\"
+expires = \"2026-09-14\"
 
 [[exceptions]]
 id = \"dep-age-2\"
@@ -7245,13 +7377,17 @@ version = \"2.13.2\"
 advisory = \"RUSTSEC-2026-0042\"
 approved_by = \"SEC_01\"
 issued_at = \"2026-09-15\"
-expires = \"2026-09-29\"
+expires = \"2026-09-28\"
 renewed_from = \"dep-age-1\"
 renewal_approved_by = \"sec2@example.org\"
 ";
+        let validated_renewed =
+            validate_governance_exceptions(Path::new("."), renewed, identities, (2026, 9, 20))?;
+        assert_eq!(validated_renewed.len(), 2);
         let extracted_renewed =
             extract_active_dependency_age_exceptions(renewed, identities, (2026, 9, 20))?;
         assert_eq!(extracted_renewed.len(), 1);
+        assert_eq!(extracted_renewed[0].id, "dep-age-2");
         assert_eq!(extracted_renewed[0].approved_by, "sec_01");
         assert_eq!(
             extracted_renewed[0].renewed_from.as_deref(),
@@ -7260,6 +7396,15 @@ renewal_approved_by = \"sec2@example.org\"
         assert_eq!(
             extracted_renewed[0].renewal_approved_by.as_deref(),
             Some("sec_02")
+        );
+        // Once the terminal renewal expires (`2026-09-29`), `validate_governance_exceptions` fails.
+        assert_eq!(
+            validate_governance_exceptions(Path::new("."), renewed, identities, (2026, 9, 29)),
+            Err("expired-dependency-age-exception".to_owned())
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(renewed, identities, (2026, 9, 29)),
+            Ok(Vec::new())
         );
 
         // Before-start (`today_utc < issued_at`) fails `validate_governance_exceptions` and is
@@ -7284,18 +7429,18 @@ renewal_approved_by = \"sec2@example.org\"
         );
         // Exact end boundary (`today_utc == expires`) is active in both validators.
         assert_eq!(
-            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 15))?.len(),
+            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 14))?.len(),
             1
         );
 
         // Expired entry fails `validate_governance_exceptions` (policy-check) but is omitted as
         // inactive by `extract_active_dependency_age_exceptions`.
         assert_eq!(
-            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 16)),
+            validate_governance_exceptions(Path::new("."), valid_dep, identities, (2026, 9, 15)),
             Err("expired-dependency-age-exception".to_owned())
         );
         assert_eq!(
-            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 16)),
+            extract_active_dependency_age_exceptions(valid_dep, identities, (2026, 9, 15)),
             Ok(Vec::new())
         );
 
@@ -7315,7 +7460,7 @@ advisory = '''
 RUSTSEC-2026-0042'''
 approved_by = 'sec1@example.org'
 issued_at = '2026-09-01'
-expires = '2026-09-15'
+expires = '2026-09-14'
 ";
         let validated_syntax = validate_governance_exceptions(
             Path::new("."),
@@ -7439,7 +7584,11 @@ expires = \"2026-09-10\"
                 "unregistered-dependency-age-approver",
             ),
             (
-                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-10\"\nexpires = \"2026-09-10\"\n",
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-10\"\nexpires = \"2026-09-09\"\n",
+                "invalid-dependency-age-exception-window",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-15\"\n",
                 "invalid-dependency-age-exception-window",
             ),
             (
@@ -7462,6 +7611,63 @@ expires = \"2026-09-10\"
                 "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-0\"\nrenewal_approved_by = \"sec1@example.org\"\n",
                 "dependency-age-renewal-same-approver",
             ),
+            // Dangling `renewed_from` referencing nonexistent predecessor.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewed_from = \"missing-root\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            // Duplicate unchained root for the same `(package, version)`.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-07\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_02\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\n",
+                "duplicate-dependency-age-exception",
+            ),
+            // Second renewal (`dep-3 -> dep-2 -> dep-1`) exceeds the max 1 renewal limit.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-05\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-08\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n[[exceptions]]\nid = \"dep-3\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_02\"\nissued_at = \"2026-09-03\"\nexpires = \"2026-09-12\"\nrenewed_from = \"dep-2\"\nrenewal_approved_by = \"sec_01\"\n",
+                "dependency-age-renewal-limit-exceeded",
+            ),
+            // Mutual 2-cycle (`dep-1 -> dep-2 -> dep-1`) fails closed.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-06\"\nrenewed_from = \"dep-2\"\nrenewal_approved_by = \"sec_02\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "dependency-age-renewal-limit-exceeded",
+            ),
+            // Forked renewal (two entries renewing the same predecessor).
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-06\"\n[[exceptions]]\nid = \"dep-2a\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n[[exceptions]]\nid = \"dep-2b\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-03\"\nexpires = \"2026-09-11\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "duplicate-dependency-age-renewal",
+            ),
+            // Renewal changing package, version, or advisory fails closed.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-06\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"other\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-06\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"2.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-06\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0002\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            // Renewal issued before predecessor or not extending predecessor expires.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-06\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-10\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-renewal",
+            ),
+            // Cumulative root..renewal span of 29 inclusive days (`2026-08-25..=2026-09-22`) exceeds 28-day cap.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-08-25\"\nexpires = \"2026-09-07\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-09\"\nexpires = \"2026-09-22\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec_02\"\n",
+                "invalid-dependency-age-exception-window",
+            ),
+            // Swapping `approved_by` on renewal cannot reuse the predecessor's approver as `renewal_approved_by`.
+            (
+                "schema_version = 1\n[[exceptions]]\nid = \"dep-1\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_01\"\nissued_at = \"2026-09-01\"\nexpires = \"2026-09-06\"\n[[exceptions]]\nid = \"dep-2\"\nkind = \"dependency-age\"\npackage = \"ok\"\nversion = \"1.0.0\"\nadvisory = \"RUSTSEC-2026-0001\"\napproved_by = \"sec_02\"\nissued_at = \"2026-09-02\"\nexpires = \"2026-09-10\"\nrenewed_from = \"dep-1\"\nrenewal_approved_by = \"sec1@example.org\"\n",
+                "dependency-age-renewal-same-approver",
+            ),
         ] {
             assert_eq!(
                 validate_governance_exceptions(Path::new("."), doc, identities, (2026, 9, 5)),
@@ -7474,6 +7680,46 @@ expires = \"2026-09-10\"
                 "extract_active_dependency_age_exceptions({doc:?})"
             );
         }
+
+        // Renewal issued on the same date as its predecessor (`entry.issued_at == pred.issued_at`)
+        // with strictly later `expires` is admitted.
+        let same_day_renewal = concat!(
+            "schema_version = 1\n",
+            "[[exceptions]]\n",
+            "id = \"dep-root-same-day\"\n",
+            "kind = \"dependency-age\"\n",
+            "package = \"ok\"\n",
+            "version = \"1.0.0\"\n",
+            "advisory = \"RUSTSEC-2026-0001\"\n",
+            "approved_by = \"sec_01\"\n",
+            "issued_at = \"2026-09-01\"\n",
+            "expires = \"2026-09-06\"\n",
+            "[[exceptions]]\n",
+            "id = \"dep-renew-same-day\"\n",
+            "kind = \"dependency-age\"\n",
+            "package = \"ok\"\n",
+            "version = \"1.0.0\"\n",
+            "advisory = \"RUSTSEC-2026-0001\"\n",
+            "approved_by = \"sec_01\"\n",
+            "issued_at = \"2026-09-01\"\n",
+            "expires = \"2026-09-10\"\n",
+            "renewed_from = \"dep-root-same-day\"\n",
+            "renewal_approved_by = \"sec_02\"\n",
+        );
+        assert!(
+            validate_governance_exceptions(
+                Path::new("."),
+                same_day_renewal,
+                identities,
+                (2026, 9, 5)
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            extract_active_dependency_age_exceptions(same_day_renewal, identities, (2026, 9, 5))
+                .map(|v| v.len()),
+            Ok(2)
+        );
 
         // Package name validation distinguishes `_` from other punctuation.
         assert!(is_valid_dependency_age_package("my_crate-1"));

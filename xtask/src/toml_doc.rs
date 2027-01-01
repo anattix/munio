@@ -218,6 +218,14 @@ pub(crate) enum TomlValue {
     Table(BTreeMap<String, TomlValue>),
 }
 
+/// Structured parse failure returned by [`parse_toml_document_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TomlParseError {
+    DuplicateTable,
+    DuplicateKey,
+    Malformed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableOrigin {
     Root,
@@ -661,7 +669,8 @@ impl<'a> TomlParser<'a> {
             self.pos = self.pos.saturating_add(1);
             self.skip_inline_ws();
             let val = self.parse_value(val_depth)?;
-            insert_dotted_value(&mut table, &key_path, val)?;
+            insert_dotted_value(&mut table, &key_path, val)
+                .map_err(|_| "malformed-toml".to_owned())?;
             self.skip_inline_ws();
             match self.peek() {
                 Some(b',') => {
@@ -841,9 +850,9 @@ fn insert_dotted_value(
     mut table: &mut AstTable,
     path: &[String],
     val: AstValue,
-) -> Result<(), String> {
+) -> Result<(), TomlParseError> {
     let Some((last, prefix)) = path.split_last() else {
-        return Err("malformed-toml".to_owned());
+        return Err(TomlParseError::Malformed);
     };
     for seg in prefix {
         let entry = table
@@ -860,11 +869,14 @@ fn insert_dotted_value(
                 child.origin = TableOrigin::DottedKey;
                 table = child;
             }
-            _ => return Err("malformed-toml".to_owned()),
+            _ => return Err(TomlParseError::Malformed),
         }
     }
-    if table.entries.contains_key(last) {
-        return Err("malformed-toml".to_owned());
+    if let Some(existing) = table.entries.get(last) {
+        if matches!(existing, AstValue::Table(_) | AstValue::ArrayOfTables(_)) {
+            return Err(TomlParseError::Malformed);
+        }
+        return Err(TomlParseError::DuplicateKey);
     }
     let _ = table.entries.insert(last.clone(), val);
     Ok(())
@@ -874,9 +886,9 @@ fn descend_table_header<'a>(
     root: &'a mut AstTable,
     path: &[String],
     is_array_table: bool,
-) -> Result<&'a mut AstTable, String> {
+) -> Result<&'a mut AstTable, TomlParseError> {
     let Some((last, prefix)) = path.split_last() else {
-        return Err("malformed-toml".to_owned());
+        return Err(TomlParseError::Malformed);
     };
     let mut current = root;
     for seg in prefix {
@@ -888,9 +900,9 @@ fn descend_table_header<'a>(
             AstValue::Table(child) if child.origin != TableOrigin::InlineSealed => child,
             AstValue::ArrayOfTables(items) => match items.last_mut() {
                 Some(child) => child,
-                None => return Err("malformed-toml".to_owned()),
+                None => return Err(TomlParseError::Malformed),
             },
-            _ => return Err("malformed-toml".to_owned()),
+            _ => return Err(TomlParseError::Malformed),
         };
     }
     if is_array_table {
@@ -899,21 +911,28 @@ fn descend_table_header<'a>(
             .entry(last.clone())
             .or_insert_with(|| AstValue::ArrayOfTables(Vec::new()));
         let AstValue::ArrayOfTables(items) = entry else {
-            return Err("malformed-toml".to_owned());
+            return Err(TomlParseError::Malformed);
         };
         items.push(AstTable::new(TableOrigin::ExplicitHeader));
-        items.last_mut().ok_or_else(|| "malformed-toml".to_owned())
+        items.last_mut().ok_or(TomlParseError::Malformed)
     } else {
         let entry = current
             .entries
             .entry(last.clone())
             .or_insert_with(|| AstValue::Table(AstTable::new(TableOrigin::ImplicitSuper)));
         match entry {
-            AstValue::Table(child) if child.origin == TableOrigin::ImplicitSuper => {
-                child.origin = TableOrigin::ExplicitHeader;
-                Ok(child)
-            }
-            _ => Err("malformed-toml".to_owned()),
+            AstValue::Table(child) => match child.origin {
+                TableOrigin::ImplicitSuper => {
+                    child.origin = TableOrigin::ExplicitHeader;
+                    Ok(child)
+                }
+                TableOrigin::ExplicitHeader => Err(TomlParseError::DuplicateTable),
+                TableOrigin::Root | TableOrigin::DottedKey | TableOrigin::InlineSealed => {
+                    Err(TomlParseError::Malformed)
+                }
+            },
+            AstValue::ArrayOfTables(_) => Err(TomlParseError::DuplicateTable),
+            _ => Err(TomlParseError::Malformed),
         }
     }
 }
@@ -952,58 +971,79 @@ fn locate_active_table_mut<'a>(
     }
 }
 
-/// Strictly parse a TOML v1.0 document into a typed table hierarchy.
-pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlValue>, String> {
+/// Strictly parse a TOML v1.0 document into a typed table hierarchy, distinguishing duplicate
+/// table headers and duplicate keys from general syntax/type errors.
+pub(crate) fn parse_toml_document_detailed(
+    input: &str,
+) -> Result<BTreeMap<String, TomlValue>, TomlParseError> {
     let mut parser = TomlParser::new(input);
     let mut root = AstTable::new(TableOrigin::Root);
     let mut active_header: Option<(Vec<String>, bool)> = None;
 
     loop {
-        parser.skip_ws_and_comments()?;
+        parser
+            .skip_ws_and_comments()
+            .map_err(|_| TomlParseError::Malformed)?;
         let Some(next) = parser.peek() else {
             break;
         };
         if next == b'[' {
             let is_array = parser.starts_with("[[");
             parser.pos = parser.pos.saturating_add(if is_array { 2 } else { 1 });
-            let path = parser.parse_key_path(MAX_TOML_DEPTH)?;
+            let path = parser
+                .parse_key_path(MAX_TOML_DEPTH)
+                .map_err(|_| TomlParseError::Malformed)?;
             parser.skip_inline_ws();
             if is_array {
                 if !parser.starts_with("]]") {
-                    return Err("malformed-toml".to_owned());
+                    return Err(TomlParseError::Malformed);
                 }
                 parser.pos = parser.pos.saturating_add(2);
             } else {
                 if parser.peek() != Some(b']') {
-                    return Err("malformed-toml".to_owned());
+                    return Err(TomlParseError::Malformed);
                 }
                 parser.pos = parser.pos.saturating_add(1);
             }
-            parser.expect_line_end()?;
+            parser
+                .expect_line_end()
+                .map_err(|_| TomlParseError::Malformed)?;
             let _ = descend_table_header(&mut root, &path, is_array)?;
             active_header = Some((path, is_array));
         } else {
             let table_depth = active_header.as_ref().map_or(0, |(p, _)| p.len());
             let max_key_segments = MAX_TOML_DEPTH.saturating_sub(table_depth).saturating_add(1);
-            let key_path = parser.parse_key_path(max_key_segments)?;
+            let key_path = parser
+                .parse_key_path(max_key_segments)
+                .map_err(|_| TomlParseError::Malformed)?;
             let val_depth = table_depth.saturating_add(key_path.len().saturating_sub(1));
             parser.skip_inline_ws();
             if parser.peek() != Some(b'=') {
-                return Err("malformed-toml".to_owned());
+                return Err(TomlParseError::Malformed);
             }
             parser.pos = parser.pos.saturating_add(1);
-            let value = parser.parse_value(val_depth)?;
-            parser.expect_line_end()?;
+            let value = parser
+                .parse_value(val_depth)
+                .map_err(|_| TomlParseError::Malformed)?;
+            parser
+                .expect_line_end()
+                .map_err(|_| TomlParseError::Malformed)?;
             let target = match active_header.as_ref() {
                 None => &mut root,
                 Some((header_path, is_array)) => {
-                    locate_active_table_mut(&mut root, header_path, *is_array)?
+                    locate_active_table_mut(&mut root, header_path, *is_array)
+                        .map_err(|_| TomlParseError::Malformed)?
                 }
             };
             insert_dotted_value(target, &key_path, value)?;
         }
     }
     Ok(materialize_table(root))
+}
+
+/// Strictly parse a TOML v1.0 document into a typed table hierarchy.
+pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlValue>, String> {
+    parse_toml_document_detailed(input).map_err(|_| "malformed-toml".to_owned())
 }
 
 #[cfg(test)]
@@ -1546,6 +1586,10 @@ mod tests {
         assert_eq!(
             parse_toml_document("d = 2026-01-01T12:34:56+02-00\n"),
             Err("malformed-toml".to_owned())
+        );
+        assert_eq!(
+            parse_toml_document_detailed("[[a]]\nx = 1\n[a]\ny = 2\n"),
+            Err(TomlParseError::DuplicateTable)
         );
         assert_eq!(
             parse_iso_date_ymd("+026-01-01", 1970, "invalid-date"),
