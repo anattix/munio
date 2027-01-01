@@ -48,6 +48,7 @@ system is correct.
 | `munio-authz-ref` | authz | test-support | unassessed | unreleased | Zero-dependency reference authorization oracle for differential tests |
 | `munio-bundle` | contracts | library | unassessed | unreleased | Deterministic POSIX ustar bundles and verified import transactions |
 | `munio-cli` | cli | library | unassessed | unreleased | Operator command dispatch and output formatting library |
+| `munio-connector-ssh` | host | library | unassessed | unreleased | SSH-2.0 agentless connector policy, wire codecs, and transport seam |
 | `munio-contracts` | contracts | library | unassessed | unreleased | Canonical domain models, JSON canonicalizer, digests, and port traits |
 | `munio-crypto` | crypto | library | unassessed | unreleased | Pure-Rust cryptographic digest primitives and role registry |
 | `munio-custody` | crypto | library | unassessed | unreleased | Cryptographic custody boundary, envelope sealing, and co-signatures |
@@ -124,7 +125,7 @@ Coverage, mutation and bounded-proof gates need extra tools; see
 ## Assurance
 
 <!-- BEGIN GENERATED: assurance (sources: ci/gates.toml, .github/workflows/ci.yml, deny.toml, supply-chain/config.toml; check: cargo xtask docs-status --check) -->
-- 173 bounded Kani harnesses, checked in CI on every pull request and on `main`.
+- 181 bounded Kani harnesses, checked in CI on every pull request and on `main`.
 - Per-file line coverage of at least 95 % for declared decision files.
 - Per-file line coverage of at least 90 % for the CLI surface.
 - Zero surviving viable mutants on declared decision files; full-workspace mutation sweeps run on `main` and nightly.

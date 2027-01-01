@@ -91,6 +91,16 @@ summary = "Operator command dispatch and output formatting library"
 limitations = ""
 
 [[crates]]
+package = "munio-connector-ssh"
+path = "crates/munio-connector-ssh"
+area = "host"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "SSH-2.0 agentless connector policy, wire codecs, and transport seam"
+limitations = ""
+
+[[crates]]
 package = "munio-contracts"
 path = "crates/munio-contracts"
 area = "contracts"
