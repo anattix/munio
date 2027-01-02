@@ -30,7 +30,8 @@ use crate::guc_audit::{GuardAuditSink, GuardJournalEntry};
 use crate::roles::RuntimeRole;
 use crate::schema::VerifiedCatalogConnection;
 use crate::tenant_tx::{
-    MAX_GUARD_SALT_LEN, MIN_GUARD_SALT_LEN, QueryTemplate, TenantTx, TxIsolation,
+    InternalQueryTemplate, MAX_GUARD_SALT_LEN, MIN_GUARD_SALT_LEN, QueryTemplate, TenantTx,
+    TxIsolation,
 };
 use crate::wire::PgConnection;
 
@@ -421,9 +422,9 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
                 TxIsolation::Serializable,
                 &self.audit_sink,
                 |tx| {
-                    let local_epoch =
-                        read_latest_floor_in_tx(tx, self.ctx.tenant_id())?.map_or(0, |cp| cp.epoch);
-                    let decision = restore_admission(
+                    let local_cp = read_latest_floor_in_tx(tx, self.ctx.tenant_id())?;
+                    let local_epoch = local_cp.as_ref().map_or(0, |cp| cp.epoch);
+                    let mut decision = restore_admission(
                         self.ctx.tenant_id(),
                         backup_tenant,
                         backup_epoch,
@@ -431,11 +432,31 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
                         local_epoch,
                         anchor_read,
                     );
+                    // Cross-check the live local database floor against the claimed backup
+                    // metadata so a mismatched or un-restored local DB can never be admitted
+                    // without anchored replay.
+                    if decision == RestoreDecision::Admit {
+                        match local_cp.as_ref() {
+                            None if backup_epoch > 0 => {
+                                decision = RestoreDecision::ReplayRequired;
+                            }
+                            Some(cp) if cp.epoch < backup_epoch => {
+                                decision = RestoreDecision::ReplayRequired;
+                            }
+                            Some(cp)
+                                if cp.epoch == backup_epoch
+                                    && &cp.state_digest != backup_digest =>
+                            {
+                                decision = RestoreDecision::DigestMismatch;
+                            }
+                            _ => {}
+                        }
+                    }
                     let fenced = decision != RestoreDecision::Admit;
                     let required_epoch = if fenced {
                         match anchor_read {
                             RestoreAnchorRead::AssertedFreshVerified { anchor_epoch, .. } => {
-                                (*anchor_epoch).max(local_epoch)
+                                (*anchor_epoch).max(local_epoch).max(backup_epoch)
                             }
                             _ => local_epoch.max(backup_epoch),
                         }
@@ -508,15 +529,22 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
                             .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
                         let epoch_str = anchor_cp.epoch.to_string();
                         let digest_hex = anchor_cp.state_digest.to_hex();
-                        tx.execute(
-                            QueryTemplate::InsertTrustFloor,
-                            &[
-                                Some(anchor_cp.tenant_id.as_str()),
-                                Some(epoch_str.as_str()),
-                                Some(digest_hex.as_str()),
-                            ],
-                        )
-                        .map_err(map_floor_write_err)?;
+                        let res = tx
+                            .execute_internal(
+                                InternalQueryTemplate::InsertTrustFloor,
+                                &[
+                                    Some(anchor_cp.tenant_id.as_str()),
+                                    Some(epoch_str.as_str()),
+                                    Some(digest_hex.as_str()),
+                                ],
+                            )
+                            .map_err(map_floor_write_err)?;
+                        if res.rows.is_empty() {
+                            return Err(PgStoreError::TrustFloorRejected(
+                                "concurrent trust-floor checkpoint already at or above candidate epoch"
+                                    .to_owned(),
+                            ));
+                        }
                     }
                     upsert_restore_fence_in_tx(
                         tx,
@@ -569,15 +597,22 @@ impl<C: PgConnection> PgMonotonicFloorStore<C> {
                     .map_err(|err| PgStoreError::TrustFloorRejected(err.to_string()))?;
                 let epoch_str = checkpoint.epoch.to_string();
                 let digest_hex = checkpoint.state_digest.to_hex();
-                tx.execute(
-                    QueryTemplate::InsertTrustFloor,
-                    &[
-                        Some(checkpoint.tenant_id.as_str()),
-                        Some(epoch_str.as_str()),
-                        Some(digest_hex.as_str()),
-                    ],
-                )
-                .map_err(map_floor_write_err)?;
+                let res = tx
+                    .execute_internal(
+                        InternalQueryTemplate::InsertTrustFloor,
+                        &[
+                            Some(checkpoint.tenant_id.as_str()),
+                            Some(epoch_str.as_str()),
+                            Some(digest_hex.as_str()),
+                        ],
+                    )
+                    .map_err(map_floor_write_err)?;
+                if res.rows.is_empty() {
+                    return Err(PgStoreError::TrustFloorRejected(
+                        "concurrent trust-floor checkpoint already at or above candidate epoch"
+                            .to_owned(),
+                    ));
+                }
                 Ok(())
             },
         )
@@ -659,8 +694,8 @@ fn upsert_restore_fence_in_tx<C: PgConnection>(
     let fenced_str = if fenced { "true" } else { "false" };
     let req_str = required_epoch.to_string();
     let upd_str = updated_at_epoch.to_string();
-    let _ = tx.execute(
-        QueryTemplate::UpsertRestoreFence,
+    let _ = tx.execute_internal(
+        InternalQueryTemplate::UpsertRestoreFence,
         &[
             Some(tenant_id.as_str()),
             Some(fenced_str),
@@ -844,7 +879,7 @@ impl<C: PgConnection> DurableReceiptStore for PgDurableReceiptStore<C> {
 
                     let epoch_str = receipt.floor_epoch.to_string();
                     let digest_hex = receipt.payload_digest.to_hex();
-                    tx.execute(
+                    let res = tx.execute(
                         QueryTemplate::InsertReceipt,
                         &[
                             Some(receipt.tenant_id.as_str()),
@@ -853,6 +888,12 @@ impl<C: PgConnection> DurableReceiptStore for PgDurableReceiptStore<C> {
                             Some(digest_hex.as_str()),
                         ],
                     )?;
+                    if res.rows.len() != 1 || res.rows[0].get_u64(0)? == 0 {
+                        return Err(PgStoreError::WireProtocol(
+                            "InsertReceipt did not return a positive allocated receipt sequence"
+                                .to_owned(),
+                        ));
+                    }
                     Ok(true)
                 },
             )
@@ -1077,6 +1118,10 @@ impl<C: PgConnection> PgOutboxStore<C> {
     /// Atomically claim and lease up to `limit` pending (or lease-expired) outbox events for
     /// `worker_id` using `FOR UPDATE OF o SKIP LOCKED`.
     ///
+    /// Events are claimed in deterministic lexical `event_id ASC` order; callers requiring
+    /// chronological claim order should encode lexicographically ordered identifiers (such as
+    /// UUIDv7 or ULID).
+    ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::InvalidInput`], [`PgStoreError::RoleOperationDenied`], or a storage
@@ -1188,7 +1233,11 @@ impl<C: PgConnection> PgOutboxStore<C> {
         )
     }
 
-    /// Purge outbox events whose expiry timestamp is `<= now_unix_secs` (`munio_worker_retention`).
+    /// Purge outbox events whose retention TTL has elapsed (`expires_at_unix_secs <= now_unix_secs`)
+    /// under the `munio_worker_retention` role.
+    ///
+    /// This is a best-effort TTL retention sweep and deletes expired rows regardless of delivery
+    /// status (`pending`, `claimed`, or `delivered`).
     ///
     /// # Errors
     ///
@@ -1456,7 +1505,7 @@ mod tests {
                 },
                 role,
             )?;
-            VerifiedCatalogConnection::verify(role_verified, &[], &[], &[])
+            VerifiedCatalogConnection::verify(role_verified)
         }
     }
 
@@ -1511,11 +1560,8 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
-            if sql.contains("FROM pg_catalog.pg_class c")
-                || sql.contains("FROM pg_catalog.pg_policy p")
-                || (sql.contains("FROM pg_catalog.pg_proc p") && sql.contains("p.prosecdef"))
-            {
-                return Ok(QueryResult::default());
+            if let Some(res) = crate::schema::mock_canonical_catalog_query(sql) {
+                return Ok(res);
             }
             if sql
                 == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
@@ -2174,6 +2220,149 @@ mod tests {
         crate::scram::reset_scrub_observer();
         drop(salt);
         assert_eq!(crate::scram::scrub_observer_stats(), (1, 24));
+
+        // Restore admission cross-checks live local DB state when the anchor matches backup metadata:
+        // (a) empty local DB with backup_epoch > 0 -> ReplayRequired,
+        // (b) local DB behind backup_epoch -> ReplayRequired,
+        // (c) local DB at backup_epoch with mismatched digest -> DigestMismatch,
+        // (d) local DB at backup_epoch with matching digest -> Admit.
+        let backup_digest = Sha512Digest::from_bytes([0x42; 64]);
+        let wrong_digest = Sha512Digest::from_bytes([0x99; 64]);
+        let fresh_anchor = RestoreAnchorRead::AssertedFreshVerified {
+            tenant_id: ctx.tenant_id().clone(),
+            anchor_epoch: 5,
+            anchor_digest: backup_digest,
+            replay_chain: munio_kernel::trust::AssertedReplayChain::Incomplete,
+        };
+        let mut restore_store = PgMonotonicFloorStore::try_new(
+            MiniPgConn::with_results(
+                RuntimeRole::App,
+                vec![
+                    // (a) None local DB + upsert fence
+                    Ok(QueryResult::default()),
+                    Ok(QueryResult::default()),
+                    // (b) local DB at epoch 3 + upsert fence
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![
+                            Some("3".to_owned()),
+                            Some(wrong_digest.to_hex()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    Ok(QueryResult::default()),
+                    // (c) local DB at epoch 5 with mismatched digest + upsert fence
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![
+                            Some("5".to_owned()),
+                            Some(wrong_digest.to_hex()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    Ok(QueryResult::default()),
+                    // (d) local DB at epoch 5 with exact matching digest + upsert fence
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![
+                            Some("5".to_owned()),
+                            Some(backup_digest.to_hex()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    }),
+                    Ok(QueryResult::default()),
+                    // (e) genesis backup_epoch == 0 with empty local DB + upsert fence -> Admit
+                    Ok(QueryResult::default()),
+                    Ok(QueryResult::default()),
+                ],
+            )?,
+            ctx.clone(),
+        )?;
+        assert_eq!(
+            restore_store.admit_restore(ctx.tenant_id(), 5, &backup_digest, &fresh_anchor)?,
+            RestoreDecision::ReplayRequired
+        );
+        assert_eq!(
+            restore_store.admit_restore(ctx.tenant_id(), 5, &backup_digest, &fresh_anchor)?,
+            RestoreDecision::ReplayRequired
+        );
+        assert_eq!(
+            restore_store.admit_restore(ctx.tenant_id(), 5, &backup_digest, &fresh_anchor)?,
+            RestoreDecision::DigestMismatch
+        );
+        assert_eq!(
+            restore_store.admit_restore(ctx.tenant_id(), 5, &backup_digest, &fresh_anchor)?,
+            RestoreDecision::Admit
+        );
+        let genesis_anchor = RestoreAnchorRead::AssertedFreshVerified {
+            tenant_id: ctx.tenant_id().clone(),
+            anchor_epoch: 0,
+            anchor_digest: backup_digest,
+            replay_chain: munio_kernel::trust::AssertedReplayChain::Incomplete,
+        };
+        assert_eq!(
+            restore_store.admit_restore(ctx.tenant_id(), 0, &backup_digest, &genesis_anchor)?,
+            RestoreDecision::Admit
+        );
+
+        // Concurrent trust-floor head CAS returning 0 rows fails closed on both commit and replay.
+        let mut floor_head_race = PgMonotonicFloorStore::try_new(
+            MiniPgConn::with_results(
+                RuntimeRole::App,
+                vec![
+                    Ok(QueryResult::default()), // is_execution_fenced
+                    Ok(QueryResult::default()), // in-tx fence read
+                    Ok(QueryResult::default()), // latest floor read (None)
+                    Ok(QueryResult::default()), // InsertTrustFloor returns 0 rows (head race)
+                    Ok(QueryResult::default()), // replay fence read
+                    Ok(QueryResult::default()), // replay latest floor read (None)
+                    Ok(QueryResult::default()), // replay InsertTrustFloor returns 0 rows
+                ],
+            )?,
+            ctx.clone(),
+        )?;
+        assert!(matches!(
+            floor_head_race.commit_anchored_advance(&p_reuse, &ack_reuse),
+            Err(PgStoreError::TrustFloorRejected(_))
+        ));
+        assert!(matches!(
+            floor_head_race.complete_anchored_replay(&p_reuse, &ack_reuse),
+            Err(PgStoreError::TrustFloorRejected(_))
+        ));
+
+        // InsertReceipt must return exactly 1 row with a positive allocated seq.
+        let mut rcpt_seq_check = PgDurableReceiptStore::try_new(
+            MiniPgConn::with_results(
+                RuntimeRole::App,
+                vec![
+                    Ok(QueryResult::default()), // SelectReceiptById -> empty
+                    Ok(QueryResult::default()), // InsertReceipt -> 0 rows (rejected)
+                    Ok(QueryResult::default()), // SelectReceiptById -> empty
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![Some("0".to_owned())])],
+                        command_tag: "INSERT 0 1".to_owned(),
+                    }), // InsertReceipt -> seq 0 (rejected)
+                    Ok(QueryResult::default()), // SelectReceiptById -> empty
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![Some("1".to_owned())])],
+                        command_tag: "INSERT 0 1".to_owned(),
+                    }), // InsertReceipt -> seq 1 (accepted)
+                ],
+            )?,
+            ctx.clone(),
+        )?;
+        let good_rcpt = ReceiptRecord::new(
+            rcpt_id,
+            ctx.tenant_id().clone(),
+            1,
+            Sha512Digest::from_bytes([4u8; 64]),
+        );
+        assert!(matches!(
+            rcpt_seq_check.append_idempotent(good_rcpt.clone()),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert!(matches!(
+            rcpt_seq_check.append_idempotent(good_rcpt.clone()),
+            Err(PgStoreError::WireProtocol(_))
+        ));
+        assert!(rcpt_seq_check.append_idempotent(good_rcpt)?);
         Ok(())
     }
 }

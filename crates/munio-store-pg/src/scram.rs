@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use munio_crypto::digest::try_sha256;
+use munio_crypto::digest::try_sha256_parts_into;
 use munio_crypto::kdf::{HmacSha256Key, KdfError, hmac_sha256_into, pbkdf2_hmac_sha256_into};
 use munio_crypto::scrub::{ct_eq_slices, scrub_bytes as crypto_scrub_bytes};
 
@@ -590,7 +590,8 @@ impl ScramClient {
         salted_key
             .mac_into(b"Client Key", &mut client_key.0)
             .map_err(map_kdf_error)?;
-        let stored_key = ScrubArray(*try_sha256(&client_key.0)?.as_bytes());
+        let mut stored_key = ScrubArray::<32>::zeroed();
+        try_sha256_parts_into(&[&client_key.0], &mut stored_key.0)?;
         let mut server_key = ScrubArray::<32>::zeroed();
         salted_key
             .mac_into(b"Server Key", &mut server_key.0)

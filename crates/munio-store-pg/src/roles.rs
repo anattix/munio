@@ -185,12 +185,16 @@ pub enum CoreTable {
     Tenants,
     /// Append-only monotonic trust-floor checkpoints (`trust_floor_versions`).
     TrustFloorVersions,
+    /// Per-tenant monotonic trust-floor head lock row (`trust_floor_heads`).
+    TrustFloorHeads,
     /// Persistent per-tenant restore-admission execution fence state (`trust_floor_restore_fences`).
     TrustFloorRestoreFences,
     /// Transactional outbox events (`outbox_events`).
     OutboxEvents,
     /// Durable idempotency ledger (`idempotency_outcomes`).
     IdempotencyOutcomes,
+    /// Per-tenant monotonic receipt sequence allocator (`receipt_sequences`).
+    ReceiptSequences,
     /// Tenant-scoped durable execution/import receipts (`durable_receipts`).
     DurableReceipts,
 }
@@ -200,9 +204,11 @@ impl CoreTable {
     pub const ALL: &'static [Self] = &[
         Self::Tenants,
         Self::TrustFloorVersions,
+        Self::TrustFloorHeads,
         Self::TrustFloorRestoreFences,
         Self::OutboxEvents,
         Self::IdempotencyOutcomes,
+        Self::ReceiptSequences,
         Self::DurableReceipts,
     ];
 
@@ -212,9 +218,11 @@ impl CoreTable {
         match self {
             Self::Tenants => "tenants",
             Self::TrustFloorVersions => "trust_floor_versions",
+            Self::TrustFloorHeads => "trust_floor_heads",
             Self::TrustFloorRestoreFences => "trust_floor_restore_fences",
             Self::OutboxEvents => "outbox_events",
             Self::IdempotencyOutcomes => "idempotency_outcomes",
+            Self::ReceiptSequences => "receipt_sequences",
             Self::DurableReceipts => "durable_receipts",
         }
     }
@@ -225,9 +233,11 @@ impl CoreTable {
         match raw {
             "tenants" => Some(Self::Tenants),
             "trust_floor_versions" => Some(Self::TrustFloorVersions),
+            "trust_floor_heads" => Some(Self::TrustFloorHeads),
             "trust_floor_restore_fences" => Some(Self::TrustFloorRestoreFences),
             "outbox_events" => Some(Self::OutboxEvents),
             "idempotency_outcomes" => Some(Self::IdempotencyOutcomes),
+            "receipt_sequences" => Some(Self::ReceiptSequences),
             "durable_receipts" => Some(Self::DurableReceipts),
             _ => None,
         }
@@ -251,7 +261,8 @@ pub const fn is_role_operation_admitted(
 ) -> bool {
     match (role, table, op) {
         // munio_app: full CRUD on tenants; append/read on trust_floor_versions & durable_receipts;
-        // append/read on outbox_events and idempotency_outcomes; read/upsert on restore fences.
+        // append/read on outbox_events and idempotency_outcomes; read/upsert on trust_floor_heads,
+        // trust_floor_restore_fences, and receipt_sequences.
         (RuntimeRole::App, CoreTable::Tenants, _) => true,
         (
             RuntimeRole::App,
@@ -263,7 +274,9 @@ pub const fn is_role_operation_admitted(
         )
         | (
             RuntimeRole::App,
-            CoreTable::TrustFloorRestoreFences,
+            CoreTable::TrustFloorHeads
+            | CoreTable::TrustFloorRestoreFences
+            | CoreTable::ReceiptSequences,
             RoleOperation::Select | RoleOperation::Insert | RoleOperation::Update,
         ) => true,
         // munio_worker_outbox: SELECT + UPDATE delivery state on outbox_events; SELECT + INSERT on
@@ -284,11 +297,17 @@ pub const fn is_role_operation_admitted(
             CoreTable::Tenants | CoreTable::TrustFloorVersions | CoreTable::OutboxEvents,
             RoleOperation::Select,
         ) => true,
-        // munio_worker_reconciler: SELECT + INSERT on durable_receipts; SELECT on trust_floor_versions.
+        // munio_worker_reconciler: SELECT + INSERT on durable_receipts; SELECT + INSERT + UPDATE
+        // on receipt_sequences; SELECT on trust_floor_versions.
         (
             RuntimeRole::WorkerReconciler,
             CoreTable::DurableReceipts,
             RoleOperation::Select | RoleOperation::Insert,
+        )
+        | (
+            RuntimeRole::WorkerReconciler,
+            CoreTable::ReceiptSequences,
+            RoleOperation::Select | RoleOperation::Insert | RoleOperation::Update,
         )
         | (RuntimeRole::WorkerReconciler, CoreTable::TrustFloorVersions, RoleOperation::Select) => {
             true
@@ -911,6 +930,23 @@ mod tests {
             CoreTable::TrustFloorVersions.as_str(),
             "trust_floor_versions"
         );
+        assert_eq!(CoreTable::TrustFloorHeads.as_str(), "trust_floor_heads");
+        assert_eq!(
+            CoreTable::parse("trust_floor_heads"),
+            Some(CoreTable::TrustFloorHeads)
+        );
+        assert_eq!(
+            admitted_operations(RuntimeRole::App, CoreTable::TrustFloorHeads),
+            vec![
+                RoleOperation::Select,
+                RoleOperation::Insert,
+                RoleOperation::Update
+            ]
+        );
+        assert!(
+            admitted_operations(RuntimeRole::WorkerRetention, CoreTable::TrustFloorHeads)
+                .is_empty()
+        );
         assert_eq!(
             CoreTable::TrustFloorRestoreFences.as_str(),
             "trust_floor_restore_fences"
@@ -929,6 +965,31 @@ mod tests {
                 CoreTable::TrustFloorRestoreFences
             )
             .is_empty()
+        );
+        assert_eq!(CoreTable::ReceiptSequences.as_str(), "receipt_sequences");
+        assert_eq!(
+            CoreTable::parse("receipt_sequences"),
+            Some(CoreTable::ReceiptSequences)
+        );
+        assert_eq!(
+            admitted_operations(RuntimeRole::App, CoreTable::ReceiptSequences),
+            vec![
+                RoleOperation::Select,
+                RoleOperation::Insert,
+                RoleOperation::Update
+            ]
+        );
+        assert_eq!(
+            admitted_operations(RuntimeRole::WorkerReconciler, CoreTable::ReceiptSequences),
+            vec![
+                RoleOperation::Select,
+                RoleOperation::Insert,
+                RoleOperation::Update
+            ]
+        );
+        assert!(
+            admitted_operations(RuntimeRole::WorkerRetention, CoreTable::ReceiptSequences)
+                .is_empty()
         );
         assert!(RuntimeRole::member_roles_check_sql().contains("pg_auth_members"));
         assert!(RuntimeRole::ownership_check_sql().contains("pg_has_role"));

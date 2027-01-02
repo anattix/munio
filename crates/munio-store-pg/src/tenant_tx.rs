@@ -62,29 +62,32 @@ impl TxIsolation {
 /// as sole source for `INSERT`, or scalar `InitPlan` `WHERE (SELECT g.ok FROM g)` for
 /// `SELECT`/`UPDATE`/`DELETE`), and binds all runtime arguments through PostgreSQL's extended
 /// query protocol (`$6`, `$7`, ...). Arbitrary SQL strings are never accepted by [`TenantTx`].
+///
+/// Trust-floor checkpoint and restore-fence mutations are intentionally crate-private
+/// (`InternalQueryTemplate`) so external callers cannot bypass [`crate::floor_store::PgMonotonicFloorStore`]'s
+/// anchor-first two-phase commit and persistent restore-fencing invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryTemplate {
     /// Read the highest persisted trust-floor epoch and state digest for the bound tenant.
     SelectLatestTrustFloor,
-    /// Append a strictly higher trust-floor checkpoint row for the bound tenant.
-    InsertTrustFloor,
     /// Read the persisted restore-admission execution fence for the bound tenant.
     SelectRestoreFence,
-    /// Upsert the persisted restore-admission execution fence for the bound tenant.
-    UpsertRestoreFence,
     /// Read a single durable receipt by `(tenant_id, receipt_id)`.
     SelectReceiptById,
-    /// Keyset-paginate durable receipts for the bound tenant in `seq` append order.
+    /// Keyset-paginate durable receipts for the bound tenant in per-tenant `seq` append order.
     ListReceipts,
-    /// Append a new durable receipt row for the bound tenant.
+    /// Append a new durable receipt row with a per-tenant monotonic `seq` allocated from
+    /// `munio.receipt_sequences` and return the assigned `seq::text`.
     InsertReceipt,
     /// Enqueue a new transactional outbox event for the bound tenant.
     InsertOutboxEvent,
-    /// Atomically lease pending or expired-claim outbox events using `FOR UPDATE OF o SKIP LOCKED`.
+    /// Atomically lease pending or expired-claim outbox events in deterministic lexical
+    /// `event_id ASC` order using `FOR UPDATE OF o SKIP LOCKED`.
     ClaimPendingOutboxEvents,
     /// Mark a leased outbox event as delivered only if owned by the calling worker.
     MarkOutboxEventDelivered,
-    /// Purge expired outbox events (`munio_worker_retention` only).
+    /// Purge expired outbox events (`munio_worker_retention` only, best-effort TTL retention
+    /// sweep over `expires_at_unix_secs <= $7`).
     PurgeExpiredOutboxEvents,
     /// Lookup an idempotency outcome by `(tenant_id, idempotency_key)`.
     SelectIdempotencyOutcome,
@@ -94,17 +97,16 @@ pub enum QueryTemplate {
     PurgeExpiredIdempotencyOutcomes,
     /// Read the bound tenant row from `munio.tenants`.
     SelectTenantById,
-    /// Update lifecycle state and revision on `munio.tenants`.
+    /// Compare-and-swap update of lifecycle state on `munio.tenants` (`revision = $8`, incrementing
+    /// `revision = revision + 1` and returning the new `revision::text`).
     UpdateTenantLifecycle,
 }
 
 impl QueryTemplate {
-    /// All closed query templates for static admission verification.
+    /// All closed public query templates for static admission verification.
     pub const ALL: &'static [Self] = &[
         Self::SelectLatestTrustFloor,
-        Self::InsertTrustFloor,
         Self::SelectRestoreFence,
-        Self::UpsertRestoreFence,
         Self::SelectReceiptById,
         Self::ListReceipts,
         Self::InsertReceipt,
@@ -124,9 +126,7 @@ impl QueryTemplate {
     pub const fn id(self) -> &'static str {
         match self {
             Self::SelectLatestTrustFloor => "select_latest_trust_floor",
-            Self::InsertTrustFloor => "insert_trust_floor",
             Self::SelectRestoreFence => "select_restore_fence",
-            Self::UpsertRestoreFence => "upsert_restore_fence",
             Self::SelectReceiptById => "select_receipt_by_id",
             Self::ListReceipts => "list_receipts",
             Self::InsertReceipt => "insert_receipt",
@@ -142,14 +142,12 @@ impl QueryTemplate {
         }
     }
 
-    /// Target core table accessed by this template.
+    /// Primary core table accessed by this template.
     #[must_use]
     pub const fn table(self) -> CoreTable {
         match self {
-            Self::SelectLatestTrustFloor | Self::InsertTrustFloor => CoreTable::TrustFloorVersions,
-            Self::SelectRestoreFence | Self::UpsertRestoreFence => {
-                CoreTable::TrustFloorRestoreFences
-            }
+            Self::SelectLatestTrustFloor => CoreTable::TrustFloorVersions,
+            Self::SelectRestoreFence => CoreTable::TrustFloorRestoreFences,
             Self::SelectReceiptById | Self::ListReceipts | Self::InsertReceipt => {
                 CoreTable::DurableReceipts
             }
@@ -174,11 +172,9 @@ impl QueryTemplate {
             | Self::ListReceipts
             | Self::SelectIdempotencyOutcome
             | Self::SelectTenantById => RoleOperation::Select,
-            Self::InsertTrustFloor
-            | Self::UpsertRestoreFence
-            | Self::InsertReceipt
-            | Self::InsertOutboxEvent
-            | Self::InsertIdempotencyOutcome => RoleOperation::Insert,
+            Self::InsertReceipt | Self::InsertOutboxEvent | Self::InsertIdempotencyOutcome => {
+                RoleOperation::Insert
+            }
             Self::ClaimPendingOutboxEvents
             | Self::MarkOutboxEventDelivered
             | Self::UpdateTenantLifecycle => RoleOperation::Update,
@@ -188,7 +184,8 @@ impl QueryTemplate {
         }
     }
 
-    /// Complete set of SQL table privileges required to execute this template.
+    /// Complete set of SQL privilege operations on [`Self::table`] required to execute this
+    /// template.
     #[must_use]
     pub const fn required_operations(self) -> &'static [RoleOperation] {
         match self {
@@ -198,18 +195,62 @@ impl QueryTemplate {
             | Self::ListReceipts
             | Self::SelectIdempotencyOutcome
             | Self::SelectTenantById => &[RoleOperation::Select],
-            Self::InsertTrustFloor
-            | Self::InsertReceipt
-            | Self::InsertOutboxEvent
-            | Self::InsertIdempotencyOutcome => &[RoleOperation::Insert],
-            Self::UpsertRestoreFence => &[RoleOperation::Insert, RoleOperation::Update],
-            Self::ClaimPendingOutboxEvents | Self::MarkOutboxEventDelivered => {
-                &[RoleOperation::Select, RoleOperation::Update]
+            Self::InsertReceipt | Self::InsertOutboxEvent | Self::InsertIdempotencyOutcome => {
+                &[RoleOperation::Insert]
             }
-            Self::UpdateTenantLifecycle => &[RoleOperation::Update],
+            Self::ClaimPendingOutboxEvents
+            | Self::MarkOutboxEventDelivered
+            | Self::UpdateTenantLifecycle => &[RoleOperation::Select, RoleOperation::Update],
             Self::PurgeExpiredOutboxEvents | Self::PurgeExpiredIdempotencyOutcomes => {
-                &[RoleOperation::Delete]
+                &[RoleOperation::Select, RoleOperation::Delete]
             }
+        }
+    }
+
+    /// Complete set of `(table, operation)` privilege pairs across all tables touched by this
+    /// template (including auxiliary sequence-allocator CTE tables).
+    #[must_use]
+    pub const fn required_table_operations(self) -> &'static [(CoreTable, RoleOperation)] {
+        match self {
+            Self::SelectLatestTrustFloor => {
+                &[(CoreTable::TrustFloorVersions, RoleOperation::Select)]
+            }
+            Self::SelectRestoreFence => {
+                &[(CoreTable::TrustFloorRestoreFences, RoleOperation::Select)]
+            }
+            Self::SelectReceiptById | Self::ListReceipts => {
+                &[(CoreTable::DurableReceipts, RoleOperation::Select)]
+            }
+            Self::InsertReceipt => &[
+                (CoreTable::ReceiptSequences, RoleOperation::Select),
+                (CoreTable::ReceiptSequences, RoleOperation::Insert),
+                (CoreTable::ReceiptSequences, RoleOperation::Update),
+                (CoreTable::DurableReceipts, RoleOperation::Insert),
+            ],
+            Self::InsertOutboxEvent => &[(CoreTable::OutboxEvents, RoleOperation::Insert)],
+            Self::ClaimPendingOutboxEvents | Self::MarkOutboxEventDelivered => &[
+                (CoreTable::OutboxEvents, RoleOperation::Select),
+                (CoreTable::OutboxEvents, RoleOperation::Update),
+            ],
+            Self::PurgeExpiredOutboxEvents => &[
+                (CoreTable::OutboxEvents, RoleOperation::Select),
+                (CoreTable::OutboxEvents, RoleOperation::Delete),
+            ],
+            Self::SelectIdempotencyOutcome => {
+                &[(CoreTable::IdempotencyOutcomes, RoleOperation::Select)]
+            }
+            Self::InsertIdempotencyOutcome => {
+                &[(CoreTable::IdempotencyOutcomes, RoleOperation::Insert)]
+            }
+            Self::PurgeExpiredIdempotencyOutcomes => &[
+                (CoreTable::IdempotencyOutcomes, RoleOperation::Select),
+                (CoreTable::IdempotencyOutcomes, RoleOperation::Delete),
+            ],
+            Self::SelectTenantById => &[(CoreTable::Tenants, RoleOperation::Select)],
+            Self::UpdateTenantLifecycle => &[
+                (CoreTable::Tenants, RoleOperation::Select),
+                (CoreTable::Tenants, RoleOperation::Update),
+            ],
         }
     }
 
@@ -222,13 +263,9 @@ impl QueryTemplate {
             | Self::PurgeExpiredOutboxEvents
             | Self::SelectIdempotencyOutcome
             | Self::PurgeExpiredIdempotencyOutcomes => 2,
-            Self::InsertTrustFloor
-            | Self::ListReceipts
-            | Self::MarkOutboxEventDelivered
-            | Self::UpdateTenantLifecycle => 3,
+            Self::ListReceipts | Self::MarkOutboxEventDelivered | Self::UpdateTenantLifecycle => 3,
             Self::InsertReceipt => 4,
-            Self::UpsertRestoreFence
-            | Self::InsertOutboxEvent
+            Self::InsertOutboxEvent
             | Self::ClaimPendingOutboxEvents
             | Self::InsertIdempotencyOutcome => 5,
         }
@@ -247,27 +284,11 @@ impl QueryTemplate {
                  SELECT epoch::text, state_digest FROM \"munio\".\"trust_floor_versions\" \
                  WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid ORDER BY epoch DESC LIMIT 1"
             }
-            Self::InsertTrustFloor => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
-                 INSERT INTO \"munio\".\"trust_floor_versions\" (tenant_id, epoch, state_digest) \
-                 SELECT $6::uuid, $7::bigint, $8 FROM g WHERE g.ok"
-            }
             Self::SelectRestoreFence => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
                  SELECT fenced::text, required_epoch::text, reason, updated_at_epoch::text \
                  FROM \"munio\".\"trust_floor_restore_fences\" \
                  WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid"
-            }
-            Self::UpsertRestoreFence => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
-                 INSERT INTO \"munio\".\"trust_floor_restore_fences\" \
-                 (tenant_id, fenced, required_epoch, reason, updated_at_epoch) \
-                 SELECT $6::uuid, $7::boolean, $8::bigint, $9, $10::bigint FROM g WHERE g.ok \
-                 ON CONFLICT (tenant_id) DO UPDATE SET \
-                 fenced = EXCLUDED.fenced, \
-                 required_epoch = EXCLUDED.required_epoch, \
-                 reason = EXCLUDED.reason, \
-                 updated_at_epoch = EXCLUDED.updated_at_epoch"
             }
             Self::SelectReceiptById => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
@@ -283,10 +304,19 @@ impl QueryTemplate {
                  ORDER BY seq ASC LIMIT $8::bigint"
             }
             Self::InsertReceipt => {
-                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok), \
+                 alloc AS (\
+                   INSERT INTO \"munio\".\"receipt_sequences\" (tenant_id, next_seq) \
+                   SELECT $6::uuid, 1::bigint FROM g WHERE g.ok \
+                   ON CONFLICT (tenant_id) DO UPDATE \
+                   SET next_seq = \"munio\".\"receipt_sequences\".next_seq + 1 \
+                   RETURNING tenant_id, next_seq AS seq\
+                 ) \
                  INSERT INTO \"munio\".\"durable_receipts\" \
-                 (tenant_id, receipt_id, floor_epoch, payload_digest) \
-                 SELECT $6::uuid, $7, $8::bigint, $9 FROM g WHERE g.ok"
+                 (tenant_id, seq, receipt_id, floor_epoch, payload_digest) \
+                 SELECT a.tenant_id, a.seq, $7, $8::bigint, $9 FROM alloc a \
+                 WHERE (SELECT g.ok FROM g) \
+                 RETURNING seq::text"
             }
             Self::InsertOutboxEvent => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
@@ -347,8 +377,92 @@ impl QueryTemplate {
             }
             Self::UpdateTenantLifecycle => {
                 "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
-                 UPDATE \"munio\".\"tenants\" SET lifecycle_state = $7, revision = $8::bigint \
-                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid"
+                 UPDATE \"munio\".\"tenants\" SET lifecycle_state = $7, revision = revision + 1 \
+                 WHERE (SELECT g.ok FROM g) AND tenant_id = $6::uuid AND revision = $8::bigint \
+                 RETURNING revision::text"
+            }
+        }
+    }
+}
+
+/// Crate-private query templates restricted to [`crate::floor_store::PgMonotonicFloorStore`]
+/// inside `TxIsolation::Serializable` transactions so external callers cannot bypass anchor-first
+/// two-phase commits or persistent restore fencing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum InternalQueryTemplate {
+    /// Atomically advance `munio.trust_floor_heads.latest_epoch` strictly monotonically and
+    /// insert the corresponding row into `munio.trust_floor_versions`, returning `epoch::text`
+    /// only when the per-tenant head actually advanced.
+    InsertTrustFloor,
+    /// Upsert the persisted restore-admission execution fence for the bound tenant.
+    UpsertRestoreFence,
+}
+
+impl InternalQueryTemplate {
+    /// All crate-private templates admitted by static schema admission.
+    pub(crate) const ALL: &'static [Self] = &[Self::InsertTrustFloor, Self::UpsertRestoreFence];
+
+    #[must_use]
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::InsertTrustFloor => "insert_trust_floor",
+            Self::UpsertRestoreFence => "upsert_restore_fence",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn required_table_operations(self) -> &'static [(CoreTable, RoleOperation)] {
+        match self {
+            Self::InsertTrustFloor => &[
+                (CoreTable::TrustFloorHeads, RoleOperation::Select),
+                (CoreTable::TrustFloorHeads, RoleOperation::Insert),
+                (CoreTable::TrustFloorHeads, RoleOperation::Update),
+                (CoreTable::TrustFloorVersions, RoleOperation::Insert),
+            ],
+            Self::UpsertRestoreFence => &[
+                (CoreTable::TrustFloorRestoreFences, RoleOperation::Select),
+                (CoreTable::TrustFloorRestoreFences, RoleOperation::Insert),
+                (CoreTable::TrustFloorRestoreFences, RoleOperation::Update),
+            ],
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn expected_arg_count(self) -> usize {
+        match self {
+            Self::InsertTrustFloor => 3,
+            Self::UpsertRestoreFence => 5,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn sql(self) -> &'static str {
+        match self {
+            Self::InsertTrustFloor => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok), \
+                 head AS (\
+                   INSERT INTO \"munio\".\"trust_floor_heads\" (tenant_id, latest_epoch) \
+                   SELECT $6::uuid, $7::bigint FROM g WHERE g.ok \
+                   ON CONFLICT (tenant_id) DO UPDATE \
+                   SET latest_epoch = EXCLUDED.latest_epoch \
+                   WHERE \"munio\".\"trust_floor_heads\".latest_epoch < EXCLUDED.latest_epoch \
+                   RETURNING tenant_id, latest_epoch\
+                 ) \
+                 INSERT INTO \"munio\".\"trust_floor_versions\" (tenant_id, epoch, state_digest) \
+                 SELECT h.tenant_id, h.latest_epoch, $8 FROM head h \
+                 WHERE (SELECT g.ok FROM g) \
+                 RETURNING epoch::text"
+            }
+            Self::UpsertRestoreFence => {
+                "WITH g AS MATERIALIZED (SELECT munio.munio_guc_guard($1::text, $2::text, $3::bigint, $4::text, $5::text) AS ok) \
+                 INSERT INTO \"munio\".\"trust_floor_restore_fences\" \
+                 (tenant_id, fenced, required_epoch, reason, updated_at_epoch) \
+                 SELECT $6::uuid, $7::boolean, $8::bigint, $9, $10::bigint FROM g WHERE g.ok \
+                 ON CONFLICT (tenant_id) DO UPDATE SET \
+                 fenced = EXCLUDED.fenced, \
+                 required_epoch = EXCLUDED.required_epoch, \
+                 reason = EXCLUDED.reason, \
+                 updated_at_epoch = EXCLUDED.updated_at_epoch"
             }
         }
     }
@@ -609,6 +723,7 @@ pub fn pre_commit_guc_reread_sql() -> String {
 pub struct TenantTx<'conn, C: PgConnection> {
     conn: &'conn mut VerifiedCatalogConnection<C>,
     role: RuntimeRole,
+    isolation: TxIsolation,
     tenant_id: TenantId,
     tx_backend_pid: u32,
     bindings: Vec<(ContextGucStatement, String)>,
@@ -709,7 +824,8 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             ));
         }
 
-        // Baseline check BEFORE BEGIN: ALL 8 canonical `munio.*` GUCs must be NULL or empty.
+        // Baseline check BEFORE BEGIN: ALL 8 canonical `munio.*` GUCs must be empty (`''`)
+        // because `COALESCE(current_setting(..., true), '')` always yields non-NULL text.
         let baseline_sql = pre_commit_guc_reread_sql();
         let baseline = match raw.query_simple(&baseline_sql) {
             Ok(res) => res,
@@ -718,15 +834,25 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
                 return Err(err);
             }
         };
-        let Some(row) = baseline.rows.first() else {
+        if baseline.rows.len() != 1 {
             raw.mark_poisoned();
-            return Err(PgStoreError::WireProtocol(
-                "session baseline check returned no rows".to_owned(),
-            ));
-        };
+            return Err(PgStoreError::WireProtocol(format!(
+                "session baseline check returned {} row(s), expected 1",
+                baseline.rows.len()
+            )));
+        }
+        let row = &baseline.rows[0];
+        if row.columns().len() != ContextGucStatement::ALL.len() {
+            raw.mark_poisoned();
+            return Err(PgStoreError::WireProtocol(format!(
+                "session baseline check returned {} column(s), expected {}",
+                row.columns().len(),
+                ContextGucStatement::ALL.len()
+            )));
+        }
         for (idx, stmt) in ContextGucStatement::ALL.iter().enumerate() {
-            let observed = match row.get_opt_str(idx) {
-                Ok(v) => v.unwrap_or(""),
+            let observed = match row.get_str(idx) {
+                Ok(v) => v,
                 Err(err) => {
                     raw.mark_poisoned();
                     return Err(err);
@@ -805,6 +931,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         Ok(Self {
             conn,
             role,
+            isolation,
             tenant_id,
             tx_backend_pid,
             bindings,
@@ -829,6 +956,12 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
     #[must_use]
     pub const fn role(&self) -> RuntimeRole {
         self.role
+    }
+
+    /// Return the PostgreSQL transaction isolation level of this transaction.
+    #[must_use]
+    pub const fn isolation(&self) -> TxIsolation {
+        self.isolation
     }
 
     /// Return the live PostgreSQL backend process identifier (`pg_backend_pid()`) captured inside
@@ -878,22 +1011,60 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         template: QueryTemplate,
         args: &[Option<&str>],
     ) -> Result<QueryResult, PgStoreError> {
+        self.execute_guarded(
+            template.id(),
+            template.required_table_operations(),
+            template.expected_arg_count(),
+            template.sql(),
+            args,
+        )
+    }
+
+    /// Execute a crate-private [`InternalQueryTemplate`] guarded in-band by
+    /// `munio.munio_guc_guard`, restricted strictly to [`TxIsolation::Serializable`]
+    /// transactions.
+    pub(crate) fn execute_internal(
+        &mut self,
+        template: InternalQueryTemplate,
+        args: &[Option<&str>],
+    ) -> Result<QueryResult, PgStoreError> {
+        if self.isolation != TxIsolation::Serializable {
+            return Err(PgStoreError::InvalidInput(format!(
+                "internal template `{}` requires TxIsolation::Serializable",
+                template.id()
+            )));
+        }
+        self.execute_guarded(
+            template.id(),
+            template.required_table_operations(),
+            template.expected_arg_count(),
+            template.sql(),
+            args,
+        )
+    }
+
+    fn execute_guarded(
+        &mut self,
+        template_id: &'static str,
+        required_table_ops: &[(CoreTable, RoleOperation)],
+        expected_arg_count: usize,
+        sql: &str,
+        args: &[Option<&str>],
+    ) -> Result<QueryResult, PgStoreError> {
         if self.finished || self.conn.health() == ConnectionHealth::Poisoned {
             return Err(PgStoreError::ConnectionPoisoned);
         }
-        for &op in template.required_operations() {
-            if !is_role_operation_admitted(self.role, template.table(), op) {
+        for &(table, op) in required_table_ops {
+            if !is_role_operation_admitted(self.role, table, op) {
                 return Err(PgStoreError::RoleOperationDenied {
                     role: self.role,
-                    operation: template.id(),
+                    operation: template_id,
                 });
             }
         }
-        if args.len() != template.expected_arg_count() {
+        if args.len() != expected_arg_count {
             return Err(PgStoreError::InvalidInput(format!(
-                "template `{}` expects {} argument(s), got {}",
-                template.id(),
-                template.expected_arg_count(),
+                "template `{template_id}` expects {expected_arg_count} argument(s), got {}",
                 args.len()
             )));
         }
@@ -902,19 +1073,18 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             Some(arg_tenant) if arg_tenant == bound => {}
             _ => {
                 return Err(PgStoreError::InvalidInput(format!(
-                    "template `{}` argument $6 must equal bound tenant_id `{bound}`",
-                    template.id()
+                    "template `{template_id}` argument $6 must equal bound tenant_id `{bound}`"
                 )));
             }
         }
-        reject_forbidden_session_carrier(template.sql())?;
+        reject_forbidden_session_carrier(sql)?;
 
         let next_seq = self
             .sequence
             .checked_add(1)
             .ok_or_else(|| PgStoreError::InvalidInput("statement sequence overflow".to_owned()))?;
         let seq_str = next_seq.to_string();
-        let arg_digest_hex = compute_salted_arg_digest(&self.guard_salt_hex, template.id(), args)?;
+        let arg_digest_hex = compute_salted_arg_digest(&self.guard_salt_hex, template_id, args)?;
 
         let entry = GuardJournalEntry {
             backend_pid: self.tx_backend_pid,
@@ -932,7 +1102,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             params.push(Some(entry.arg_digest_hex.as_str()));
             params.push(Some(self.virtual_xid.as_str()));
             params.extend_from_slice(args);
-            self.conn.conn_mut().query_params(template.sql(), &params)
+            self.conn.conn_mut().query_params(sql, &params)
         };
 
         match query_res {
@@ -951,7 +1121,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
                 self.finished = true;
                 Err(PgStoreError::InBandGuardMismatch {
                     sequence: next_seq,
-                    template_id: template.id(),
+                    template_id,
                 })
             }
             Err(PgStoreError::ServerError { ref sqlstate, .. })
@@ -1054,18 +1224,38 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
                 return Err(err);
             }
         };
-        let Some(row) = reread.rows.first() else {
+        if reread.rows.len() != 1 {
             rollback_if_healthy(self.conn.conn_mut());
             self.conn.conn_mut().mark_poisoned();
             self.finished = true;
-            return Err(PgStoreError::WireProtocol(
-                "pre-commit GUC re-read returned no rows".to_owned(),
-            ));
-        };
+            return Err(PgStoreError::WireProtocol(format!(
+                "pre-commit GUC re-read returned {} row(s), expected 1",
+                reread.rows.len()
+            )));
+        }
+        let row = &reread.rows[0];
+        if row.columns().len() != ContextGucStatement::ALL.len() {
+            rollback_if_healthy(self.conn.conn_mut());
+            self.conn.conn_mut().mark_poisoned();
+            self.finished = true;
+            return Err(PgStoreError::WireProtocol(format!(
+                "pre-commit GUC re-read returned {} column(s), expected {}",
+                row.columns().len(),
+                ContextGucStatement::ALL.len()
+            )));
+        }
 
         let mut mismatched: Vec<&'static str> = Vec::new();
         for (idx, (stmt, expected_val)) in self.bindings.iter().enumerate() {
-            let observed = row.get_opt_str(idx).ok().flatten().unwrap_or("");
+            let observed = match row.get_str(idx) {
+                Ok(v) => v,
+                Err(err) => {
+                    rollback_if_healthy(self.conn.conn_mut());
+                    self.conn.conn_mut().mark_poisoned();
+                    self.finished = true;
+                    return Err(err);
+                }
+            };
             if observed != expected_val.as_str() {
                 mismatched.push(stmt.guc_name());
             }
@@ -1220,7 +1410,8 @@ mod tests {
     fn all_query_templates_pass_schema_guard_and_carrier_admission() -> Result<(), PgStoreError> {
         let schema = CanonicalPgSchema::build()?;
         let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
-        let templates: Vec<&str> = QueryTemplate::ALL.iter().map(|t| t.sql()).collect();
+        let mut templates: Vec<&str> = QueryTemplate::ALL.iter().map(|t| t.sql()).collect();
+        templates.extend(InternalQueryTemplate::ALL.iter().map(|t| t.sql()));
         validate_schema_admission(
             schema.full_ddl(),
             &tables,
@@ -1244,6 +1435,16 @@ mod tests {
             QueryTemplate::SelectLatestTrustFloor.id(),
             "select_latest_trust_floor"
         );
+        assert!(
+            QueryTemplate::UpdateTenantLifecycle
+                .sql()
+                .contains("revision = revision + 1")
+        );
+        assert!(
+            QueryTemplate::UpdateTenantLifecycle
+                .sql()
+                .contains("AND revision = $8::bigint RETURNING revision::text")
+        );
         let mut seen_ids = std::collections::BTreeSet::new();
         for &tpl in QueryTemplate::ALL {
             reject_forbidden_session_carrier(tpl.sql())?;
@@ -1253,6 +1454,19 @@ mod tests {
             assert!(tpl.sql().contains("$6::uuid"));
             assert!(!tpl.required_operations().is_empty());
             assert!(tpl.required_operations().contains(&tpl.operation()));
+            assert!(!tpl.required_table_operations().is_empty());
+            assert!(
+                tpl.required_table_operations()
+                    .contains(&(tpl.table(), tpl.operation()))
+            );
+        }
+        for &tpl in InternalQueryTemplate::ALL {
+            reject_forbidden_session_carrier(tpl.sql())?;
+            assert!(!tpl.id().is_empty());
+            assert!(seen_ids.insert(tpl.id()));
+            assert!(tpl.expected_arg_count() >= 1);
+            assert!(tpl.sql().contains("$6::uuid"));
+            assert!(!tpl.required_table_operations().is_empty());
         }
         Ok(())
     }
@@ -1459,11 +1673,8 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
-            if sql.contains("FROM pg_catalog.pg_class c")
-                || sql.contains("FROM pg_catalog.pg_policy p")
-                || (sql.contains("FROM pg_catalog.pg_proc p") && sql.contains("p.prosecdef"))
-            {
-                return Ok(QueryResult::default());
+            if let Some(catalog_res) = crate::schema::mock_canonical_catalog_query(sql) {
+                return Ok(catalog_res);
             }
             if sql
                 == "SELECT pg_catalog.pg_backend_pid()::bigint, l.virtualtransaction::text FROM pg_catalog.pg_locks l WHERE l.pid = pg_catalog.pg_backend_pid() AND l.locktype = 'virtualxid' LIMIT 1"
@@ -1538,7 +1749,7 @@ mod tests {
             ScriptConn::new(role, full_simple, params),
             role,
         )?;
-        VerifiedCatalogConnection::verify(role_verified, &[], &[], &[])
+        VerifiedCatalogConnection::verify(role_verified)
     }
 
     fn empty_baseline_result() -> Result<QueryResult, PgStoreError> {
@@ -2327,6 +2538,108 @@ mod tests {
         );
         tx_done.rollback_if_open();
         assert_eq!(already_finished.health(), ConnectionHealth::Healthy);
+
+        // 16. Internal templates reject non-Serializable isolation, and malformed baseline or
+        //     pre-commit GUC shapes (NULL column, wrong column count, or extra rows) poison and
+        //     fail closed with WireProtocol.
+        let mut non_ser_conn = verify_script(
+            RuntimeRole::App,
+            vec![
+                empty_baseline_result(),
+                Ok(QueryResult::default()), // BEGIN
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
+            vec![],
+        )?;
+        let mut tx_rc = TenantTx::begin(
+            &mut non_ser_conn,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+        )?;
+        assert_eq!(tx_rc.isolation(), TxIsolation::ReadCommitted);
+        assert!(matches!(
+            tx_rc.execute_internal(
+                InternalQueryTemplate::InsertTrustFloor,
+                &[Some(tenant_str.as_str()), Some("1"), Some("aa")],
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        let _ = tx_rc.rollback()?;
+
+        for bad_baseline in [
+            QueryResult {
+                rows: vec![
+                    PgRow::new(vec![Some(String::new()); ContextGucStatement::ALL.len()]),
+                    PgRow::new(vec![Some(String::new()); ContextGucStatement::ALL.len()]),
+                ],
+                command_tag: "SELECT 2".to_owned(),
+            },
+            QueryResult {
+                rows: vec![PgRow::new(vec![Some(String::new()); 2])],
+                command_tag: "SELECT 1".to_owned(),
+            },
+            QueryResult {
+                rows: vec![PgRow::new(vec![None; ContextGucStatement::ALL.len()])],
+                command_tag: "SELECT 1".to_owned(),
+            },
+        ] {
+            let mut bad_base_conn =
+                verify_script(RuntimeRole::App, vec![Ok(bad_baseline)], vec![])?;
+            assert!(matches!(
+                TenantTx::begin(
+                    &mut bad_base_conn,
+                    &resolved,
+                    &action,
+                    None,
+                    &good_salt,
+                    TxIsolation::ReadCommitted,
+                ),
+                Err(PgStoreError::WireProtocol(_))
+            ));
+            assert_eq!(bad_base_conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        for bad_reread in [
+            QueryResult {
+                rows: vec![
+                    PgRow::new(vec![Some(String::new()); ContextGucStatement::ALL.len()]),
+                    PgRow::new(vec![Some(String::new()); ContextGucStatement::ALL.len()]),
+                ],
+                command_tag: "SELECT 2".to_owned(),
+            },
+            QueryResult {
+                rows: vec![PgRow::new(vec![Some(String::new()); 2])],
+                command_tag: "SELECT 1".to_owned(),
+            },
+            QueryResult {
+                rows: vec![PgRow::new(vec![None; ContextGucStatement::ALL.len()])],
+                command_tag: "SELECT 1".to_owned(),
+            },
+        ] {
+            let mut bad_rr_conn = verify_script(
+                RuntimeRole::App,
+                vec![
+                    empty_baseline_result(),
+                    Ok(QueryResult::default()), // BEGIN
+                    Ok(bad_reread),
+                    Ok(QueryResult::default()), // ROLLBACK
+                ],
+                vec![],
+            )?;
+            let tx_rr = TenantTx::begin(
+                &mut bad_rr_conn,
+                &resolved,
+                &action,
+                None,
+                &good_salt,
+                TxIsolation::ReadCommitted,
+            )?;
+            assert!(matches!(tx_rr.commit(), Err(PgStoreError::WireProtocol(_))));
+            assert_eq!(bad_rr_conn.health(), ConnectionHealth::Poisoned);
+        }
 
         Ok(())
     }

@@ -17,7 +17,7 @@
 //! - [`roles`]: Normative seven-role tenant runtime register plus pre-context `munio_resolver`,
 //!   least-privilege table-operation matrix, transitive role-membership and schema/table ownership
 //!   verification, and type-state [`roles::VerifiedRoleConnection`].
-//! - [`schema`]: Single canonical pre-`v0.1.0` schema (`munio` schema, 6 core tables, 42
+//! - [`schema`]: Single canonical pre-`v0.1.0` schema (`munio` schema, 8 core tables, 56
 //!   per-role `TenantRlsDdl` bundles, `ResolverRlsDdl`, and length-framed `munio.munio_guc_guard`)
 //!   plus default-deny static DDL admission, admitted DDL installation, live PostgreSQL catalog
 //!   RLS verification, and type-state [`schema::VerifiedCatalogConnection`].

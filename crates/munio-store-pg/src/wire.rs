@@ -13,11 +13,12 @@
 
 use std::cmp::Ordering;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crate::error::PgStoreError;
@@ -37,6 +38,11 @@ pub const PG_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Hard cumulative response byte budget (including 5-byte frame headers) for a single query
 /// response (`16 MiB`).
 pub const PG_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard cumulative decoded heap memory budget across all [`PgRow`] values accumulated in a single
+/// query response (`16 MiB`), preventing wide-`NULL` amplification where 4-byte wire cells expand
+/// into larger in-memory `Option<String>` slots.
+pub const PG_MAX_DECODED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hard maximum number of backend wire frames accepted in a single query response (`25_000`).
 pub const PG_MAX_RESPONSE_FRAMES: usize = 25_000;
@@ -783,6 +789,65 @@ pub fn decode_data_row(payload: &[u8]) -> Result<PgRow, PgStoreError> {
     Ok(PgRow::new(columns))
 }
 
+/// Decode a PostgreSQL `DataRow` (`'D'`) payload while enforcing the expected column count from
+/// the preceding `RowDescription` (`'T'`) and an upper bound on decoded heap bytes before
+/// allocating row slots or column strings.
+fn decode_data_row_with_budget(
+    payload: &[u8],
+    expected_columns: usize,
+    remaining_decoded_bytes: usize,
+) -> Result<(PgRow, usize), PgStoreError> {
+    let col_count = parse_data_row_col_count(payload)
+        .map_err(|msg| PgStoreError::WireProtocol(msg.to_owned()))?;
+    if col_count != expected_columns {
+        return Err(PgStoreError::WireProtocol(format!(
+            "DataRow column count {col_count} does not match RowDescription field count {expected_columns}"
+        )));
+    }
+    let slots_bytes = col_count
+        .checked_mul(core::mem::size_of::<Option<String>>())
+        .ok_or_else(|| PgStoreError::WireProtocol("DataRow decoded size overflow".to_owned()))?;
+    let mut decoded_bytes = core::mem::size_of::<PgRow>()
+        .checked_add(slots_bytes)
+        .ok_or_else(|| PgStoreError::WireProtocol("DataRow decoded size overflow".to_owned()))?;
+    if decoded_bytes > remaining_decoded_bytes {
+        return Err(PgStoreError::WireProtocol(format!(
+            "PostgreSQL query response exceeded {PG_MAX_DECODED_RESPONSE_BYTES}-byte decoded memory cap"
+        )));
+    }
+    let mut columns = Vec::with_capacity(col_count);
+    let mut pos = 2usize;
+    for _ in 0..col_count {
+        let (cell, next_pos) = parse_data_row_cell(payload, pos)
+            .map_err(|msg| PgStoreError::WireProtocol(msg.to_owned()))?;
+        match cell {
+            None => columns.push(None),
+            Some(raw) => {
+                decoded_bytes = decoded_bytes.checked_add(raw.len()).ok_or_else(|| {
+                    PgStoreError::WireProtocol("DataRow decoded size overflow".to_owned())
+                })?;
+                if decoded_bytes > remaining_decoded_bytes {
+                    return Err(PgStoreError::WireProtocol(format!(
+                        "PostgreSQL query response exceeded {PG_MAX_DECODED_RESPONSE_BYTES}-byte decoded memory cap"
+                    )));
+                }
+                let val = core::str::from_utf8(raw).map_err(|_| {
+                    PgStoreError::WireProtocol("invalid UTF-8 in DataRow column".to_owned())
+                })?;
+                columns.push(Some(val.to_owned()));
+            }
+        }
+        pos = next_pos;
+    }
+    if pos != payload.len() {
+        return Err(PgStoreError::WireProtocol(format!(
+            "trailing bytes in DataRow payload ({} unread)",
+            payload.len() - pos
+        )));
+    }
+    Ok((PgRow::new(columns), decoded_bytes))
+}
+
 fn decode_exact_cstr(payload: &[u8]) -> Result<String, PgStoreError> {
     let Some(nul_pos) = payload.iter().position(|&b| b == 0) else {
         return Err(PgStoreError::WireProtocol(
@@ -822,7 +887,7 @@ fn validate_empty_frame(tag: u8, payload: &[u8]) -> Result<(), PgStoreError> {
     )))
 }
 
-fn validate_row_description(payload: &[u8]) -> Result<(), PgStoreError> {
+fn validate_row_description(payload: &[u8]) -> Result<usize, PgStoreError> {
     if payload.len() < 2 {
         return Err(PgStoreError::WireProtocol(
             "truncated RowDescription field count".to_owned(),
@@ -862,7 +927,7 @@ fn validate_row_description(payload: &[u8]) -> Result<(), PgStoreError> {
             rest.len()
         )));
     }
-    Ok(())
+    Ok(field_count)
 }
 
 fn validate_ready_for_query(body: &[u8]) -> Result<PgTransactionStatus, PgStoreError> {
@@ -1186,24 +1251,25 @@ impl<S> VerifiedTlsSession<S> {
 ///
 /// # Trust Obligations
 ///
-/// Implementations MUST perform a real TLS handshake over `stream`, validate the server
-/// certificate chain against trusted roots for `server_name`, enforce read/write deadlines via
-/// [`PgTimeoutStream`], and set `client_cert_authenticated = true` on [`VerifiedTlsSession`] ONLY
-/// when mTLS client-certificate authentication actually succeeded.
+/// Implementations MUST perform a real TLS handshake over `stream` bounded by `deadline`,
+/// validate the server certificate chain against trusted roots for `server_name`, enforce
+/// read/write deadlines via [`PgTimeoutStream`], and set `client_cert_authenticated = true` on
+/// [`VerifiedTlsSession`] ONLY when mTLS client-certificate authentication actually succeeded.
 pub trait PgTlsConnector {
     /// Authenticated TLS stream type enforcing blocking read/write deadlines.
     type Stream: PgTimeoutStream;
 
-    /// Upgrade a raw `TcpStream` to verified TLS for `server_name`.
+    /// Upgrade a raw `TcpStream` to verified TLS for `server_name` without exceeding `deadline`.
     ///
     /// # Errors
     ///
-    /// Returns [`PgStoreError::TlsRequired`] or [`PgStoreError::TransportIo`] if TLS negotiation
-    /// or certificate verification fails.
+    /// Returns [`PgStoreError::TlsRequired`] or [`PgStoreError::TransportIo`] if TLS negotiation,
+    /// deadline enforcement, or certificate verification fails.
     fn upgrade_tls(
         &self,
         stream: TcpStream,
         server_name: &str,
+        deadline: Instant,
     ) -> Result<VerifiedTlsSession<Self::Stream>, PgStoreError>;
 }
 
@@ -1268,6 +1334,72 @@ pub struct PgStreamConnection<S: PgTimeoutStream> {
     server_version: Option<PgServerVersion>,
     negotiated_sasl_mechanism: Option<&'static str>,
     query_timeout: Duration,
+}
+
+fn checked_deadline(timeout: Duration, field: &'static str) -> Result<Instant, PgStoreError> {
+    if timeout.is_zero() {
+        return Err(PgStoreError::InvalidInput(format!(
+            "{field} must be non-zero"
+        )));
+    }
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| PgStoreError::InvalidInput(format!("{field} overflows monotonic clock")))
+}
+
+fn validate_tls_server_name(server_name: &str) -> Result<(), PgStoreError> {
+    if server_name.is_empty()
+        || server_name.as_bytes().contains(&0)
+        || server_name.chars().any(char::is_whitespace)
+    {
+        return Err(PgStoreError::InvalidInput(
+            "TLS server_name must be non-empty without whitespace or NUL bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_addrs_with_deadline<F>(
+    addr: &str,
+    deadline: Instant,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, PgStoreError>
+where
+    F: FnOnce(String) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let rem = remaining_budget(deadline, "startup DNS resolution")?;
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    let owned_addr = addr.to_owned();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("munio-pg-dns".to_owned())
+        .spawn(move || {
+            let _ = tx.send(resolver(owned_addr));
+        })
+        .map_err(|err| {
+            PgStoreError::TransportIo(format!("spawn DNS resolver for `{addr}` failed: {err}"))
+        })?;
+    match rx.recv_timeout(rem) {
+        Ok(Ok(addrs)) => {
+            if addrs.is_empty() {
+                return Err(PgStoreError::TransportIo(format!(
+                    "resolve `{addr}` returned no socket addresses"
+                )));
+            }
+            Ok(addrs)
+        }
+        Ok(Err(err)) => Err(PgStoreError::TransportIo(format!(
+            "resolve `{addr}` failed: {err}"
+        ))),
+        Err(RecvTimeoutError::Timeout) => Err(PgStoreError::TransportIo(
+            "PostgreSQL startup DNS resolution exceeded total timeout budget".to_owned(),
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(PgStoreError::TransportIo(format!(
+            "resolve `{addr}` worker terminated unexpectedly"
+        ))),
+    }
 }
 
 fn remaining_budget(deadline: Instant, phase: &'static str) -> Result<Duration, PgStoreError> {
@@ -1407,13 +1539,17 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
     }
 
     /// Connect to a PostgreSQL server over TCP with an explicit wall-clock startup timeout budget,
-    /// negotiate `SSLRequest`, upgrade to verified TLS via `tls_connector`, perform startup
-    /// authentication (`auth`), and enforce [`enforce_postgres_version_floor`].
+    /// resolve `addr` within that deadline, negotiate `SSLRequest`, upgrade to verified TLS via
+    /// `tls_connector`, perform startup authentication (`auth`), and enforce
+    /// [`enforce_postgres_version_floor`].
+    ///
+    /// Callers that already hold pre-resolved [`SocketAddr`] targets should prefer
+    /// [`Self::connect_tls_addrs_with_timeout`] to avoid DNS resolution altogether.
     ///
     /// # Errors
     ///
-    /// Returns [`PgStoreError::InvalidInput`] if `startup_timeout` is zero or `server_name` is
-    /// invalid, or the same errors as [`Self::connect_tls`].
+    /// Returns [`PgStoreError::InvalidInput`] if `startup_timeout` is zero or overflows the
+    /// monotonic clock, or if `server_name` is invalid, or the same errors as [`Self::connect_tls`].
     #[expect(
         clippy::too_many_arguments,
         reason = "Explicit connection parameters preserve typed startup timeout without bundling secrets into mutable structs"
@@ -1431,32 +1567,96 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
     where
         T: PgTlsConnector<Stream = S>,
     {
-        if startup_timeout.is_zero() {
-            return Err(PgStoreError::InvalidInput(
-                "startup_timeout must be non-zero".to_owned(),
-            ));
-        }
-        if server_name.is_empty()
-            || server_name.as_bytes().contains(&0)
-            || server_name.chars().any(char::is_whitespace)
-        {
-            return Err(PgStoreError::InvalidInput(
-                "TLS server_name must be non-empty without whitespace or NUL bytes".to_owned(),
-            ));
-        }
-        let addrs: Vec<_> = addr
-            .to_socket_addrs()
-            .map_err(|err| PgStoreError::TransportIo(format!("resolve `{addr}` failed: {err}")))?
-            .collect();
+        let deadline = checked_deadline(startup_timeout, "startup_timeout")?;
+        validate_tls_server_name(server_name)?;
+        let addrs = resolve_addrs_with_deadline(addr, deadline, |target| {
+            target
+                .to_socket_addrs()
+                .map(std::iter::Iterator::collect::<Vec<_>>)
+        })?;
+        Self::connect_tls_addrs_with_deadline(
+            &addrs,
+            addr,
+            server_name,
+            tls_connector,
+            user,
+            database,
+            application_name,
+            auth,
+            deadline,
+        )
+    }
+
+    /// Connect to a PostgreSQL server over pre-resolved TCP [`SocketAddr`] endpoints with an
+    /// explicit wall-clock startup timeout budget, avoiding DNS resolution on the critical path.
+    ///
+    /// Negotiates `SSLRequest`, upgrades to verified TLS via `tls_connector` (passing the shared
+    /// `deadline`), performs startup authentication (`auth`), and enforces
+    /// [`enforce_postgres_version_floor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidInput`] if `addrs` is empty, `startup_timeout` is zero or
+    /// overflows the monotonic clock, or `server_name` is invalid, or the same errors as
+    /// [`Self::connect_tls`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit connection parameters preserve typed startup timeout without bundling secrets into mutable structs"
+    )]
+    pub fn connect_tls_addrs_with_timeout<T>(
+        addrs: &[SocketAddr],
+        server_name: &str,
+        tls_connector: &T,
+        user: &str,
+        database: &str,
+        application_name: &str,
+        auth: PgTcpAuth,
+        startup_timeout: Duration,
+    ) -> Result<PgStreamConnection<T::Stream>, PgStoreError>
+    where
+        T: PgTlsConnector<Stream = S>,
+    {
         if addrs.is_empty() {
-            return Err(PgStoreError::TransportIo(format!(
-                "resolve `{addr}` returned no socket addresses"
-            )));
+            return Err(PgStoreError::InvalidInput(
+                "addrs must contain at least one SocketAddr".to_owned(),
+            ));
         }
-        let deadline = Instant::now() + startup_timeout;
+        let deadline = checked_deadline(startup_timeout, "startup_timeout")?;
+        validate_tls_server_name(server_name)?;
+        Self::connect_tls_addrs_with_deadline(
+            addrs,
+            server_name,
+            server_name,
+            tls_connector,
+            user,
+            database,
+            application_name,
+            auth,
+            deadline,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal TCP+TLS+startup orchestrator sharing deadline across connect, SSLRequest, TLS upgrade, and startup handshake"
+    )]
+    fn connect_tls_addrs_with_deadline<T>(
+        addrs: &[SocketAddr],
+        target_label: &str,
+        server_name: &str,
+        tls_connector: &T,
+        user: &str,
+        database: &str,
+        application_name: &str,
+        auth: PgTcpAuth,
+        deadline: Instant,
+    ) -> Result<PgStreamConnection<T::Stream>, PgStoreError>
+    where
+        T: PgTlsConnector<Stream = S>,
+    {
         let mut last_err = None;
         let mut connected = None;
-        for sock_addr in addrs {
+        for &sock_addr in addrs {
             let rem = remaining_budget(deadline, "startup handshake")?;
             match TcpStream::connect_timeout(&sock_addr, rem) {
                 Ok(stream) => {
@@ -1473,7 +1673,7 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "no reachable address".to_owned());
                 return Err(PgStoreError::TransportIo(format!(
-                    "connect `{addr}` failed: {detail}"
+                    "connect `{target_label}` failed: {detail}"
                 )));
             }
         };
@@ -1499,7 +1699,9 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
             )));
         }
 
-        let session = tls_connector.upgrade_tls(tcp, server_name)?;
+        let _ = remaining_budget(deadline, "startup handshake")?;
+        let session = tls_connector.upgrade_tls(tcp, server_name, deadline)?;
+        let _ = remaining_budget(deadline, "startup handshake")?;
         if session.server_name() != server_name {
             return Err(PgStoreError::TlsRequired(format!(
                 "TLS session server_name `{}` does not match requested `{server_name}`",
@@ -1531,7 +1733,7 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
         application_name: &str,
         auth: PgTcpAuth,
     ) -> Result<Self, PgStoreError> {
-        let deadline = Instant::now() + PG_DEFAULT_STARTUP_TIMEOUT;
+        let deadline = checked_deadline(PG_DEFAULT_STARTUP_TIMEOUT, "startup_timeout")?;
         Self::from_verified_tls_stream_with_deadline(
             session,
             user,
@@ -1599,13 +1801,10 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`PgStoreError::InvalidInput`] if `timeout` is zero.
+    /// Returns [`PgStoreError::InvalidInput`] if `timeout` is zero or overflows the monotonic
+    /// clock.
     pub fn set_query_timeout(&mut self, timeout: Duration) -> Result<(), PgStoreError> {
-        if timeout.is_zero() {
-            return Err(PgStoreError::InvalidInput(
-                "query_timeout must be non-zero".to_owned(),
-            ));
-        }
+        let _ = checked_deadline(timeout, "query_timeout")?;
         self.query_timeout = timeout;
         Ok(())
     }
@@ -2025,6 +2224,8 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
         let mut command_tag = String::new();
         let mut first_error: Option<PgStoreError> = None;
         let mut total_response_bytes = 0usize;
+        let mut decoded_response_bytes = 0usize;
+        let mut expected_row_columns: Option<usize> = None;
         let mut frames_read = 0usize;
 
         loop {
@@ -2056,8 +2257,20 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
                             "PostgreSQL query response exceeded {PG_MAX_RESPONSE_ROWS}-row safety cap"
                         )));
                     }
-                    match decode_data_row(&body) {
-                        Ok(row) => rows.push(row),
+                    let Some(expected_cols) = expected_row_columns else {
+                        self.health = ConnectionHealth::Poisoned;
+                        return Err(PgStoreError::WireProtocol(
+                            "received DataRow without preceding RowDescription".to_owned(),
+                        ));
+                    };
+                    let remaining_decoded =
+                        PG_MAX_DECODED_RESPONSE_BYTES.saturating_sub(decoded_response_bytes);
+                    match decode_data_row_with_budget(&body, expected_cols, remaining_decoded) {
+                        Ok((row, row_bytes)) => {
+                            decoded_response_bytes =
+                                decoded_response_bytes.saturating_add(row_bytes);
+                            rows.push(row);
+                        }
                         Err(err) => {
                             self.health = ConnectionHealth::Poisoned;
                             return Err(err);
@@ -2065,7 +2278,10 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
                     }
                 }
                 b'C' => match decode_exact_cstr(&body) {
-                    Ok(tag_str) => command_tag = tag_str,
+                    Ok(tag_str) => {
+                        expected_row_columns = None;
+                        command_tag = tag_str;
+                    }
                     Err(err) => {
                         self.health = ConnectionHealth::Poisoned;
                         return Err(err);
@@ -2100,19 +2316,26 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
                     return Ok(QueryResult { rows, command_tag });
                 }
                 // ParseComplete, BindComplete, NoData, EmptyQueryResponse, PortalSuspended must
-                // carry empty payloads.
+                // carry empty payloads. `NoData` and `EmptyQueryResponse` also clear any active
+                // `RowDescription` column expectation.
                 b'1' | b'2' | b'n' | b'I' | b's' => {
                     if let Err(err) = validate_empty_frame(tag, &body) {
                         self.health = ConnectionHealth::Poisoned;
                         return Err(err);
                     }
+                    if matches!(tag, b'n' | b'I') {
+                        expected_row_columns = None;
+                    }
                 }
-                b'T' => {
-                    if let Err(err) = validate_row_description(&body) {
+                b'T' => match validate_row_description(&body) {
+                    Ok(field_count) => {
+                        expected_row_columns = Some(field_count);
+                    }
+                    Err(err) => {
                         self.health = ConnectionHealth::Poisoned;
                         return Err(err);
                     }
-                }
+                },
                 b'S' => {
                     if let Err(err) = decode_parameter_status(&body) {
                         self.health = ConnectionHealth::Poisoned;
@@ -2175,13 +2398,14 @@ impl PgStreamConnection<UnixStream> {
                 require_channel_binding: false,
             },
         };
+        let deadline = checked_deadline(PG_DEFAULT_STARTUP_TIMEOUT, "startup_timeout")?;
         Self::handshake_with_deadline(
             stream,
             user,
             database,
             application_name,
             mode,
-            Instant::now() + PG_DEFAULT_STARTUP_TIMEOUT,
+            deadline,
             PG_MAX_STARTUP_FRAMES,
         )
     }
@@ -2205,7 +2429,7 @@ impl<S: PgTimeoutStream> PgConnection for PgStreamConnection<S> {
             return Err(PgStoreError::ConnectionPoisoned);
         }
         let frame = encode_simple_query(sql)?;
-        let deadline = Instant::now() + self.query_timeout;
+        let deadline = checked_deadline(self.query_timeout, "query_timeout")?;
         self.write_all_with_deadline(&frame, deadline, "query")?;
         self.read_query_response_with_limits(deadline, PG_MAX_RESPONSE_FRAMES)
     }
@@ -2219,7 +2443,7 @@ impl<S: PgTimeoutStream> PgConnection for PgStreamConnection<S> {
             return Err(PgStoreError::ConnectionPoisoned);
         }
         let frame = encode_extended_query(sql, params)?;
-        let deadline = Instant::now() + self.query_timeout;
+        let deadline = checked_deadline(self.query_timeout, "query_timeout")?;
         self.write_all_with_deadline(&frame, deadline, "query")?;
         self.read_query_response_with_limits(deadline, PG_MAX_RESPONSE_FRAMES)
     }
@@ -2393,7 +2617,9 @@ mod tests {
             &self,
             stream: TcpStream,
             server_name: &str,
+            deadline: Instant,
         ) -> Result<VerifiedTlsSession<Self::Stream>, PgStoreError> {
+            let _ = remaining_budget(deadline, "startup handshake")?;
             let attested = self.override_server_name.as_deref().unwrap_or(server_name);
             VerifiedTlsSession::from_connector_attestation(
                 stream,
@@ -3192,6 +3418,9 @@ mod tests {
             // Handle 1 simple query
             let (qtag, _) = read_frontend_frame(&mut sock);
             assert_eq!(qtag, b'Q');
+            let mut row_desc = vec![0, 1, b'c', 0];
+            row_desc.extend_from_slice(&[0u8; 18]);
+            write_backend_frame(&mut sock, b'T', &row_desc);
             let mut row = Vec::new();
             row.extend_from_slice(&1_i16.to_be_bytes());
             row.extend_from_slice(&2_i32.to_be_bytes());
@@ -3397,7 +3626,10 @@ mod tests {
                 write_backend_frame(&mut sock, b'S', b"server_version\x0017.12\0");
                 write_backend_frame(&mut sock, b'Z', b"I");
                 let _ = read_frontend_frame(&mut sock);
-                // Malformed DataRow (truncated column count)
+                // Malformed DataRow (truncated column count) after valid RowDescription
+                let mut row_desc = vec![0, 1, b'c', 0];
+                row_desc.extend_from_slice(&[0u8; 18]);
+                write_backend_frame(&mut sock, b'T', &row_desc);
                 write_backend_frame(&mut sock, b'D', &[0x00]);
             })?;
             let mut conn = PgStreamConnection::connect_tls_with_timeout(
@@ -4008,6 +4240,7 @@ mod tests {
         // Row cap (PG_MAX_RESPONSE_ROWS + 1 empty DataRow frames)
         {
             let mut q = Vec::new();
+            push_backend_frame(&mut q, b'T', &[0, 0]);
             for _ in 0..=PG_MAX_RESPONSE_ROWS {
                 push_backend_frame(&mut q, b'D', &[0, 0]);
             }
@@ -4892,6 +5125,274 @@ mod tests {
                 .map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_deadline_dns_pre_resolved_addrs_and_clock_overflow_are_bounded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Overflowing startup or query timeouts must fail closed with InvalidInput rather than
+        // panicking on Instant arithmetic.
+        assert!(matches!(
+            checked_deadline(Duration::ZERO, "startup_timeout"),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            checked_deadline(Duration::MAX, "startup_timeout"),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+
+        let tls = LoopbackTlsConnector::new(None, true);
+        assert!(matches!(
+            PgStreamConnection::connect_tls_with_timeout(
+                "127.0.0.1:1",
+                "pg.munio.example",
+                &tls,
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+                Duration::MAX,
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            PgStreamConnection::connect_tls_addrs_with_timeout(
+                &[],
+                "pg.munio.example",
+                &tls,
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+                Duration::from_secs(1),
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            PgStreamConnection::connect_tls_addrs_with_timeout(
+                &[SocketAddr::from(([127, 0, 0, 1], 1))],
+                "bad host",
+                &tls,
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+                Duration::from_secs(1),
+            ),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+
+        // Slow DNS resolver exceeding deadline fails closed with TransportIo.
+        let short_deadline = checked_deadline(Duration::from_millis(25), "dns")?;
+        let slow_dns =
+            resolve_addrs_with_deadline("slow.munio.example:5432", short_deadline, |_| {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 5432))])
+            });
+        assert!(matches!(
+            slow_dns,
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("startup DNS resolution exceeded total timeout budget")
+        ));
+
+        // Empty DNS result and resolver error fail closed.
+        let ok_deadline = checked_deadline(Duration::from_secs(1), "dns")?;
+        assert!(matches!(
+            resolve_addrs_with_deadline("empty.munio.example:5432", ok_deadline, |_| Ok(Vec::new())),
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("returned no socket addresses")
+        ));
+        assert!(matches!(
+            resolve_addrs_with_deadline("err.munio.example:5432", ok_deadline, |_| Err(
+                std::io::Error::new(ErrorKind::NotFound, "nxdomain")
+            )),
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("nxdomain")
+        ));
+        // SocketAddr literal fast path succeeds without invoking resolver.
+        let literal = resolve_addrs_with_deadline("127.0.0.1:5432", ok_deadline, |_| {
+            Err(std::io::Error::other("must not run resolver for literal"))
+        })?;
+        assert_eq!(literal, vec![SocketAddr::from(([127, 0, 0, 1], 5432))]);
+
+        // Pre-resolved SocketAddr connect succeeds and passes shared deadline to PgTlsConnector.
+        let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+            accept_ssl_request(&mut sock, b'S');
+            read_startup(&mut sock);
+            write_backend_frame(&mut sock, b'R', &0_i32.to_be_bytes());
+            write_backend_frame(&mut sock, b'S', b"server_version\x0017.12\0");
+            write_backend_frame(&mut sock, b'Z', b"I");
+        })?;
+        let sock_addr: SocketAddr = srv.addr_string().parse()?;
+        let mut conn = PgStreamConnection::connect_tls_addrs_with_timeout(
+            &[sock_addr],
+            "pg.munio.example",
+            &tls,
+            "munio_app",
+            "munio",
+            "test",
+            PgTcpAuth::VerifiedClientCertMtls,
+            Duration::from_secs(2),
+        )?;
+        assert!(matches!(
+            conn.set_query_timeout(Duration::MAX),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert_eq!(conn.health(), ConnectionHealth::Healthy);
+
+        // TLS upgrade exceeding deadline fails closed even if connector returns a session.
+        struct SlowTlsConnector;
+        impl PgTlsConnector for SlowTlsConnector {
+            type Stream = TcpStream;
+
+            fn upgrade_tls(
+                &self,
+                stream: TcpStream,
+                server_name: &str,
+                _deadline: Instant,
+            ) -> Result<VerifiedTlsSession<Self::Stream>, PgStoreError> {
+                std::thread::sleep(Duration::from_millis(60));
+                VerifiedTlsSession::from_connector_attestation(stream, server_name, true, None)
+            }
+        }
+        let srv2 = BoundedLoopbackServer::spawn(move |mut sock| {
+            accept_ssl_request(&mut sock, b'S');
+        })?;
+        let sock_addr2: SocketAddr = srv2.addr_string().parse()?;
+        let slow_tls_res = PgStreamConnection::connect_tls_addrs_with_timeout(
+            &[sock_addr2],
+            "pg.munio.example",
+            &SlowTlsConnector,
+            "munio_app",
+            "munio",
+            "test",
+            PgTcpAuth::VerifiedClientCertMtls,
+            Duration::from_millis(30),
+        );
+        assert!(matches!(
+            slow_tls_res,
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn row_description_column_width_and_decoded_memory_budget_fail_closed()
+    -> Result<(), PgStoreError> {
+        let make_ready_rx = |query_frames: &[u8]| -> Vec<u8> {
+            let mut rx = Vec::new();
+            push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
+            push_backend_frame(&mut rx, b'S', b"server_version\x0017.12\0");
+            push_backend_frame(&mut rx, b'Z', b"I");
+            rx.extend_from_slice(query_frames);
+            rx
+        };
+        let make_row_desc = |cols: usize| -> Vec<u8> {
+            let mut body = Vec::with_capacity(2 + cols * 20);
+            body.extend_from_slice(&(cols as i16).to_be_bytes());
+            for _ in 0..cols {
+                body.push(b'c');
+                body.push(0);
+                body.extend_from_slice(&[0u8; 18]);
+            }
+            body
+        };
+
+        // 1. DataRow without preceding RowDescription fails closed and poisons connection.
+        {
+            let mut q = Vec::new();
+            push_backend_frame(&mut q, b'D', &[0, 0]);
+            let mut conn =
+                open_mem_conn(make_ready_rx(&q), None, PgTcpAuth::VerifiedClientCertMtls)?;
+            assert!(matches!(
+                conn.query_simple("SELECT 1"),
+                Err(PgStoreError::WireProtocol(ref m)) if m.contains("without preceding RowDescription")
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // 2. DataRow whose column count differs from RowDescription fails closed.
+        {
+            let mut q = Vec::new();
+            push_backend_frame(&mut q, b'T', &make_row_desc(2));
+            push_backend_frame(&mut q, b'D', &[0, 1, 0xFF, 0xFF, 0xFF, 0xFF]);
+            let mut conn =
+                open_mem_conn(make_ready_rx(&q), None, PgTcpAuth::VerifiedClientCertMtls)?;
+            assert!(matches!(
+                conn.query_simple("SELECT 1, 2"),
+                Err(PgStoreError::WireProtocol(ref m)) if m.contains("does not match RowDescription")
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // 3. CommandComplete / NoData / EmptyQueryResponse clear active RowDescription.
+        for reset_frame in [
+            (b'C', b"SELECT 0\0".as_slice()),
+            (b'n', b"".as_slice()),
+            (b'I', b"".as_slice()),
+        ] {
+            let mut q = Vec::new();
+            push_backend_frame(&mut q, b'T', &make_row_desc(0));
+            push_backend_frame(&mut q, reset_frame.0, reset_frame.1);
+            push_backend_frame(&mut q, b'D', &[0, 0]);
+            let mut conn =
+                open_mem_conn(make_ready_rx(&q), None, PgTcpAuth::VerifiedClientCertMtls)?;
+            assert!(matches!(
+                conn.query_simple("SELECT 1"),
+                Err(PgStoreError::WireProtocol(ref m)) if m.contains("without preceding RowDescription")
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // 4. Wide-NULL DataRow amplification trips PG_MAX_DECODED_RESPONSE_BYTES well below
+        //    PG_MAX_RESPONSE_BYTES and PG_MAX_RESPONSE_ROWS.
+        {
+            let cols = 1_000usize;
+            let mut null_row = Vec::with_capacity(2 + cols * 4);
+            null_row.extend_from_slice(&(cols as i16).to_be_bytes());
+            for _ in 0..cols {
+                null_row.extend_from_slice(&(-1_i32).to_be_bytes());
+            }
+            let row_decoded_bytes =
+                core::mem::size_of::<PgRow>() + cols * core::mem::size_of::<Option<String>>();
+            let rows_to_exceed = (PG_MAX_DECODED_RESPONSE_BYTES / row_decoded_bytes) + 1;
+            assert!(rows_to_exceed < PG_MAX_RESPONSE_ROWS);
+            let mut q = Vec::new();
+            push_backend_frame(&mut q, b'T', &make_row_desc(cols));
+            for _ in 0..rows_to_exceed {
+                push_backend_frame(&mut q, b'D', &null_row);
+            }
+            assert!(q.len() < PG_MAX_RESPONSE_BYTES);
+            let mut conn =
+                open_mem_conn(make_ready_rx(&q), None, PgTcpAuth::VerifiedClientCertMtls)?;
+            assert!(matches!(
+                conn.query_simple("SELECT 1"),
+                Err(PgStoreError::WireProtocol(ref m)) if m.contains("decoded memory cap")
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // 5. Exact decoded budget boundary for empty-column and non-NULL cells.
+        {
+            assert_eq!(PG_MAX_DECODED_RESPONSE_BYTES, 16_777_216);
+            let empty_row = 0_i16.to_be_bytes();
+            let row_base = core::mem::size_of::<PgRow>();
+            assert!(decode_data_row_with_budget(&empty_row, 0, row_base).is_ok());
+            assert!(matches!(
+                decode_data_row_with_budget(&empty_row, 0, row_base - 1),
+                Err(PgStoreError::WireProtocol(ref m)) if m.contains("decoded memory cap")
+            ));
+
+            let mut cell_row = Vec::new();
+            cell_row.extend_from_slice(&1_i16.to_be_bytes());
+            cell_row.extend_from_slice(&8_i32.to_be_bytes());
+            cell_row.extend_from_slice(b"12345678");
+            let base = core::mem::size_of::<PgRow>() + core::mem::size_of::<Option<String>>();
+            assert!(decode_data_row_with_budget(&cell_row, 1, base + 8).is_ok());
+            assert!(matches!(
+                decode_data_row_with_budget(&cell_row, 1, base + 7),
+                Err(PgStoreError::WireProtocol(ref m)) if m.contains("decoded memory cap")
+            ));
+        }
+
         Ok(())
     }
 }

@@ -5,7 +5,7 @@ use core::fmt;
 use munio_contracts::ids::TenantIdError;
 use munio_contracts::ports::{ReceiptStoreError, ReceiptStoreErrorKind};
 use munio_contracts::tenancy::RlsDdlError;
-use munio_crypto::digest::DigestError;
+use munio_crypto::digest::{DigestError, try_sha256};
 use munio_tenancy::error::TenancyError;
 
 use crate::guc_audit::GucRebindAlert;
@@ -123,6 +123,15 @@ pub enum PgStoreError {
     /// Store is execution-fenced after restore admission refusal and requires anchored replay.
     ExecutionFenced(String),
     /// Receipt or idempotency record conflicted with an already persisted digest for the same key.
+    ///
+    /// # Diagnostic Redaction Policy
+    ///
+    /// [`fmt::Display`] intentionally omits raw `key` bytes and emits only the byte length plus a
+    /// truncated SHA-256 hex digest (`key_len=<n>, key_sha256=<16-hex>`) so untrusted or
+    /// sensitive identifiers (including control characters or oversized values) cannot inject
+    /// forged log lines or leak raw key material into logs. Callers that need the exact key
+    /// programmatically may inspect the `key` field directly; avoid logging [`fmt::Debug`] for
+    /// sensitive identifiers.
     ConflictingDuplicate {
         /// Logical resource kind (`receipt`, `idempotency`, or `outbox`).
         kind: &'static str,
@@ -267,7 +276,14 @@ impl fmt::Display for PgStoreError {
             Self::TrustFloorRejected(msg) => write!(f, "trust-floor advance rejected: {msg}"),
             Self::ExecutionFenced(msg) => write!(f, "store is execution-fenced: {msg}"),
             Self::ConflictingDuplicate { kind, key } => {
-                write!(f, "conflicting duplicate {kind} for key `{key}`")
+                let prefix = try_sha256(key.as_bytes()).ok().map(|digest| {
+                    let bytes = digest.as_bytes();
+                    [
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]
+                });
+                write_redacted_duplicate_key(f, kind, key.len(), prefix)
             }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
@@ -275,6 +291,24 @@ impl fmt::Display for PgStoreError {
 }
 
 impl std::error::Error for PgStoreError {}
+
+fn write_redacted_duplicate_key(
+    f: &mut fmt::Formatter<'_>,
+    kind: &str,
+    key_len: usize,
+    digest_prefix: Option<[u8; 8]>,
+) -> fmt::Result {
+    match digest_prefix {
+        Some([b0, b1, b2, b3, b4, b5, b6, b7]) => write!(
+            f,
+            "conflicting duplicate {kind} (key_len={key_len}, key_sha256={b0:02x}{b1:02x}{b2:02x}{b3:02x}{b4:02x}{b5:02x}{b6:02x}{b7:02x})"
+        ),
+        None => write!(
+            f,
+            "conflicting duplicate {kind} (key_len={key_len}, key_sha256=unavailable)"
+        ),
+    }
+}
 
 impl From<TenantIdError> for PgStoreError {
     fn from(value: TenantIdError) -> Self {
@@ -536,7 +570,7 @@ mod tests {
                 },
                 false,
                 false,
-                "r-1",
+                "key_len=3, key_sha256=",
             ),
             (
                 PgStoreError::ConflictingDuplicate {
@@ -545,7 +579,7 @@ mod tests {
                 },
                 false,
                 false,
-                "k-1",
+                "key_len=3, key_sha256=",
             ),
             (
                 PgStoreError::InvalidInput("empty".to_owned()),
@@ -580,5 +614,63 @@ mod tests {
         assert_eq!(SQLSTATE_SERIALIZATION_FAILURE, "40001");
         assert_eq!(SQLSTATE_UNIQUE_VIOLATION, "23505");
         assert_eq!(SQLSTATE_INSUFFICIENT_PRIVILEGE, "42501");
+    }
+
+    #[test]
+    fn conflicting_duplicate_display_redacts_raw_key_and_bounds_output() {
+        let secret_key = "r-1-secret-token";
+        let err = PgStoreError::ConflictingDuplicate {
+            kind: "receipt",
+            key: secret_key.to_owned(),
+        };
+        let rendered = err.to_string();
+        let expected_digest = try_sha256(secret_key.as_bytes()).ok();
+        assert!(expected_digest.is_some());
+        if let Some(digest) = expected_digest {
+            let b = digest.as_bytes();
+            let expected_hex = format!(
+                "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+            );
+            assert_eq!(
+                rendered,
+                format!("conflicting duplicate receipt (key_len=16, key_sha256={expected_hex})")
+            );
+        }
+        assert!(!rendered.contains(secret_key));
+
+        let long_key = "A".repeat(4096);
+        let long_rendered = PgStoreError::ConflictingDuplicate {
+            kind: "idempotency",
+            key: long_key.clone(),
+        }
+        .to_string();
+        assert!(long_rendered.contains("key_len=4096, key_sha256="));
+        assert!(long_rendered.len() < 128);
+        assert!(!long_rendered.contains("AAAA"));
+
+        let control_key = "hdr\r\nFAKE_LOG\x1b[31m\0tail";
+        let control_rendered = PgStoreError::ConflictingDuplicate {
+            kind: "outbox",
+            key: control_key.to_owned(),
+        }
+        .to_string();
+        assert!(control_rendered.contains("key_len=23, key_sha256="));
+        assert!(!control_rendered.contains("FAKE_LOG"));
+        assert!(!control_rendered.contains('\r'));
+        assert!(!control_rendered.contains('\n'));
+        assert!(!control_rendered.contains('\x1b'));
+        assert!(!control_rendered.contains('\0'));
+
+        struct UnavailableProbe;
+        impl fmt::Display for UnavailableProbe {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write_redacted_duplicate_key(f, "receipt", 7, None)
+            }
+        }
+        assert_eq!(
+            UnavailableProbe.to_string(),
+            "conflicting duplicate receipt (key_len=7, key_sha256=unavailable)"
+        );
     }
 }

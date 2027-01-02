@@ -13,7 +13,8 @@ use munio_contracts::ports::{
     PendingAdvance, ReceiptId, ReceiptRecord,
 };
 use munio_contracts::tenancy::{
-    ContextGucStatement, RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
+    ContextGucStatement, RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED,
+    RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED,
 };
 use munio_crypto::digest::try_sha256;
 use munio_kernel::trust::{
@@ -32,10 +33,13 @@ use munio_store_pg::guc_audit::{
     EVENT_GUC_REBIND_DETECTED, GuardAuditSink, GuardJournalEntry, GuardLogRecord,
     GuardReconciliationViolation, parse_and_reconcile_guard_logs, reconcile_guard_journal,
 };
-use munio_store_pg::roles::{CoreTable, RuntimeRole, VerifiedRoleConnection};
+use munio_store_pg::roles::{
+    CoreTable, RoleOperation, RuntimeRole, VerifiedRoleConnection, is_role_operation_admitted,
+};
 use munio_store_pg::schema::{
     CanonicalPgSchema, MIGRATOR_POSTURE_CHECK_SQL, MIGRATOR_ROLE_NAME, VerifiedCatalogConnection,
-    VerifiedMigratorConnection, install_admitted_schema, validate_schema_admission,
+    VerifiedMigratorConnection, install_admitted_schema, render_guc_guard_body_sql,
+    validate_schema_admission,
 };
 use munio_store_pg::tenant_tx::{
     QueryTemplate, TenantTx, TxIsolation, compute_salted_context_digest, encode_hex_lower,
@@ -155,11 +159,14 @@ struct OutboxRow {
 struct DbTables {
     // (tenant_id, epoch) -> state_digest_hex
     floors: BTreeMap<(String, u64), String>,
+    // tenant_id -> latest_epoch (serialized per-tenant trust_floor_heads CAS)
+    floor_heads: BTreeMap<String, u64>,
     // tenant_id -> (fenced, required_epoch, reason, updated_at_epoch)
     fences: BTreeMap<String, (bool, u64, String, u64)>,
     // (tenant_id, receipt_id) -> (seq, floor_epoch, payload_digest_hex)
     receipts: BTreeMap<(String, String), (u64, u64, String)>,
-    next_receipt_seq: u64,
+    // tenant_id -> per-tenant monotonic receipt sequence allocator
+    receipt_sequences: BTreeMap<String, u64>,
     // (tenant_id, event_id) -> OutboxRow
     outbox: BTreeMap<(String, String), OutboxRow>,
     // (tenant_id, idempotency_key) -> (req_digest, resp_digest, expires_at)
@@ -247,13 +254,7 @@ impl MockRlsConn {
         role: RuntimeRole,
     ) -> Result<VerifiedCatalogConnection<Self>, PgStoreError> {
         let role_verified = VerifiedRoleConnection::establish(Self::new(shared, role), role)?;
-        let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
-        VerifiedCatalogConnection::verify(
-            role_verified,
-            &tables,
-            RuntimeRole::TENANT_RUNTIME_ROLES,
-            &[],
-        )
+        VerifiedCatalogConnection::verify(role_verified)
     }
 
     fn current_tenant_guc(&self) -> Result<&str, PgStoreError> {
@@ -344,7 +345,7 @@ impl MockRlsConn {
             });
         }
 
-        if sql == QueryTemplate::InsertTrustFloor.sql() {
+        if sql.contains("INSERT INTO \"munio\".\"trust_floor_heads\"") {
             let injected_code = {
                 let mut hooks = self.hooks.borrow_mut();
                 if hooks.fail_floor_inserts_remaining > 0 {
@@ -376,16 +377,29 @@ impl MockRlsConn {
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid epoch param".to_owned()))?;
             let digest = params[7].unwrap_or("").to_owned();
-            let key = (row_tenant, epoch);
+            let current_head = self
+                .staged
+                .floor_heads
+                .get(&row_tenant)
+                .copied()
+                .unwrap_or(0);
+            if epoch <= current_head {
+                return Ok(QueryResult {
+                    rows: Vec::new(),
+                    command_tag: "INSERT 0 0".to_owned(),
+                });
+            }
+            let key = (row_tenant.clone(), epoch);
             if self.staged.floors.contains_key(&key) {
                 return Err(PgStoreError::ServerError {
                     sqlstate: SQLSTATE_UNIQUE_VIOLATION.to_owned(),
                     message: "duplicate key value violates unique constraint".to_owned(),
                 });
             }
+            self.staged.floor_heads.insert(row_tenant, epoch);
             self.staged.floors.insert(key, digest);
             return Ok(QueryResult {
-                rows: Vec::new(),
+                rows: vec![PgRow::new(vec![Some(epoch.to_string())])],
                 command_tag: "INSERT 0 1".to_owned(),
             });
         }
@@ -414,7 +428,7 @@ impl MockRlsConn {
             });
         }
 
-        if sql == QueryTemplate::UpsertRestoreFence.sql() {
+        if sql.contains("INSERT INTO \"munio\".\"trust_floor_restore_fences\"") {
             let row_tenant = params[5].unwrap_or("").to_owned();
             if row_tenant != active_tenant {
                 return Err(PgStoreError::ServerError {
@@ -511,18 +525,19 @@ impl MockRlsConn {
                 .parse()
                 .map_err(|_| PgStoreError::WireProtocol("invalid floor_epoch".to_owned()))?;
             let digest = params[8].unwrap_or("").to_owned();
-            let key = (row_tenant, receipt_id);
+            let key = (row_tenant.clone(), receipt_id);
             if self.staged.receipts.contains_key(&key) {
                 return Err(PgStoreError::ServerError {
                     sqlstate: SQLSTATE_UNIQUE_VIOLATION.to_owned(),
                     message: "duplicate receipt".to_owned(),
                 });
             }
-            self.staged.next_receipt_seq += 1;
-            let seq = self.staged.next_receipt_seq;
+            let seq_entry = self.staged.receipt_sequences.entry(row_tenant).or_insert(0);
+            *seq_entry += 1;
+            let seq = *seq_entry;
             self.staged.receipts.insert(key, (seq, floor_epoch, digest));
             return Ok(QueryResult {
-                rows: Vec::new(),
+                rows: vec![PgRow::new(vec![Some(seq.to_string())])],
                 command_tag: "INSERT 0 1".to_owned(),
             });
         }
@@ -727,16 +742,20 @@ impl MockRlsConn {
         if sql == QueryTemplate::UpdateTenantLifecycle.sql() {
             let req_tenant = params[5].unwrap_or("");
             let new_state = params[6].unwrap_or("").to_owned();
-            let new_rev: u64 = params[7].unwrap_or("1").parse().unwrap_or(1);
+            let expected_rev: u64 = params[7].unwrap_or("0").parse().unwrap_or(0);
+            let mut rows = Vec::new();
             if req_tenant == active_tenant
                 && let Some(entry) = self.staged.tenants.get_mut(req_tenant)
+                && entry.3 == expected_rev
             {
                 entry.1 = new_state;
-                entry.3 = new_rev;
+                entry.3 += 1;
+                rows.push(PgRow::new(vec![Some(entry.3.to_string())]));
             }
+            let count = rows.len();
             return Ok(QueryResult {
-                rows: Vec::new(),
-                command_tag: "UPDATE 1".to_owned(),
+                rows,
+                command_tag: format!("UPDATE {count}"),
             });
         }
 
@@ -785,6 +804,32 @@ impl PgConnection for MockRlsConn {
                 command_tag: "SELECT 1".to_owned(),
             });
         }
+        if sql.contains("FROM pg_catalog.pg_trigger t")
+            || sql.contains("FROM pg_catalog.pg_rewrite r")
+        {
+            return Ok(QueryResult {
+                rows: Vec::new(),
+                command_tag: "SELECT 0".to_owned(),
+            });
+        }
+        if sql.contains("p.proname = 'munio_guc_guard'") {
+            return Ok(QueryResult {
+                rows: vec![PgRow::new(vec![
+                    Some("text, text, bigint, text, text".to_owned()),
+                    Some("boolean".to_owned()),
+                    Some("f".to_owned()),
+                    Some("plpgsql".to_owned()),
+                    Some("search_path=pg_catalog, pg_temp".to_owned()),
+                    Some(MIGRATOR_ROLE_NAME.to_owned()),
+                    Some(render_guc_guard_body_sql()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some("t".to_owned()),
+                    Some(RuntimeRole::TENANT_RUNTIME_ROLES.len().to_string()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            });
+        }
         if sql.contains("FROM pg_catalog.pg_class c") && sql.contains("c.relkind IN ('r', 'p')") {
             let rows = CoreTable::ALL
                 .iter()
@@ -818,6 +863,20 @@ impl PgConnection for MockRlsConn {
                     }
                 }
             }
+            for (perm, name) in [
+                ("f", "rls_r_tenants_munio_resolver"),
+                ("t", "rls_p_tenants_munio_resolver"),
+            ] {
+                rows.push(PgRow::new(vec![
+                    Some(CoreTable::Tenants.as_str().to_owned()),
+                    Some(name.to_owned()),
+                    Some(perm.to_owned()),
+                    Some("r".to_owned()),
+                    Some(RuntimeRole::Resolver.as_str().to_owned()),
+                    Some(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED.to_owned()),
+                    Some(String::new()),
+                ]));
+            }
             return Ok(QueryResult {
                 rows,
                 command_tag: "SELECT".to_owned(),
@@ -833,6 +892,58 @@ impl PgConnection for MockRlsConn {
             return Ok(QueryResult {
                 rows: Vec::new(),
                 command_tag: "SELECT 0".to_owned(),
+            });
+        }
+        if sql.contains("pg_catalog.has_table_privilege(") {
+            let mut rows = Vec::new();
+            for &table in CoreTable::ALL {
+                for priv_name in [
+                    "SELECT",
+                    "INSERT",
+                    "UPDATE",
+                    "DELETE",
+                    "TRUNCATE",
+                    "REFERENCES",
+                    "TRIGGER",
+                ] {
+                    rows.push(PgRow::new(vec![
+                        Some(table.as_str().to_owned()),
+                        Some("public".to_owned()),
+                        Some(priv_name.to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                    ]));
+                    for &role in RuntimeRole::ALL {
+                        let admitted = match priv_name {
+                            "SELECT" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Select)
+                            }
+                            "INSERT" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Insert)
+                            }
+                            "UPDATE" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Update)
+                            }
+                            "DELETE" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Delete)
+                            }
+                            _ => false,
+                        };
+                        let has_col =
+                            admitted && matches!(priv_name, "SELECT" | "INSERT" | "UPDATE");
+                        rows.push(PgRow::new(vec![
+                            Some(table.as_str().to_owned()),
+                            Some(role.as_str().to_owned()),
+                            Some(priv_name.to_owned()),
+                            Some(if admitted { "t" } else { "f" }.to_owned()),
+                            Some(if has_col { "t" } else { "f" }.to_owned()),
+                        ]));
+                    }
+                }
+            }
+            return Ok(QueryResult {
+                rows,
+                command_tag: "SELECT".to_owned(),
             });
         }
         if sql.contains("CREATE SCHEMA IF NOT EXISTS \"munio\"") {
@@ -1284,8 +1395,8 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
             let _ = tx.rollback()?;
         }
 
-        // WorkerRetention is denied INSERT on trust_floor_versions and permitted DELETE on
-        // outbox_events and idempotency_outcomes.
+        // WorkerRetention is denied INSERT on durable_receipts and UPDATE on tenants, and
+        // permitted DELETE on outbox_events and idempotency_outcomes.
         let mut ret_conn =
             MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::WorkerRetention)?;
         let mut tx = TenantTx::begin(
@@ -1299,8 +1410,18 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
         let dig = sha512(0x44).to_hex();
         assert!(matches!(
             tx.execute(
-                QueryTemplate::InsertTrustFloor,
-                &[Some(ta.as_str()), Some("1"), Some(&dig)],
+                QueryTemplate::InsertReceipt,
+                &[Some(ta.as_str()), Some("rcpt-ret"), Some("1"), Some(&dig)],
+            ),
+            Err(PgStoreError::RoleOperationDenied {
+                role: RuntimeRole::WorkerRetention,
+                ..
+            })
+        ));
+        assert!(matches!(
+            tx.execute(
+                QueryTemplate::UpdateTenantLifecycle,
+                &[Some(ta.as_str()), Some("suspended"), Some("1")],
             ),
             Err(PgStoreError::RoleOperationDenied {
                 role: RuntimeRole::WorkerRetention,
@@ -1315,6 +1436,41 @@ fn savepoint_rollback_drop_poison_and_role_enforcement() -> Result<(), PgStoreEr
             QueryTemplate::PurgeExpiredIdempotencyOutcomes,
             &[Some(ta.as_str()), Some("100")],
         )?;
+        let _ = tx.commit()?;
+    }
+
+    // 5. UpdateTenantLifecycle enforces optimistic revision CAS (`WHERE revision = $8`) and
+    //    returns the incremented revision only on match.
+    {
+        shared
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?
+            .committed
+            .tenants
+            .insert(
+                ta.as_str().to_owned(),
+                ("tenant-a".to_owned(), "active".to_owned(), None, 1),
+            );
+        let mut conn = MockRlsConn::verified(Arc::clone(&shared), RuntimeRole::App)?;
+        let mut tx = TenantTx::begin(
+            &mut conn,
+            &ctx_a,
+            &act,
+            None,
+            &salt_bytes(0x47),
+            TxIsolation::Serializable,
+        )?;
+        let stale = tx.execute(
+            QueryTemplate::UpdateTenantLifecycle,
+            &[Some(ta.as_str()), Some("suspended"), Some("99")],
+        )?;
+        assert!(stale.rows.is_empty());
+        let ok = tx.execute(
+            QueryTemplate::UpdateTenantLifecycle,
+            &[Some(ta.as_str()), Some("suspended"), Some("1")],
+        )?;
+        assert_eq!(ok.rows.len(), 1);
+        assert_eq!(ok.rows[0].get_u64(0)?, 2);
         let _ = tx.commit()?;
     }
     Ok(())
@@ -2023,25 +2179,38 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         Err(PgStoreError::AuthenticationFailed(_))
     ));
 
-    // Reset disposable schema and create/configure all 8 non-superuser, non-owner runtime roles.
+    // Reset disposable schema and create/configure the dedicated migrator role plus all 8
+    // non-superuser, non-owner runtime roles.
     let _ = admin_conn.query_simple("DROP SCHEMA IF EXISTS \"munio\" CASCADE")?;
-    for &role in RuntimeRole::ALL {
+    for role_name in
+        std::iter::once(MIGRATOR_ROLE_NAME).chain(RuntimeRole::ALL.iter().map(|r| r.as_str()))
+    {
         let sql = format!(
             "DO $$ BEGIN \
-               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{r}') THEN \
-                 CREATE ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '{pw}'; \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role_name}') THEN \
+                 CREATE ROLE \"{role_name}\" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '{pw}'; \
                ELSE \
-                 ALTER ROLE \"{r}\" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '{pw}'; \
+                 ALTER ROLE \"{role_name}\" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '{pw}'; \
                END IF; \
              END $$;",
-            r = role.as_str(),
             pw = role_pw
         );
         let _ = admin_conn.query_simple(&sql)?;
     }
+    let grant_db_create =
+        format!("GRANT CREATE ON DATABASE \"{database}\" TO \"{MIGRATOR_ROLE_NAME}\"");
+    let _ = admin_conn.query_simple(&grant_db_create)?;
 
-    let schema = CanonicalPgSchema::build()?;
-    let _ = admin_conn.query_simple(schema.full_ddl())?;
+    let mut migrator_conn =
+        VerifiedMigratorConnection::establish(PgStreamConnection::connect_unix_socket(
+            std::path::Path::new(&socket_path),
+            MIGRATOR_ROLE_NAME,
+            &database,
+            "munio-live-migrator",
+            PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
+        )?)?;
+    let _schema = install_admitted_schema(&mut migrator_conn)?;
+    drop(migrator_conn);
 
     let ta = tenant_a()?;
     let tb = tenant_b()?;
@@ -2054,7 +2223,6 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         let _ = admin_conn.query_simple(&seed)?;
     }
 
-    let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
     let connect_verified =
         |role: RuntimeRole| -> Result<VerifiedCatalogConnection<_>, PgStoreError> {
             let raw = PgStreamConnection::connect_unix_socket(
@@ -2065,12 +2233,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
                 PgUnixAuth::ScramSha256(ScramSecret::new(&role_pw)?),
             )?;
             let role_conn = VerifiedRoleConnection::establish(raw, role)?;
-            VerifiedCatalogConnection::verify(
-                role_conn,
-                &tables,
-                RuntimeRole::TENANT_RUNTIME_ROLES,
-                &[],
-            )
+            VerifiedCatalogConnection::verify(role_conn)
         };
 
     // 1. Live PostgreSQL catalog RLS verification using verified non-owner `munio_app` connection.
@@ -2084,12 +2247,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         )?,
         RuntimeRole::App,
     )?;
-    verify_installed_catalog_rls_posture(
-        &mut role_conn,
-        &tables,
-        RuntimeRole::TENANT_RUNTIME_ROLES,
-        &[],
-    )?;
+    verify_installed_catalog_rls_posture(&mut role_conn)?;
     drop(role_conn);
 
     let mut clean_pids = BTreeSet::new();

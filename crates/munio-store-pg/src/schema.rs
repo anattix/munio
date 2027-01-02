@@ -8,17 +8,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::tenancy::{
-    ContextGucStatement, RLS_RESTRICTIVE_TENANT_PREDICATE,
+    ContextGucStatement, RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE,
+    RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED, RLS_RESTRICTIVE_TENANT_PREDICATE,
     RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED, ResolverLookupScope, ResolverRlsDdl,
     TenantRlsDdl, validate_table_policy_uniqueness,
 };
+use munio_crypto::digest::try_sha256;
 
 use crate::error::PgStoreError;
 use crate::roles::{
     CoreTable, RoleOperation, RuntimeRole, VerifiedRoleConnection, admitted_operations,
     is_role_operation_admitted,
 };
-use crate::tenant_tx::QueryTemplate;
+use crate::tenant_tx::{InternalQueryTemplate, QueryTemplate};
 use crate::wire::{ConnectionHealth, PgConnection, PgServerVersion, PgTransactionStatus};
 
 /// Canonical PostgreSQL schema name owning all Munio tables and guard functions.
@@ -137,7 +139,7 @@ pub struct CanonicalPgSchema {
 
 impl CanonicalPgSchema {
     /// Construct and cross-validate the canonical pre-`v0.1.0` PostgreSQL schema, per-role RLS
-    /// bundles for all 7 tenant runtime roles across all 6 core tables, the `munio_resolver`
+    /// bundles for all 7 tenant runtime roles across all 8 core tables, the `munio_resolver`
     /// tenant-discovery RLS bundle, least-privilege role grants, and `munio.munio_guc_guard`.
     ///
     /// # Errors
@@ -192,7 +194,7 @@ impl CanonicalPgSchema {
         })
     }
 
-    /// Return all generated [`TenantRlsDdl`] bundles (`6 tables x 7 tenant runtime roles = 42`).
+    /// Return all generated [`TenantRlsDdl`] bundles (`8 tables x 7 tenant runtime roles = 56`).
     #[must_use]
     pub fn tenant_ddls(&self) -> &[TenantRlsDdl] {
         &self.tenant_ddls
@@ -239,6 +241,12 @@ fn render_schema_and_tables_sql() -> String {
          );\n",
     );
     out.push_str(
+        "CREATE TABLE \"munio\".\"trust_floor_heads\" (\n\
+         \x20\x20tenant_id UUID PRIMARY KEY REFERENCES \"munio\".\"tenants\" (tenant_id),\n\
+         \x20\x20latest_epoch BIGINT NOT NULL CHECK (latest_epoch >= 1)\n\
+         );\n",
+    );
+    out.push_str(
         "CREATE TABLE \"munio\".\"trust_floor_restore_fences\" (\n\
          \x20\x20tenant_id UUID PRIMARY KEY REFERENCES \"munio\".\"tenants\" (tenant_id),\n\
          \x20\x20fenced BOOLEAN NOT NULL,\n\
@@ -276,24 +284,29 @@ fn render_schema_and_tables_sql() -> String {
          );\n",
     );
     out.push_str(
+        "CREATE TABLE \"munio\".\"receipt_sequences\" (\n\
+         \x20\x20tenant_id UUID PRIMARY KEY REFERENCES \"munio\".\"tenants\" (tenant_id),\n\
+         \x20\x20next_seq BIGINT NOT NULL CHECK (next_seq >= 1)\n\
+         );\n",
+    );
+    out.push_str(
         "CREATE TABLE \"munio\".\"durable_receipts\" (\n\
          \x20\x20tenant_id UUID NOT NULL REFERENCES \"munio\".\"tenants\" (tenant_id),\n\
          \x20\x20receipt_id TEXT NOT NULL,\n\
          \x20\x20floor_epoch BIGINT NOT NULL CHECK (floor_epoch >= 0),\n\
          \x20\x20payload_digest TEXT NOT NULL,\n\
-         \x20\x20seq BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL,\n\
-         \x20\x20PRIMARY KEY (tenant_id, receipt_id)\n\
+         \x20\x20seq BIGINT NOT NULL CHECK (seq >= 1),\n\
+         \x20\x20PRIMARY KEY (tenant_id, receipt_id),\n\
+         \x20\x20UNIQUE (tenant_id, seq)\n\
          );\n",
     );
     out
 }
 
-/// Render the `SECURITY INVOKER` `munio.munio_guc_guard` function verifying all 8 canonical
-/// `ContextGucStatement::ALL` GUCs against `expected_digest` using domain-separated length-framed
-/// canonical encoding (`munio-guc-guard-v1:<len>:<val>;...`), emitting a structured `RAISE LOG`
-/// line for journal reconciliation, and raising SQLSTATE `MU001` on mismatch.
+/// Render the canonical PL/pgSQL body of `munio.munio_guc_guard` (the exact source stored in
+/// `pg_catalog.pg_proc.prosrc` between the `AS $$` delimiters).
 #[must_use]
-pub fn render_guc_guard_function_sql() -> String {
+pub fn render_guc_guard_body_sql() -> String {
     let mut guc_exprs = Vec::with_capacity(ContextGucStatement::ALL.len());
     for stmt in ContextGucStatement::ALL {
         let guc = stmt.guc_name();
@@ -303,19 +316,8 @@ pub fn render_guc_guard_function_sql() -> String {
         ));
     }
     let framed_body = guc_exprs.join(" || ");
-    let mut sql = format!(
-        "CREATE OR REPLACE FUNCTION \"munio\".\"munio_guc_guard\"(\n\
-         \x20\x20expected_digest TEXT,\n\
-         \x20\x20guard_salt TEXT,\n\
-         \x20\x20stmt_seq BIGINT,\n\
-         \x20\x20arg_digest TEXT,\n\
-         \x20\x20tx_nonce TEXT\n\
-         ) RETURNS BOOLEAN\n\
-         LANGUAGE plpgsql\n\
-         SECURITY INVOKER\n\
-         SET search_path = pg_catalog, pg_temp\n\
-         AS $$\n\
-         DECLARE\n\
+    format!(
+        "DECLARE\n\
          \x20\x20actual_digest TEXT;\n\
          BEGIN\n\
          \x20\x20IF expected_digest IS NULL OR expected_digest !~ '^[0-9a-f]{{64}}$'\n\
@@ -346,7 +348,30 @@ pub fn render_guc_guard_function_sql() -> String {
          \x20\x20\x20\x20\x20\x20USING ERRCODE = 'MU001';\n\
          \x20\x20END IF;\n\
          \x20\x20RETURN TRUE;\n\
-         END;\n\
+         END;"
+    )
+}
+
+/// Render the `SECURITY INVOKER` `munio.munio_guc_guard` function verifying all 8 canonical
+/// `ContextGucStatement::ALL` GUCs against `expected_digest` using domain-separated length-framed
+/// canonical encoding (`munio-guc-guard-v1:<len>:<val>;...`), emitting a structured `RAISE LOG`
+/// line for journal reconciliation, and raising SQLSTATE `MU001` on mismatch.
+#[must_use]
+pub fn render_guc_guard_function_sql() -> String {
+    let body = render_guc_guard_body_sql();
+    let mut sql = format!(
+        "CREATE OR REPLACE FUNCTION \"munio\".\"munio_guc_guard\"(\n\
+         \x20\x20expected_digest TEXT,\n\
+         \x20\x20guard_salt TEXT,\n\
+         \x20\x20stmt_seq BIGINT,\n\
+         \x20\x20arg_digest TEXT,\n\
+         \x20\x20tx_nonce TEXT\n\
+         ) RETURNS BOOLEAN\n\
+         LANGUAGE plpgsql\n\
+         SECURITY INVOKER\n\
+         SET search_path = pg_catalog, pg_temp\n\
+         AS $$\n\
+         {body}\n\
          $$;\n\
          REVOKE ALL ON FUNCTION \"munio\".\"munio_guc_guard\"(TEXT, TEXT, BIGINT, TEXT, TEXT) FROM PUBLIC;\n"
     );
@@ -1815,12 +1840,19 @@ pub fn validate_schema_admission(
     let mut rls_states: BTreeMap<String, OrderedRlsState> = BTreeMap::new();
     let mut restrictive_policies: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut permissive_policies: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut resolver_restrictive_policies: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut resolver_permissive_policies: BTreeSet<(String, String)> = BTreeSet::new();
     let mut public_tables: BTreeSet<String> = BTreeSet::new();
     let mut missing_with_check_tables: BTreeSet<String> = BTreeSet::new();
     let mut fallback_tables: BTreeSet<String> = BTreeSet::new();
     let mut drifted_tables: BTreeSet<String> = BTreeSet::new();
 
     let expected_pred = normalize_predicate_compact(RLS_RESTRICTIVE_TENANT_PREDICATE);
+    let expected_resolver_pred = lex_sql_script(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE)
+        .ok()
+        .and_then(|stmts| stmts.into_iter().next())
+        .map(|toks| render_tokens_compact(&toks))
+        .unwrap_or_default();
 
     for tokens in &statements {
         if tokens.is_empty() {
@@ -2045,6 +2077,8 @@ pub fn validate_schema_admission(
                 let was_p = permissive_policies
                     .remove(&(table.clone(), policy.clone()))
                     .is_some();
+                resolver_restrictive_policies.remove(&(table.clone(), policy.clone()));
+                resolver_permissive_policies.remove(&(table.clone(), policy.clone()));
                 let entry = rls_states.entry(table.clone()).or_default();
                 *entry = record_policy_drop(*entry, was_r, was_p);
                 violations.push(SchemaAdmissionViolation::DroppedOrAlteredProtectedPolicy {
@@ -2074,6 +2108,8 @@ pub fn validate_schema_admission(
                 let was_p = permissive_policies
                     .remove(&(table.clone(), policy.clone()))
                     .is_some();
+                resolver_restrictive_policies.remove(&(table.clone(), policy.clone()));
+                resolver_permissive_policies.remove(&(table.clone(), policy.clone()));
                 let entry = rls_states.entry(table.clone()).or_default();
                 *entry = record_policy_drop(*entry, was_r, was_p);
                 violations.push(SchemaAdmissionViolation::DroppedOrAlteredProtectedPolicy {
@@ -2195,9 +2231,12 @@ pub fn validate_schema_admission(
 
             let mut targets_public = false;
             let mut applies_to_tenant_role = false;
+            let mut applies_to_resolver = false;
             for role in &policy_roles {
                 if role == "public" {
                     targets_public = true;
+                } else if role == RuntimeRole::Resolver.as_str() {
+                    applies_to_resolver = true;
                 } else if tenant_role_names.contains(role.as_str()) {
                     applies_to_tenant_role = true;
                     if is_for_all {
@@ -2268,6 +2307,26 @@ pub fn validate_schema_admission(
                         table: table.clone(),
                         policy: policy.clone(),
                     });
+                }
+            }
+
+            if applies_to_resolver {
+                let resolver_using_ok = using_tokens
+                    .is_some_and(|u| render_tokens_compact(u) == expected_resolver_pred);
+                if table != CoreTable::Tenants.as_str()
+                    || !is_select_only
+                    || with_check_tokens.is_some()
+                    || !resolver_using_ok
+                {
+                    drifted_tables.insert(table.clone());
+                    violations.push(SchemaAdmissionViolation::PredicateDrift {
+                        table: table.clone(),
+                        policy: policy.clone(),
+                    });
+                } else if is_restrictive {
+                    resolver_restrictive_policies.insert((table.clone(), policy.clone()));
+                } else {
+                    resolver_permissive_policies.insert((table.clone(), policy.clone()));
                 }
             }
             continue;
@@ -2617,10 +2676,30 @@ pub fn validate_schema_admission(
         }
     }
 
+    if protected_set.contains(CoreTable::Tenants.as_str()) {
+        if resolver_restrictive_policies.is_empty() {
+            violations.push(SchemaAdmissionViolation::MissingRestrictivePolicy {
+                table: CoreTable::Tenants.as_str().to_owned(),
+                role: RuntimeRole::Resolver.as_str().to_owned(),
+            });
+        }
+        if resolver_permissive_policies.is_empty() {
+            violations.push(SchemaAdmissionViolation::MissingPermissivePolicy {
+                table: CoreTable::Tenants.as_str().to_owned(),
+                role: RuntimeRole::Resolver.as_str().to_owned(),
+            });
+        }
+    }
+
     let expected_prefix = normalize_ws_lower(GUARD_CTE_PREFIX);
     let admitted_templates: BTreeSet<String> = QueryTemplate::ALL
         .iter()
         .map(|t| normalize_ws_lower(t.sql()))
+        .chain(
+            InternalQueryTemplate::ALL
+                .iter()
+                .map(|t| normalize_ws_lower(t.sql())),
+        )
         .collect();
     for (idx, template) in query_templates.iter().enumerate() {
         let norm_tpl = normalize_ws_lower(template);
@@ -2646,6 +2725,11 @@ fn pg_decompiled_predicate_is_canonical(expr: &str) -> bool {
     normalize_ws_lower(expr) == normalize_ws_lower(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED)
 }
 
+fn pg_decompiled_resolver_predicate_is_canonical(expr: &str) -> bool {
+    normalize_ws_lower(expr)
+        == normalize_ws_lower(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED)
+}
+
 /// Type-state proof that a PostgreSQL connection has passed BOTH runtime role posture
 /// verification ([`VerifiedRoleConnection`]) AND live installed catalog RLS posture verification
 /// ([`verify_installed_catalog_rls_posture`]).
@@ -2658,25 +2742,17 @@ pub struct VerifiedCatalogConnection<C: PgConnection> {
 }
 
 impl<C: PgConnection> VerifiedCatalogConnection<C> {
-    /// Verify the live installed PostgreSQL catalog on `conn` and promote it into a
-    /// [`VerifiedCatalogConnection`]. Poisons `conn` on any verification or wire failure.
+    /// Verify the live installed PostgreSQL catalog on `conn` against Munio's closed canonical
+    /// core tables, runtime roles, resolver policies, least-privilege grants, `munio_guc_guard`
+    /// integrity, and zero triggers/rules, and promote it into a [`VerifiedCatalogConnection`].
+    /// Poisons `conn` on any verification or wire failure.
     ///
     /// # Errors
     ///
     /// Returns [`PgStoreError::CatalogVerificationFailed`], [`PgStoreError::ConnectionPoisoned`],
     /// or a wire/server error.
-    pub fn verify(
-        mut conn: VerifiedRoleConnection<C>,
-        protected_tables: &[&str],
-        required_tenant_roles: &[RuntimeRole],
-        admitted_security_definer_fns: &[&str],
-    ) -> Result<Self, PgStoreError> {
-        verify_installed_catalog_rls_posture(
-            &mut conn,
-            protected_tables,
-            required_tenant_roles,
-            admitted_security_definer_fns,
-        )?;
+    pub fn verify(mut conn: VerifiedRoleConnection<C>) -> Result<Self, PgStoreError> {
+        verify_installed_catalog_rls_posture(&mut conn)?;
         Ok(Self { inner: conn })
     }
 
@@ -2686,18 +2762,8 @@ impl<C: PgConnection> VerifiedCatalogConnection<C> {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::verify`].
-    pub fn reverify(
-        &mut self,
-        protected_tables: &[&str],
-        required_tenant_roles: &[RuntimeRole],
-        admitted_security_definer_fns: &[&str],
-    ) -> Result<(), PgStoreError> {
-        verify_installed_catalog_rls_posture(
-            &mut self.inner,
-            protected_tables,
-            required_tenant_roles,
-            admitted_security_definer_fns,
-        )
+    pub fn reverify(&mut self) -> Result<(), PgStoreError> {
+        verify_installed_catalog_rls_posture(&mut self.inner)
     }
 
     /// Return the authenticated and posture-verified runtime role.
@@ -3034,7 +3100,11 @@ pub fn install_admitted_schema<C: PgConnection>(
 ) -> Result<CanonicalPgSchema, PgStoreError> {
     let schema = CanonicalPgSchema::build()?;
     let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
-    let templates: Vec<&str> = QueryTemplate::ALL.iter().map(|t| t.sql()).collect();
+    let templates: Vec<&str> = QueryTemplate::ALL
+        .iter()
+        .map(|t| t.sql())
+        .chain(InternalQueryTemplate::ALL.iter().map(|t| t.sql()))
+        .collect();
     install_admitted_ddl_script(
         conn,
         schema.full_ddl(),
@@ -3046,27 +3116,42 @@ pub fn install_admitted_schema<C: PgConnection>(
     Ok(schema)
 }
 
-/// Verify the live installed PostgreSQL catalog (`pg_class`, `pg_policy`, `pg_proc`) on an idle,
-/// posture-verified connection:
+/// Verify the live installed PostgreSQL catalog (`pg_class`, `pg_policy`, `pg_proc`,
+/// `pg_trigger`, `pg_rewrite`, and effective table/column/function privileges) on an idle,
+/// posture-verified connection against Munio's closed canonical schema definition:
 /// - Connection must be healthy and in [`PgTransactionStatus::Idle`] before and after inspection
 ///   (poisons on any violation or wire error).
-/// - Every table in `protected_tables` in schema `munio` has both `relrowsecurity = true` and
+/// - Every table in [`CoreTable::ALL`] in schema `munio` has both `relrowsecurity = true` and
 ///   `relforcerowsecurity = true`.
 /// - Zero policies target `PUBLIC`, zero policies contain fallback predicates, every non-SELECT
-///   policy carries a non-empty `WITH CHECK` expression, and every `(table, role)` pair in
-///   `protected_tables x required_tenant_roles` has both a restrictive and a permissive policy
-///   with canonical `munio.tenant_id` predicates.
+///   policy carries a non-empty `WITH CHECK` expression, every `(table, role)` pair in
+///   `CoreTable::ALL x RuntimeRole::TENANT_RUNTIME_ROLES` has both a restrictive and a permissive
+///   `FOR ALL` policy with canonical `munio.tenant_id` predicates, and `munio_resolver` holds
+///   canonical restrictive + permissive `FOR SELECT` policies strictly on `munio.tenants`.
 /// - Every view in `munio` enables `security_invoker = true` (or `on`/`1`).
-/// - Every `SECURITY DEFINER` function across ALL non-system schemas (`n.nspname NOT IN
-///   ('pg_catalog', 'information_schema')`) matches a canonical qualified signature
-///   `schema.name(args)` in `admitted_security_definer_fns`, pins exact
-///   `search_path=pg_catalog, pg_temp` in `proconfig`, and has a clean lexed `prosrc`.
+/// - Zero `SECURITY DEFINER` functions exist across non-system schemas.
+/// - Every `TenantRlsDdl::rls_posture_check_sql()` and `ResolverRlsDdl::rls_posture_check_sql()`
+///   returns `true`.
+/// - Effective table and column privileges for `PUBLIC` and every role in [`RuntimeRole::ALL`]
+///   match [`is_role_operation_admitted`] with zero `TRUNCATE`, `REFERENCES`, or `TRIGGER` grants.
+/// - `munio.munio_guc_guard(text, text, bigint, text, text)` exists uniquely, returns `boolean`,
+///   is `SECURITY INVOKER` `plpgsql`, pins `search_path=pg_catalog, pg_temp`, is owned by
+///   [`MIGRATOR_ROLE_NAME`], matches the SHA-256 digest of [`render_guc_guard_body_sql`], denies
+///   `EXECUTE` to `PUBLIC` and `munio_resolver`, and grants `EXECUTE` to all 7 tenant roles.
+/// - Zero user triggers (`NOT tgisinternal`) and zero table rewrite rules exist in schema `munio`.
 ///
 /// # Errors
 ///
 /// Returns [`PgStoreError::CatalogVerificationFailed`] listing every catalog violation,
 /// [`PgStoreError::ConnectionPoisoned`], or a transport/server error (poisoning `conn`).
 pub fn verify_installed_catalog_rls_posture<C: PgConnection>(
+    conn: &mut VerifiedRoleConnection<C>,
+) -> Result<(), PgStoreError> {
+    let tables: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+    verify_installed_catalog_with_targets(conn, &tables, RuntimeRole::TENANT_RUNTIME_ROLES, &[])
+}
+
+fn verify_installed_catalog_with_targets<C: PgConnection>(
     conn: &mut VerifiedRoleConnection<C>,
     protected_tables: &[&str],
     required_tenant_roles: &[RuntimeRole],
@@ -3146,7 +3231,7 @@ fn verify_installed_catalog_inner<C: PgConnection>(
         }
     }
 
-    // 2. Check pg_policy rows for every protected table.
+    // 2. Check pg_policy rows for every protected table (tenant roles AND munio_resolver).
     let pol_res = raw.query_simple(
         "SELECT c.relname::text, p.polname::text, p.polpermissive, p.polcmd::text, \
                 COALESCE(r.rolname::text, 'public'), \
@@ -3167,18 +3252,46 @@ fn verify_installed_catalog_inner<C: PgConnection>(
         required_tenant_roles.iter().map(|r| r.as_str()).collect();
     let mut restrictive_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut permissive_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut resolver_restrictive_seen = false;
+    let mut resolver_permissive_seen = false;
 
     for row in &pol_res.rows {
         let table = row.get_str(0)?.to_ascii_lowercase();
-        if !protected_set.contains(&table) {
-            continue;
-        }
         let policy = row.get_str(1)?;
         let is_permissive = matches!(row.get_str(2)?, "t" | "true");
         let cmd = row.get_str(3)?;
         let role = row.get_str(4)?.to_ascii_lowercase();
         let qual = row.get_str(5)?;
         let with_check = row.get_str(6)?;
+
+        if role == RuntimeRole::Resolver.as_str() {
+            if table != CoreTable::Tenants.as_str() {
+                issues.push(format!(
+                    "policy `{policy}` grants `munio_resolver` access on non-tenants table `munio.{table}`"
+                ));
+            } else if cmd != "r" {
+                issues.push(format!(
+                    "resolver policy `{policy}` on `munio.tenants` has polcmd `{cmd}` instead of `r`"
+                ));
+            } else if !with_check.trim().is_empty() {
+                issues.push(format!(
+                    "resolver policy `{policy}` on `munio.tenants` has unexpected WITH CHECK"
+                ));
+            } else if !pg_decompiled_resolver_predicate_is_canonical(qual) {
+                issues.push(format!(
+                    "resolver policy `{policy}` on `munio.tenants` drifted from canonical resolver predicate"
+                ));
+            } else if is_permissive {
+                resolver_permissive_seen = true;
+            } else {
+                resolver_restrictive_seen = true;
+            }
+            continue;
+        }
+
+        if !protected_set.contains(&table) {
+            continue;
+        }
 
         if role == "public" {
             issues.push(format!(
@@ -3236,6 +3349,19 @@ fn verify_installed_catalog_inner<C: PgConnection>(
                     "table `munio.{key}` missing permissive policy for `{rname}`"
                 ));
             }
+        }
+    }
+
+    if protected_set.contains(CoreTable::Tenants.as_str()) {
+        if !resolver_restrictive_seen {
+            issues.push(
+                "table `munio.tenants` missing restrictive policy for `munio_resolver`".to_owned(),
+            );
+        }
+        if !resolver_permissive_seen {
+            issues.push(
+                "table `munio.tenants` missing permissive policy for `munio_resolver`".to_owned(),
+            );
         }
     }
 
@@ -3312,9 +3438,8 @@ fn verify_installed_catalog_inner<C: PgConnection>(
         }
     }
 
-    // 5. Execute canonical TenantRlsDdl::rls_posture_check_sql() per (protected_table, role) to
-    //    verify role/db GUC-default absence, schema/table privileges, partition exclusion, and
-    //    exact policy set on the live catalog.
+    // 5. Execute canonical TenantRlsDdl::rls_posture_check_sql() per (protected_table, role) and
+    //    ResolverRlsDdl::rls_posture_check_sql() for munio_resolver on munio.tenants.
     for &table in protected_tables {
         let lower_table = table.to_ascii_lowercase();
         for &role in required_tenant_roles {
@@ -3342,11 +3467,422 @@ fn verify_installed_catalog_inner<C: PgConnection>(
         }
     }
 
+    if protected_set.contains(CoreTable::Tenants.as_str()) {
+        let resolver_ddl = ResolverRlsDdl::new(
+            MUNIO_SCHEMA,
+            CoreTable::Tenants.as_str(),
+            RuntimeRole::Resolver.as_str(),
+            RuntimeRole::App.as_str(),
+            "rls_r_tenants_munio_resolver",
+            "rls_p_tenants_munio_resolver",
+            ResolverLookupScope::TenantDiscovery,
+        )?;
+        let res = raw.query_simple(&resolver_ddl.rls_posture_check_sql())?;
+        let valid = res
+            .rows
+            .first()
+            .and_then(|r| r.get_str(0).ok())
+            .is_some_and(|v| matches!(v, "t" | "true"));
+        if !valid {
+            issues.push(
+                "canonical resolver RLS posture check failed for `munio.tenants` role `munio_resolver`"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // 6. Verify exact effective table and column privileges for PUBLIC and every runtime role
+    //    across all protected core tables.
+    let all_role_literals = RuntimeRole::ALL
+        .iter()
+        .map(|r| format!("'{}'", r.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let priv_sql = format!(
+        "SELECT tbl.relname::text, r.rolname::text, priv.p::text, \
+                pg_catalog.has_table_privilege(r.rolname, tbl.oid, priv.p), \
+                CASE WHEN priv.p IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') \
+                     THEN pg_catalog.has_any_column_privilege(r.rolname, tbl.oid, priv.p) \
+                     ELSE false END \
+         FROM pg_catalog.pg_class tbl \
+         JOIN pg_catalog.pg_namespace n ON n.oid = tbl.relnamespace \
+         CROSS JOIN (\
+           SELECT 'public'::text AS rolname \
+           UNION ALL \
+           SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname IN ({all_role_literals})\
+         ) r \
+         CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) AS priv(p) \
+         WHERE n.nspname = 'munio' AND tbl.relkind IN ('r', 'p')"
+    );
+    let priv_res = raw.query_simple(&priv_sql)?;
+    let mut seen_privs: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for row in &priv_res.rows {
+        let table = row.get_str(0)?.to_ascii_lowercase();
+        let role_name = row.get_str(1)?.to_ascii_lowercase();
+        let priv_name = row.get_str(2)?.to_ascii_uppercase();
+        let has_table = matches!(row.get_str(3)?, "t" | "true");
+        let has_col = matches!(row.get_str(4)?, "t" | "true");
+        seen_privs.insert((table.clone(), role_name.clone(), priv_name.clone()));
+
+        if !protected_set.contains(&table) {
+            continue;
+        }
+        if role_name == "public" {
+            if has_table || has_col {
+                issues.push(format!(
+                    "PUBLIC holds forbidden privilege `{priv_name}` on `munio.{table}`"
+                ));
+            }
+            continue;
+        }
+        if matches!(priv_name.as_str(), "TRUNCATE" | "REFERENCES" | "TRIGGER") {
+            if has_table || has_col {
+                issues.push(format!(
+                    "role `{role_name}` holds forbidden privilege `{priv_name}` on `munio.{table}`"
+                ));
+            }
+            continue;
+        }
+        let op = match priv_name.as_str() {
+            "SELECT" => RoleOperation::Select,
+            "INSERT" => RoleOperation::Insert,
+            "UPDATE" => RoleOperation::Update,
+            "DELETE" => RoleOperation::Delete,
+            other => {
+                issues.push(format!(
+                    "unexpected privilege `{other}` reported for `{role_name}` on `munio.{table}`"
+                ));
+                continue;
+            }
+        };
+        if let (Some(core_table), Some(rt_role)) =
+            (CoreTable::parse(&table), RuntimeRole::parse(&role_name))
+        {
+            let admitted = is_role_operation_admitted(rt_role, core_table, op);
+            if !admitted && (has_table || has_col) {
+                issues.push(format!(
+                    "role `{role_name}` holds unadmitted privilege `{priv_name}` on `munio.{table}`"
+                ));
+            } else if admitted && !has_table {
+                issues.push(format!(
+                    "role `{role_name}` missing admitted privilege `{priv_name}` on `munio.{table}`"
+                ));
+            }
+        }
+    }
+    for &table in protected_tables {
+        let key = table.to_ascii_lowercase();
+        if CoreTable::parse(&key).is_none() {
+            continue;
+        }
+        for role_name in
+            std::iter::once("public").chain(RuntimeRole::ALL.iter().map(|r| r.as_str()))
+        {
+            for priv_name in [
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "TRUNCATE",
+                "REFERENCES",
+                "TRIGGER",
+            ] {
+                if !seen_privs.contains(&(key.clone(), role_name.to_owned(), priv_name.to_owned()))
+                {
+                    issues.push(format!(
+                        "missing privilege verification row for `{role_name}` `{priv_name}` on `munio.{key}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 7. Verify `munio.munio_guc_guard` uniqueness, signature, return type, SECURITY INVOKER,
+    //    language, pinned search_path, migrator ownership, canonical body SHA-256, and EXECUTE
+    //    grants.
+    let tenant_role_literals = RuntimeRole::TENANT_RUNTIME_ROLES
+        .iter()
+        .map(|r| format!("'{}'", r.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let guard_sql = format!(
+        "SELECT pg_catalog.oidvectortypes(p.proargtypes)::text, \
+                pg_catalog.format_type(p.prorettype, NULL)::text, \
+                p.prosecdef, \
+                l.lanname::text, \
+                COALESCE(array_to_string(p.proconfig, E'\\n'), ''), \
+                pg_catalog.pg_get_userbyid(p.proowner)::text, \
+                COALESCE(p.prosrc, ''), \
+                pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'), \
+                pg_catalog.has_function_privilege('munio_resolver', p.oid, 'EXECUTE'), \
+                (\
+                  SELECT bool_and(pg_catalog.has_function_privilege(r.rolname, p.oid, 'EXECUTE')) \
+                  FROM pg_catalog.pg_roles r WHERE r.rolname IN ({tenant_role_literals})\
+                ), \
+                (\
+                  SELECT count(*)::bigint \
+                  FROM pg_catalog.pg_roles r WHERE r.rolname IN ({tenant_role_literals})\
+                ) \
+         FROM pg_catalog.pg_proc p \
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+         WHERE n.nspname = 'munio' AND p.proname = 'munio_guc_guard'"
+    );
+    let guard_res = raw.query_simple(&guard_sql)?;
+    if guard_res.rows.len() != 1 {
+        issues.push(format!(
+            "expected exactly 1 `munio.munio_guc_guard` function in catalog, found {}",
+            guard_res.rows.len()
+        ));
+    } else {
+        let row = &guard_res.rows[0];
+        let argtypes = row.get_str(0)?;
+        let rettype = row.get_str(1)?.to_ascii_lowercase();
+        let prosecdef = matches!(row.get_str(2)?, "t" | "true");
+        let lang = row.get_str(3)?.to_ascii_lowercase();
+        let proconfig = row.get_str(4)?;
+        let owner = row.get_str(5)?;
+        let prosrc = row.get_str(6)?;
+        let public_exec = matches!(row.get_str(7)?, "t" | "true");
+        let resolver_exec = matches!(row.get_str(8)?, "t" | "true");
+        let tenant_exec_all = matches!(row.get_str(9)?, "t" | "true");
+        let tenant_role_count: usize = row.get_str(10)?.parse().unwrap_or(0);
+
+        let sig_ok = canonicalize_oidvectortypes_signature("munio", "munio_guc_guard", argtypes)
+            .is_ok_and(|s| s == "munio.munio_guc_guard(text, text, bigint, text, text)");
+        if !sig_ok {
+            issues.push(format!(
+                "`munio.munio_guc_guard` has unexpected argument signature `{argtypes}`"
+            ));
+        }
+        if rettype != "boolean" {
+            issues.push(format!(
+                "`munio.munio_guc_guard` has unexpected return type `{rettype}`"
+            ));
+        }
+        if prosecdef {
+            issues.push("`munio.munio_guc_guard` must be SECURITY INVOKER".to_owned());
+        }
+        if lang != "plpgsql" {
+            issues.push(format!(
+                "`munio.munio_guc_guard` has unexpected language `{lang}`"
+            ));
+        }
+        if !proconfig_pins_pg_catalog_pg_temp_search_path(proconfig) {
+            issues.push(
+                "`munio.munio_guc_guard` lacks pinned search_path=pg_catalog, pg_temp".to_owned(),
+            );
+        }
+        if owner != MIGRATOR_ROLE_NAME {
+            issues.push(format!(
+                "`munio.munio_guc_guard` owner `{owner}` does not match `{MIGRATOR_ROLE_NAME}`"
+            ));
+        }
+        let expected_body = render_guc_guard_body_sql();
+        let expected_digest = try_sha256(expected_body.trim().as_bytes())
+            .map_err(|e| PgStoreError::WireProtocol(format!("hash expected guard body: {e}")))?;
+        let actual_digest = try_sha256(prosrc.trim().as_bytes())
+            .map_err(|e| PgStoreError::WireProtocol(format!("hash catalog guard body: {e}")))?;
+        if actual_digest != expected_digest {
+            issues.push(
+                "`munio.munio_guc_guard` body digest drifted from canonical definition".to_owned(),
+            );
+        }
+        if public_exec {
+            issues.push("PUBLIC holds forbidden EXECUTE on `munio.munio_guc_guard`".to_owned());
+        }
+        if resolver_exec {
+            issues.push(
+                "`munio_resolver` holds forbidden EXECUTE on `munio.munio_guc_guard`".to_owned(),
+            );
+        }
+        if !tenant_exec_all || tenant_role_count != RuntimeRole::TENANT_RUNTIME_ROLES.len() {
+            issues.push(
+                "not all canonical tenant runtime roles hold EXECUTE on `munio.munio_guc_guard`"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // 8. Verify zero user triggers and zero table rewrite rules in schema `munio`.
+    let trig_res = raw.query_simple(
+        "SELECT c.relname::text, t.tgname::text \
+         FROM pg_catalog.pg_trigger t \
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = 'munio' AND NOT t.tgisinternal",
+    )?;
+    for row in &trig_res.rows {
+        let tbl = row.get_str(0)?;
+        let tg = row.get_str(1)?;
+        issues.push(format!("unexpected user trigger `{tg}` on `munio.{tbl}`"));
+    }
+
+    let rule_res = raw.query_simple(
+        "SELECT c.relname::text, r.rulename::text \
+         FROM pg_catalog.pg_rewrite r \
+         JOIN pg_catalog.pg_class c ON c.oid = r.ev_class \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = 'munio' AND c.relkind IN ('r', 'p')",
+    )?;
+    for row in &rule_res.rows {
+        let tbl = row.get_str(0)?;
+        let rule = row.get_str(1)?;
+        issues.push(format!(
+            "unexpected table rewrite rule `{rule}` on `munio.{tbl}`"
+        ));
+    }
+
     if issues.is_empty() {
         Ok(())
     } else {
         Err(PgStoreError::CatalogVerificationFailed(issues))
     }
+}
+
+/// Shared test-only mock responder for all live catalog verification queries executed by
+/// [`verify_installed_catalog_rls_posture`].
+#[cfg(test)]
+pub(crate) fn mock_canonical_catalog_query(sql: &str) -> Option<crate::wire::QueryResult> {
+    if sql.contains("AS rls_posture_valid") {
+        return Some(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![Some("t".to_owned())])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+    }
+    if sql.contains("c.relrowsecurity, c.relforcerowsecurity") {
+        let rows = CoreTable::ALL
+            .iter()
+            .map(|t| {
+                crate::wire::PgRow::new(vec![
+                    Some(t.as_str().to_owned()),
+                    Some("t".to_owned()),
+                    Some("t".to_owned()),
+                ])
+            })
+            .collect();
+        return Some(crate::wire::QueryResult {
+            rows,
+            command_tag: "SELECT".to_owned(),
+        });
+    }
+    if sql.contains("FROM pg_catalog.pg_policy p") {
+        let mut rows = Vec::new();
+        for &table in CoreTable::ALL {
+            for &role in RuntimeRole::TENANT_RUNTIME_ROLES {
+                for (perm, prefix) in [("f", "rls_r"), ("t", "rls_p")] {
+                    rows.push(crate::wire::PgRow::new(vec![
+                        Some(table.as_str().to_owned()),
+                        Some(format!("{prefix}_{}_{}", table.as_str(), role.as_str())),
+                        Some(perm.to_owned()),
+                        Some("*".to_owned()),
+                        Some(role.as_str().to_owned()),
+                        Some(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED.to_owned()),
+                        Some(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED.to_owned()),
+                    ]));
+                }
+            }
+        }
+        for (perm, name) in [
+            ("f", "rls_r_tenants_munio_resolver"),
+            ("t", "rls_p_tenants_munio_resolver"),
+        ] {
+            rows.push(crate::wire::PgRow::new(vec![
+                Some(CoreTable::Tenants.as_str().to_owned()),
+                Some(name.to_owned()),
+                Some(perm.to_owned()),
+                Some("r".to_owned()),
+                Some(RuntimeRole::Resolver.as_str().to_owned()),
+                Some(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED.to_owned()),
+                Some(String::new()),
+            ]));
+        }
+        return Some(crate::wire::QueryResult {
+            rows,
+            command_tag: "SELECT".to_owned(),
+        });
+    }
+    if sql.contains("c.relkind = 'v'") {
+        return Some(crate::wire::QueryResult {
+            rows: Vec::new(),
+            command_tag: "SELECT 0".to_owned(),
+        });
+    }
+    if sql.contains("AND p.prosecdef") {
+        return Some(crate::wire::QueryResult {
+            rows: Vec::new(),
+            command_tag: "SELECT 0".to_owned(),
+        });
+    }
+    if sql.contains("pg_catalog.has_table_privilege(") {
+        let mut rows = Vec::new();
+        for &table in CoreTable::ALL {
+            for priv_name in [
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "TRUNCATE",
+                "REFERENCES",
+                "TRIGGER",
+            ] {
+                rows.push(crate::wire::PgRow::new(vec![
+                    Some(table.as_str().to_owned()),
+                    Some("public".to_owned()),
+                    Some(priv_name.to_owned()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                ]));
+                for &role in RuntimeRole::ALL {
+                    let admitted = match priv_name {
+                        "SELECT" => is_role_operation_admitted(role, table, RoleOperation::Select),
+                        "INSERT" => is_role_operation_admitted(role, table, RoleOperation::Insert),
+                        "UPDATE" => is_role_operation_admitted(role, table, RoleOperation::Update),
+                        "DELETE" => is_role_operation_admitted(role, table, RoleOperation::Delete),
+                        _ => false,
+                    };
+                    let has_col = admitted && matches!(priv_name, "SELECT" | "INSERT" | "UPDATE");
+                    rows.push(crate::wire::PgRow::new(vec![
+                        Some(table.as_str().to_owned()),
+                        Some(role.as_str().to_owned()),
+                        Some(priv_name.to_owned()),
+                        Some(if admitted { "t" } else { "f" }.to_owned()),
+                        Some(if has_col { "t" } else { "f" }.to_owned()),
+                    ]));
+                }
+            }
+        }
+        return Some(crate::wire::QueryResult {
+            rows,
+            command_tag: "SELECT".to_owned(),
+        });
+    }
+    if sql.contains("p.proname = 'munio_guc_guard'") {
+        return Some(crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![
+                Some("text, text, bigint, text, text".to_owned()),
+                Some("boolean".to_owned()),
+                Some("f".to_owned()),
+                Some("plpgsql".to_owned()),
+                Some("search_path=pg_catalog, pg_temp".to_owned()),
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some(render_guc_guard_body_sql()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("t".to_owned()),
+                Some(RuntimeRole::TENANT_RUNTIME_ROLES.len().to_string()),
+            ])],
+            command_tag: "SELECT 1".to_owned(),
+        });
+    }
+    if sql.contains("FROM pg_catalog.pg_trigger t") || sql.contains("FROM pg_catalog.pg_rewrite r")
+    {
+        return Some(crate::wire::QueryResult {
+            rows: Vec::new(),
+            command_tag: "SELECT 0".to_owned(),
+        });
+    }
+    None
 }
 
 #[cfg(kani)]
@@ -3428,12 +3964,22 @@ mod tests {
     fn canonical_schema_passes_static_admission_with_all_roles_and_tables()
     -> Result<(), PgStoreError> {
         let schema = CanonicalPgSchema::build()?;
-        assert_eq!(schema.tenant_ddls().len(), 42);
+        assert_eq!(schema.tenant_ddls().len(), 56);
         assert_eq!(schema.resolver_ddl().table(), "tenants");
         assert!(schema.full_ddl().contains("munio_guc_guard"));
         assert!(schema.full_ddl().contains("munio-guc-guard-v1:"));
         assert!(schema.full_ddl().contains("ERRCODE = 'MU001'"));
-        assert!(schema.full_ddl().contains("GENERATED ALWAYS AS IDENTITY"));
+        assert!(
+            schema
+                .full_ddl()
+                .contains("CREATE TABLE \"munio\".\"trust_floor_heads\"")
+        );
+        assert!(
+            schema
+                .full_ddl()
+                .contains("CREATE TABLE \"munio\".\"receipt_sequences\"")
+        );
+        assert!(schema.full_ddl().contains("UNIQUE (tenant_id, seq)"));
         assert!(!schema.full_ddl().contains("BIGSERIAL"));
         assert!(
             schema
@@ -3453,7 +3999,11 @@ mod tests {
         assert!(!schema.full_ddl().contains("GRANT  ON TABLE"));
 
         let table_names: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
-        let all_templates: Vec<&str> = QueryTemplate::ALL.iter().map(|t| t.sql()).collect();
+        let all_templates: Vec<&str> = QueryTemplate::ALL
+            .iter()
+            .map(|t| t.sql())
+            .chain(InternalQueryTemplate::ALL.iter().map(|t| t.sql()))
+            .collect();
         validate_schema_admission(
             schema.full_ddl(),
             &table_names,
@@ -4416,10 +4966,85 @@ mod tests {
         assert!(!pg_decompiled_predicate_is_canonical(
             "COALESCE(tenant_id, current_setting('munio.tenant_id', true))"
         ));
+        assert!(pg_decompiled_resolver_predicate_is_canonical(
+            RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED
+        ));
+        assert!(!pg_decompiled_resolver_predicate_is_canonical("true"));
 
-        // 1. Happy path: protected tables enabled+forced, restrictive+permissive canonical policies,
-        // unprotected table skipped, security_invoker views (true/on/1), admitted SECURITY DEFINER fn.
-        let healthy = CatalogStubConn::with_catalog_responses(vec![
+        let canonical_priv_rows = |tables: &[CoreTable]| -> crate::wire::QueryResult {
+            let mut rows = Vec::new();
+            for &table in tables {
+                for priv_name in [
+                    "SELECT",
+                    "INSERT",
+                    "UPDATE",
+                    "DELETE",
+                    "TRUNCATE",
+                    "REFERENCES",
+                    "TRIGGER",
+                ] {
+                    rows.push(crate::wire::PgRow::new(vec![
+                        Some(table.as_str().to_owned()),
+                        Some("public".to_owned()),
+                        Some(priv_name.to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                    ]));
+                    for &role in RuntimeRole::ALL {
+                        let admitted = match priv_name {
+                            "SELECT" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Select)
+                            }
+                            "INSERT" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Insert)
+                            }
+                            "UPDATE" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Update)
+                            }
+                            "DELETE" => {
+                                is_role_operation_admitted(role, table, RoleOperation::Delete)
+                            }
+                            _ => false,
+                        };
+                        let has_col =
+                            admitted && matches!(priv_name, "SELECT" | "INSERT" | "UPDATE");
+                        rows.push(crate::wire::PgRow::new(vec![
+                            Some(table.as_str().to_owned()),
+                            Some(role.as_str().to_owned()),
+                            Some(priv_name.to_owned()),
+                            Some(if admitted { "t" } else { "f" }.to_owned()),
+                            Some(if has_col { "t" } else { "f" }.to_owned()),
+                        ]));
+                    }
+                }
+            }
+            crate::wire::QueryResult {
+                rows,
+                command_tag: "SELECT".to_owned(),
+            }
+        };
+        let canonical_guard_res = || crate::wire::QueryResult {
+            rows: vec![crate::wire::PgRow::new(vec![
+                Some("text, text, bigint, text, text".to_owned()),
+                Some("boolean".to_owned()),
+                Some("f".to_owned()),
+                Some("plpgsql".to_owned()),
+                Some("search_path=pg_catalog, pg_temp".to_owned()),
+                Some(MIGRATOR_ROLE_NAME.to_owned()),
+                Some(render_guc_guard_body_sql()),
+                Some("f".to_owned()),
+                Some("f".to_owned()),
+                Some("t".to_owned()),
+                Some(RuntimeRole::TENANT_RUNTIME_ROLES.len().to_string()),
+            ])],
+            command_tag: "SELECT 1".to_owned(),
+        };
+
+        // 1. Happy path via internal target-scoped helper: protected tables enabled+forced,
+        // restrictive+permissive canonical policies (tenant + resolver), unprotected table skipped,
+        // security_invoker views (true/on/1), admitted SECURITY DEFINER fn, canonical privileges,
+        // canonical munio_guc_guard, and zero triggers/rules.
+        let mut healthy = CatalogStubConn::with_catalog_responses(vec![
             Ok(crate::wire::QueryResult {
                 rows: vec![
                     crate::wire::PgRow::new(vec![
@@ -4465,6 +5090,24 @@ mod tests {
                         Some(canonical.to_owned()),
                     ]),
                     crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("rls_r_tenants_munio_resolver".to_owned()),
+                        Some("f".to_owned()),
+                        Some("r".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED.to_owned()),
+                        Some(String::new()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("rls_p_tenants_munio_resolver".to_owned()),
+                        Some("t".to_owned()),
+                        Some("r".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED.to_owned()),
+                        Some(String::new()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
                         Some("audit_events".to_owned()),
                         Some("rls_r_audit_app".to_owned()),
                         Some("f".to_owned()),
@@ -4483,7 +5126,7 @@ mod tests {
                         Some(canonical.to_owned()),
                     ]),
                 ],
-                command_tag: "SELECT 5".to_owned(),
+                command_tag: "SELECT 7".to_owned(),
             }),
             Ok(crate::wire::QueryResult {
                 rows: vec![
@@ -4512,6 +5155,7 @@ mod tests {
                 ])],
                 command_tag: "SELECT 1".to_owned(),
             }),
+            // Check 5: TenantRlsDdl posture (tenants, audit_events) + Check 5b: ResolverRlsDdl
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![Some("t".to_owned())])],
                 command_tag: "SELECT 1".to_owned(),
@@ -4520,30 +5164,32 @@ mod tests {
                 rows: vec![crate::wire::PgRow::new(vec![Some("t".to_owned())])],
                 command_tag: "SELECT 1".to_owned(),
             }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some("t".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            // Check 6: privileges
+            Ok(canonical_priv_rows(&[CoreTable::Tenants])),
+            // Check 7: munio_guc_guard
+            Ok(canonical_guard_res()),
+            // Check 8: triggers & rewrite rules
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
         ])?;
-        let verified_cat = VerifiedCatalogConnection::verify(
-            healthy,
+        verify_installed_catalog_with_targets(
+            &mut healthy,
             &["tenants", "audit_events"],
             &[RuntimeRole::App],
             &["munio.munio_resolve_tenant_context()"],
         )?;
-        assert_eq!(verified_cat.role(), RuntimeRole::App);
-        assert_eq!(
-            verified_cat.health(),
-            crate::wire::ConnectionHealth::Healthy
-        );
-        assert_eq!(verified_cat.transaction_status(), PgTransactionStatus::Idle);
-        assert_eq!(verified_cat.backend_pid(), 700);
-        assert!(verified_cat.server_version().is_some());
-        assert_eq!(verified_cat.verified_role().role(), RuntimeRole::App);
-        assert_eq!(verified_cat.connection().backend_pid(), 700);
-        let _back = verified_cat.into_verified_role();
+        assert_eq!(healthy.role(), RuntimeRole::App);
+        assert_eq!(healthy.health(), crate::wire::ConnectionHealth::Healthy);
 
         // Non-idle connection MUST be rejected and poisoned by verify_installed_catalog_rls_posture.
         let mut non_idle = CatalogStubConn::with_catalog_responses(vec![])?;
         non_idle.conn_mut().tx_status = PgTransactionStatus::InTransaction;
         assert!(matches!(
-            verify_installed_catalog_rls_posture(&mut non_idle, &[], &[], &[]),
+            verify_installed_catalog_rls_posture(&mut non_idle),
             Err(PgStoreError::WireProtocol(_))
         ));
         assert_eq!(non_idle.health(), crate::wire::ConnectionHealth::Poisoned);
@@ -4616,7 +5262,7 @@ mod tests {
             }),
         ])?;
         let installed = install_admitted_schema(&mut mig_ok)?;
-        assert_eq!(installed.tenant_ddls().len(), 42);
+        assert_eq!(installed.tenant_ddls().len(), 56);
         assert_eq!(mig_ok.health(), crate::wire::ConnectionHealth::Healthy);
 
         let mut mig_fail = CatalogStubConn::with_migrator_responses(vec![
@@ -4693,8 +5339,44 @@ mod tests {
                         Some(canonical.to_owned()),
                         Some(String::new()),
                     ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("durable_receipts".to_owned()),
+                        Some("rogue_resolver_tbl".to_owned()),
+                        Some("t".to_owned()),
+                        Some("r".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some("true".to_owned()),
+                        Some(String::new()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("rogue_resolver_cmd".to_owned()),
+                        Some("t".to_owned()),
+                        Some("*".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED.to_owned()),
+                        Some(String::new()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("rogue_resolver_wc".to_owned()),
+                        Some("t".to_owned()),
+                        Some("r".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some(RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED.to_owned()),
+                        Some("true".to_owned()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("rogue_resolver_pred".to_owned()),
+                        Some("t".to_owned()),
+                        Some("r".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some("true".to_owned()),
+                        Some(String::new()),
+                    ]),
                 ],
-                command_tag: "SELECT 5".to_owned(),
+                command_tag: "SELECT 9".to_owned(),
             }),
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![
@@ -4732,16 +5414,94 @@ mod tests {
                 ],
                 command_tag: "SELECT 3".to_owned(),
             }),
+            // Check 5: TenantRlsDdl posture (tenants, audit_events) + Check 5b: ResolverRlsDdl
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![Some("f".to_owned())])],
                 command_tag: "SELECT 1".to_owned(),
             }),
             Ok(crate::wire::QueryResult {
                 rows: vec![crate::wire::PgRow::new(vec![Some("f".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![Some("f".to_owned())])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            // Check 6: excess PUBLIC, forbidden TRUNCATE, unadmitted DELETE, missing SELECT, unknown priv
+            Ok(crate::wire::QueryResult {
+                rows: vec![
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("public".to_owned()),
+                        Some("SELECT".to_owned()),
+                        Some("t".to_owned()),
+                        Some("f".to_owned()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("munio_app".to_owned()),
+                        Some("TRUNCATE".to_owned()),
+                        Some("t".to_owned()),
+                        Some("f".to_owned()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("munio_resolver".to_owned()),
+                        Some("DELETE".to_owned()),
+                        Some("f".to_owned()),
+                        Some("t".to_owned()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("munio_app".to_owned()),
+                        Some("SELECT".to_owned()),
+                        Some("f".to_owned()),
+                        Some("f".to_owned()),
+                    ]),
+                    crate::wire::PgRow::new(vec![
+                        Some("tenants".to_owned()),
+                        Some("munio_app".to_owned()),
+                        Some("MAINTAIN".to_owned()),
+                        Some("t".to_owned()),
+                        Some("f".to_owned()),
+                    ]),
+                ],
+                command_tag: "SELECT 5".to_owned(),
+            }),
+            // Check 7: tampered munio_guc_guard
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("text".to_owned()),
+                    Some("void".to_owned()),
+                    Some("t".to_owned()),
+                    Some("sql".to_owned()),
+                    Some("search_path=public".to_owned()),
+                    Some("munio_app".to_owned()),
+                    Some("BEGIN RETURN TRUE; END;".to_owned()),
+                    Some("t".to_owned()),
+                    Some("t".to_owned()),
+                    Some("f".to_owned()),
+                    Some("2".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            // Check 8: rogue trigger & rogue rewrite rule
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("tenants".to_owned()),
+                    Some("evil_trig".to_owned()),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            }),
+            Ok(crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("tenants".to_owned()),
+                    Some("evil_rule".to_owned()),
+                ])],
                 command_tag: "SELECT 1".to_owned(),
             }),
         ])?;
-        let err = verify_installed_catalog_rls_posture(
+        let err = verify_installed_catalog_with_targets(
             &mut drifted,
             &["tenants", "audit_events"],
             &[RuntimeRole::App],
@@ -4766,12 +5526,37 @@ mod tests {
             "policy `drifted_qual_only` on `munio.tenants` drifted from canonical tenant predicate",
             "missing restrictive policy",
             "missing permissive policy",
+            "grants `munio_resolver` access on non-tenants table `munio.durable_receipts`",
+            "resolver policy `rogue_resolver_cmd` on `munio.tenants` has polcmd `*` instead of `r`",
+            "resolver policy `rogue_resolver_wc` on `munio.tenants` has unexpected WITH CHECK",
+            "resolver policy `rogue_resolver_pred` on `munio.tenants` drifted from canonical resolver predicate",
+            "table `munio.tenants` missing restrictive policy for `munio_resolver`",
+            "table `munio.tenants` missing permissive policy for `munio_resolver`",
             "lacks security_invoker=true",
             "unadmitted SECURITY DEFINER function `public.rogue_definer()`",
             "unadmitted SECURITY DEFINER function `munio.munio_resolve_tenant_context(integer)`",
             "lacks pinned search_path=pg_catalog, pg_temp",
             "body mutates GUC or executes dynamic SQL",
             "canonical RLS posture check failed for `munio.tenants` role `munio_app`",
+            "canonical resolver RLS posture check failed for `munio.tenants` role `munio_resolver`",
+            "PUBLIC holds forbidden privilege `SELECT` on `munio.tenants`",
+            "role `munio_app` holds forbidden privilege `TRUNCATE` on `munio.tenants`",
+            "role `munio_resolver` holds unadmitted privilege `DELETE` on `munio.tenants`",
+            "role `munio_app` missing admitted privilege `SELECT` on `munio.tenants`",
+            "unexpected privilege `MAINTAIN` reported for `munio_app` on `munio.tenants`",
+            "missing privilege verification row",
+            "`munio.munio_guc_guard` has unexpected argument signature `text`",
+            "`munio.munio_guc_guard` has unexpected return type `void`",
+            "`munio.munio_guc_guard` must be SECURITY INVOKER",
+            "`munio.munio_guc_guard` has unexpected language `sql`",
+            "`munio.munio_guc_guard` lacks pinned search_path=pg_catalog, pg_temp",
+            "`munio.munio_guc_guard` owner `munio_app` does not match `munio_migrator`",
+            "`munio.munio_guc_guard` body digest drifted from canonical definition",
+            "PUBLIC holds forbidden EXECUTE on `munio.munio_guc_guard`",
+            "`munio_resolver` holds forbidden EXECUTE on `munio.munio_guc_guard`",
+            "not all canonical tenant runtime roles hold EXECUTE on `munio.munio_guc_guard`",
+            "unexpected user trigger `evil_trig` on `munio.tenants`",
+            "unexpected table rewrite rule `evil_rule` on `munio.tenants`",
         ] {
             assert!(
                 issues.iter().any(|i| i.contains(expected)),
@@ -4791,7 +5576,7 @@ mod tests {
             "SELECT-only policy must not trigger omits WITH CHECK"
         );
 
-        // Unlexable prosrc in catalog verification must fail closed (Err(_) => true).
+        // Unlexable prosrc in catalog verification + missing munio_guc_guard must fail closed.
         let mut bad_prosrc = CatalogStubConn::with_catalog_responses(vec![
             Ok(crate::wire::QueryResult::default()),
             Ok(crate::wire::QueryResult::default()),
@@ -4806,8 +5591,12 @@ mod tests {
                 ])],
                 command_tag: "SELECT 1".to_owned(),
             }),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
+            Ok(crate::wire::QueryResult::default()),
         ])?;
-        let bad_prosrc_err = verify_installed_catalog_rls_posture(
+        let bad_prosrc_err = verify_installed_catalog_with_targets(
             &mut bad_prosrc,
             &[],
             &[],
@@ -4817,6 +5606,7 @@ mod tests {
             bad_prosrc_err,
             Err(PgStoreError::CatalogVerificationFailed(ref issues))
                 if issues.iter().any(|i| i.contains("body mutates GUC or executes dynamic SQL"))
+                    && issues.iter().any(|i| i.contains("expected exactly 1 `munio.munio_guc_guard`"))
         ));
 
         // Additional lexer, helper, and DDL admission fail-closed branches.
@@ -4991,8 +5781,11 @@ mod tests {
              ALTER TABLE munio.tenants ENABLE ROW LEVEL SECURITY;\n\
              ALTER TABLE munio.tenants FORCE ROW LEVEL SECURITY;\n\
              CREATE POLICY p_r ON munio.tenants AS RESTRICTIVE FOR ALL TO munio_app USING ({pred}) WITH CHECK ({pred});\n\
-             CREATE POLICY p_p ON munio.tenants AS PERMISSIVE FOR ALL TO munio_app USING ({pred}) WITH CHECK ({pred});\n",
-            pred = RLS_RESTRICTIVE_TENANT_PREDICATE
+             CREATE POLICY p_p ON munio.tenants AS PERMISSIVE FOR ALL TO munio_app USING ({pred}) WITH CHECK ({pred});\n\
+             CREATE POLICY r_r ON munio.tenants AS RESTRICTIVE FOR SELECT TO munio_resolver USING ({rpred});\n\
+             CREATE POLICY r_p ON munio.tenants AS PERMISSIVE FOR SELECT TO munio_resolver USING ({rpred});\n",
+            pred = RLS_RESTRICTIVE_TENANT_PREDICATE,
+            rpred = RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE,
         );
         validate_schema_admission(
             &valid_extended,
@@ -5001,6 +5794,46 @@ mod tests {
             &["munio.munio_resolve_tenant_context()"],
             &[],
         )?;
+
+        // Resolver policies with drifted predicate, non-tenants table, or missing restrictive/permissive fail closed.
+        let bad_resolver = format!(
+            "{valid_extended}\n\
+             CREATE POLICY r_bad_pred ON munio.tenants AS RESTRICTIVE FOR SELECT TO munio_resolver USING (true);\n\
+             CREATE POLICY r_bad_tbl ON munio.durable_receipts AS RESTRICTIVE FOR SELECT TO munio_resolver USING ({rpred});\n",
+            rpred = RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE,
+        );
+        assert!(matches!(
+            validate_schema_admission(
+                &bad_resolver,
+                &["tenants", "durable_receipts"],
+                &[RuntimeRole::App],
+                &["munio.munio_resolve_tenant_context()"],
+                &[],
+            ),
+            Err(PgStoreError::SchemaAdmissionFailed(ref v))
+                if v.iter().any(|x| matches!(x, SchemaAdmissionViolation::PredicateDrift { policy, .. } if policy == "r_bad_pred"))
+                    && v.iter().any(|x| matches!(x, SchemaAdmissionViolation::PredicateDrift { policy, .. } if policy == "r_bad_tbl"))
+        ));
+        let missing_resolver = valid_extended
+            .replace("CREATE POLICY r_r", "-- dropped")
+            .replace("CREATE POLICY r_p", "-- dropped");
+        assert!(matches!(
+            validate_schema_admission(
+                &missing_resolver,
+                &["tenants"],
+                &[RuntimeRole::App],
+                &["munio.munio_resolve_tenant_context()"],
+                &[],
+            ),
+            Err(PgStoreError::SchemaAdmissionFailed(ref v))
+                if v.contains(&SchemaAdmissionViolation::MissingRestrictivePolicy {
+                    table: "tenants".to_owned(),
+                    role: "munio_resolver".to_owned(),
+                }) && v.contains(&SchemaAdmissionViolation::MissingPermissivePolicy {
+                    table: "tenants".to_owned(),
+                    role: "munio_resolver".to_owned(),
+                })
+        ));
 
         // Dedicated negative cases asserting exact violation variants and absence of false positives.
         let Err(PgStoreError::SchemaAdmissionFailed(drop_protected_v)) = validate_schema_admission(
@@ -5818,19 +6651,144 @@ TRUNCATE munio.tenants;
             .is_err()
         );
 
-        // 6. VerifiedCatalogConnection::reverify + accessors + verify_installed_catalog_rls_posture guards.
-        let empty_catalog = || {
-            vec![
-                Ok(crate::wire::QueryResult::default()),
-                Ok(crate::wire::QueryResult::default()),
-                Ok(crate::wire::QueryResult::default()),
-                Ok(crate::wire::QueryResult::default()),
-            ]
-        };
-        let mut cat_resps = empty_catalog();
-        cat_resps.extend(empty_catalog());
-        let role_conn = CatalogStubConn::with_catalog_responses(cat_resps)?;
-        let mut verified = VerifiedCatalogConnection::verify(role_conn, &[], &[], &[])?;
+        // 6. VerifiedCatalogConnection::verify + reverify + accessors + verify_installed_catalog_rls_posture guards.
+        struct CanonicalCatalogConn {
+            health: crate::wire::ConnectionHealth,
+            tx_status: PgTransactionStatus,
+            tx_status_after_guard_rules: Option<PgTransactionStatus>,
+            fail_after_rule_queries: Option<usize>,
+            rule_query_count: usize,
+        }
+
+        impl CanonicalCatalogConn {
+            fn establish_role(
+                tx_status_after_guard_rules: Option<PgTransactionStatus>,
+            ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
+                Self::establish_role_with_limit(tx_status_after_guard_rules, None)
+            }
+
+            fn establish_role_with_limit(
+                tx_status_after_guard_rules: Option<PgTransactionStatus>,
+                fail_after_rule_queries: Option<usize>,
+            ) -> Result<VerifiedRoleConnection<Self>, PgStoreError> {
+                VerifiedRoleConnection::establish(
+                    Self {
+                        health: crate::wire::ConnectionHealth::Healthy,
+                        tx_status: PgTransactionStatus::Idle,
+                        tx_status_after_guard_rules,
+                        fail_after_rule_queries,
+                        rule_query_count: 0,
+                    },
+                    RuntimeRole::App,
+                )
+            }
+        }
+
+        impl crate::wire::PgConnection for CanonicalCatalogConn {
+            fn health(&self) -> crate::wire::ConnectionHealth {
+                self.health
+            }
+
+            fn transaction_status(&self) -> PgTransactionStatus {
+                self.tx_status
+            }
+
+            fn mark_poisoned(&mut self) {
+                self.health = crate::wire::ConnectionHealth::Poisoned;
+            }
+
+            fn query_simple(
+                &mut self,
+                sql: &str,
+            ) -> Result<crate::wire::QueryResult, PgStoreError> {
+                if self.health == crate::wire::ConnectionHealth::Poisoned {
+                    return Err(PgStoreError::ConnectionPoisoned);
+                }
+                if sql == RuntimeRole::posture_check_sql() {
+                    return Ok(crate::wire::QueryResult {
+                        rows: vec![crate::wire::PgRow::new(vec![
+                            Some("munio_app".to_owned()),
+                            Some("munio_app".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                            Some("f".to_owned()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    });
+                }
+                if sql == RuntimeRole::member_roles_check_sql() {
+                    return Ok(crate::wire::QueryResult {
+                        rows: vec![crate::wire::PgRow::new(vec![Some("munio_app".to_owned())])],
+                        command_tag: "SELECT 1".to_owned(),
+                    });
+                }
+                if sql == RuntimeRole::ownership_check_sql() {
+                    return Ok(crate::wire::QueryResult {
+                        rows: vec![crate::wire::PgRow::new(vec![Some("0".to_owned())])],
+                        command_tag: "SELECT 1".to_owned(),
+                    });
+                }
+                if sql == "BEGIN" || sql == "ROLLBACK" {
+                    return Ok(crate::wire::QueryResult::default());
+                }
+                if sql.contains("pg_catalog.pg_locks") {
+                    return Ok(crate::wire::QueryResult {
+                        rows: vec![crate::wire::PgRow::new(vec![
+                            Some("700".to_owned()),
+                            Some("3/10".to_owned()),
+                        ])],
+                        command_tag: "SELECT 1".to_owned(),
+                    });
+                }
+                if let Some(res) = mock_canonical_catalog_query(sql) {
+                    if sql.contains("FROM pg_catalog.pg_rewrite r") {
+                        self.rule_query_count += 1;
+                        if let Some(limit) = self.fail_after_rule_queries
+                            && self.rule_query_count > limit
+                        {
+                            return Err(PgStoreError::TransportIo(
+                                "catalog drift/io failure on reverify".to_owned(),
+                            ));
+                        }
+                        if let Some(next_tx) = self.tx_status_after_guard_rules {
+                            self.tx_status = next_tx;
+                        }
+                    }
+                    return Ok(res);
+                }
+                Err(PgStoreError::WireProtocol(format!(
+                    "unexpected query in CanonicalCatalogConn: {sql}"
+                )))
+            }
+
+            fn query_params(
+                &mut self,
+                sql: &str,
+                _params: &[Option<&str>],
+            ) -> Result<crate::wire::QueryResult, PgStoreError> {
+                self.query_simple(sql)
+            }
+
+            fn backend_pid(&self) -> u32 {
+                700
+            }
+
+            fn server_version(&self) -> Option<crate::wire::PgServerVersion> {
+                Some(crate::wire::PgServerVersion {
+                    major: 17,
+                    minor: 12,
+                    is_prerelease: false,
+                })
+            }
+        }
+
+        let role_conn = CanonicalCatalogConn::establish_role(None)?;
+        let mut verified = VerifiedCatalogConnection::verify(role_conn)?;
         assert_eq!(verified.role(), RuntimeRole::App);
         assert_eq!(verified.health(), crate::wire::ConnectionHealth::Healthy);
         assert_eq!(verified.transaction_status(), PgTransactionStatus::Idle);
@@ -5838,69 +6796,32 @@ TRUNCATE munio.tenants;
         assert!(verified.server_version().is_some());
         assert_eq!(verified.connection().backend_pid(), 700);
         assert_eq!(verified.verified_role().role(), RuntimeRole::App);
-        verified.reverify(&[], &[], &[])?;
+        verified.reverify()?;
+
+        // VerifiedCatalogConnection::reverify must propagate catalog/transport errors.
+        let role_conn_fail = CanonicalCatalogConn::establish_role_with_limit(None, Some(1))?;
+        let mut verified_fail = VerifiedCatalogConnection::verify(role_conn_fail)?;
+        assert!(matches!(
+            verified_fail.reverify(),
+            Err(PgStoreError::TransportIo(_))
+        ));
 
         let mut raw_role = verified.into_verified_role();
         raw_role.conn_mut().tx_status = PgTransactionStatus::InTransaction;
         assert!(matches!(
-            verify_installed_catalog_rls_posture(&mut raw_role, &[], &[], &[]),
+            verify_installed_catalog_rls_posture(&mut raw_role),
             Err(PgStoreError::WireProtocol(_))
         ));
         assert!(matches!(
-            verify_installed_catalog_rls_posture(&mut raw_role, &[], &[], &[]),
+            verify_installed_catalog_rls_posture(&mut raw_role),
             Err(PgStoreError::ConnectionPoisoned)
         ));
 
         // Catalog verification leaving non-idle fails closed.
-        let mut non_idle_after_cat = FlexConn::base_migrator(vec![
-            Ok(crate::wire::QueryResult::default()),
-            Ok(crate::wire::QueryResult {
-                rows: vec![crate::wire::PgRow::new(vec![
-                    Some("701".to_owned()),
-                    Some("3/10".to_owned()),
-                ])],
-                command_tag: "SELECT 1".to_owned(),
-            }),
-            Ok(crate::wire::QueryResult {
-                rows: vec![crate::wire::PgRow::new(vec![
-                    Some("701".to_owned()),
-                    Some("3/10".to_owned()),
-                ])],
-                command_tag: "SELECT 1".to_owned(),
-            }),
-            Ok(crate::wire::QueryResult::default()),
-            Ok(crate::wire::QueryResult {
-                rows: vec![crate::wire::PgRow::new(vec![
-                    Some("munio_app".to_owned()),
-                    Some("munio_app".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                    Some("f".to_owned()),
-                ])],
-                command_tag: "SELECT 1".to_owned(),
-            }),
-            Ok(crate::wire::QueryResult {
-                rows: vec![crate::wire::PgRow::new(vec![Some("munio_app".to_owned())])],
-                command_tag: "SELECT 1".to_owned(),
-            }),
-            Ok(crate::wire::QueryResult {
-                rows: vec![crate::wire::PgRow::new(vec![Some("0".to_owned())])],
-                command_tag: "SELECT 1".to_owned(),
-            }),
-            Ok(crate::wire::QueryResult::default()),
-            Ok(crate::wire::QueryResult::default()),
-            Ok(crate::wire::QueryResult::default()),
-            Ok(crate::wire::QueryResult::default()),
-        ]);
-        non_idle_after_cat.tx_status_after_empty = Some(PgTransactionStatus::InTransaction);
-        let mut rc = VerifiedRoleConnection::establish(non_idle_after_cat, RuntimeRole::App)?;
+        let mut rc =
+            CanonicalCatalogConn::establish_role(Some(PgTransactionStatus::InTransaction))?;
         assert!(matches!(
-            verify_installed_catalog_rls_posture(&mut rc, &[], &[], &[]),
+            verify_installed_catalog_rls_posture(&mut rc),
             Err(PgStoreError::WireProtocol(_))
         ));
 
@@ -5939,6 +6860,56 @@ TRUNCATE munio.tenants;
         // Non-munio DROP TABLE must not reset protected munio.tenants RLS state.
         let schema = CanonicalPgSchema::build()?;
         let table_names: Vec<&str> = CoreTable::ALL.iter().map(|t| t.as_str()).collect();
+
+        // munio_resolver policy with any single forbidden attribute (non-tenants table,
+        // non-SELECT command without WITH CHECK, or FOR SELECT with WITH CHECK) must be rejected
+        // with PredicateDrift.
+        for (bad_table, bad_policy, extra_stmt) in [
+            (
+                "durable_receipts",
+                "rls_r_receipts_munio_resolver",
+                format!(
+                    r#"CREATE POLICY "rls_r_receipts_munio_resolver" ON "munio"."durable_receipts" AS RESTRICTIVE FOR SELECT TO "munio_resolver" USING ({RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE});"#
+                ),
+            ),
+            (
+                "tenants",
+                "rls_r_tenants_res_delete",
+                format!(
+                    r#"CREATE POLICY "rls_r_tenants_res_delete" ON "munio"."tenants" AS RESTRICTIVE FOR DELETE TO "munio_resolver" USING ({RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE});"#
+                ),
+            ),
+            (
+                "tenants",
+                "rls_r_tenants_res_with_check",
+                format!(
+                    r#"CREATE POLICY "rls_r_tenants_res_with_check" ON "munio"."tenants" AS RESTRICTIVE FOR SELECT TO "munio_resolver" USING ({RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE}) WITH CHECK (true);"#
+                ),
+            ),
+        ] {
+            let mut bad_ddl = schema.full_ddl().to_owned();
+            bad_ddl.push_str(&extra_stmt);
+            let Err(PgStoreError::SchemaAdmissionFailed(res_wrong_v)) = validate_schema_admission(
+                &bad_ddl,
+                &table_names,
+                RuntimeRole::TENANT_RUNTIME_ROLES,
+                &[],
+                &[],
+            ) else {
+                return Err(PgStoreError::WireProtocol(format!(
+                    "expected SchemaAdmissionFailed for resolver policy `{bad_policy}`"
+                )));
+            };
+            assert!(
+                res_wrong_v.iter().any(|e| matches!(
+                    e,
+                    SchemaAdmissionViolation::PredicateDrift { table, policy }
+                        if table == bad_table && policy == bad_policy
+                )),
+                "expected PredicateDrift for resolver policy `{bad_policy}` on `{bad_table}`, got {res_wrong_v:?}"
+            );
+        }
+
         let mut with_other_drop = schema.full_ddl().to_owned();
         with_other_drop.push_str(r#"DROP TABLE "other"."tenants";"#);
         let Err(PgStoreError::SchemaAdmissionFailed(drop_v)) = validate_schema_admission(
