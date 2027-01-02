@@ -159,3 +159,20 @@ New issues enter triage under `status/triage` until maintainers confirm `kind/*`
 Pull requests undergo independent, automated, credential-free maintainer verification
 (`maintainer-review`) and separate authorization by the single human principal (`lead`) before
 signed publication by the Gatekeeper service (`ADR-0002`).
+
+## Release Preparation and Tagging Order
+
+When publishing a crate release (`vX.Y.Z`), run the following sequence so tracked documentation
+matches the signed release tag without creating a chicken-and-egg drift failure:
+
+1. Ensure the provenance-capable release workflow (`.github/workflows/release.yml`) is merged on
+   `main`.
+2. Open a release-preparation pull request updating `CHANGELOG.md` and `governance/crates.toml`,
+   and regenerate the tracked status blocks with `cargo xtask docs-status --write`. Pre-tag CI runs
+   `cargo xtask docs-status --check`, which renders deterministically from tracked repository files
+   without requiring the not-yet-created Git tag.
+3. Merge the release-preparation pull request into `main`.
+4. Mint the signed annotated release tag `vX.Y.Z` on the merged `main` commit (or an ancestor of
+   `HEAD`) and run `cargo xtask docs-status --check --require-release-evidence` as the post-tag
+   release verification gate to confirm that the annotated tag exists in `HEAD` history and that
+   `.github/workflows/release.yml` carries provenance attestation.

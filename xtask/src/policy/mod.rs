@@ -1258,62 +1258,11 @@ pub(crate) fn compare_ruleset_snapshot(
     )
 }
 
-/// Resolve a relative path strictly inside `root`, rejecting `..`, absolute prefixes,
-/// and symlinks at every path component.
-pub(crate) fn resolve_confined_existing_path(
+fn walk_confined_path(
     root: &Path,
     rel: &Path,
-    require_file: bool,
-    require_dir: bool,
-) -> Result<PathBuf, String> {
-    use std::path::Component;
-
-    let canon_root = fs::canonicalize(root).map_err(|e| format!("io-error: {e}"))?;
-    let mut cur = canon_root.clone();
-    let mut saw_normal = false;
-    let mut last_meta: Option<fs::Metadata> = None;
-
-    for comp in rel.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                saw_normal = true;
-                cur.push(seg);
-                let meta = fs::symlink_metadata(&cur).map_err(|e| format!("io-error: {e}"))?;
-                if meta.file_type().is_symlink() {
-                    return Err(format!("io-error: symlink-disallowed: {}", rel.display()));
-                }
-                last_meta = Some(meta);
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("io-error: path-outside-repo: {}", rel.display()));
-            }
-        }
-    }
-
-    let Some(meta) = last_meta.filter(|_| saw_normal) else {
-        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
-    };
-    if require_file && !meta.is_file() {
-        return Err(format!("io-error: not-a-regular-file: {}", rel.display()));
-    }
-    if require_dir && !meta.is_dir() {
-        return Err(format!("io-error: not-a-directory: {}", rel.display()));
-    }
-
-    let canon_target = fs::canonicalize(&cur).map_err(|e| format!("io-error: {e}"))?;
-    if !canon_target.starts_with(&canon_root) {
-        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
-    }
-    Ok(canon_target)
-}
-
-/// Read an optional regular file strictly inside `root`, returning `Ok(None)` strictly when the
-/// path does not exist, and failing closed on symlinks, directory/special files, or escapes.
-pub(crate) fn read_confined_optional_bytes(
-    root: &Path,
-    rel: &Path,
-) -> Result<Option<Vec<u8>>, String> {
+    allow_missing: bool,
+) -> Result<Option<(PathBuf, fs::Metadata)>, String> {
     use std::path::Component;
 
     let canon_root = fs::canonicalize(root).map_err(|e| format!("io-error: {e}"))?;
@@ -1329,7 +1278,9 @@ pub(crate) fn read_confined_optional_bytes(
                 cur.push(seg);
                 let meta = match fs::symlink_metadata(&cur) {
                     Ok(meta) => meta,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
                     Err(e) => return Err(format!("io-error: {e}")),
                 };
                 if meta.file_type().is_symlink() {
@@ -1346,12 +1297,44 @@ pub(crate) fn read_confined_optional_bytes(
     let Some(meta) = last_meta.filter(|_| saw_normal) else {
         return Err(format!("io-error: path-outside-repo: {}", rel.display()));
     };
-    if !meta.is_file() {
-        return Err(format!("io-error: not-a-regular-file: {}", rel.display()));
-    }
     let canon_target = fs::canonicalize(&cur).map_err(|e| format!("io-error: {e}"))?;
     if !canon_target.starts_with(&canon_root) {
         return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+    }
+    Ok(Some((canon_target, meta)))
+}
+
+/// Resolve a relative path strictly inside `root`, rejecting `..`, absolute prefixes,
+/// and symlinks at every path component.
+pub(crate) fn resolve_confined_existing_path(
+    root: &Path,
+    rel: &Path,
+    require_file: bool,
+    require_dir: bool,
+) -> Result<PathBuf, String> {
+    let Some((canon_target, meta)) = walk_confined_path(root, rel, false)? else {
+        return Err(format!("io-error: path-outside-repo: {}", rel.display()));
+    };
+    if require_file && !meta.is_file() {
+        return Err(format!("io-error: not-a-regular-file: {}", rel.display()));
+    }
+    if require_dir && !meta.is_dir() {
+        return Err(format!("io-error: not-a-directory: {}", rel.display()));
+    }
+    Ok(canon_target)
+}
+
+/// Read an optional regular file strictly inside `root`, returning `Ok(None)` strictly when the
+/// path does not exist, and failing closed on symlinks, directory/special files, or escapes.
+pub(crate) fn read_confined_optional_bytes(
+    root: &Path,
+    rel: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some((canon_target, meta)) = walk_confined_path(root, rel, true)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(format!("io-error: not-a-regular-file: {}", rel.display()));
     }
     let bytes = fs::read(&canon_target).map_err(|e| format!("io-error: {e}"))?;
     Ok(Some(bytes))
@@ -7083,5 +7066,30 @@ notes = "Delta review completed."
             validate_identity_separation(&dup_perms),
             Err("duplicate-metadata-publisher-permission".to_owned())
         );
+    }
+
+    #[test]
+    fn walk_confined_path_enforces_allow_missing_and_non_notfound_io_errors() {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp = base.join(format!("munio-walk-confined-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(fs::create_dir_all(&tmp).is_ok());
+        assert!(fs::write(tmp.join("regular_file"), b"data").is_ok());
+
+        // Missing path: allowed only when `allow_missing == true`, fail-closed when `false`.
+        assert!(matches!(
+            walk_confined_path(&tmp, Path::new("missing.txt"), true),
+            Ok(None)
+        ));
+        assert!(walk_confined_path(&tmp, Path::new("missing.txt"), false).is_err());
+
+        // Non-NotFound I/O error (ENOTDIR on Unix) fails closed even when `allow_missing == true`.
+        #[cfg(unix)]
+        assert!(walk_confined_path(&tmp, Path::new("regular_file/child"), true).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -13838,17 +13838,20 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
         run_policy_check_clean_env(seed_str),
         Err("release-evidence-missing".to_owned())
     );
-    // Provenance workflow presence alone without published tag still fails closed.
+    // Provenance workflow allows pre-tag release-prep `--write`/`--check` deterministically,
+    // while `--check --require-release-evidence` still fails closed until the signed tag exists.
     let release_wf_path = seed.join(".github/workflows/release.yml");
     let release_wf = concat!(
+        "name: Release\n",
         "on:\n",
-        "  push:\n",
-        "    tags: ['v*']\n",
+        "  workflow_dispatch:\n",
         "permissions:\n",
         "  contents: read\n",
+        "cache-mode: none\n",
         "jobs:\n",
         "  release:\n",
         "    runs-on: ubuntu-24.04\n",
+        "    timeout-minutes: 20\n",
         "    permissions:\n",
         "      id-token: write\n",
         "      attestations: write\n",
@@ -13858,8 +13861,24 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
     fs::write(&release_wf_path, release_wf).map_err(|e| format!("write release.yml: {e}"))?;
     assert_eq!(
         run_docs_status_clean_env(&["--root", seed_str, "--check"]),
-        Err("release-evidence-missing".to_owned())
+        Err("readme-generated-block-drift".to_owned())
     );
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--write", "--require-release-evidence"]),
+        Err("require-release-evidence-requires-check".to_owned())
+    );
+    run_docs_status_clean_env(&["--root", seed_str, "--write"])?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("release.yml: forbidden-job-permission".to_owned())
+    );
+    // Strict post-tag verification propagates verbatim git errors rather than masking them.
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check", "--require-release-evidence"]),
+        Err("git-repository-not-found".to_owned())
+    );
+    fs::write(&readme_path, &orig_readme).map_err(|e| format!("restore README: {e}"))?;
     fs::remove_file(&release_wf_path).map_err(|e| format!("remove release.yml: {e}"))?;
     fs::write(&changelog_path, &orig_changelog).map_err(|e| format!("restore CHANGELOG: {e}"))?;
 

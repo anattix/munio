@@ -944,11 +944,14 @@ fn is_valid_git_tag_name(tag_name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// Verify whether an annotated Git tag `refs/tags/<tag_name>` exists and resolves to a commit.
+/// Verify whether a local annotated Git tag `refs/tags/<tag_name>` exists, resolves to a commit,
+/// and is an ancestor of `HEAD`.
 ///
-/// Returns `Ok(true)` strictly when `refs/tags/<tag_name>` resolves as both an annotated tag
-/// object (`^{tag}`) and a commit (`^{commit}`), `Ok(false)` when the tag is absent or
-/// non-annotated, and `Err(...)` on invalid tag names or Git repository/execution failures.
+/// Returns `Ok(true)` strictly when `refs/tags/<tag_name>` resolves as an annotated tag object
+/// (`^{tag}`) pointing to a commit (`^{commit}`) reachable from `HEAD` (`git merge-base
+/// --is-ancestor`), `Ok(false)` when the tag is absent, non-annotated, or points outside `HEAD`'s
+/// ancestry, and `Err(...)` on invalid tag names or Git repository/execution failures. Note that
+/// this local check does not prove remote release publication or cryptographic tag signatures.
 pub(crate) fn verify_git_annotated_tag_exists(
     repo_root: &Path,
     tag_name: &str,
@@ -970,6 +973,7 @@ where
     if !is_valid_git_tag_name(tag_name) {
         return Err("invalid-git-tag".to_owned());
     }
+    let mut commit_oid = String::new();
     for suffix in ["^{tag}", "^{commit}"] {
         let spec = format!("refs/tags/{tag_name}{suffix}");
         let out = run_git(
@@ -987,8 +991,30 @@ where
         if !is_valid_git_object_id(&oid) {
             return Ok(false);
         }
+        if suffix == "^{commit}" {
+            commit_oid = oid;
+        }
     }
-    Ok(true)
+    let anc_out = run_git(
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            &commit_oid,
+            "HEAD",
+        ],
+        MAX_GIT_STDERR_BYTES,
+    )?;
+    if anc_out.success {
+        return Ok(true);
+    }
+    if String::from_utf8_lossy(&anc_out.stderr).trim().is_empty() {
+        return Ok(false);
+    }
+    Err(classify_git_command_failure(
+        &anc_out.stderr,
+        "git-command-failed",
+    ))
 }
 
 fn parse_git_ls_tree_regular_blob_oid(stdout: &[u8], rel_path: &str) -> Result<String, String> {
@@ -2608,19 +2634,107 @@ mod tests {
             Ok(false)
         );
 
-        // Happy path: annotated tag resolves both ^{tag} and ^{commit}
+        // Annotated tag resolves ^{tag} and ^{commit}, but commit is NOT an ancestor of HEAD -> Ok(false)
+        call = 0;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"   \n".to_vec(),
+                    }),
+                }
+            }),
+            Ok(false)
+        );
+
+        // merge-base failure with stderr propagates classified Git error
+        call = 0;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: bad object HEAD".to_vec(),
+                    }),
+                }
+            }),
+            Err("missing-git-object".to_owned())
+        );
+
+        call = 0;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: unexpected merge-base error".to_vec(),
+                    }),
+                }
+            }),
+            Err("git-command-failed".to_owned())
+        );
+
+        // Happy path: annotated tag resolves ^{tag}, ^{commit}, and is ancestor of HEAD
         call = 0;
         let mut seen_cmds: Vec<Vec<String>> = Vec::new();
         assert_eq!(
             verify_git_annotated_tag_exists_with_runner("v0.1.0", |args, _| {
                 call = call.saturating_add(1);
                 seen_cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
-                let oid = if call == 1 { tag_oid } else { commit_oid };
-                Ok(BoundedCommandOutput {
-                    success: true,
-                    stdout: format!("{oid}\n").into_bytes(),
-                    stderr: Vec::new(),
-                })
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    }),
+                }
             }),
             Ok(true)
         );
@@ -2638,6 +2752,13 @@ mod tests {
                     "--verify",
                     "--end-of-options",
                     "refs/tags/v0.1.0^{commit}",
+                ],
+                vec![
+                    "merge-base",
+                    "--is-ancestor",
+                    "--end-of-options",
+                    commit_oid,
+                    "HEAD",
                 ],
             ]
         );

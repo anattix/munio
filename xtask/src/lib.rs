@@ -263,6 +263,7 @@ where
                 parsed.mode,
                 parsed.maturity_base,
                 parsed.maturity_base_rev,
+                parsed.require_release_evidence,
             )
             .map_err(XtaskError::new)
         }

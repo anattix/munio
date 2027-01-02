@@ -954,13 +954,41 @@ pub(crate) fn extract_postgres_majors_from_ci(ci_yml: &str) -> Vec<String> {
     majors
 }
 
-/// Return true when `.github/workflows/ci.yml` declares both `push` and `schedule` triggers and
-/// actively enforces `mutation-plan` + `mutation-shards`.
-pub(crate) fn ci_has_push_and_schedule_triggers(ci_yml: &str) -> bool {
+fn is_daily_cron_expression(expr: &str) -> bool {
+    let fields: Vec<&str> = expr.split_ascii_whitespace().collect();
+    if fields.len() != 5 {
+        return false;
+    }
+    let minute_ok = fields[0].bytes().all(|b| b.is_ascii_digit())
+        && fields[0].parse::<u8>().is_ok_and(|m| m <= 59);
+    let hour_ok = fields[1].bytes().all(|b| b.is_ascii_digit())
+        && fields[1].parse::<u8>().is_ok_and(|h| h <= 23);
+    minute_ok && hour_ok && fields[2] == "*" && fields[3] == "*" && fields[4] == "*"
+}
+
+/// Return true when `.github/workflows/ci.yml` declares `push` to `main` and a daily `schedule`
+/// cron trigger, actively enforces `mutation-plan`, `mutation-shards`, and `coverage-and-mutants`
+/// (`Coverage & Mutation Gates`), and `.github/rulesets/branches.json` requires that context.
+pub(crate) fn ci_enforces_main_and_daily_mutation_sweeps(ci_yml: &str, ruleset_json: &str) -> bool {
+    if !ruleset_has_required_context(ruleset_json, "Coverage & Mutation Gates") {
+        return false;
+    }
     let Ok(top) = parse_workflow_top_level(ci_yml) else {
         return false;
     };
-    if !top.events.contains("push") || !top.events.contains("schedule") {
+    let pushes_main = top.triggers.has_push
+        && top
+            .triggers
+            .push_branches
+            .as_deref()
+            .is_some_and(|branches| branches.iter().any(|b| b == "main"));
+    let has_daily_schedule = top.events.contains("schedule")
+        && top
+            .triggers
+            .schedule_crons
+            .iter()
+            .any(|cron| is_daily_cron_expression(cron));
+    if !pushes_main || !has_daily_schedule {
         return false;
     }
     let Some(jobs) = parse_ci_jobs_map(ci_yml) else {
@@ -972,9 +1000,16 @@ pub(crate) fn ci_has_push_and_schedule_triggers(ci_yml: &str) -> bool {
     let Some(shards_job) = jobs.get("mutation-shards") else {
         return false;
     };
+    let Some(gate_job) = jobs.get("coverage-and-mutants") else {
+        return false;
+    };
     job_is_actively_enforced(plan_job, None)
         && job_is_actively_enforced(shards_job, Some(MUTATION_SHARDS_REQUIRED_IF))
         && shards_job.needs.iter().any(|dep| dep == "mutation-plan")
+        && job_is_actively_enforced(gate_job, Some("always()"))
+        && gate_job.name.as_deref() == Some("Coverage & Mutation Gates")
+        && gate_job.needs.iter().any(|dep| dep == "mutation-plan")
+        && gate_job.needs.iter().any(|dep| dep == "mutation-shards")
 }
 
 /// Return true when `.github/workflows/ci.yml` declares both `pull_request` and `push` to `main`
@@ -1756,7 +1791,11 @@ fn scan_markdown_blocks(markdown: &str) -> ScannedMarkdown {
     let mut para_lines: Vec<&str> = Vec::new();
     let mut prev_bq_depth = 0usize;
 
-    for &line in &raw_lines[start_idx..] {
+    let mut line_idx = start_idx;
+    while line_idx < raw_lines.len() {
+        let cur_idx = line_idx;
+        line_idx = line_idx.saturating_add(1);
+        let line = raw_lines[cur_idx];
         let (bq_depth, total_indent, rest) = strip_blockquote_prefixes(line);
         if bq_depth != prev_bq_depth {
             para_lines.clear();
@@ -1855,10 +1894,17 @@ fn scan_markdown_blocks(markdown: &str) -> ScannedMarkdown {
                 continue;
             }
             if para_lines.is_empty()
-                && let Some((label, dest)) = parse_markdown_reference_definition(content)
+                && let Some((label, dest, consumed)) = try_parse_reference_definition(
+                    &raw_lines,
+                    cur_idx,
+                    content,
+                    bq_depth,
+                    base_indent,
+                )
             {
                 ref_defs.entry(label).or_insert(dest);
-                prose_lines.push("");
+                prose_lines.extend(std::iter::repeat_n("", consumed));
+                line_idx = cur_idx.saturating_add(consumed);
                 continue;
             }
         }
@@ -1921,150 +1967,2133 @@ fn parse_inline_html_tag_end(s: &str, lt_idx: usize) -> Option<usize> {
     Some(lt_idx + close + 1)
 }
 
-/// Common XML/HTML4/HTML5 single-codepoint named character references used in Markdown
-/// documents (GFM §6.2), kept strictly sorted by ASCII name for deterministic binary search.
-const NAMED_HTML_ENTITIES: &[(&str, char)] = &[
-    ("AElig", 'Æ'),
-    ("AMP", '&'),
-    ("Aacute", 'Á'),
-    ("Acirc", 'Â'),
-    ("Agrave", 'À'),
-    ("Aring", 'Å'),
-    ("Atilde", 'Ã'),
-    ("Auml", 'Ä'),
-    ("COPY", '©'),
-    ("Ccedil", 'Ç'),
-    ("Eacute", 'É'),
-    ("Ecirc", 'Ê'),
-    ("Egrave", 'È'),
-    ("Euml", 'Ë'),
-    ("GT", '>'),
-    ("Hat", '^'),
-    ("Iacute", 'Í'),
-    ("Icirc", 'Î'),
-    ("Igrave", 'Ì'),
-    ("Iuml", 'Ï'),
-    ("LT", '<'),
-    ("Ntilde", 'Ñ'),
-    ("Oacute", 'Ó'),
-    ("Ocirc", 'Ô'),
-    ("Ograve", 'Ò'),
-    ("Oslash", 'Ø'),
-    ("Otilde", 'Õ'),
-    ("Ouml", 'Ö'),
-    ("QUOT", '"'),
-    ("REG", '®'),
-    ("Tab", '\t'),
-    ("Uacute", 'Ú'),
-    ("Ucirc", 'Û'),
-    ("Ugrave", 'Ù'),
-    ("Uuml", 'Ü'),
-    ("Yacute", 'Ý'),
-    ("aacute", 'á'),
-    ("acirc", 'â'),
-    ("aelig", 'æ'),
-    ("agrave", 'à'),
-    ("amp", '&'),
-    ("apos", '\''),
-    ("approx", '≈'),
-    ("aring", 'å'),
-    ("ast", '*'),
-    ("atilde", 'ã'),
-    ("auml", 'ä'),
-    ("bsol", '\\'),
-    ("bull", '•'),
-    ("ccedil", 'ç'),
-    ("cent", '¢'),
-    ("colon", ':'),
-    ("comma", ','),
-    ("commat", '@'),
-    ("copy", '©'),
-    ("darr", '↓'),
-    ("deg", '°'),
-    ("divide", '÷'),
-    ("dollar", '$'),
-    ("eacute", 'é'),
-    ("ecirc", 'ê'),
-    ("egrave", 'è'),
-    ("emsp", '\u{2003}'),
-    ("ensp", '\u{2002}'),
-    ("equals", '='),
-    ("euml", 'ë'),
-    ("euro", '€'),
-    ("excl", '!'),
-    ("frac12", '½'),
-    ("frac14", '¼'),
-    ("frac34", '¾'),
-    ("ge", '≥'),
-    ("grave", '`'),
-    ("gt", '>'),
-    ("harr", '↔'),
-    ("hellip", '…'),
-    ("iacute", 'í'),
-    ("icirc", 'î'),
-    ("iexcl", '¡'),
-    ("igrave", 'ì'),
-    ("infin", '∞'),
-    ("iquest", '¿'),
-    ("iuml", 'ï'),
-    ("laquo", '«'),
-    ("larr", '←'),
-    ("lcub", '{'),
-    ("ldquo", '“'),
-    ("le", '≤'),
-    ("lowbar", '_'),
-    ("lpar", '('),
-    ("lsqb", '['),
-    ("lsquo", '‘'),
-    ("lt", '<'),
-    ("mdash", '—'),
-    ("middot", '·'),
-    ("minus", '−'),
-    ("nbsp", '\u{00A0}'),
-    ("ndash", '–'),
-    ("ne", '≠'),
-    ("not", '¬'),
-    ("ntilde", 'ñ'),
-    ("num", '#'),
-    ("oacute", 'ó'),
-    ("ocirc", 'ô'),
-    ("ograve", 'ò'),
-    ("oslash", 'ø'),
-    ("otilde", 'õ'),
-    ("ouml", 'ö'),
-    ("para", '¶'),
-    ("percnt", '%'),
-    ("period", '.'),
-    ("plus", '+'),
-    ("plusmn", '±'),
-    ("pound", '£'),
-    ("quest", '?'),
-    ("quot", '"'),
-    ("raquo", '»'),
-    ("rarr", '→'),
-    ("rcub", '}'),
-    ("rdquo", '”'),
-    ("reg", '®'),
-    ("rpar", ')'),
-    ("rsqb", ']'),
-    ("rsquo", '’'),
-    ("sect", '§'),
-    ("semi", ';'),
-    ("sol", '/'),
-    ("szlig", 'ß'),
-    ("thinsp", '\u{2009}'),
-    ("tilde", '˜'),
-    ("times", '×'),
-    ("trade", '™'),
-    ("uacute", 'ú'),
-    ("uarr", '↑'),
-    ("ucirc", 'û'),
-    ("ugrave", 'ù'),
-    ("uuml", 'ü'),
-    ("verbar", '|'),
-    ("yacute", 'ý'),
-    ("yen", '¥'),
-    ("yuml", 'ÿ'),
+/// Complete WHATWG HTML5 semicolon-terminated named character reference table (GFM §6.2,
+/// 2,125 entries including multi-codepoint sequences), strictly sorted by ASCII name for
+/// deterministic binary search.
+const NAMED_HTML_ENTITIES: &[(&str, &str)] = &[
+    ("AElig", "\u{00C6}"),
+    ("AMP", "&"),
+    ("Aacute", "\u{00C1}"),
+    ("Abreve", "\u{0102}"),
+    ("Acirc", "\u{00C2}"),
+    ("Acy", "\u{0410}"),
+    ("Afr", "\u{1D504}"),
+    ("Agrave", "\u{00C0}"),
+    ("Alpha", "\u{0391}"),
+    ("Amacr", "\u{0100}"),
+    ("And", "\u{2A53}"),
+    ("Aogon", "\u{0104}"),
+    ("Aopf", "\u{1D538}"),
+    ("ApplyFunction", "\u{2061}"),
+    ("Aring", "\u{00C5}"),
+    ("Ascr", "\u{1D49C}"),
+    ("Assign", "\u{2254}"),
+    ("Atilde", "\u{00C3}"),
+    ("Auml", "\u{00C4}"),
+    ("Backslash", "\u{2216}"),
+    ("Barv", "\u{2AE7}"),
+    ("Barwed", "\u{2306}"),
+    ("Bcy", "\u{0411}"),
+    ("Because", "\u{2235}"),
+    ("Bernoullis", "\u{212C}"),
+    ("Beta", "\u{0392}"),
+    ("Bfr", "\u{1D505}"),
+    ("Bopf", "\u{1D539}"),
+    ("Breve", "\u{02D8}"),
+    ("Bscr", "\u{212C}"),
+    ("Bumpeq", "\u{224E}"),
+    ("CHcy", "\u{0427}"),
+    ("COPY", "\u{00A9}"),
+    ("Cacute", "\u{0106}"),
+    ("Cap", "\u{22D2}"),
+    ("CapitalDifferentialD", "\u{2145}"),
+    ("Cayleys", "\u{212D}"),
+    ("Ccaron", "\u{010C}"),
+    ("Ccedil", "\u{00C7}"),
+    ("Ccirc", "\u{0108}"),
+    ("Cconint", "\u{2230}"),
+    ("Cdot", "\u{010A}"),
+    ("Cedilla", "\u{00B8}"),
+    ("CenterDot", "\u{00B7}"),
+    ("Cfr", "\u{212D}"),
+    ("Chi", "\u{03A7}"),
+    ("CircleDot", "\u{2299}"),
+    ("CircleMinus", "\u{2296}"),
+    ("CirclePlus", "\u{2295}"),
+    ("CircleTimes", "\u{2297}"),
+    ("ClockwiseContourIntegral", "\u{2232}"),
+    ("CloseCurlyDoubleQuote", "\u{201D}"),
+    ("CloseCurlyQuote", "\u{2019}"),
+    ("Colon", "\u{2237}"),
+    ("Colone", "\u{2A74}"),
+    ("Congruent", "\u{2261}"),
+    ("Conint", "\u{222F}"),
+    ("ContourIntegral", "\u{222E}"),
+    ("Copf", "\u{2102}"),
+    ("Coproduct", "\u{2210}"),
+    ("CounterClockwiseContourIntegral", "\u{2233}"),
+    ("Cross", "\u{2A2F}"),
+    ("Cscr", "\u{1D49E}"),
+    ("Cup", "\u{22D3}"),
+    ("CupCap", "\u{224D}"),
+    ("DD", "\u{2145}"),
+    ("DDotrahd", "\u{2911}"),
+    ("DJcy", "\u{0402}"),
+    ("DScy", "\u{0405}"),
+    ("DZcy", "\u{040F}"),
+    ("Dagger", "\u{2021}"),
+    ("Darr", "\u{21A1}"),
+    ("Dashv", "\u{2AE4}"),
+    ("Dcaron", "\u{010E}"),
+    ("Dcy", "\u{0414}"),
+    ("Del", "\u{2207}"),
+    ("Delta", "\u{0394}"),
+    ("Dfr", "\u{1D507}"),
+    ("DiacriticalAcute", "\u{00B4}"),
+    ("DiacriticalDot", "\u{02D9}"),
+    ("DiacriticalDoubleAcute", "\u{02DD}"),
+    ("DiacriticalGrave", "`"),
+    ("DiacriticalTilde", "\u{02DC}"),
+    ("Diamond", "\u{22C4}"),
+    ("DifferentialD", "\u{2146}"),
+    ("Dopf", "\u{1D53B}"),
+    ("Dot", "\u{00A8}"),
+    ("DotDot", "\u{20DC}"),
+    ("DotEqual", "\u{2250}"),
+    ("DoubleContourIntegral", "\u{222F}"),
+    ("DoubleDot", "\u{00A8}"),
+    ("DoubleDownArrow", "\u{21D3}"),
+    ("DoubleLeftArrow", "\u{21D0}"),
+    ("DoubleLeftRightArrow", "\u{21D4}"),
+    ("DoubleLeftTee", "\u{2AE4}"),
+    ("DoubleLongLeftArrow", "\u{27F8}"),
+    ("DoubleLongLeftRightArrow", "\u{27FA}"),
+    ("DoubleLongRightArrow", "\u{27F9}"),
+    ("DoubleRightArrow", "\u{21D2}"),
+    ("DoubleRightTee", "\u{22A8}"),
+    ("DoubleUpArrow", "\u{21D1}"),
+    ("DoubleUpDownArrow", "\u{21D5}"),
+    ("DoubleVerticalBar", "\u{2225}"),
+    ("DownArrow", "\u{2193}"),
+    ("DownArrowBar", "\u{2913}"),
+    ("DownArrowUpArrow", "\u{21F5}"),
+    ("DownBreve", "\u{0311}"),
+    ("DownLeftRightVector", "\u{2950}"),
+    ("DownLeftTeeVector", "\u{295E}"),
+    ("DownLeftVector", "\u{21BD}"),
+    ("DownLeftVectorBar", "\u{2956}"),
+    ("DownRightTeeVector", "\u{295F}"),
+    ("DownRightVector", "\u{21C1}"),
+    ("DownRightVectorBar", "\u{2957}"),
+    ("DownTee", "\u{22A4}"),
+    ("DownTeeArrow", "\u{21A7}"),
+    ("Downarrow", "\u{21D3}"),
+    ("Dscr", "\u{1D49F}"),
+    ("Dstrok", "\u{0110}"),
+    ("ENG", "\u{014A}"),
+    ("ETH", "\u{00D0}"),
+    ("Eacute", "\u{00C9}"),
+    ("Ecaron", "\u{011A}"),
+    ("Ecirc", "\u{00CA}"),
+    ("Ecy", "\u{042D}"),
+    ("Edot", "\u{0116}"),
+    ("Efr", "\u{1D508}"),
+    ("Egrave", "\u{00C8}"),
+    ("Element", "\u{2208}"),
+    ("Emacr", "\u{0112}"),
+    ("EmptySmallSquare", "\u{25FB}"),
+    ("EmptyVerySmallSquare", "\u{25AB}"),
+    ("Eogon", "\u{0118}"),
+    ("Eopf", "\u{1D53C}"),
+    ("Epsilon", "\u{0395}"),
+    ("Equal", "\u{2A75}"),
+    ("EqualTilde", "\u{2242}"),
+    ("Equilibrium", "\u{21CC}"),
+    ("Escr", "\u{2130}"),
+    ("Esim", "\u{2A73}"),
+    ("Eta", "\u{0397}"),
+    ("Euml", "\u{00CB}"),
+    ("Exists", "\u{2203}"),
+    ("ExponentialE", "\u{2147}"),
+    ("Fcy", "\u{0424}"),
+    ("Ffr", "\u{1D509}"),
+    ("FilledSmallSquare", "\u{25FC}"),
+    ("FilledVerySmallSquare", "\u{25AA}"),
+    ("Fopf", "\u{1D53D}"),
+    ("ForAll", "\u{2200}"),
+    ("Fouriertrf", "\u{2131}"),
+    ("Fscr", "\u{2131}"),
+    ("GJcy", "\u{0403}"),
+    ("GT", ">"),
+    ("Gamma", "\u{0393}"),
+    ("Gammad", "\u{03DC}"),
+    ("Gbreve", "\u{011E}"),
+    ("Gcedil", "\u{0122}"),
+    ("Gcirc", "\u{011C}"),
+    ("Gcy", "\u{0413}"),
+    ("Gdot", "\u{0120}"),
+    ("Gfr", "\u{1D50A}"),
+    ("Gg", "\u{22D9}"),
+    ("Gopf", "\u{1D53E}"),
+    ("GreaterEqual", "\u{2265}"),
+    ("GreaterEqualLess", "\u{22DB}"),
+    ("GreaterFullEqual", "\u{2267}"),
+    ("GreaterGreater", "\u{2AA2}"),
+    ("GreaterLess", "\u{2277}"),
+    ("GreaterSlantEqual", "\u{2A7E}"),
+    ("GreaterTilde", "\u{2273}"),
+    ("Gscr", "\u{1D4A2}"),
+    ("Gt", "\u{226B}"),
+    ("HARDcy", "\u{042A}"),
+    ("Hacek", "\u{02C7}"),
+    ("Hat", "^"),
+    ("Hcirc", "\u{0124}"),
+    ("Hfr", "\u{210C}"),
+    ("HilbertSpace", "\u{210B}"),
+    ("Hopf", "\u{210D}"),
+    ("HorizontalLine", "\u{2500}"),
+    ("Hscr", "\u{210B}"),
+    ("Hstrok", "\u{0126}"),
+    ("HumpDownHump", "\u{224E}"),
+    ("HumpEqual", "\u{224F}"),
+    ("IEcy", "\u{0415}"),
+    ("IJlig", "\u{0132}"),
+    ("IOcy", "\u{0401}"),
+    ("Iacute", "\u{00CD}"),
+    ("Icirc", "\u{00CE}"),
+    ("Icy", "\u{0418}"),
+    ("Idot", "\u{0130}"),
+    ("Ifr", "\u{2111}"),
+    ("Igrave", "\u{00CC}"),
+    ("Im", "\u{2111}"),
+    ("Imacr", "\u{012A}"),
+    ("ImaginaryI", "\u{2148}"),
+    ("Implies", "\u{21D2}"),
+    ("Int", "\u{222C}"),
+    ("Integral", "\u{222B}"),
+    ("Intersection", "\u{22C2}"),
+    ("InvisibleComma", "\u{2063}"),
+    ("InvisibleTimes", "\u{2062}"),
+    ("Iogon", "\u{012E}"),
+    ("Iopf", "\u{1D540}"),
+    ("Iota", "\u{0399}"),
+    ("Iscr", "\u{2110}"),
+    ("Itilde", "\u{0128}"),
+    ("Iukcy", "\u{0406}"),
+    ("Iuml", "\u{00CF}"),
+    ("Jcirc", "\u{0134}"),
+    ("Jcy", "\u{0419}"),
+    ("Jfr", "\u{1D50D}"),
+    ("Jopf", "\u{1D541}"),
+    ("Jscr", "\u{1D4A5}"),
+    ("Jsercy", "\u{0408}"),
+    ("Jukcy", "\u{0404}"),
+    ("KHcy", "\u{0425}"),
+    ("KJcy", "\u{040C}"),
+    ("Kappa", "\u{039A}"),
+    ("Kcedil", "\u{0136}"),
+    ("Kcy", "\u{041A}"),
+    ("Kfr", "\u{1D50E}"),
+    ("Kopf", "\u{1D542}"),
+    ("Kscr", "\u{1D4A6}"),
+    ("LJcy", "\u{0409}"),
+    ("LT", "<"),
+    ("Lacute", "\u{0139}"),
+    ("Lambda", "\u{039B}"),
+    ("Lang", "\u{27EA}"),
+    ("Laplacetrf", "\u{2112}"),
+    ("Larr", "\u{219E}"),
+    ("Lcaron", "\u{013D}"),
+    ("Lcedil", "\u{013B}"),
+    ("Lcy", "\u{041B}"),
+    ("LeftAngleBracket", "\u{27E8}"),
+    ("LeftArrow", "\u{2190}"),
+    ("LeftArrowBar", "\u{21E4}"),
+    ("LeftArrowRightArrow", "\u{21C6}"),
+    ("LeftCeiling", "\u{2308}"),
+    ("LeftDoubleBracket", "\u{27E6}"),
+    ("LeftDownTeeVector", "\u{2961}"),
+    ("LeftDownVector", "\u{21C3}"),
+    ("LeftDownVectorBar", "\u{2959}"),
+    ("LeftFloor", "\u{230A}"),
+    ("LeftRightArrow", "\u{2194}"),
+    ("LeftRightVector", "\u{294E}"),
+    ("LeftTee", "\u{22A3}"),
+    ("LeftTeeArrow", "\u{21A4}"),
+    ("LeftTeeVector", "\u{295A}"),
+    ("LeftTriangle", "\u{22B2}"),
+    ("LeftTriangleBar", "\u{29CF}"),
+    ("LeftTriangleEqual", "\u{22B4}"),
+    ("LeftUpDownVector", "\u{2951}"),
+    ("LeftUpTeeVector", "\u{2960}"),
+    ("LeftUpVector", "\u{21BF}"),
+    ("LeftUpVectorBar", "\u{2958}"),
+    ("LeftVector", "\u{21BC}"),
+    ("LeftVectorBar", "\u{2952}"),
+    ("Leftarrow", "\u{21D0}"),
+    ("Leftrightarrow", "\u{21D4}"),
+    ("LessEqualGreater", "\u{22DA}"),
+    ("LessFullEqual", "\u{2266}"),
+    ("LessGreater", "\u{2276}"),
+    ("LessLess", "\u{2AA1}"),
+    ("LessSlantEqual", "\u{2A7D}"),
+    ("LessTilde", "\u{2272}"),
+    ("Lfr", "\u{1D50F}"),
+    ("Ll", "\u{22D8}"),
+    ("Lleftarrow", "\u{21DA}"),
+    ("Lmidot", "\u{013F}"),
+    ("LongLeftArrow", "\u{27F5}"),
+    ("LongLeftRightArrow", "\u{27F7}"),
+    ("LongRightArrow", "\u{27F6}"),
+    ("Longleftarrow", "\u{27F8}"),
+    ("Longleftrightarrow", "\u{27FA}"),
+    ("Longrightarrow", "\u{27F9}"),
+    ("Lopf", "\u{1D543}"),
+    ("LowerLeftArrow", "\u{2199}"),
+    ("LowerRightArrow", "\u{2198}"),
+    ("Lscr", "\u{2112}"),
+    ("Lsh", "\u{21B0}"),
+    ("Lstrok", "\u{0141}"),
+    ("Lt", "\u{226A}"),
+    ("Map", "\u{2905}"),
+    ("Mcy", "\u{041C}"),
+    ("MediumSpace", "\u{205F}"),
+    ("Mellintrf", "\u{2133}"),
+    ("Mfr", "\u{1D510}"),
+    ("MinusPlus", "\u{2213}"),
+    ("Mopf", "\u{1D544}"),
+    ("Mscr", "\u{2133}"),
+    ("Mu", "\u{039C}"),
+    ("NJcy", "\u{040A}"),
+    ("Nacute", "\u{0143}"),
+    ("Ncaron", "\u{0147}"),
+    ("Ncedil", "\u{0145}"),
+    ("Ncy", "\u{041D}"),
+    ("NegativeMediumSpace", "\u{200B}"),
+    ("NegativeThickSpace", "\u{200B}"),
+    ("NegativeThinSpace", "\u{200B}"),
+    ("NegativeVeryThinSpace", "\u{200B}"),
+    ("NestedGreaterGreater", "\u{226B}"),
+    ("NestedLessLess", "\u{226A}"),
+    ("NewLine", "\n"),
+    ("Nfr", "\u{1D511}"),
+    ("NoBreak", "\u{2060}"),
+    ("NonBreakingSpace", "\u{00A0}"),
+    ("Nopf", "\u{2115}"),
+    ("Not", "\u{2AEC}"),
+    ("NotCongruent", "\u{2262}"),
+    ("NotCupCap", "\u{226D}"),
+    ("NotDoubleVerticalBar", "\u{2226}"),
+    ("NotElement", "\u{2209}"),
+    ("NotEqual", "\u{2260}"),
+    ("NotEqualTilde", "\u{2242}\u{0338}"),
+    ("NotExists", "\u{2204}"),
+    ("NotGreater", "\u{226F}"),
+    ("NotGreaterEqual", "\u{2271}"),
+    ("NotGreaterFullEqual", "\u{2267}\u{0338}"),
+    ("NotGreaterGreater", "\u{226B}\u{0338}"),
+    ("NotGreaterLess", "\u{2279}"),
+    ("NotGreaterSlantEqual", "\u{2A7E}\u{0338}"),
+    ("NotGreaterTilde", "\u{2275}"),
+    ("NotHumpDownHump", "\u{224E}\u{0338}"),
+    ("NotHumpEqual", "\u{224F}\u{0338}"),
+    ("NotLeftTriangle", "\u{22EA}"),
+    ("NotLeftTriangleBar", "\u{29CF}\u{0338}"),
+    ("NotLeftTriangleEqual", "\u{22EC}"),
+    ("NotLess", "\u{226E}"),
+    ("NotLessEqual", "\u{2270}"),
+    ("NotLessGreater", "\u{2278}"),
+    ("NotLessLess", "\u{226A}\u{0338}"),
+    ("NotLessSlantEqual", "\u{2A7D}\u{0338}"),
+    ("NotLessTilde", "\u{2274}"),
+    ("NotNestedGreaterGreater", "\u{2AA2}\u{0338}"),
+    ("NotNestedLessLess", "\u{2AA1}\u{0338}"),
+    ("NotPrecedes", "\u{2280}"),
+    ("NotPrecedesEqual", "\u{2AAF}\u{0338}"),
+    ("NotPrecedesSlantEqual", "\u{22E0}"),
+    ("NotReverseElement", "\u{220C}"),
+    ("NotRightTriangle", "\u{22EB}"),
+    ("NotRightTriangleBar", "\u{29D0}\u{0338}"),
+    ("NotRightTriangleEqual", "\u{22ED}"),
+    ("NotSquareSubset", "\u{228F}\u{0338}"),
+    ("NotSquareSubsetEqual", "\u{22E2}"),
+    ("NotSquareSuperset", "\u{2290}\u{0338}"),
+    ("NotSquareSupersetEqual", "\u{22E3}"),
+    ("NotSubset", "\u{2282}\u{20D2}"),
+    ("NotSubsetEqual", "\u{2288}"),
+    ("NotSucceeds", "\u{2281}"),
+    ("NotSucceedsEqual", "\u{2AB0}\u{0338}"),
+    ("NotSucceedsSlantEqual", "\u{22E1}"),
+    ("NotSucceedsTilde", "\u{227F}\u{0338}"),
+    ("NotSuperset", "\u{2283}\u{20D2}"),
+    ("NotSupersetEqual", "\u{2289}"),
+    ("NotTilde", "\u{2241}"),
+    ("NotTildeEqual", "\u{2244}"),
+    ("NotTildeFullEqual", "\u{2247}"),
+    ("NotTildeTilde", "\u{2249}"),
+    ("NotVerticalBar", "\u{2224}"),
+    ("Nscr", "\u{1D4A9}"),
+    ("Ntilde", "\u{00D1}"),
+    ("Nu", "\u{039D}"),
+    ("OElig", "\u{0152}"),
+    ("Oacute", "\u{00D3}"),
+    ("Ocirc", "\u{00D4}"),
+    ("Ocy", "\u{041E}"),
+    ("Odblac", "\u{0150}"),
+    ("Ofr", "\u{1D512}"),
+    ("Ograve", "\u{00D2}"),
+    ("Omacr", "\u{014C}"),
+    ("Omega", "\u{03A9}"),
+    ("Omicron", "\u{039F}"),
+    ("Oopf", "\u{1D546}"),
+    ("OpenCurlyDoubleQuote", "\u{201C}"),
+    ("OpenCurlyQuote", "\u{2018}"),
+    ("Or", "\u{2A54}"),
+    ("Oscr", "\u{1D4AA}"),
+    ("Oslash", "\u{00D8}"),
+    ("Otilde", "\u{00D5}"),
+    ("Otimes", "\u{2A37}"),
+    ("Ouml", "\u{00D6}"),
+    ("OverBar", "\u{203E}"),
+    ("OverBrace", "\u{23DE}"),
+    ("OverBracket", "\u{23B4}"),
+    ("OverParenthesis", "\u{23DC}"),
+    ("PartialD", "\u{2202}"),
+    ("Pcy", "\u{041F}"),
+    ("Pfr", "\u{1D513}"),
+    ("Phi", "\u{03A6}"),
+    ("Pi", "\u{03A0}"),
+    ("PlusMinus", "\u{00B1}"),
+    ("Poincareplane", "\u{210C}"),
+    ("Popf", "\u{2119}"),
+    ("Pr", "\u{2ABB}"),
+    ("Precedes", "\u{227A}"),
+    ("PrecedesEqual", "\u{2AAF}"),
+    ("PrecedesSlantEqual", "\u{227C}"),
+    ("PrecedesTilde", "\u{227E}"),
+    ("Prime", "\u{2033}"),
+    ("Product", "\u{220F}"),
+    ("Proportion", "\u{2237}"),
+    ("Proportional", "\u{221D}"),
+    ("Pscr", "\u{1D4AB}"),
+    ("Psi", "\u{03A8}"),
+    ("QUOT", "\""),
+    ("Qfr", "\u{1D514}"),
+    ("Qopf", "\u{211A}"),
+    ("Qscr", "\u{1D4AC}"),
+    ("RBarr", "\u{2910}"),
+    ("REG", "\u{00AE}"),
+    ("Racute", "\u{0154}"),
+    ("Rang", "\u{27EB}"),
+    ("Rarr", "\u{21A0}"),
+    ("Rarrtl", "\u{2916}"),
+    ("Rcaron", "\u{0158}"),
+    ("Rcedil", "\u{0156}"),
+    ("Rcy", "\u{0420}"),
+    ("Re", "\u{211C}"),
+    ("ReverseElement", "\u{220B}"),
+    ("ReverseEquilibrium", "\u{21CB}"),
+    ("ReverseUpEquilibrium", "\u{296F}"),
+    ("Rfr", "\u{211C}"),
+    ("Rho", "\u{03A1}"),
+    ("RightAngleBracket", "\u{27E9}"),
+    ("RightArrow", "\u{2192}"),
+    ("RightArrowBar", "\u{21E5}"),
+    ("RightArrowLeftArrow", "\u{21C4}"),
+    ("RightCeiling", "\u{2309}"),
+    ("RightDoubleBracket", "\u{27E7}"),
+    ("RightDownTeeVector", "\u{295D}"),
+    ("RightDownVector", "\u{21C2}"),
+    ("RightDownVectorBar", "\u{2955}"),
+    ("RightFloor", "\u{230B}"),
+    ("RightTee", "\u{22A2}"),
+    ("RightTeeArrow", "\u{21A6}"),
+    ("RightTeeVector", "\u{295B}"),
+    ("RightTriangle", "\u{22B3}"),
+    ("RightTriangleBar", "\u{29D0}"),
+    ("RightTriangleEqual", "\u{22B5}"),
+    ("RightUpDownVector", "\u{294F}"),
+    ("RightUpTeeVector", "\u{295C}"),
+    ("RightUpVector", "\u{21BE}"),
+    ("RightUpVectorBar", "\u{2954}"),
+    ("RightVector", "\u{21C0}"),
+    ("RightVectorBar", "\u{2953}"),
+    ("Rightarrow", "\u{21D2}"),
+    ("Ropf", "\u{211D}"),
+    ("RoundImplies", "\u{2970}"),
+    ("Rrightarrow", "\u{21DB}"),
+    ("Rscr", "\u{211B}"),
+    ("Rsh", "\u{21B1}"),
+    ("RuleDelayed", "\u{29F4}"),
+    ("SHCHcy", "\u{0429}"),
+    ("SHcy", "\u{0428}"),
+    ("SOFTcy", "\u{042C}"),
+    ("Sacute", "\u{015A}"),
+    ("Sc", "\u{2ABC}"),
+    ("Scaron", "\u{0160}"),
+    ("Scedil", "\u{015E}"),
+    ("Scirc", "\u{015C}"),
+    ("Scy", "\u{0421}"),
+    ("Sfr", "\u{1D516}"),
+    ("ShortDownArrow", "\u{2193}"),
+    ("ShortLeftArrow", "\u{2190}"),
+    ("ShortRightArrow", "\u{2192}"),
+    ("ShortUpArrow", "\u{2191}"),
+    ("Sigma", "\u{03A3}"),
+    ("SmallCircle", "\u{2218}"),
+    ("Sopf", "\u{1D54A}"),
+    ("Sqrt", "\u{221A}"),
+    ("Square", "\u{25A1}"),
+    ("SquareIntersection", "\u{2293}"),
+    ("SquareSubset", "\u{228F}"),
+    ("SquareSubsetEqual", "\u{2291}"),
+    ("SquareSuperset", "\u{2290}"),
+    ("SquareSupersetEqual", "\u{2292}"),
+    ("SquareUnion", "\u{2294}"),
+    ("Sscr", "\u{1D4AE}"),
+    ("Star", "\u{22C6}"),
+    ("Sub", "\u{22D0}"),
+    ("Subset", "\u{22D0}"),
+    ("SubsetEqual", "\u{2286}"),
+    ("Succeeds", "\u{227B}"),
+    ("SucceedsEqual", "\u{2AB0}"),
+    ("SucceedsSlantEqual", "\u{227D}"),
+    ("SucceedsTilde", "\u{227F}"),
+    ("SuchThat", "\u{220B}"),
+    ("Sum", "\u{2211}"),
+    ("Sup", "\u{22D1}"),
+    ("Superset", "\u{2283}"),
+    ("SupersetEqual", "\u{2287}"),
+    ("Supset", "\u{22D1}"),
+    ("THORN", "\u{00DE}"),
+    ("TRADE", "\u{2122}"),
+    ("TSHcy", "\u{040B}"),
+    ("TScy", "\u{0426}"),
+    ("Tab", "\t"),
+    ("Tau", "\u{03A4}"),
+    ("Tcaron", "\u{0164}"),
+    ("Tcedil", "\u{0162}"),
+    ("Tcy", "\u{0422}"),
+    ("Tfr", "\u{1D517}"),
+    ("Therefore", "\u{2234}"),
+    ("Theta", "\u{0398}"),
+    ("ThickSpace", "\u{205F}\u{200A}"),
+    ("ThinSpace", "\u{2009}"),
+    ("Tilde", "\u{223C}"),
+    ("TildeEqual", "\u{2243}"),
+    ("TildeFullEqual", "\u{2245}"),
+    ("TildeTilde", "\u{2248}"),
+    ("Topf", "\u{1D54B}"),
+    ("TripleDot", "\u{20DB}"),
+    ("Tscr", "\u{1D4AF}"),
+    ("Tstrok", "\u{0166}"),
+    ("Uacute", "\u{00DA}"),
+    ("Uarr", "\u{219F}"),
+    ("Uarrocir", "\u{2949}"),
+    ("Ubrcy", "\u{040E}"),
+    ("Ubreve", "\u{016C}"),
+    ("Ucirc", "\u{00DB}"),
+    ("Ucy", "\u{0423}"),
+    ("Udblac", "\u{0170}"),
+    ("Ufr", "\u{1D518}"),
+    ("Ugrave", "\u{00D9}"),
+    ("Umacr", "\u{016A}"),
+    ("UnderBar", "_"),
+    ("UnderBrace", "\u{23DF}"),
+    ("UnderBracket", "\u{23B5}"),
+    ("UnderParenthesis", "\u{23DD}"),
+    ("Union", "\u{22C3}"),
+    ("UnionPlus", "\u{228E}"),
+    ("Uogon", "\u{0172}"),
+    ("Uopf", "\u{1D54C}"),
+    ("UpArrow", "\u{2191}"),
+    ("UpArrowBar", "\u{2912}"),
+    ("UpArrowDownArrow", "\u{21C5}"),
+    ("UpDownArrow", "\u{2195}"),
+    ("UpEquilibrium", "\u{296E}"),
+    ("UpTee", "\u{22A5}"),
+    ("UpTeeArrow", "\u{21A5}"),
+    ("Uparrow", "\u{21D1}"),
+    ("Updownarrow", "\u{21D5}"),
+    ("UpperLeftArrow", "\u{2196}"),
+    ("UpperRightArrow", "\u{2197}"),
+    ("Upsi", "\u{03D2}"),
+    ("Upsilon", "\u{03A5}"),
+    ("Uring", "\u{016E}"),
+    ("Uscr", "\u{1D4B0}"),
+    ("Utilde", "\u{0168}"),
+    ("Uuml", "\u{00DC}"),
+    ("VDash", "\u{22AB}"),
+    ("Vbar", "\u{2AEB}"),
+    ("Vcy", "\u{0412}"),
+    ("Vdash", "\u{22A9}"),
+    ("Vdashl", "\u{2AE6}"),
+    ("Vee", "\u{22C1}"),
+    ("Verbar", "\u{2016}"),
+    ("Vert", "\u{2016}"),
+    ("VerticalBar", "\u{2223}"),
+    ("VerticalLine", "|"),
+    ("VerticalSeparator", "\u{2758}"),
+    ("VerticalTilde", "\u{2240}"),
+    ("VeryThinSpace", "\u{200A}"),
+    ("Vfr", "\u{1D519}"),
+    ("Vopf", "\u{1D54D}"),
+    ("Vscr", "\u{1D4B1}"),
+    ("Vvdash", "\u{22AA}"),
+    ("Wcirc", "\u{0174}"),
+    ("Wedge", "\u{22C0}"),
+    ("Wfr", "\u{1D51A}"),
+    ("Wopf", "\u{1D54E}"),
+    ("Wscr", "\u{1D4B2}"),
+    ("Xfr", "\u{1D51B}"),
+    ("Xi", "\u{039E}"),
+    ("Xopf", "\u{1D54F}"),
+    ("Xscr", "\u{1D4B3}"),
+    ("YAcy", "\u{042F}"),
+    ("YIcy", "\u{0407}"),
+    ("YUcy", "\u{042E}"),
+    ("Yacute", "\u{00DD}"),
+    ("Ycirc", "\u{0176}"),
+    ("Ycy", "\u{042B}"),
+    ("Yfr", "\u{1D51C}"),
+    ("Yopf", "\u{1D550}"),
+    ("Yscr", "\u{1D4B4}"),
+    ("Yuml", "\u{0178}"),
+    ("ZHcy", "\u{0416}"),
+    ("Zacute", "\u{0179}"),
+    ("Zcaron", "\u{017D}"),
+    ("Zcy", "\u{0417}"),
+    ("Zdot", "\u{017B}"),
+    ("ZeroWidthSpace", "\u{200B}"),
+    ("Zeta", "\u{0396}"),
+    ("Zfr", "\u{2128}"),
+    ("Zopf", "\u{2124}"),
+    ("Zscr", "\u{1D4B5}"),
+    ("aacute", "\u{00E1}"),
+    ("abreve", "\u{0103}"),
+    ("ac", "\u{223E}"),
+    ("acE", "\u{223E}\u{0333}"),
+    ("acd", "\u{223F}"),
+    ("acirc", "\u{00E2}"),
+    ("acute", "\u{00B4}"),
+    ("acy", "\u{0430}"),
+    ("aelig", "\u{00E6}"),
+    ("af", "\u{2061}"),
+    ("afr", "\u{1D51E}"),
+    ("agrave", "\u{00E0}"),
+    ("alefsym", "\u{2135}"),
+    ("aleph", "\u{2135}"),
+    ("alpha", "\u{03B1}"),
+    ("amacr", "\u{0101}"),
+    ("amalg", "\u{2A3F}"),
+    ("amp", "&"),
+    ("and", "\u{2227}"),
+    ("andand", "\u{2A55}"),
+    ("andd", "\u{2A5C}"),
+    ("andslope", "\u{2A58}"),
+    ("andv", "\u{2A5A}"),
+    ("ang", "\u{2220}"),
+    ("ange", "\u{29A4}"),
+    ("angle", "\u{2220}"),
+    ("angmsd", "\u{2221}"),
+    ("angmsdaa", "\u{29A8}"),
+    ("angmsdab", "\u{29A9}"),
+    ("angmsdac", "\u{29AA}"),
+    ("angmsdad", "\u{29AB}"),
+    ("angmsdae", "\u{29AC}"),
+    ("angmsdaf", "\u{29AD}"),
+    ("angmsdag", "\u{29AE}"),
+    ("angmsdah", "\u{29AF}"),
+    ("angrt", "\u{221F}"),
+    ("angrtvb", "\u{22BE}"),
+    ("angrtvbd", "\u{299D}"),
+    ("angsph", "\u{2222}"),
+    ("angst", "\u{00C5}"),
+    ("angzarr", "\u{237C}"),
+    ("aogon", "\u{0105}"),
+    ("aopf", "\u{1D552}"),
+    ("ap", "\u{2248}"),
+    ("apE", "\u{2A70}"),
+    ("apacir", "\u{2A6F}"),
+    ("ape", "\u{224A}"),
+    ("apid", "\u{224B}"),
+    ("apos", "'"),
+    ("approx", "\u{2248}"),
+    ("approxeq", "\u{224A}"),
+    ("aring", "\u{00E5}"),
+    ("ascr", "\u{1D4B6}"),
+    ("ast", "*"),
+    ("asymp", "\u{2248}"),
+    ("asympeq", "\u{224D}"),
+    ("atilde", "\u{00E3}"),
+    ("auml", "\u{00E4}"),
+    ("awconint", "\u{2233}"),
+    ("awint", "\u{2A11}"),
+    ("bNot", "\u{2AED}"),
+    ("backcong", "\u{224C}"),
+    ("backepsilon", "\u{03F6}"),
+    ("backprime", "\u{2035}"),
+    ("backsim", "\u{223D}"),
+    ("backsimeq", "\u{22CD}"),
+    ("barvee", "\u{22BD}"),
+    ("barwed", "\u{2305}"),
+    ("barwedge", "\u{2305}"),
+    ("bbrk", "\u{23B5}"),
+    ("bbrktbrk", "\u{23B6}"),
+    ("bcong", "\u{224C}"),
+    ("bcy", "\u{0431}"),
+    ("bdquo", "\u{201E}"),
+    ("becaus", "\u{2235}"),
+    ("because", "\u{2235}"),
+    ("bemptyv", "\u{29B0}"),
+    ("bepsi", "\u{03F6}"),
+    ("bernou", "\u{212C}"),
+    ("beta", "\u{03B2}"),
+    ("beth", "\u{2136}"),
+    ("between", "\u{226C}"),
+    ("bfr", "\u{1D51F}"),
+    ("bigcap", "\u{22C2}"),
+    ("bigcirc", "\u{25EF}"),
+    ("bigcup", "\u{22C3}"),
+    ("bigodot", "\u{2A00}"),
+    ("bigoplus", "\u{2A01}"),
+    ("bigotimes", "\u{2A02}"),
+    ("bigsqcup", "\u{2A06}"),
+    ("bigstar", "\u{2605}"),
+    ("bigtriangledown", "\u{25BD}"),
+    ("bigtriangleup", "\u{25B3}"),
+    ("biguplus", "\u{2A04}"),
+    ("bigvee", "\u{22C1}"),
+    ("bigwedge", "\u{22C0}"),
+    ("bkarow", "\u{290D}"),
+    ("blacklozenge", "\u{29EB}"),
+    ("blacksquare", "\u{25AA}"),
+    ("blacktriangle", "\u{25B4}"),
+    ("blacktriangledown", "\u{25BE}"),
+    ("blacktriangleleft", "\u{25C2}"),
+    ("blacktriangleright", "\u{25B8}"),
+    ("blank", "\u{2423}"),
+    ("blk12", "\u{2592}"),
+    ("blk14", "\u{2591}"),
+    ("blk34", "\u{2593}"),
+    ("block", "\u{2588}"),
+    ("bne", "=\u{20E5}"),
+    ("bnequiv", "\u{2261}\u{20E5}"),
+    ("bnot", "\u{2310}"),
+    ("bopf", "\u{1D553}"),
+    ("bot", "\u{22A5}"),
+    ("bottom", "\u{22A5}"),
+    ("bowtie", "\u{22C8}"),
+    ("boxDL", "\u{2557}"),
+    ("boxDR", "\u{2554}"),
+    ("boxDl", "\u{2556}"),
+    ("boxDr", "\u{2553}"),
+    ("boxH", "\u{2550}"),
+    ("boxHD", "\u{2566}"),
+    ("boxHU", "\u{2569}"),
+    ("boxHd", "\u{2564}"),
+    ("boxHu", "\u{2567}"),
+    ("boxUL", "\u{255D}"),
+    ("boxUR", "\u{255A}"),
+    ("boxUl", "\u{255C}"),
+    ("boxUr", "\u{2559}"),
+    ("boxV", "\u{2551}"),
+    ("boxVH", "\u{256C}"),
+    ("boxVL", "\u{2563}"),
+    ("boxVR", "\u{2560}"),
+    ("boxVh", "\u{256B}"),
+    ("boxVl", "\u{2562}"),
+    ("boxVr", "\u{255F}"),
+    ("boxbox", "\u{29C9}"),
+    ("boxdL", "\u{2555}"),
+    ("boxdR", "\u{2552}"),
+    ("boxdl", "\u{2510}"),
+    ("boxdr", "\u{250C}"),
+    ("boxh", "\u{2500}"),
+    ("boxhD", "\u{2565}"),
+    ("boxhU", "\u{2568}"),
+    ("boxhd", "\u{252C}"),
+    ("boxhu", "\u{2534}"),
+    ("boxminus", "\u{229F}"),
+    ("boxplus", "\u{229E}"),
+    ("boxtimes", "\u{22A0}"),
+    ("boxuL", "\u{255B}"),
+    ("boxuR", "\u{2558}"),
+    ("boxul", "\u{2518}"),
+    ("boxur", "\u{2514}"),
+    ("boxv", "\u{2502}"),
+    ("boxvH", "\u{256A}"),
+    ("boxvL", "\u{2561}"),
+    ("boxvR", "\u{255E}"),
+    ("boxvh", "\u{253C}"),
+    ("boxvl", "\u{2524}"),
+    ("boxvr", "\u{251C}"),
+    ("bprime", "\u{2035}"),
+    ("breve", "\u{02D8}"),
+    ("brvbar", "\u{00A6}"),
+    ("bscr", "\u{1D4B7}"),
+    ("bsemi", "\u{204F}"),
+    ("bsim", "\u{223D}"),
+    ("bsime", "\u{22CD}"),
+    ("bsol", "\\"),
+    ("bsolb", "\u{29C5}"),
+    ("bsolhsub", "\u{27C8}"),
+    ("bull", "\u{2022}"),
+    ("bullet", "\u{2022}"),
+    ("bump", "\u{224E}"),
+    ("bumpE", "\u{2AAE}"),
+    ("bumpe", "\u{224F}"),
+    ("bumpeq", "\u{224F}"),
+    ("cacute", "\u{0107}"),
+    ("cap", "\u{2229}"),
+    ("capand", "\u{2A44}"),
+    ("capbrcup", "\u{2A49}"),
+    ("capcap", "\u{2A4B}"),
+    ("capcup", "\u{2A47}"),
+    ("capdot", "\u{2A40}"),
+    ("caps", "\u{2229}\u{FE00}"),
+    ("caret", "\u{2041}"),
+    ("caron", "\u{02C7}"),
+    ("ccaps", "\u{2A4D}"),
+    ("ccaron", "\u{010D}"),
+    ("ccedil", "\u{00E7}"),
+    ("ccirc", "\u{0109}"),
+    ("ccups", "\u{2A4C}"),
+    ("ccupssm", "\u{2A50}"),
+    ("cdot", "\u{010B}"),
+    ("cedil", "\u{00B8}"),
+    ("cemptyv", "\u{29B2}"),
+    ("cent", "\u{00A2}"),
+    ("centerdot", "\u{00B7}"),
+    ("cfr", "\u{1D520}"),
+    ("chcy", "\u{0447}"),
+    ("check", "\u{2713}"),
+    ("checkmark", "\u{2713}"),
+    ("chi", "\u{03C7}"),
+    ("cir", "\u{25CB}"),
+    ("cirE", "\u{29C3}"),
+    ("circ", "\u{02C6}"),
+    ("circeq", "\u{2257}"),
+    ("circlearrowleft", "\u{21BA}"),
+    ("circlearrowright", "\u{21BB}"),
+    ("circledR", "\u{00AE}"),
+    ("circledS", "\u{24C8}"),
+    ("circledast", "\u{229B}"),
+    ("circledcirc", "\u{229A}"),
+    ("circleddash", "\u{229D}"),
+    ("cire", "\u{2257}"),
+    ("cirfnint", "\u{2A10}"),
+    ("cirmid", "\u{2AEF}"),
+    ("cirscir", "\u{29C2}"),
+    ("clubs", "\u{2663}"),
+    ("clubsuit", "\u{2663}"),
+    ("colon", ":"),
+    ("colone", "\u{2254}"),
+    ("coloneq", "\u{2254}"),
+    ("comma", ","),
+    ("commat", "@"),
+    ("comp", "\u{2201}"),
+    ("compfn", "\u{2218}"),
+    ("complement", "\u{2201}"),
+    ("complexes", "\u{2102}"),
+    ("cong", "\u{2245}"),
+    ("congdot", "\u{2A6D}"),
+    ("conint", "\u{222E}"),
+    ("copf", "\u{1D554}"),
+    ("coprod", "\u{2210}"),
+    ("copy", "\u{00A9}"),
+    ("copysr", "\u{2117}"),
+    ("crarr", "\u{21B5}"),
+    ("cross", "\u{2717}"),
+    ("cscr", "\u{1D4B8}"),
+    ("csub", "\u{2ACF}"),
+    ("csube", "\u{2AD1}"),
+    ("csup", "\u{2AD0}"),
+    ("csupe", "\u{2AD2}"),
+    ("ctdot", "\u{22EF}"),
+    ("cudarrl", "\u{2938}"),
+    ("cudarrr", "\u{2935}"),
+    ("cuepr", "\u{22DE}"),
+    ("cuesc", "\u{22DF}"),
+    ("cularr", "\u{21B6}"),
+    ("cularrp", "\u{293D}"),
+    ("cup", "\u{222A}"),
+    ("cupbrcap", "\u{2A48}"),
+    ("cupcap", "\u{2A46}"),
+    ("cupcup", "\u{2A4A}"),
+    ("cupdot", "\u{228D}"),
+    ("cupor", "\u{2A45}"),
+    ("cups", "\u{222A}\u{FE00}"),
+    ("curarr", "\u{21B7}"),
+    ("curarrm", "\u{293C}"),
+    ("curlyeqprec", "\u{22DE}"),
+    ("curlyeqsucc", "\u{22DF}"),
+    ("curlyvee", "\u{22CE}"),
+    ("curlywedge", "\u{22CF}"),
+    ("curren", "\u{00A4}"),
+    ("curvearrowleft", "\u{21B6}"),
+    ("curvearrowright", "\u{21B7}"),
+    ("cuvee", "\u{22CE}"),
+    ("cuwed", "\u{22CF}"),
+    ("cwconint", "\u{2232}"),
+    ("cwint", "\u{2231}"),
+    ("cylcty", "\u{232D}"),
+    ("dArr", "\u{21D3}"),
+    ("dHar", "\u{2965}"),
+    ("dagger", "\u{2020}"),
+    ("daleth", "\u{2138}"),
+    ("darr", "\u{2193}"),
+    ("dash", "\u{2010}"),
+    ("dashv", "\u{22A3}"),
+    ("dbkarow", "\u{290F}"),
+    ("dblac", "\u{02DD}"),
+    ("dcaron", "\u{010F}"),
+    ("dcy", "\u{0434}"),
+    ("dd", "\u{2146}"),
+    ("ddagger", "\u{2021}"),
+    ("ddarr", "\u{21CA}"),
+    ("ddotseq", "\u{2A77}"),
+    ("deg", "\u{00B0}"),
+    ("delta", "\u{03B4}"),
+    ("demptyv", "\u{29B1}"),
+    ("dfisht", "\u{297F}"),
+    ("dfr", "\u{1D521}"),
+    ("dharl", "\u{21C3}"),
+    ("dharr", "\u{21C2}"),
+    ("diam", "\u{22C4}"),
+    ("diamond", "\u{22C4}"),
+    ("diamondsuit", "\u{2666}"),
+    ("diams", "\u{2666}"),
+    ("die", "\u{00A8}"),
+    ("digamma", "\u{03DD}"),
+    ("disin", "\u{22F2}"),
+    ("div", "\u{00F7}"),
+    ("divide", "\u{00F7}"),
+    ("divideontimes", "\u{22C7}"),
+    ("divonx", "\u{22C7}"),
+    ("djcy", "\u{0452}"),
+    ("dlcorn", "\u{231E}"),
+    ("dlcrop", "\u{230D}"),
+    ("dollar", "$"),
+    ("dopf", "\u{1D555}"),
+    ("dot", "\u{02D9}"),
+    ("doteq", "\u{2250}"),
+    ("doteqdot", "\u{2251}"),
+    ("dotminus", "\u{2238}"),
+    ("dotplus", "\u{2214}"),
+    ("dotsquare", "\u{22A1}"),
+    ("doublebarwedge", "\u{2306}"),
+    ("downarrow", "\u{2193}"),
+    ("downdownarrows", "\u{21CA}"),
+    ("downharpoonleft", "\u{21C3}"),
+    ("downharpoonright", "\u{21C2}"),
+    ("drbkarow", "\u{2910}"),
+    ("drcorn", "\u{231F}"),
+    ("drcrop", "\u{230C}"),
+    ("dscr", "\u{1D4B9}"),
+    ("dscy", "\u{0455}"),
+    ("dsol", "\u{29F6}"),
+    ("dstrok", "\u{0111}"),
+    ("dtdot", "\u{22F1}"),
+    ("dtri", "\u{25BF}"),
+    ("dtrif", "\u{25BE}"),
+    ("duarr", "\u{21F5}"),
+    ("duhar", "\u{296F}"),
+    ("dwangle", "\u{29A6}"),
+    ("dzcy", "\u{045F}"),
+    ("dzigrarr", "\u{27FF}"),
+    ("eDDot", "\u{2A77}"),
+    ("eDot", "\u{2251}"),
+    ("eacute", "\u{00E9}"),
+    ("easter", "\u{2A6E}"),
+    ("ecaron", "\u{011B}"),
+    ("ecir", "\u{2256}"),
+    ("ecirc", "\u{00EA}"),
+    ("ecolon", "\u{2255}"),
+    ("ecy", "\u{044D}"),
+    ("edot", "\u{0117}"),
+    ("ee", "\u{2147}"),
+    ("efDot", "\u{2252}"),
+    ("efr", "\u{1D522}"),
+    ("eg", "\u{2A9A}"),
+    ("egrave", "\u{00E8}"),
+    ("egs", "\u{2A96}"),
+    ("egsdot", "\u{2A98}"),
+    ("el", "\u{2A99}"),
+    ("elinters", "\u{23E7}"),
+    ("ell", "\u{2113}"),
+    ("els", "\u{2A95}"),
+    ("elsdot", "\u{2A97}"),
+    ("emacr", "\u{0113}"),
+    ("empty", "\u{2205}"),
+    ("emptyset", "\u{2205}"),
+    ("emptyv", "\u{2205}"),
+    ("emsp", "\u{2003}"),
+    ("emsp13", "\u{2004}"),
+    ("emsp14", "\u{2005}"),
+    ("eng", "\u{014B}"),
+    ("ensp", "\u{2002}"),
+    ("eogon", "\u{0119}"),
+    ("eopf", "\u{1D556}"),
+    ("epar", "\u{22D5}"),
+    ("eparsl", "\u{29E3}"),
+    ("eplus", "\u{2A71}"),
+    ("epsi", "\u{03B5}"),
+    ("epsilon", "\u{03B5}"),
+    ("epsiv", "\u{03F5}"),
+    ("eqcirc", "\u{2256}"),
+    ("eqcolon", "\u{2255}"),
+    ("eqsim", "\u{2242}"),
+    ("eqslantgtr", "\u{2A96}"),
+    ("eqslantless", "\u{2A95}"),
+    ("equals", "="),
+    ("equest", "\u{225F}"),
+    ("equiv", "\u{2261}"),
+    ("equivDD", "\u{2A78}"),
+    ("eqvparsl", "\u{29E5}"),
+    ("erDot", "\u{2253}"),
+    ("erarr", "\u{2971}"),
+    ("escr", "\u{212F}"),
+    ("esdot", "\u{2250}"),
+    ("esim", "\u{2242}"),
+    ("eta", "\u{03B7}"),
+    ("eth", "\u{00F0}"),
+    ("euml", "\u{00EB}"),
+    ("euro", "\u{20AC}"),
+    ("excl", "!"),
+    ("exist", "\u{2203}"),
+    ("expectation", "\u{2130}"),
+    ("exponentiale", "\u{2147}"),
+    ("fallingdotseq", "\u{2252}"),
+    ("fcy", "\u{0444}"),
+    ("female", "\u{2640}"),
+    ("ffilig", "\u{FB03}"),
+    ("fflig", "\u{FB00}"),
+    ("ffllig", "\u{FB04}"),
+    ("ffr", "\u{1D523}"),
+    ("filig", "\u{FB01}"),
+    ("fjlig", "fj"),
+    ("flat", "\u{266D}"),
+    ("fllig", "\u{FB02}"),
+    ("fltns", "\u{25B1}"),
+    ("fnof", "\u{0192}"),
+    ("fopf", "\u{1D557}"),
+    ("forall", "\u{2200}"),
+    ("fork", "\u{22D4}"),
+    ("forkv", "\u{2AD9}"),
+    ("fpartint", "\u{2A0D}"),
+    ("frac12", "\u{00BD}"),
+    ("frac13", "\u{2153}"),
+    ("frac14", "\u{00BC}"),
+    ("frac15", "\u{2155}"),
+    ("frac16", "\u{2159}"),
+    ("frac18", "\u{215B}"),
+    ("frac23", "\u{2154}"),
+    ("frac25", "\u{2156}"),
+    ("frac34", "\u{00BE}"),
+    ("frac35", "\u{2157}"),
+    ("frac38", "\u{215C}"),
+    ("frac45", "\u{2158}"),
+    ("frac56", "\u{215A}"),
+    ("frac58", "\u{215D}"),
+    ("frac78", "\u{215E}"),
+    ("frasl", "\u{2044}"),
+    ("frown", "\u{2322}"),
+    ("fscr", "\u{1D4BB}"),
+    ("gE", "\u{2267}"),
+    ("gEl", "\u{2A8C}"),
+    ("gacute", "\u{01F5}"),
+    ("gamma", "\u{03B3}"),
+    ("gammad", "\u{03DD}"),
+    ("gap", "\u{2A86}"),
+    ("gbreve", "\u{011F}"),
+    ("gcirc", "\u{011D}"),
+    ("gcy", "\u{0433}"),
+    ("gdot", "\u{0121}"),
+    ("ge", "\u{2265}"),
+    ("gel", "\u{22DB}"),
+    ("geq", "\u{2265}"),
+    ("geqq", "\u{2267}"),
+    ("geqslant", "\u{2A7E}"),
+    ("ges", "\u{2A7E}"),
+    ("gescc", "\u{2AA9}"),
+    ("gesdot", "\u{2A80}"),
+    ("gesdoto", "\u{2A82}"),
+    ("gesdotol", "\u{2A84}"),
+    ("gesl", "\u{22DB}\u{FE00}"),
+    ("gesles", "\u{2A94}"),
+    ("gfr", "\u{1D524}"),
+    ("gg", "\u{226B}"),
+    ("ggg", "\u{22D9}"),
+    ("gimel", "\u{2137}"),
+    ("gjcy", "\u{0453}"),
+    ("gl", "\u{2277}"),
+    ("glE", "\u{2A92}"),
+    ("gla", "\u{2AA5}"),
+    ("glj", "\u{2AA4}"),
+    ("gnE", "\u{2269}"),
+    ("gnap", "\u{2A8A}"),
+    ("gnapprox", "\u{2A8A}"),
+    ("gne", "\u{2A88}"),
+    ("gneq", "\u{2A88}"),
+    ("gneqq", "\u{2269}"),
+    ("gnsim", "\u{22E7}"),
+    ("gopf", "\u{1D558}"),
+    ("grave", "`"),
+    ("gscr", "\u{210A}"),
+    ("gsim", "\u{2273}"),
+    ("gsime", "\u{2A8E}"),
+    ("gsiml", "\u{2A90}"),
+    ("gt", ">"),
+    ("gtcc", "\u{2AA7}"),
+    ("gtcir", "\u{2A7A}"),
+    ("gtdot", "\u{22D7}"),
+    ("gtlPar", "\u{2995}"),
+    ("gtquest", "\u{2A7C}"),
+    ("gtrapprox", "\u{2A86}"),
+    ("gtrarr", "\u{2978}"),
+    ("gtrdot", "\u{22D7}"),
+    ("gtreqless", "\u{22DB}"),
+    ("gtreqqless", "\u{2A8C}"),
+    ("gtrless", "\u{2277}"),
+    ("gtrsim", "\u{2273}"),
+    ("gvertneqq", "\u{2269}\u{FE00}"),
+    ("gvnE", "\u{2269}\u{FE00}"),
+    ("hArr", "\u{21D4}"),
+    ("hairsp", "\u{200A}"),
+    ("half", "\u{00BD}"),
+    ("hamilt", "\u{210B}"),
+    ("hardcy", "\u{044A}"),
+    ("harr", "\u{2194}"),
+    ("harrcir", "\u{2948}"),
+    ("harrw", "\u{21AD}"),
+    ("hbar", "\u{210F}"),
+    ("hcirc", "\u{0125}"),
+    ("hearts", "\u{2665}"),
+    ("heartsuit", "\u{2665}"),
+    ("hellip", "\u{2026}"),
+    ("hercon", "\u{22B9}"),
+    ("hfr", "\u{1D525}"),
+    ("hksearow", "\u{2925}"),
+    ("hkswarow", "\u{2926}"),
+    ("hoarr", "\u{21FF}"),
+    ("homtht", "\u{223B}"),
+    ("hookleftarrow", "\u{21A9}"),
+    ("hookrightarrow", "\u{21AA}"),
+    ("hopf", "\u{1D559}"),
+    ("horbar", "\u{2015}"),
+    ("hscr", "\u{1D4BD}"),
+    ("hslash", "\u{210F}"),
+    ("hstrok", "\u{0127}"),
+    ("hybull", "\u{2043}"),
+    ("hyphen", "\u{2010}"),
+    ("iacute", "\u{00ED}"),
+    ("ic", "\u{2063}"),
+    ("icirc", "\u{00EE}"),
+    ("icy", "\u{0438}"),
+    ("iecy", "\u{0435}"),
+    ("iexcl", "\u{00A1}"),
+    ("iff", "\u{21D4}"),
+    ("ifr", "\u{1D526}"),
+    ("igrave", "\u{00EC}"),
+    ("ii", "\u{2148}"),
+    ("iiiint", "\u{2A0C}"),
+    ("iiint", "\u{222D}"),
+    ("iinfin", "\u{29DC}"),
+    ("iiota", "\u{2129}"),
+    ("ijlig", "\u{0133}"),
+    ("imacr", "\u{012B}"),
+    ("image", "\u{2111}"),
+    ("imagline", "\u{2110}"),
+    ("imagpart", "\u{2111}"),
+    ("imath", "\u{0131}"),
+    ("imof", "\u{22B7}"),
+    ("imped", "\u{01B5}"),
+    ("in", "\u{2208}"),
+    ("incare", "\u{2105}"),
+    ("infin", "\u{221E}"),
+    ("infintie", "\u{29DD}"),
+    ("inodot", "\u{0131}"),
+    ("int", "\u{222B}"),
+    ("intcal", "\u{22BA}"),
+    ("integers", "\u{2124}"),
+    ("intercal", "\u{22BA}"),
+    ("intlarhk", "\u{2A17}"),
+    ("intprod", "\u{2A3C}"),
+    ("iocy", "\u{0451}"),
+    ("iogon", "\u{012F}"),
+    ("iopf", "\u{1D55A}"),
+    ("iota", "\u{03B9}"),
+    ("iprod", "\u{2A3C}"),
+    ("iquest", "\u{00BF}"),
+    ("iscr", "\u{1D4BE}"),
+    ("isin", "\u{2208}"),
+    ("isinE", "\u{22F9}"),
+    ("isindot", "\u{22F5}"),
+    ("isins", "\u{22F4}"),
+    ("isinsv", "\u{22F3}"),
+    ("isinv", "\u{2208}"),
+    ("it", "\u{2062}"),
+    ("itilde", "\u{0129}"),
+    ("iukcy", "\u{0456}"),
+    ("iuml", "\u{00EF}"),
+    ("jcirc", "\u{0135}"),
+    ("jcy", "\u{0439}"),
+    ("jfr", "\u{1D527}"),
+    ("jmath", "\u{0237}"),
+    ("jopf", "\u{1D55B}"),
+    ("jscr", "\u{1D4BF}"),
+    ("jsercy", "\u{0458}"),
+    ("jukcy", "\u{0454}"),
+    ("kappa", "\u{03BA}"),
+    ("kappav", "\u{03F0}"),
+    ("kcedil", "\u{0137}"),
+    ("kcy", "\u{043A}"),
+    ("kfr", "\u{1D528}"),
+    ("kgreen", "\u{0138}"),
+    ("khcy", "\u{0445}"),
+    ("kjcy", "\u{045C}"),
+    ("kopf", "\u{1D55C}"),
+    ("kscr", "\u{1D4C0}"),
+    ("lAarr", "\u{21DA}"),
+    ("lArr", "\u{21D0}"),
+    ("lAtail", "\u{291B}"),
+    ("lBarr", "\u{290E}"),
+    ("lE", "\u{2266}"),
+    ("lEg", "\u{2A8B}"),
+    ("lHar", "\u{2962}"),
+    ("lacute", "\u{013A}"),
+    ("laemptyv", "\u{29B4}"),
+    ("lagran", "\u{2112}"),
+    ("lambda", "\u{03BB}"),
+    ("lang", "\u{27E8}"),
+    ("langd", "\u{2991}"),
+    ("langle", "\u{27E8}"),
+    ("lap", "\u{2A85}"),
+    ("laquo", "\u{00AB}"),
+    ("larr", "\u{2190}"),
+    ("larrb", "\u{21E4}"),
+    ("larrbfs", "\u{291F}"),
+    ("larrfs", "\u{291D}"),
+    ("larrhk", "\u{21A9}"),
+    ("larrlp", "\u{21AB}"),
+    ("larrpl", "\u{2939}"),
+    ("larrsim", "\u{2973}"),
+    ("larrtl", "\u{21A2}"),
+    ("lat", "\u{2AAB}"),
+    ("latail", "\u{2919}"),
+    ("late", "\u{2AAD}"),
+    ("lates", "\u{2AAD}\u{FE00}"),
+    ("lbarr", "\u{290C}"),
+    ("lbbrk", "\u{2772}"),
+    ("lbrace", "{"),
+    ("lbrack", "["),
+    ("lbrke", "\u{298B}"),
+    ("lbrksld", "\u{298F}"),
+    ("lbrkslu", "\u{298D}"),
+    ("lcaron", "\u{013E}"),
+    ("lcedil", "\u{013C}"),
+    ("lceil", "\u{2308}"),
+    ("lcub", "{"),
+    ("lcy", "\u{043B}"),
+    ("ldca", "\u{2936}"),
+    ("ldquo", "\u{201C}"),
+    ("ldquor", "\u{201E}"),
+    ("ldrdhar", "\u{2967}"),
+    ("ldrushar", "\u{294B}"),
+    ("ldsh", "\u{21B2}"),
+    ("le", "\u{2264}"),
+    ("leftarrow", "\u{2190}"),
+    ("leftarrowtail", "\u{21A2}"),
+    ("leftharpoondown", "\u{21BD}"),
+    ("leftharpoonup", "\u{21BC}"),
+    ("leftleftarrows", "\u{21C7}"),
+    ("leftrightarrow", "\u{2194}"),
+    ("leftrightarrows", "\u{21C6}"),
+    ("leftrightharpoons", "\u{21CB}"),
+    ("leftrightsquigarrow", "\u{21AD}"),
+    ("leftthreetimes", "\u{22CB}"),
+    ("leg", "\u{22DA}"),
+    ("leq", "\u{2264}"),
+    ("leqq", "\u{2266}"),
+    ("leqslant", "\u{2A7D}"),
+    ("les", "\u{2A7D}"),
+    ("lescc", "\u{2AA8}"),
+    ("lesdot", "\u{2A7F}"),
+    ("lesdoto", "\u{2A81}"),
+    ("lesdotor", "\u{2A83}"),
+    ("lesg", "\u{22DA}\u{FE00}"),
+    ("lesges", "\u{2A93}"),
+    ("lessapprox", "\u{2A85}"),
+    ("lessdot", "\u{22D6}"),
+    ("lesseqgtr", "\u{22DA}"),
+    ("lesseqqgtr", "\u{2A8B}"),
+    ("lessgtr", "\u{2276}"),
+    ("lesssim", "\u{2272}"),
+    ("lfisht", "\u{297C}"),
+    ("lfloor", "\u{230A}"),
+    ("lfr", "\u{1D529}"),
+    ("lg", "\u{2276}"),
+    ("lgE", "\u{2A91}"),
+    ("lhard", "\u{21BD}"),
+    ("lharu", "\u{21BC}"),
+    ("lharul", "\u{296A}"),
+    ("lhblk", "\u{2584}"),
+    ("ljcy", "\u{0459}"),
+    ("ll", "\u{226A}"),
+    ("llarr", "\u{21C7}"),
+    ("llcorner", "\u{231E}"),
+    ("llhard", "\u{296B}"),
+    ("lltri", "\u{25FA}"),
+    ("lmidot", "\u{0140}"),
+    ("lmoust", "\u{23B0}"),
+    ("lmoustache", "\u{23B0}"),
+    ("lnE", "\u{2268}"),
+    ("lnap", "\u{2A89}"),
+    ("lnapprox", "\u{2A89}"),
+    ("lne", "\u{2A87}"),
+    ("lneq", "\u{2A87}"),
+    ("lneqq", "\u{2268}"),
+    ("lnsim", "\u{22E6}"),
+    ("loang", "\u{27EC}"),
+    ("loarr", "\u{21FD}"),
+    ("lobrk", "\u{27E6}"),
+    ("longleftarrow", "\u{27F5}"),
+    ("longleftrightarrow", "\u{27F7}"),
+    ("longmapsto", "\u{27FC}"),
+    ("longrightarrow", "\u{27F6}"),
+    ("looparrowleft", "\u{21AB}"),
+    ("looparrowright", "\u{21AC}"),
+    ("lopar", "\u{2985}"),
+    ("lopf", "\u{1D55D}"),
+    ("loplus", "\u{2A2D}"),
+    ("lotimes", "\u{2A34}"),
+    ("lowast", "\u{2217}"),
+    ("lowbar", "_"),
+    ("loz", "\u{25CA}"),
+    ("lozenge", "\u{25CA}"),
+    ("lozf", "\u{29EB}"),
+    ("lpar", "("),
+    ("lparlt", "\u{2993}"),
+    ("lrarr", "\u{21C6}"),
+    ("lrcorner", "\u{231F}"),
+    ("lrhar", "\u{21CB}"),
+    ("lrhard", "\u{296D}"),
+    ("lrtri", "\u{22BF}"),
+    ("lsaquo", "\u{2039}"),
+    ("lscr", "\u{1D4C1}"),
+    ("lsh", "\u{21B0}"),
+    ("lsim", "\u{2272}"),
+    ("lsime", "\u{2A8D}"),
+    ("lsimg", "\u{2A8F}"),
+    ("lsqb", "["),
+    ("lsquo", "\u{2018}"),
+    ("lsquor", "\u{201A}"),
+    ("lstrok", "\u{0142}"),
+    ("lt", "<"),
+    ("ltcc", "\u{2AA6}"),
+    ("ltcir", "\u{2A79}"),
+    ("ltdot", "\u{22D6}"),
+    ("lthree", "\u{22CB}"),
+    ("ltimes", "\u{22C9}"),
+    ("ltlarr", "\u{2976}"),
+    ("ltquest", "\u{2A7B}"),
+    ("ltrPar", "\u{2996}"),
+    ("ltri", "\u{25C3}"),
+    ("ltrie", "\u{22B4}"),
+    ("ltrif", "\u{25C2}"),
+    ("lurdshar", "\u{294A}"),
+    ("luruhar", "\u{2966}"),
+    ("lvertneqq", "\u{2268}\u{FE00}"),
+    ("lvnE", "\u{2268}\u{FE00}"),
+    ("mDDot", "\u{223A}"),
+    ("macr", "\u{00AF}"),
+    ("male", "\u{2642}"),
+    ("malt", "\u{2720}"),
+    ("maltese", "\u{2720}"),
+    ("map", "\u{21A6}"),
+    ("mapsto", "\u{21A6}"),
+    ("mapstodown", "\u{21A7}"),
+    ("mapstoleft", "\u{21A4}"),
+    ("mapstoup", "\u{21A5}"),
+    ("marker", "\u{25AE}"),
+    ("mcomma", "\u{2A29}"),
+    ("mcy", "\u{043C}"),
+    ("mdash", "\u{2014}"),
+    ("measuredangle", "\u{2221}"),
+    ("mfr", "\u{1D52A}"),
+    ("mho", "\u{2127}"),
+    ("micro", "\u{00B5}"),
+    ("mid", "\u{2223}"),
+    ("midast", "*"),
+    ("midcir", "\u{2AF0}"),
+    ("middot", "\u{00B7}"),
+    ("minus", "\u{2212}"),
+    ("minusb", "\u{229F}"),
+    ("minusd", "\u{2238}"),
+    ("minusdu", "\u{2A2A}"),
+    ("mlcp", "\u{2ADB}"),
+    ("mldr", "\u{2026}"),
+    ("mnplus", "\u{2213}"),
+    ("models", "\u{22A7}"),
+    ("mopf", "\u{1D55E}"),
+    ("mp", "\u{2213}"),
+    ("mscr", "\u{1D4C2}"),
+    ("mstpos", "\u{223E}"),
+    ("mu", "\u{03BC}"),
+    ("multimap", "\u{22B8}"),
+    ("mumap", "\u{22B8}"),
+    ("nGg", "\u{22D9}\u{0338}"),
+    ("nGt", "\u{226B}\u{20D2}"),
+    ("nGtv", "\u{226B}\u{0338}"),
+    ("nLeftarrow", "\u{21CD}"),
+    ("nLeftrightarrow", "\u{21CE}"),
+    ("nLl", "\u{22D8}\u{0338}"),
+    ("nLt", "\u{226A}\u{20D2}"),
+    ("nLtv", "\u{226A}\u{0338}"),
+    ("nRightarrow", "\u{21CF}"),
+    ("nVDash", "\u{22AF}"),
+    ("nVdash", "\u{22AE}"),
+    ("nabla", "\u{2207}"),
+    ("nacute", "\u{0144}"),
+    ("nang", "\u{2220}\u{20D2}"),
+    ("nap", "\u{2249}"),
+    ("napE", "\u{2A70}\u{0338}"),
+    ("napid", "\u{224B}\u{0338}"),
+    ("napos", "\u{0149}"),
+    ("napprox", "\u{2249}"),
+    ("natur", "\u{266E}"),
+    ("natural", "\u{266E}"),
+    ("naturals", "\u{2115}"),
+    ("nbsp", "\u{00A0}"),
+    ("nbump", "\u{224E}\u{0338}"),
+    ("nbumpe", "\u{224F}\u{0338}"),
+    ("ncap", "\u{2A43}"),
+    ("ncaron", "\u{0148}"),
+    ("ncedil", "\u{0146}"),
+    ("ncong", "\u{2247}"),
+    ("ncongdot", "\u{2A6D}\u{0338}"),
+    ("ncup", "\u{2A42}"),
+    ("ncy", "\u{043D}"),
+    ("ndash", "\u{2013}"),
+    ("ne", "\u{2260}"),
+    ("neArr", "\u{21D7}"),
+    ("nearhk", "\u{2924}"),
+    ("nearr", "\u{2197}"),
+    ("nearrow", "\u{2197}"),
+    ("nedot", "\u{2250}\u{0338}"),
+    ("nequiv", "\u{2262}"),
+    ("nesear", "\u{2928}"),
+    ("nesim", "\u{2242}\u{0338}"),
+    ("nexist", "\u{2204}"),
+    ("nexists", "\u{2204}"),
+    ("nfr", "\u{1D52B}"),
+    ("ngE", "\u{2267}\u{0338}"),
+    ("nge", "\u{2271}"),
+    ("ngeq", "\u{2271}"),
+    ("ngeqq", "\u{2267}\u{0338}"),
+    ("ngeqslant", "\u{2A7E}\u{0338}"),
+    ("nges", "\u{2A7E}\u{0338}"),
+    ("ngsim", "\u{2275}"),
+    ("ngt", "\u{226F}"),
+    ("ngtr", "\u{226F}"),
+    ("nhArr", "\u{21CE}"),
+    ("nharr", "\u{21AE}"),
+    ("nhpar", "\u{2AF2}"),
+    ("ni", "\u{220B}"),
+    ("nis", "\u{22FC}"),
+    ("nisd", "\u{22FA}"),
+    ("niv", "\u{220B}"),
+    ("njcy", "\u{045A}"),
+    ("nlArr", "\u{21CD}"),
+    ("nlE", "\u{2266}\u{0338}"),
+    ("nlarr", "\u{219A}"),
+    ("nldr", "\u{2025}"),
+    ("nle", "\u{2270}"),
+    ("nleftarrow", "\u{219A}"),
+    ("nleftrightarrow", "\u{21AE}"),
+    ("nleq", "\u{2270}"),
+    ("nleqq", "\u{2266}\u{0338}"),
+    ("nleqslant", "\u{2A7D}\u{0338}"),
+    ("nles", "\u{2A7D}\u{0338}"),
+    ("nless", "\u{226E}"),
+    ("nlsim", "\u{2274}"),
+    ("nlt", "\u{226E}"),
+    ("nltri", "\u{22EA}"),
+    ("nltrie", "\u{22EC}"),
+    ("nmid", "\u{2224}"),
+    ("nopf", "\u{1D55F}"),
+    ("not", "\u{00AC}"),
+    ("notin", "\u{2209}"),
+    ("notinE", "\u{22F9}\u{0338}"),
+    ("notindot", "\u{22F5}\u{0338}"),
+    ("notinva", "\u{2209}"),
+    ("notinvb", "\u{22F7}"),
+    ("notinvc", "\u{22F6}"),
+    ("notni", "\u{220C}"),
+    ("notniva", "\u{220C}"),
+    ("notnivb", "\u{22FE}"),
+    ("notnivc", "\u{22FD}"),
+    ("npar", "\u{2226}"),
+    ("nparallel", "\u{2226}"),
+    ("nparsl", "\u{2AFD}\u{20E5}"),
+    ("npart", "\u{2202}\u{0338}"),
+    ("npolint", "\u{2A14}"),
+    ("npr", "\u{2280}"),
+    ("nprcue", "\u{22E0}"),
+    ("npre", "\u{2AAF}\u{0338}"),
+    ("nprec", "\u{2280}"),
+    ("npreceq", "\u{2AAF}\u{0338}"),
+    ("nrArr", "\u{21CF}"),
+    ("nrarr", "\u{219B}"),
+    ("nrarrc", "\u{2933}\u{0338}"),
+    ("nrarrw", "\u{219D}\u{0338}"),
+    ("nrightarrow", "\u{219B}"),
+    ("nrtri", "\u{22EB}"),
+    ("nrtrie", "\u{22ED}"),
+    ("nsc", "\u{2281}"),
+    ("nsccue", "\u{22E1}"),
+    ("nsce", "\u{2AB0}\u{0338}"),
+    ("nscr", "\u{1D4C3}"),
+    ("nshortmid", "\u{2224}"),
+    ("nshortparallel", "\u{2226}"),
+    ("nsim", "\u{2241}"),
+    ("nsime", "\u{2244}"),
+    ("nsimeq", "\u{2244}"),
+    ("nsmid", "\u{2224}"),
+    ("nspar", "\u{2226}"),
+    ("nsqsube", "\u{22E2}"),
+    ("nsqsupe", "\u{22E3}"),
+    ("nsub", "\u{2284}"),
+    ("nsubE", "\u{2AC5}\u{0338}"),
+    ("nsube", "\u{2288}"),
+    ("nsubset", "\u{2282}\u{20D2}"),
+    ("nsubseteq", "\u{2288}"),
+    ("nsubseteqq", "\u{2AC5}\u{0338}"),
+    ("nsucc", "\u{2281}"),
+    ("nsucceq", "\u{2AB0}\u{0338}"),
+    ("nsup", "\u{2285}"),
+    ("nsupE", "\u{2AC6}\u{0338}"),
+    ("nsupe", "\u{2289}"),
+    ("nsupset", "\u{2283}\u{20D2}"),
+    ("nsupseteq", "\u{2289}"),
+    ("nsupseteqq", "\u{2AC6}\u{0338}"),
+    ("ntgl", "\u{2279}"),
+    ("ntilde", "\u{00F1}"),
+    ("ntlg", "\u{2278}"),
+    ("ntriangleleft", "\u{22EA}"),
+    ("ntrianglelefteq", "\u{22EC}"),
+    ("ntriangleright", "\u{22EB}"),
+    ("ntrianglerighteq", "\u{22ED}"),
+    ("nu", "\u{03BD}"),
+    ("num", "#"),
+    ("numero", "\u{2116}"),
+    ("numsp", "\u{2007}"),
+    ("nvDash", "\u{22AD}"),
+    ("nvHarr", "\u{2904}"),
+    ("nvap", "\u{224D}\u{20D2}"),
+    ("nvdash", "\u{22AC}"),
+    ("nvge", "\u{2265}\u{20D2}"),
+    ("nvgt", ">\u{20D2}"),
+    ("nvinfin", "\u{29DE}"),
+    ("nvlArr", "\u{2902}"),
+    ("nvle", "\u{2264}\u{20D2}"),
+    ("nvlt", "<\u{20D2}"),
+    ("nvltrie", "\u{22B4}\u{20D2}"),
+    ("nvrArr", "\u{2903}"),
+    ("nvrtrie", "\u{22B5}\u{20D2}"),
+    ("nvsim", "\u{223C}\u{20D2}"),
+    ("nwArr", "\u{21D6}"),
+    ("nwarhk", "\u{2923}"),
+    ("nwarr", "\u{2196}"),
+    ("nwarrow", "\u{2196}"),
+    ("nwnear", "\u{2927}"),
+    ("oS", "\u{24C8}"),
+    ("oacute", "\u{00F3}"),
+    ("oast", "\u{229B}"),
+    ("ocir", "\u{229A}"),
+    ("ocirc", "\u{00F4}"),
+    ("ocy", "\u{043E}"),
+    ("odash", "\u{229D}"),
+    ("odblac", "\u{0151}"),
+    ("odiv", "\u{2A38}"),
+    ("odot", "\u{2299}"),
+    ("odsold", "\u{29BC}"),
+    ("oelig", "\u{0153}"),
+    ("ofcir", "\u{29BF}"),
+    ("ofr", "\u{1D52C}"),
+    ("ogon", "\u{02DB}"),
+    ("ograve", "\u{00F2}"),
+    ("ogt", "\u{29C1}"),
+    ("ohbar", "\u{29B5}"),
+    ("ohm", "\u{03A9}"),
+    ("oint", "\u{222E}"),
+    ("olarr", "\u{21BA}"),
+    ("olcir", "\u{29BE}"),
+    ("olcross", "\u{29BB}"),
+    ("oline", "\u{203E}"),
+    ("olt", "\u{29C0}"),
+    ("omacr", "\u{014D}"),
+    ("omega", "\u{03C9}"),
+    ("omicron", "\u{03BF}"),
+    ("omid", "\u{29B6}"),
+    ("ominus", "\u{2296}"),
+    ("oopf", "\u{1D560}"),
+    ("opar", "\u{29B7}"),
+    ("operp", "\u{29B9}"),
+    ("oplus", "\u{2295}"),
+    ("or", "\u{2228}"),
+    ("orarr", "\u{21BB}"),
+    ("ord", "\u{2A5D}"),
+    ("order", "\u{2134}"),
+    ("orderof", "\u{2134}"),
+    ("ordf", "\u{00AA}"),
+    ("ordm", "\u{00BA}"),
+    ("origof", "\u{22B6}"),
+    ("oror", "\u{2A56}"),
+    ("orslope", "\u{2A57}"),
+    ("orv", "\u{2A5B}"),
+    ("oscr", "\u{2134}"),
+    ("oslash", "\u{00F8}"),
+    ("osol", "\u{2298}"),
+    ("otilde", "\u{00F5}"),
+    ("otimes", "\u{2297}"),
+    ("otimesas", "\u{2A36}"),
+    ("ouml", "\u{00F6}"),
+    ("ovbar", "\u{233D}"),
+    ("par", "\u{2225}"),
+    ("para", "\u{00B6}"),
+    ("parallel", "\u{2225}"),
+    ("parsim", "\u{2AF3}"),
+    ("parsl", "\u{2AFD}"),
+    ("part", "\u{2202}"),
+    ("pcy", "\u{043F}"),
+    ("percnt", "%"),
+    ("period", "."),
+    ("permil", "\u{2030}"),
+    ("perp", "\u{22A5}"),
+    ("pertenk", "\u{2031}"),
+    ("pfr", "\u{1D52D}"),
+    ("phi", "\u{03C6}"),
+    ("phiv", "\u{03D5}"),
+    ("phmmat", "\u{2133}"),
+    ("phone", "\u{260E}"),
+    ("pi", "\u{03C0}"),
+    ("pitchfork", "\u{22D4}"),
+    ("piv", "\u{03D6}"),
+    ("planck", "\u{210F}"),
+    ("planckh", "\u{210E}"),
+    ("plankv", "\u{210F}"),
+    ("plus", "+"),
+    ("plusacir", "\u{2A23}"),
+    ("plusb", "\u{229E}"),
+    ("pluscir", "\u{2A22}"),
+    ("plusdo", "\u{2214}"),
+    ("plusdu", "\u{2A25}"),
+    ("pluse", "\u{2A72}"),
+    ("plusmn", "\u{00B1}"),
+    ("plussim", "\u{2A26}"),
+    ("plustwo", "\u{2A27}"),
+    ("pm", "\u{00B1}"),
+    ("pointint", "\u{2A15}"),
+    ("popf", "\u{1D561}"),
+    ("pound", "\u{00A3}"),
+    ("pr", "\u{227A}"),
+    ("prE", "\u{2AB3}"),
+    ("prap", "\u{2AB7}"),
+    ("prcue", "\u{227C}"),
+    ("pre", "\u{2AAF}"),
+    ("prec", "\u{227A}"),
+    ("precapprox", "\u{2AB7}"),
+    ("preccurlyeq", "\u{227C}"),
+    ("preceq", "\u{2AAF}"),
+    ("precnapprox", "\u{2AB9}"),
+    ("precneqq", "\u{2AB5}"),
+    ("precnsim", "\u{22E8}"),
+    ("precsim", "\u{227E}"),
+    ("prime", "\u{2032}"),
+    ("primes", "\u{2119}"),
+    ("prnE", "\u{2AB5}"),
+    ("prnap", "\u{2AB9}"),
+    ("prnsim", "\u{22E8}"),
+    ("prod", "\u{220F}"),
+    ("profalar", "\u{232E}"),
+    ("profline", "\u{2312}"),
+    ("profsurf", "\u{2313}"),
+    ("prop", "\u{221D}"),
+    ("propto", "\u{221D}"),
+    ("prsim", "\u{227E}"),
+    ("prurel", "\u{22B0}"),
+    ("pscr", "\u{1D4C5}"),
+    ("psi", "\u{03C8}"),
+    ("puncsp", "\u{2008}"),
+    ("qfr", "\u{1D52E}"),
+    ("qint", "\u{2A0C}"),
+    ("qopf", "\u{1D562}"),
+    ("qprime", "\u{2057}"),
+    ("qscr", "\u{1D4C6}"),
+    ("quaternions", "\u{210D}"),
+    ("quatint", "\u{2A16}"),
+    ("quest", "?"),
+    ("questeq", "\u{225F}"),
+    ("quot", "\""),
+    ("rAarr", "\u{21DB}"),
+    ("rArr", "\u{21D2}"),
+    ("rAtail", "\u{291C}"),
+    ("rBarr", "\u{290F}"),
+    ("rHar", "\u{2964}"),
+    ("race", "\u{223D}\u{0331}"),
+    ("racute", "\u{0155}"),
+    ("radic", "\u{221A}"),
+    ("raemptyv", "\u{29B3}"),
+    ("rang", "\u{27E9}"),
+    ("rangd", "\u{2992}"),
+    ("range", "\u{29A5}"),
+    ("rangle", "\u{27E9}"),
+    ("raquo", "\u{00BB}"),
+    ("rarr", "\u{2192}"),
+    ("rarrap", "\u{2975}"),
+    ("rarrb", "\u{21E5}"),
+    ("rarrbfs", "\u{2920}"),
+    ("rarrc", "\u{2933}"),
+    ("rarrfs", "\u{291E}"),
+    ("rarrhk", "\u{21AA}"),
+    ("rarrlp", "\u{21AC}"),
+    ("rarrpl", "\u{2945}"),
+    ("rarrsim", "\u{2974}"),
+    ("rarrtl", "\u{21A3}"),
+    ("rarrw", "\u{219D}"),
+    ("ratail", "\u{291A}"),
+    ("ratio", "\u{2236}"),
+    ("rationals", "\u{211A}"),
+    ("rbarr", "\u{290D}"),
+    ("rbbrk", "\u{2773}"),
+    ("rbrace", "}"),
+    ("rbrack", "]"),
+    ("rbrke", "\u{298C}"),
+    ("rbrksld", "\u{298E}"),
+    ("rbrkslu", "\u{2990}"),
+    ("rcaron", "\u{0159}"),
+    ("rcedil", "\u{0157}"),
+    ("rceil", "\u{2309}"),
+    ("rcub", "}"),
+    ("rcy", "\u{0440}"),
+    ("rdca", "\u{2937}"),
+    ("rdldhar", "\u{2969}"),
+    ("rdquo", "\u{201D}"),
+    ("rdquor", "\u{201D}"),
+    ("rdsh", "\u{21B3}"),
+    ("real", "\u{211C}"),
+    ("realine", "\u{211B}"),
+    ("realpart", "\u{211C}"),
+    ("reals", "\u{211D}"),
+    ("rect", "\u{25AD}"),
+    ("reg", "\u{00AE}"),
+    ("rfisht", "\u{297D}"),
+    ("rfloor", "\u{230B}"),
+    ("rfr", "\u{1D52F}"),
+    ("rhard", "\u{21C1}"),
+    ("rharu", "\u{21C0}"),
+    ("rharul", "\u{296C}"),
+    ("rho", "\u{03C1}"),
+    ("rhov", "\u{03F1}"),
+    ("rightarrow", "\u{2192}"),
+    ("rightarrowtail", "\u{21A3}"),
+    ("rightharpoondown", "\u{21C1}"),
+    ("rightharpoonup", "\u{21C0}"),
+    ("rightleftarrows", "\u{21C4}"),
+    ("rightleftharpoons", "\u{21CC}"),
+    ("rightrightarrows", "\u{21C9}"),
+    ("rightsquigarrow", "\u{219D}"),
+    ("rightthreetimes", "\u{22CC}"),
+    ("ring", "\u{02DA}"),
+    ("risingdotseq", "\u{2253}"),
+    ("rlarr", "\u{21C4}"),
+    ("rlhar", "\u{21CC}"),
+    ("rmoust", "\u{23B1}"),
+    ("rmoustache", "\u{23B1}"),
+    ("rnmid", "\u{2AEE}"),
+    ("roang", "\u{27ED}"),
+    ("roarr", "\u{21FE}"),
+    ("robrk", "\u{27E7}"),
+    ("ropar", "\u{2986}"),
+    ("ropf", "\u{1D563}"),
+    ("roplus", "\u{2A2E}"),
+    ("rotimes", "\u{2A35}"),
+    ("rpar", ")"),
+    ("rpargt", "\u{2994}"),
+    ("rppolint", "\u{2A12}"),
+    ("rrarr", "\u{21C9}"),
+    ("rsaquo", "\u{203A}"),
+    ("rscr", "\u{1D4C7}"),
+    ("rsh", "\u{21B1}"),
+    ("rsqb", "]"),
+    ("rsquo", "\u{2019}"),
+    ("rsquor", "\u{2019}"),
+    ("rthree", "\u{22CC}"),
+    ("rtimes", "\u{22CA}"),
+    ("rtri", "\u{25B9}"),
+    ("rtrie", "\u{22B5}"),
+    ("rtrif", "\u{25B8}"),
+    ("rtriltri", "\u{29CE}"),
+    ("ruluhar", "\u{2968}"),
+    ("rx", "\u{211E}"),
+    ("sacute", "\u{015B}"),
+    ("sbquo", "\u{201A}"),
+    ("sc", "\u{227B}"),
+    ("scE", "\u{2AB4}"),
+    ("scap", "\u{2AB8}"),
+    ("scaron", "\u{0161}"),
+    ("sccue", "\u{227D}"),
+    ("sce", "\u{2AB0}"),
+    ("scedil", "\u{015F}"),
+    ("scirc", "\u{015D}"),
+    ("scnE", "\u{2AB6}"),
+    ("scnap", "\u{2ABA}"),
+    ("scnsim", "\u{22E9}"),
+    ("scpolint", "\u{2A13}"),
+    ("scsim", "\u{227F}"),
+    ("scy", "\u{0441}"),
+    ("sdot", "\u{22C5}"),
+    ("sdotb", "\u{22A1}"),
+    ("sdote", "\u{2A66}"),
+    ("seArr", "\u{21D8}"),
+    ("searhk", "\u{2925}"),
+    ("searr", "\u{2198}"),
+    ("searrow", "\u{2198}"),
+    ("sect", "\u{00A7}"),
+    ("semi", ";"),
+    ("seswar", "\u{2929}"),
+    ("setminus", "\u{2216}"),
+    ("setmn", "\u{2216}"),
+    ("sext", "\u{2736}"),
+    ("sfr", "\u{1D530}"),
+    ("sfrown", "\u{2322}"),
+    ("sharp", "\u{266F}"),
+    ("shchcy", "\u{0449}"),
+    ("shcy", "\u{0448}"),
+    ("shortmid", "\u{2223}"),
+    ("shortparallel", "\u{2225}"),
+    ("shy", "\u{00AD}"),
+    ("sigma", "\u{03C3}"),
+    ("sigmaf", "\u{03C2}"),
+    ("sigmav", "\u{03C2}"),
+    ("sim", "\u{223C}"),
+    ("simdot", "\u{2A6A}"),
+    ("sime", "\u{2243}"),
+    ("simeq", "\u{2243}"),
+    ("simg", "\u{2A9E}"),
+    ("simgE", "\u{2AA0}"),
+    ("siml", "\u{2A9D}"),
+    ("simlE", "\u{2A9F}"),
+    ("simne", "\u{2246}"),
+    ("simplus", "\u{2A24}"),
+    ("simrarr", "\u{2972}"),
+    ("slarr", "\u{2190}"),
+    ("smallsetminus", "\u{2216}"),
+    ("smashp", "\u{2A33}"),
+    ("smeparsl", "\u{29E4}"),
+    ("smid", "\u{2223}"),
+    ("smile", "\u{2323}"),
+    ("smt", "\u{2AAA}"),
+    ("smte", "\u{2AAC}"),
+    ("smtes", "\u{2AAC}\u{FE00}"),
+    ("softcy", "\u{044C}"),
+    ("sol", "/"),
+    ("solb", "\u{29C4}"),
+    ("solbar", "\u{233F}"),
+    ("sopf", "\u{1D564}"),
+    ("spades", "\u{2660}"),
+    ("spadesuit", "\u{2660}"),
+    ("spar", "\u{2225}"),
+    ("sqcap", "\u{2293}"),
+    ("sqcaps", "\u{2293}\u{FE00}"),
+    ("sqcup", "\u{2294}"),
+    ("sqcups", "\u{2294}\u{FE00}"),
+    ("sqsub", "\u{228F}"),
+    ("sqsube", "\u{2291}"),
+    ("sqsubset", "\u{228F}"),
+    ("sqsubseteq", "\u{2291}"),
+    ("sqsup", "\u{2290}"),
+    ("sqsupe", "\u{2292}"),
+    ("sqsupset", "\u{2290}"),
+    ("sqsupseteq", "\u{2292}"),
+    ("squ", "\u{25A1}"),
+    ("square", "\u{25A1}"),
+    ("squarf", "\u{25AA}"),
+    ("squf", "\u{25AA}"),
+    ("srarr", "\u{2192}"),
+    ("sscr", "\u{1D4C8}"),
+    ("ssetmn", "\u{2216}"),
+    ("ssmile", "\u{2323}"),
+    ("sstarf", "\u{22C6}"),
+    ("star", "\u{2606}"),
+    ("starf", "\u{2605}"),
+    ("straightepsilon", "\u{03F5}"),
+    ("straightphi", "\u{03D5}"),
+    ("strns", "\u{00AF}"),
+    ("sub", "\u{2282}"),
+    ("subE", "\u{2AC5}"),
+    ("subdot", "\u{2ABD}"),
+    ("sube", "\u{2286}"),
+    ("subedot", "\u{2AC3}"),
+    ("submult", "\u{2AC1}"),
+    ("subnE", "\u{2ACB}"),
+    ("subne", "\u{228A}"),
+    ("subplus", "\u{2ABF}"),
+    ("subrarr", "\u{2979}"),
+    ("subset", "\u{2282}"),
+    ("subseteq", "\u{2286}"),
+    ("subseteqq", "\u{2AC5}"),
+    ("subsetneq", "\u{228A}"),
+    ("subsetneqq", "\u{2ACB}"),
+    ("subsim", "\u{2AC7}"),
+    ("subsub", "\u{2AD5}"),
+    ("subsup", "\u{2AD3}"),
+    ("succ", "\u{227B}"),
+    ("succapprox", "\u{2AB8}"),
+    ("succcurlyeq", "\u{227D}"),
+    ("succeq", "\u{2AB0}"),
+    ("succnapprox", "\u{2ABA}"),
+    ("succneqq", "\u{2AB6}"),
+    ("succnsim", "\u{22E9}"),
+    ("succsim", "\u{227F}"),
+    ("sum", "\u{2211}"),
+    ("sung", "\u{266A}"),
+    ("sup", "\u{2283}"),
+    ("sup1", "\u{00B9}"),
+    ("sup2", "\u{00B2}"),
+    ("sup3", "\u{00B3}"),
+    ("supE", "\u{2AC6}"),
+    ("supdot", "\u{2ABE}"),
+    ("supdsub", "\u{2AD8}"),
+    ("supe", "\u{2287}"),
+    ("supedot", "\u{2AC4}"),
+    ("suphsol", "\u{27C9}"),
+    ("suphsub", "\u{2AD7}"),
+    ("suplarr", "\u{297B}"),
+    ("supmult", "\u{2AC2}"),
+    ("supnE", "\u{2ACC}"),
+    ("supne", "\u{228B}"),
+    ("supplus", "\u{2AC0}"),
+    ("supset", "\u{2283}"),
+    ("supseteq", "\u{2287}"),
+    ("supseteqq", "\u{2AC6}"),
+    ("supsetneq", "\u{228B}"),
+    ("supsetneqq", "\u{2ACC}"),
+    ("supsim", "\u{2AC8}"),
+    ("supsub", "\u{2AD4}"),
+    ("supsup", "\u{2AD6}"),
+    ("swArr", "\u{21D9}"),
+    ("swarhk", "\u{2926}"),
+    ("swarr", "\u{2199}"),
+    ("swarrow", "\u{2199}"),
+    ("swnwar", "\u{292A}"),
+    ("szlig", "\u{00DF}"),
+    ("target", "\u{2316}"),
+    ("tau", "\u{03C4}"),
+    ("tbrk", "\u{23B4}"),
+    ("tcaron", "\u{0165}"),
+    ("tcedil", "\u{0163}"),
+    ("tcy", "\u{0442}"),
+    ("tdot", "\u{20DB}"),
+    ("telrec", "\u{2315}"),
+    ("tfr", "\u{1D531}"),
+    ("there4", "\u{2234}"),
+    ("therefore", "\u{2234}"),
+    ("theta", "\u{03B8}"),
+    ("thetasym", "\u{03D1}"),
+    ("thetav", "\u{03D1}"),
+    ("thickapprox", "\u{2248}"),
+    ("thicksim", "\u{223C}"),
+    ("thinsp", "\u{2009}"),
+    ("thkap", "\u{2248}"),
+    ("thksim", "\u{223C}"),
+    ("thorn", "\u{00FE}"),
+    ("tilde", "\u{02DC}"),
+    ("times", "\u{00D7}"),
+    ("timesb", "\u{22A0}"),
+    ("timesbar", "\u{2A31}"),
+    ("timesd", "\u{2A30}"),
+    ("tint", "\u{222D}"),
+    ("toea", "\u{2928}"),
+    ("top", "\u{22A4}"),
+    ("topbot", "\u{2336}"),
+    ("topcir", "\u{2AF1}"),
+    ("topf", "\u{1D565}"),
+    ("topfork", "\u{2ADA}"),
+    ("tosa", "\u{2929}"),
+    ("tprime", "\u{2034}"),
+    ("trade", "\u{2122}"),
+    ("triangle", "\u{25B5}"),
+    ("triangledown", "\u{25BF}"),
+    ("triangleleft", "\u{25C3}"),
+    ("trianglelefteq", "\u{22B4}"),
+    ("triangleq", "\u{225C}"),
+    ("triangleright", "\u{25B9}"),
+    ("trianglerighteq", "\u{22B5}"),
+    ("tridot", "\u{25EC}"),
+    ("trie", "\u{225C}"),
+    ("triminus", "\u{2A3A}"),
+    ("triplus", "\u{2A39}"),
+    ("trisb", "\u{29CD}"),
+    ("tritime", "\u{2A3B}"),
+    ("trpezium", "\u{23E2}"),
+    ("tscr", "\u{1D4C9}"),
+    ("tscy", "\u{0446}"),
+    ("tshcy", "\u{045B}"),
+    ("tstrok", "\u{0167}"),
+    ("twixt", "\u{226C}"),
+    ("twoheadleftarrow", "\u{219E}"),
+    ("twoheadrightarrow", "\u{21A0}"),
+    ("uArr", "\u{21D1}"),
+    ("uHar", "\u{2963}"),
+    ("uacute", "\u{00FA}"),
+    ("uarr", "\u{2191}"),
+    ("ubrcy", "\u{045E}"),
+    ("ubreve", "\u{016D}"),
+    ("ucirc", "\u{00FB}"),
+    ("ucy", "\u{0443}"),
+    ("udarr", "\u{21C5}"),
+    ("udblac", "\u{0171}"),
+    ("udhar", "\u{296E}"),
+    ("ufisht", "\u{297E}"),
+    ("ufr", "\u{1D532}"),
+    ("ugrave", "\u{00F9}"),
+    ("uharl", "\u{21BF}"),
+    ("uharr", "\u{21BE}"),
+    ("uhblk", "\u{2580}"),
+    ("ulcorn", "\u{231C}"),
+    ("ulcorner", "\u{231C}"),
+    ("ulcrop", "\u{230F}"),
+    ("ultri", "\u{25F8}"),
+    ("umacr", "\u{016B}"),
+    ("uml", "\u{00A8}"),
+    ("uogon", "\u{0173}"),
+    ("uopf", "\u{1D566}"),
+    ("uparrow", "\u{2191}"),
+    ("updownarrow", "\u{2195}"),
+    ("upharpoonleft", "\u{21BF}"),
+    ("upharpoonright", "\u{21BE}"),
+    ("uplus", "\u{228E}"),
+    ("upsi", "\u{03C5}"),
+    ("upsih", "\u{03D2}"),
+    ("upsilon", "\u{03C5}"),
+    ("upuparrows", "\u{21C8}"),
+    ("urcorn", "\u{231D}"),
+    ("urcorner", "\u{231D}"),
+    ("urcrop", "\u{230E}"),
+    ("uring", "\u{016F}"),
+    ("urtri", "\u{25F9}"),
+    ("uscr", "\u{1D4CA}"),
+    ("utdot", "\u{22F0}"),
+    ("utilde", "\u{0169}"),
+    ("utri", "\u{25B5}"),
+    ("utrif", "\u{25B4}"),
+    ("uuarr", "\u{21C8}"),
+    ("uuml", "\u{00FC}"),
+    ("uwangle", "\u{29A7}"),
+    ("vArr", "\u{21D5}"),
+    ("vBar", "\u{2AE8}"),
+    ("vBarv", "\u{2AE9}"),
+    ("vDash", "\u{22A8}"),
+    ("vangrt", "\u{299C}"),
+    ("varepsilon", "\u{03F5}"),
+    ("varkappa", "\u{03F0}"),
+    ("varnothing", "\u{2205}"),
+    ("varphi", "\u{03D5}"),
+    ("varpi", "\u{03D6}"),
+    ("varpropto", "\u{221D}"),
+    ("varr", "\u{2195}"),
+    ("varrho", "\u{03F1}"),
+    ("varsigma", "\u{03C2}"),
+    ("varsubsetneq", "\u{228A}\u{FE00}"),
+    ("varsubsetneqq", "\u{2ACB}\u{FE00}"),
+    ("varsupsetneq", "\u{228B}\u{FE00}"),
+    ("varsupsetneqq", "\u{2ACC}\u{FE00}"),
+    ("vartheta", "\u{03D1}"),
+    ("vartriangleleft", "\u{22B2}"),
+    ("vartriangleright", "\u{22B3}"),
+    ("vcy", "\u{0432}"),
+    ("vdash", "\u{22A2}"),
+    ("vee", "\u{2228}"),
+    ("veebar", "\u{22BB}"),
+    ("veeeq", "\u{225A}"),
+    ("vellip", "\u{22EE}"),
+    ("verbar", "|"),
+    ("vert", "|"),
+    ("vfr", "\u{1D533}"),
+    ("vltri", "\u{22B2}"),
+    ("vnsub", "\u{2282}\u{20D2}"),
+    ("vnsup", "\u{2283}\u{20D2}"),
+    ("vopf", "\u{1D567}"),
+    ("vprop", "\u{221D}"),
+    ("vrtri", "\u{22B3}"),
+    ("vscr", "\u{1D4CB}"),
+    ("vsubnE", "\u{2ACB}\u{FE00}"),
+    ("vsubne", "\u{228A}\u{FE00}"),
+    ("vsupnE", "\u{2ACC}\u{FE00}"),
+    ("vsupne", "\u{228B}\u{FE00}"),
+    ("vzigzag", "\u{299A}"),
+    ("wcirc", "\u{0175}"),
+    ("wedbar", "\u{2A5F}"),
+    ("wedge", "\u{2227}"),
+    ("wedgeq", "\u{2259}"),
+    ("weierp", "\u{2118}"),
+    ("wfr", "\u{1D534}"),
+    ("wopf", "\u{1D568}"),
+    ("wp", "\u{2118}"),
+    ("wr", "\u{2240}"),
+    ("wreath", "\u{2240}"),
+    ("wscr", "\u{1D4CC}"),
+    ("xcap", "\u{22C2}"),
+    ("xcirc", "\u{25EF}"),
+    ("xcup", "\u{22C3}"),
+    ("xdtri", "\u{25BD}"),
+    ("xfr", "\u{1D535}"),
+    ("xhArr", "\u{27FA}"),
+    ("xharr", "\u{27F7}"),
+    ("xi", "\u{03BE}"),
+    ("xlArr", "\u{27F8}"),
+    ("xlarr", "\u{27F5}"),
+    ("xmap", "\u{27FC}"),
+    ("xnis", "\u{22FB}"),
+    ("xodot", "\u{2A00}"),
+    ("xopf", "\u{1D569}"),
+    ("xoplus", "\u{2A01}"),
+    ("xotime", "\u{2A02}"),
+    ("xrArr", "\u{27F9}"),
+    ("xrarr", "\u{27F6}"),
+    ("xscr", "\u{1D4CD}"),
+    ("xsqcup", "\u{2A06}"),
+    ("xuplus", "\u{2A04}"),
+    ("xutri", "\u{25B3}"),
+    ("xvee", "\u{22C1}"),
+    ("xwedge", "\u{22C0}"),
+    ("yacute", "\u{00FD}"),
+    ("yacy", "\u{044F}"),
+    ("ycirc", "\u{0177}"),
+    ("ycy", "\u{044B}"),
+    ("yen", "\u{00A5}"),
+    ("yfr", "\u{1D536}"),
+    ("yicy", "\u{0457}"),
+    ("yopf", "\u{1D56A}"),
+    ("yscr", "\u{1D4CE}"),
+    ("yucy", "\u{044E}"),
+    ("yuml", "\u{00FF}"),
+    ("zacute", "\u{017A}"),
+    ("zcaron", "\u{017E}"),
+    ("zcy", "\u{0437}"),
+    ("zdot", "\u{017C}"),
+    ("zeetrf", "\u{2128}"),
+    ("zeta", "\u{03B6}"),
+    ("zfr", "\u{1D537}"),
+    ("zhcy", "\u{0436}"),
+    ("zigrarr", "\u{21DD}"),
+    ("zopf", "\u{1D56B}"),
+    ("zscr", "\u{1D4CF}"),
+    ("zwj", "\u{200D}"),
+    ("zwnj", "\u{200C}"),
 ];
 
 const MAX_CHAR_REF_BYTES: usize = 33;
@@ -2076,7 +4105,22 @@ fn decode_numeric_char_ref(val: u32) -> char {
     char::from_u32(val).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
-fn decode_markdown_char_ref(s: &str) -> Option<(char, usize)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodedCharRef {
+    Char(char),
+    Str(&'static str),
+}
+
+impl DecodedCharRef {
+    fn push_to(self, out: &mut String) {
+        match self {
+            Self::Char(ch) => out.push(ch),
+            Self::Str(text) => out.push_str(text),
+        }
+    }
+}
+
+fn decode_markdown_char_ref(s: &str) -> Option<(DecodedCharRef, usize)> {
     let bytes = s.as_bytes();
     if bytes.first() != Some(&b'&') {
         return None;
@@ -2093,24 +4137,101 @@ fn decode_markdown_char_ref(s: &str) -> Option<(char, usize)> {
                 return None;
             }
             let val = u32::from_str_radix(hex, 16).ok()?;
-            return Some((decode_numeric_char_ref(val), consumed));
+            return Some((DecodedCharRef::Char(decode_numeric_char_ref(val)), consumed));
         }
         if !(1..=7).contains(&num.len()) || !num.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let val = num.parse::<u32>().ok()?;
-        return Some((decode_numeric_char_ref(val), consumed));
+        return Some((DecodedCharRef::Char(decode_numeric_char_ref(val)), consumed));
+    }
+
+    if body == "lrm" {
+        return char::from_u32(0x200E).map(|ch| (DecodedCharRef::Char(ch), consumed));
+    }
+    if body == "rlm" {
+        return char::from_u32(0x200F).map(|ch| (DecodedCharRef::Char(ch), consumed));
     }
 
     let idx = NAMED_HTML_ENTITIES
         .binary_search_by_key(&body, |&(name, _)| name)
         .ok()?;
-    Some((NAMED_HTML_ENTITIES[idx].1, consumed))
+    Some((DecodedCharRef::Str(NAMED_HTML_ENTITIES[idx].1), consumed))
+}
+
+struct UnderscoreRun {
+    out_start: usize,
+    orig_len: usize,
+    remaining: usize,
+    can_open: bool,
+    can_close: bool,
+}
+
+fn strip_matched_underscore_delimiters(out: &mut String, runs: &mut [UnderscoreRun]) {
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+    for closer_idx in 0..runs.len() {
+        while runs[closer_idx].can_close && runs[closer_idx].remaining > 0 {
+            let mut matched_opener = None;
+            for opener_idx in (0..closer_idx).rev() {
+                let opener = &runs[opener_idx];
+                if !opener.can_open || opener.remaining == 0 {
+                    continue;
+                }
+                let closer = &runs[closer_idx];
+                // CommonMark §6.2 Rule 9/10: when either delimiter can both open and close,
+                // forbid matching if `(opener + closer) % 3 == 0` unless both are multiples of 3
+                // (since `(a + b) % 3 == 0`, `a % 3 == 0` iff `b % 3 == 0`).
+                if (opener.can_close || closer.can_open)
+                    && (opener.orig_len + closer.orig_len).is_multiple_of(3)
+                    && !opener.orig_len.is_multiple_of(3)
+                {
+                    continue;
+                }
+                matched_opener = Some(opener_idx);
+                break;
+            }
+            let Some(opener_idx) = matched_opener else {
+                break;
+            };
+            let use_delims = if runs[opener_idx].remaining >= 2 && runs[closer_idx].remaining >= 2 {
+                2
+            } else {
+                1
+            };
+            let opener_end = runs[opener_idx].out_start + runs[opener_idx].remaining;
+            remove_ranges.push((opener_end - use_delims, opener_end));
+            runs[opener_idx].remaining -= use_delims;
+
+            let closer_used = runs[closer_idx].orig_len - runs[closer_idx].remaining;
+            let closer_pos = runs[closer_idx].out_start + closer_used;
+            remove_ranges.push((closer_pos, closer_pos + use_delims));
+            runs[closer_idx].remaining -= use_delims;
+
+            for inner in &mut runs[opener_idx + 1..closer_idx] {
+                inner.remaining = 0;
+            }
+        }
+    }
+    if remove_ranges.is_empty() {
+        return;
+    }
+    remove_ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut filtered = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    for (start, end) in remove_ranges {
+        if let Some(seg) = out.get(cursor..start) {
+            filtered.push_str(seg);
+        }
+        cursor = cursor.max(end);
+    }
+    filtered.push_str(&out[cursor..]);
+    *out = filtered;
 }
 
 fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
+    let mut underscore_runs: Vec<UnderscoreRun> = Vec::new();
     let mut skip_until = 0usize;
 
     for (idx, ch) in raw.char_indices() {
@@ -2146,14 +4267,14 @@ fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) 
         if b == b'&'
             && let Some((decoded, consumed)) = decode_markdown_char_ref(&raw[idx..])
         {
-            out.push(decoded);
+            decoded.push_to(&mut out);
             skip_until = idx + consumed;
             continue;
         }
         if b == b'<' {
             if let Some(rel_close) = raw[idx + 1..].find('>') {
                 let candidate = &raw[idx + 1..idx + 1 + rel_close];
-                if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+                if is_http_or_https_url(candidate)
                     && !candidate
                         .bytes()
                         .any(|c| c.is_ascii_whitespace() || c == b'<')
@@ -2207,23 +4328,37 @@ fn markdown_inline_visible_text(raw: &str, ref_defs: &BTreeMap<String, String>) 
         }
         if b == b'_' {
             let run_len = bytes[idx..].iter().take_while(|&&c| c == b'_').count();
-            let prev_is_alnum = raw[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-            let next_is_alnum = raw[idx + run_len..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
-            if prev_is_alnum && next_is_alnum {
-                out.push_str(&raw[idx..idx + run_len]);
+            let prev_ch = raw[..idx].chars().next_back();
+            let next_ch = raw[idx + run_len..].chars().next();
+            let prev_ws = prev_ch.is_none_or(char::is_whitespace);
+            let next_ws = next_ch.is_none_or(char::is_whitespace);
+            let prev_punct = prev_ch.is_some_and(|c| c.is_ascii_punctuation());
+            let next_punct = next_ch.is_some_and(|c| c.is_ascii_punctuation());
+            let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
+            let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
+            let can_open = left_flanking && (!right_flanking || prev_punct);
+            let can_close = right_flanking && (!left_flanking || next_punct);
+            let out_start = out.len();
+            out.push_str(&raw[idx..idx + run_len]);
+            if can_open || can_close {
+                underscore_runs.push(UnderscoreRun {
+                    out_start,
+                    orig_len: run_len,
+                    remaining: run_len,
+                    can_open,
+                    can_close,
+                });
             }
+            skip_until = idx + run_len;
             continue;
         }
         if b == b'*' || b == b'~' {
             continue;
         }
         out.push(ch);
+    }
+    if !underscore_runs.is_empty() {
+        strip_matched_underscore_delimiters(&mut out, &mut underscore_runs);
     }
     out
 }
@@ -2265,8 +4400,8 @@ pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String>
     slugs
 }
 
-fn parse_markdown_destination(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+fn parse_markdown_destination_with_rest(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim_start_matches([' ', '\t']);
     if let Some(after_open) = trimmed.strip_prefix('<') {
         let bytes = after_open.as_bytes();
         let mut scan = 0usize;
@@ -2284,14 +4419,45 @@ fn parse_markdown_destination(raw: &str) -> Option<&str> {
             }
             if b == b'>' {
                 let dest = after_open[..scan].trim();
-                return (!dest.is_empty()).then_some(dest);
+                let rest = &after_open[scan.saturating_add(1)..];
+                return (!dest.is_empty()).then_some((dest, rest));
             }
             scan = scan.saturating_add(1);
         }
         return None;
     }
-    let dest = trimmed.split_ascii_whitespace().next().unwrap_or("");
-    (!dest.is_empty()).then_some(dest)
+    let bytes = trimmed.as_bytes();
+    let mut scan = 0usize;
+    let mut paren_depth = 0usize;
+    while let Some(&b) = bytes.get(scan) {
+        if b == b'\\'
+            && bytes
+                .get(scan.saturating_add(1))
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            scan = scan.saturating_add(2);
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            break;
+        }
+        if b.is_ascii_control() {
+            return None;
+        }
+        if b == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+        } else if b == b')' {
+            if paren_depth == 0 {
+                return None;
+            }
+            paren_depth = paren_depth.saturating_sub(1);
+        }
+        scan = scan.saturating_add(1);
+    }
+    if scan == 0 || paren_depth != 0 {
+        return None;
+    }
+    Some((&trimmed[..scan], &trimmed[scan..]))
 }
 
 fn normalize_markdown_ref_label(raw: &str) -> String {
@@ -2301,9 +4467,66 @@ fn normalize_markdown_ref_label(raw: &str) -> String {
         .to_lowercase()
 }
 
-fn parse_markdown_reference_definition(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix('[')?;
+fn parse_ref_title_lines(
+    raw_lines: &[&str],
+    first_line_idx: usize,
+    first_slice: &str,
+    bq_depth: usize,
+    base_indent: usize,
+) -> Option<usize> {
+    let open = *first_slice.as_bytes().first()?;
+    let close = match open {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut cur_idx = first_line_idx;
+    let mut slice = &first_slice[1..];
+    loop {
+        let bytes = slice.as_bytes();
+        let mut scan = 0usize;
+        while let Some(&b) = bytes.get(scan) {
+            if b == b'\\'
+                && bytes
+                    .get(scan.saturating_add(1))
+                    .is_some_and(u8::is_ascii_punctuation)
+            {
+                scan = scan.saturating_add(2);
+                continue;
+            }
+            if open == b'(' && b == b'(' {
+                return None;
+            }
+            if b == close {
+                let trailing = &slice[scan.saturating_add(1)..];
+                return trailing
+                    .trim_matches([' ', '\t'])
+                    .is_empty()
+                    .then_some(cur_idx);
+            }
+            scan = scan.saturating_add(1);
+        }
+        cur_idx = cur_idx.saturating_add(1);
+        let next_line = *raw_lines.get(cur_idx)?;
+        let (next_bq, next_indent, next_rest) = strip_blockquote_prefixes(next_line);
+        if next_bq != bq_depth || next_indent < base_indent || next_rest.is_empty() {
+            return None;
+        }
+        slice = next_rest;
+    }
+}
+
+/// Parse a GFM §4.7 link reference definition starting at `start_idx`, supporting destinations on
+/// the following line and optional single-line or multiline titles.
+fn try_parse_reference_definition(
+    raw_lines: &[&str],
+    start_idx: usize,
+    first_content: &str,
+    bq_depth: usize,
+    base_indent: usize,
+) -> Option<(String, String, usize)> {
+    let rest = first_content.trim_start().strip_prefix('[')?;
     let (raw_label, after_colon) = rest.split_once("]:")?;
     if raw_label.contains('[') || raw_label.contains(']') {
         return None;
@@ -2312,8 +4535,47 @@ fn parse_markdown_reference_definition(line: &str) -> Option<(String, String)> {
     if label.is_empty() {
         return None;
     }
-    let dest = parse_markdown_destination(after_colon)?;
-    Some((label, unescape_markdown_destination(dest)))
+    let after_colon_trimmed = after_colon.trim_start_matches([' ', '\t']);
+    let (dest_line_idx, dest_slice) = if after_colon_trimmed.is_empty() {
+        let next_idx = start_idx.saturating_add(1);
+        let next_line = *raw_lines.get(next_idx)?;
+        let (next_bq, next_indent, next_rest) = strip_blockquote_prefixes(next_line);
+        if next_bq != bq_depth || next_indent < base_indent || next_rest.is_empty() {
+            return None;
+        }
+        (next_idx, next_rest)
+    } else {
+        (start_idx, after_colon_trimmed)
+    };
+    let (dest, after_dest) = parse_markdown_destination_with_rest(dest_slice)?;
+    let rem = after_dest.trim_start_matches([' ', '\t']);
+    let end_idx = if !rem.is_empty() {
+        if rem.len() == after_dest.len() {
+            return None;
+        }
+        parse_ref_title_lines(raw_lines, dest_line_idx, rem, bq_depth, base_indent)?
+    } else if let Some(&next_line) = raw_lines.get(dest_line_idx.saturating_add(1)) {
+        let (next_bq, next_indent, next_rest) = strip_blockquote_prefixes(next_line);
+        if next_bq == bq_depth
+            && next_indent >= base_indent
+            && !next_rest.is_empty()
+            && let Some(title_end) = parse_ref_title_lines(
+                raw_lines,
+                dest_line_idx.saturating_add(1),
+                next_rest,
+                bq_depth,
+                base_indent,
+            )
+        {
+            title_end
+        } else {
+            dest_line_idx
+        }
+    } else {
+        dest_line_idx
+    };
+    let consumed = end_idx.saturating_sub(start_idx).saturating_add(1);
+    Some((label, unescape_markdown_destination(dest), consumed))
 }
 
 fn skip_optional_markdown_ws(bytes: &[u8], mut pos: usize) -> Option<usize> {
@@ -2380,7 +4642,7 @@ fn unescape_markdown_destination(raw: &str) -> String {
         } else if bytes[idx] == b'&'
             && let Some((decoded, consumed)) = decode_markdown_char_ref(&raw[idx..])
         {
-            out.push(decoded);
+            decoded.push_to(&mut out);
             skip_until = idx + consumed;
         } else {
             out.push(ch);
@@ -2568,7 +4830,7 @@ pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
         {
             let candidate =
                 &doc[idx.saturating_add(1)..idx.saturating_add(1).saturating_add(rel_close)];
-            if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+            if is_http_or_https_url(candidate)
                 && !candidate
                     .bytes()
                     .any(|c| c.is_ascii_whitespace() || c == b'<')
@@ -2741,11 +5003,31 @@ pub(crate) fn parse_repo_state_snapshot(toml_text: &str) -> Result<RepoStateSnap
     })
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &input[prefix.len()..])
+}
+
+fn is_http_or_https_url(raw: &str) -> bool {
+    strip_ascii_prefix_ignore_case(raw, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(raw, "http://").is_some()
+}
+
+fn extract_github_repo_subpath<'a>(url: &'a str, repo_slug: &str) -> Option<&'a str> {
+    let after_scheme = strip_ascii_prefix_ignore_case(url, "https://")
+        .or_else(|| strip_ascii_prefix_ignore_case(url, "http://"))?;
+    let after_host = strip_ascii_prefix_ignore_case(after_scheme, "github.com/")
+        .or_else(|| strip_ascii_prefix_ignore_case(after_scheme, "www.github.com/"))?;
+    let after_slug = strip_ascii_prefix_ignore_case(after_host, repo_slug)?;
+    after_slug.strip_prefix('/')
+}
+
 fn github_repo_route_path(subpath: &str) -> String {
     let path_only = subpath
         .split_once(['?', '#'])
         .map_or(subpath, |(path, _)| path);
-    path_only.trim_end_matches('/').to_ascii_lowercase()
+    path_only.trim_matches('/').to_ascii_lowercase()
 }
 
 fn validate_single_doc_links(
@@ -2755,15 +5037,14 @@ fn validate_single_doc_links(
     repo_slug: &str,
     repo_state: RepoStateSnapshot,
 ) -> Result<(), String> {
-    let repo_prefix = format!("https://github.com/{repo_slug}/");
     let mut self_slugs: Option<BTreeSet<String>> = None;
 
     for target in extract_markdown_links(content) {
-        if target.starts_with("mailto:") {
+        if strip_ascii_prefix_ignore_case(&target, "mailto:").is_some() {
             continue;
         }
-        if target.starts_with("https://") || target.starts_with("http://") {
-            if let Some(subpath) = target.strip_prefix(&repo_prefix) {
+        if is_http_or_https_url(&target) {
+            if let Some(subpath) = extract_github_repo_subpath(&target, repo_slug) {
                 let route = github_repo_route_path(subpath);
                 if route == "discussions" || route.starts_with("discussions/") {
                     if !repo_state.has_discussions {
@@ -2972,6 +5253,7 @@ fn build_rendered_blocks(
     changelog: &str,
     toolchain_channel: &str,
     vet_exemption_count: usize,
+    require_release_evidence: bool,
 ) -> Result<(String, RenderedBlocks), String> {
     build_rendered_blocks_with_tag_verifier(
         repo_root,
@@ -2980,10 +5262,15 @@ fn build_rendered_blocks(
         changelog,
         toolchain_channel,
         vet_exemption_count,
+        require_release_evidence,
         verify_git_annotated_tag_exists,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal builder accepts injected tag verifier and release-evidence mode for unit testing."
+)]
 fn build_rendered_blocks_with_tag_verifier<F>(
     repo_root: &Path,
     root_cargo_toml: &str,
@@ -2991,6 +5278,7 @@ fn build_rendered_blocks_with_tag_verifier<F>(
     changelog: &str,
     toolchain_channel: &str,
     vet_exemption_count: usize,
+    require_release_evidence: bool,
     tag_verifier: F,
 ) -> Result<(String, RenderedBlocks), String>
 where
@@ -3026,11 +5314,17 @@ where
             read_confined_optional_bytes(repo_root, Path::new(".github/workflows/release.yml"))?
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .is_some_and(|yml| release_workflow_produces_provenance(&yml));
-        let tag_name = format!("v{}", release.version);
-        let has_published_tag = matches!(tag_verifier(repo_root, &tag_name), Ok(true));
-        if !has_provenance_workflow || !has_published_tag {
+        if !has_provenance_workflow {
             return Err("release-evidence-missing".to_owned());
         }
+        if require_release_evidence {
+            let tag_name = format!("v{}", release.version);
+            if !tag_verifier(repo_root, &tag_name)? {
+                return Err("release-evidence-missing".to_owned());
+            }
+        }
+    } else if require_release_evidence {
+        return Err("release-evidence-missing".to_owned());
     }
     let release_status = render_release_status_block(&repo_slug, latest_release);
     let crate_table = render_crate_table_block(registry);
@@ -3073,7 +5367,7 @@ where
         };
 
     let zero_survivor_mutation = has_zero_survivor_mutation_policy(&gates_toml)
-        && ci_has_push_and_schedule_triggers(&ci_yml);
+        && ci_enforces_main_and_daily_mutation_sweeps(&ci_yml, &ruleset_json);
 
     let postgres_majors =
         if ruleset_has_required_context(&ruleset_json, "PostgreSQL RLS Conformance") {
@@ -3120,9 +5414,13 @@ fn execute_docs_status_with_inputs(
     mode: DocsStatusMode,
     maturity_base: Option<&str>,
     maturity_base_rev: Option<&str>,
+    require_release_evidence: bool,
 ) -> Result<(), String> {
     if maturity_base.is_some() && maturity_base_rev.is_some() {
         return Err("conflicting-maturity-base-flags".to_owned());
+    }
+    if matches!(mode, DocsStatusMode::Write) && require_release_evidence {
+        return Err("require-release-evidence-requires-check".to_owned());
     }
     let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
     let crates_toml = read_text(repo_root, "governance/crates.toml")
@@ -3179,6 +5477,7 @@ fn execute_docs_status_with_inputs(
         &changelog,
         toolchain_channel,
         vet_exemption_count,
+        require_release_evidence,
     )?;
 
     let rewritten = rewrite_generated_blocks(&readme, &rendered)?;
@@ -3221,6 +5520,7 @@ pub(crate) fn validate_docs_status(
         DocsStatusMode::Check,
         maturity_base,
         maturity_base_rev,
+        false,
     )
 }
 
@@ -3230,6 +5530,7 @@ pub(crate) fn run_docs_status(
     mode: DocsStatusMode,
     maturity_base: Option<&str>,
     maturity_base_rev: Option<&str>,
+    require_release_evidence: bool,
 ) -> Result<(), String> {
     let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
     let cargo_metadata_json =
@@ -3252,12 +5553,22 @@ pub(crate) fn run_docs_status(
         mode,
         maturity_base,
         maturity_base_rev,
+        require_release_evidence,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_markdown_destination(raw: &str) -> Option<&str> {
+        parse_markdown_destination_with_rest(raw.trim()).map(|(dest, _)| dest)
+    }
+
+    fn parse_markdown_reference_definition(line: &str) -> Option<(String, String)> {
+        try_parse_reference_definition(&[line], 0, line.trim_start(), 0, 0)
+            .map(|(label, dest, _)| (label, dest))
+    }
 
     fn empty_hygiene() -> TextHygienePolicy {
         TextHygienePolicy::default()
@@ -4024,6 +6335,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "  mutation-shards:\n",
             "    needs: [mutation-plan]\n",
             "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "  coverage-and-mutants:\n",
+            "    name: Coverage & Mutation Gates\n",
+            "    needs: [mutation-plan, mutation-shards]\n",
+            "    if: always()\n",
             "  kani-proofs-matrix:\n",
             "    runs-on: ubuntu-24.04\n",
             "  kani-proofs:\n",
@@ -4045,7 +6360,11 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "    steps:\n",
             "      - run: echo \"pg_version: 99\"\n",
         );
-        assert!(ci_has_push_and_schedule_triggers(ci));
+        let cov_mut_ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"}]}}]}"#;
+        assert!(ci_enforces_main_and_daily_mutation_sweeps(
+            ci,
+            cov_mut_ruleset
+        ));
         assert!(ci_runs_kani_on_pr_and_main(ci));
         assert_eq!(
             extract_postgres_majors_from_ci(ci),
@@ -4469,11 +6788,16 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             );
         }
 
-        // ci_has_push_and_schedule_triggers false cases
-        assert!(!ci_has_push_and_schedule_triggers(
-            "on:\n  push:\njobs:\n  schedule:\n"
+        // ci_enforces_main_and_daily_mutation_sweeps false cases
+        let cov_mut_ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"}]}}]}"#;
+        assert!(!ci_enforces_main_and_daily_mutation_sweeps(
+            "on:\n  push:\njobs:\n  schedule:\n",
+            cov_mut_ruleset
         ));
-        assert!(!ci_has_push_and_schedule_triggers("on:\n  schedule:\n"));
+        assert!(!ci_enforces_main_and_daily_mutation_sweeps(
+            "on:\n  schedule:\n",
+            cov_mut_ruleset
+        ));
 
         // ruleset_has_required_context edge cases
         assert!(!ruleset_has_required_context("not-json", "Kani"));
@@ -4940,8 +7264,24 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 DocsStatusMode::Check,
                 Some("base-crates.toml"),
                 Some("HEAD"),
+                false,
             ),
             Err("conflicting-maturity-base-flags".to_owned())
+        );
+        // Reject --write with --require-release-evidence
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                0,
+                DocsStatusMode::Write,
+                None,
+                None,
+                true,
+            ),
+            Err("require-release-evidence-requires-check".to_owned())
         );
         // Write reconciles README.md atomically
         assert_eq!(
@@ -4954,6 +7294,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 DocsStatusMode::Write,
                 None,
                 None,
+                false,
             ),
             Ok(())
         );
@@ -4976,6 +7317,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 DocsStatusMode::Check,
                 Some("base-crates.toml"),
                 None,
+                false,
             ),
             Ok(())
         );
@@ -4991,6 +7333,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 DocsStatusMode::Check,
                 Some(&abs_base),
                 None,
+                false,
             ),
             Err(
                 "maturity-base-unreadable: path must be a regular file inside repository"
@@ -5008,6 +7351,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 DocsStatusMode::Check,
                 Some("../outside.toml"),
                 None,
+                false,
             ),
             Err(
                 "maturity-base-unreadable: path must be a regular file inside repository"
@@ -5024,6 +7368,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 DocsStatusMode::Check,
                 Some("nonexistent.toml"),
                 None,
+                false,
             ),
             Err(
                 "maturity-base-unreadable: path must be a regular file inside repository"
@@ -5122,8 +7467,12 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         if let Some(repo_root) = manifest_dir.parent() {
             assert_eq!(
-                run_docs_status(repo_root, DocsStatusMode::Check, None, None),
+                run_docs_status(repo_root, DocsStatusMode::Check, None, None, false),
                 Ok(())
+            );
+            assert_eq!(
+                run_docs_status(repo_root, DocsStatusMode::Check, None, None, true),
+                Err("release-evidence-missing".to_owned())
             );
             let head_expected = if repo_root.join(".git").exists() {
                 Ok(())
@@ -5131,7 +7480,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 Err("git-repository-not-found".to_owned())
             };
             assert_eq!(
-                run_docs_status(repo_root, DocsStatusMode::Check, None, Some("HEAD")),
+                run_docs_status(repo_root, DocsStatusMode::Check, None, Some("HEAD"), false),
                 head_expected
             );
         }
@@ -5263,10 +7612,12 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             vec!["18".to_owned()]
         );
 
-        // 7. ci_has_push_and_schedule_triggers with top-level comment inside on:
+        // 7. ci_enforces_main_and_daily_mutation_sweeps with top-level comment inside on:
+        let cov_mut_ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"}]}}]}"#;
         let ci_comment_on = concat!(
             "on:\n",
             "  push:\n",
+            "    branches: [main]\n",
             "# scheduled nightly\n",
             "  schedule:\n",
             "    - cron: '0 3 * * *'\n",
@@ -5276,8 +7627,15 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "  mutation-shards:\n",
             "    needs: [mutation-plan]\n",
             "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "  coverage-and-mutants:\n",
+            "    name: Coverage & Mutation Gates\n",
+            "    needs: [mutation-plan, mutation-shards]\n",
+            "    if: always()\n",
         );
-        assert!(ci_has_push_and_schedule_triggers(ci_comment_on));
+        assert!(ci_enforces_main_and_daily_mutation_sweeps(
+            ci_comment_on,
+            cov_mut_ruleset
+        ));
 
         // 8. parse_markdown_destination and reference definition edge cases
         assert_eq!(
@@ -5450,6 +7808,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "# Changelog\n",
             "1.100.1",
             0,
+            false,
         );
         assert!(built_no_ci.is_ok());
         if let Ok((_, blocks)) = built_no_ci {
@@ -5465,6 +7824,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 concat!(
                     "on:\n",
                     "  push:\n",
+                    "    branches: [main]\n",
                     "  schedule:\n",
                     "    - cron: '0 3 * * *'\n",
                     "jobs:\n",
@@ -5473,6 +7833,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                     "  mutation-shards:\n",
                     "    needs: [mutation-plan]\n",
                     "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+                    "  coverage-and-mutants:\n",
+                    "    name: Coverage & Mutation Gates\n",
+                    "    needs: [mutation-plan, mutation-shards]\n",
+                    "    if: always()\n",
                 )
             )
             .is_ok()
@@ -5494,6 +7858,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "# Changelog\n",
             "1.100.1",
             0,
+            false,
         );
         assert!(built_non_zero_mut.is_ok());
         if let Ok((_, blocks)) = built_non_zero_mut {
@@ -5524,6 +7889,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 concat!(
                     "on:\n",
                     "  push:\n",
+                    "    branches: [main]\n",
                     "  schedule:\n",
                     "    - cron: '0 3 * * *'\n",
                     "jobs:\n",
@@ -5560,6 +7926,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "# Changelog\n",
             "1.100.1",
             0,
+            false,
         );
         assert!(built_enforced.is_ok());
         if let Ok((_, blocks)) = built_enforced {
@@ -5588,6 +7955,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "# Changelog\n",
             "1.100.1",
             0,
+            false,
         ) {
             assert!(!blocks.assurance.contains("line coverage"));
             assert!(!blocks.assurance.contains("for declared decision files"));
@@ -5607,6 +7975,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "# Changelog\n",
             "1.100.1",
             0,
+            false,
         ) {
             assert!(!blocks.assurance.contains("for declared decision files"));
             assert!(
@@ -5616,8 +7985,9 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             );
         }
 
-        // Now use real ci/gates.toml with empty ruleset -> Kani omitted; with Kani ruleset but
-        // ci.yml lacking PR/main+Kani job -> Kani STILL omitted; with both ruleset + ci.yml -> included
+        // Now use real ci/gates.toml with empty ruleset -> Kani and mutation claims omitted;
+        // with Coverage & Mutation Gates ruleset -> mutation claim included; with Kani ruleset
+        // + ci.yml Kani job -> Kani included.
         assert!(
             fs::write(
                 tmp.join(".github/rulesets/branches.json"),
@@ -5638,14 +8008,15 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "# Changelog\n",
                 "1.100.1",
                 0,
+                false,
             ) {
                 assert!(!blocks.assurance.contains("bounded Kani harnesses"));
-                assert!(blocks.assurance.contains("Zero surviving viable mutants"));
+                assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
             }
             assert!(
                 fs::write(
                     tmp.join(".github/rulesets/branches.json"),
-                    r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Bounded Kani Formal Verification"}]}}]}"#
+                    r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"},{"context":"Bounded Kani Formal Verification"}]}}]}"#
                 )
                 .is_ok()
             );
@@ -5656,8 +8027,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "# Changelog\n",
                 "1.100.1",
                 0,
+                false,
             ) {
                 assert!(!blocks.assurance.contains("bounded Kani harnesses"));
+                assert!(blocks.assurance.contains("Zero surviving viable mutants"));
             }
             assert!(
                 fs::write(
@@ -5687,6 +8060,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "# Changelog\n",
                 "1.100.1",
                 0,
+                false,
             ) {
                 assert!(blocks.assurance.contains("bounded Kani harnesses"));
             }
@@ -5700,9 +8074,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             .as_deref(),
             Ok("anattix_org/munio.rs")
         );
-        // ci_has_push_and_schedule_triggers must ignore 4-space nested keys under push:
-        assert!(!ci_has_push_and_schedule_triggers(
-            "on:\n  push:\n    schedule:\n"
+        // ci_enforces_main_and_daily_mutation_sweeps must ignore 4-space nested keys under push:
+        assert!(!ci_enforces_main_and_daily_mutation_sweeps(
+            "on:\n  push:\n    schedule:\n",
+            cov_mut_ruleset
         ));
 
         // Markdown reference definitions: single '[' or single ']' in label must fail closed
@@ -5970,17 +8345,89 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         assert!(!contains_ordered_token_pair("from `a` only", "a", "b"));
         assert!(!contains_ordered_token_pair("from `ab` to `b`", "a", "b"));
 
+        let cov_mut_ruleset = r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage & Mutation Gates"}]}}]}"#;
+        let valid_mutation_ci = concat!(
+            "on:\n",
+            "  push:\n",
+            "    branches: [main]\n",
+            "  schedule:\n",
+            "    - cron: '17 3 * * *'\n",
+            "jobs:\n",
+            "  mutation-plan:\n",
+            "    runs-on: ubuntu-24.04\n",
+            "  mutation-shards:\n",
+            "    needs: [mutation-plan]\n",
+            "    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            "  coverage-and-mutants:\n",
+            "    name: Coverage & Mutation Gates\n",
+            "    needs: [mutation-plan, mutation-shards]\n",
+            "    if: always()\n",
+        );
+        assert!(ci_enforces_main_and_daily_mutation_sweeps(
+            valid_mutation_ci,
+            cov_mut_ruleset
+        ));
+        assert!(!ci_enforces_main_and_daily_mutation_sweeps(
+            valid_mutation_ci,
+            r#"{"rules":[]}"#
+        ));
+
+        for (cron, expected) in [
+            ("0 0 * * *", true),
+            ("59 23 * * *", true),
+            ("17 3 * * *", true),
+            ("60 0 * * *", false),
+            ("0 24 * * *", false),
+            ("+1 3 * * *", false),
+            ("1 +3 * * *", false),
+            ("0 3 * * 1", false),
+            ("0 3 1 * *", false),
+            ("0 3 * 1 *", false),
+            ("0 3 * *", false),
+            ("0 3 * * * *", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                is_daily_cron_expression(cron),
+                expected,
+                "unexpected daily cron classification for `{cron}`"
+            );
+        }
+
         for bad_mutation_ci in [
-            "on:\n  push:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
-            "on:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
-            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    if: false\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
-            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    continue-on-error: true\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
-            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [other]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
-            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: false\n",
-            "on:\n  push:\n  schedule:\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n",
+            // Missing schedule
+            "on:\n  push:\n    branches: [main]\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // Missing push
+            "on:\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // Push does not target main
+            "on:\n  push:\n    branches: [develop]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // Push omits branches list
+            "on:\n  push:\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // Weekly cron instead of daily
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '0 4 * * 1'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // Disabled mutation-plan
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    if: false\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // continue-on-error on mutation-plan
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    continue-on-error: true\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // mutation-shards wrong needs
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [other]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // mutation-shards disabled
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: false\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // Missing mutation-shards
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan]\n    if: always()\n",
+            // Missing coverage-and-mutants aggregate gate
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n",
+            // Wrong coverage-and-mutants name
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Wrong Gate\n    needs: [mutation-plan, mutation-shards]\n    if: always()\n",
+            // coverage-and-mutants missing mutation-plan dependency
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-shards]\n    if: always()\n",
+            // coverage-and-mutants missing mutation-shards dependency
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan]\n    if: always()\n",
+            // coverage-and-mutants missing if: always()
+            "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '17 3 * * *'\njobs:\n  mutation-plan:\n    runs-on: ubuntu-24.04\n  mutation-shards:\n    needs: [mutation-plan]\n    if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''\n  coverage-and-mutants:\n    name: Coverage & Mutation Gates\n    needs: [mutation-plan, mutation-shards]\n",
         ] {
             assert!(
-                !ci_has_push_and_schedule_triggers(bad_mutation_ci),
+                !ci_enforces_main_and_daily_mutation_sweeps(bad_mutation_ci, cov_mut_ruleset),
                 "expected false for:\n{bad_mutation_ci}"
             );
         }
@@ -6528,7 +8975,22 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         let registry = CrateRegistry { crates: Vec::new() };
         let released_changelog = "# Changelog\n\n## [0.1.0] - 2026-12-27\n";
 
-        // 1. Missing `.github/workflows/release.yml` fails closed even if tag exists.
+        // 0. Pre-release changelog fails closed when --require-release-evidence is requested.
+        assert_eq!(
+            build_rendered_blocks_with_tag_verifier(
+                root,
+                root_cargo,
+                &registry,
+                "# Changelog\n\n## [Unreleased]\n",
+                "1.100.1",
+                0,
+                true,
+                |_, _| Ok(true),
+            ),
+            Err("release-evidence-missing".to_owned())
+        );
+
+        // 1. Missing `.github/workflows/release.yml` fails closed in both modes.
         assert_eq!(
             build_rendered_blocks_with_tag_verifier(
                 root,
@@ -6537,6 +8999,20 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 released_changelog,
                 "1.100.1",
                 0,
+                false,
+                |_, _| Err("tag-verifier-must-not-be-called".to_owned()),
+            ),
+            Err("release-evidence-missing".to_owned())
+        );
+        assert_eq!(
+            build_rendered_blocks_with_tag_verifier(
+                root,
+                root_cargo,
+                &registry,
+                released_changelog,
+                "1.100.1",
+                0,
+                true,
                 |_, tag| {
                     assert_eq!(tag, "v0.1.0");
                     Ok(true)
@@ -6545,8 +9021,28 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             Err("release-evidence-missing".to_owned())
         );
 
-        // 2. Valid `.github/workflows/release.yml` alone without published tag still fails closed.
+        // 2. Valid `.github/workflows/release.yml`:
+        //    - Default mode (`require_release_evidence = false`) renders deterministically from
+        //      tracked files without invoking `.git` tag queries (pre-tag PR / shallow clone parity).
+        //    - Strict mode (`require_release_evidence = true`) requires `Ok(true)` and propagates
+        //      infrastructure errors verbatim instead of conflating them with missing tags.
         write_ok(".github/workflows/release.yml", &valid_job_perms);
+        let pre_tag_rendered = match build_rendered_blocks_with_tag_verifier(
+            root,
+            root_cargo,
+            &registry,
+            released_changelog,
+            "1.100.1",
+            0,
+            false,
+            |_, _| Err("tag-verifier-must-not-be-called".to_owned()),
+        ) {
+            Ok((_slug, blocks)) => blocks,
+            Err(err) => {
+                assert_eq!(err, "");
+                return;
+            }
+        };
         assert_eq!(
             build_rendered_blocks_with_tag_verifier(
                 root,
@@ -6555,6 +9051,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 released_changelog,
                 "1.100.1",
                 0,
+                true,
                 |_, _| Ok(false),
             ),
             Err("release-evidence-missing".to_owned())
@@ -6567,9 +9064,10 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 released_changelog,
                 "1.100.1",
                 0,
+                true,
                 |_, _| Err("git-repository-not-found".to_owned()),
             ),
-            Err("release-evidence-missing".to_owned())
+            Err("git-repository-not-found".to_owned())
         );
 
         // 3. Invalid `.github/workflows/release.yml` fails closed even with verified tag.
@@ -6585,12 +9083,14 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 released_changelog,
                 "1.100.1",
                 0,
+                true,
                 |_, _| Ok(true),
             ),
             Err("release-evidence-missing".to_owned())
         );
 
-        // 4. Valid `.github/workflows/release.yml` + verified published tag succeeds with exact output.
+        // 4. Valid `.github/workflows/release.yml` + verified published tag succeeds with exact
+        //    byte-for-byte parity against pre-tag deterministic rendering.
         write_ok(".github/workflows/release.yml", &valid_job_perms);
         let rendered = match build_rendered_blocks_with_tag_verifier(
             root,
@@ -6599,6 +9099,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             released_changelog,
             "1.100.1",
             0,
+            true,
             |_, tag| {
                 assert_eq!(tag, "v0.1.0");
                 Ok(true)
@@ -6610,6 +9111,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 return;
             }
         };
+        assert_eq!(pre_tag_rendered, rendered);
         assert_eq!(
             rendered.release_status,
             "**Status: released.** Latest version: [`v0.1.0`](https://github.com/org/repo/releases/tag/v0.1.0) (2026-12-27)."
@@ -6631,36 +9133,87 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
 
     #[test]
     fn markdown_char_refs_and_percent_decoding_match_gfm_boundaries() {
-        // Entity table is strictly sorted so binary search is deterministic.
+        // Complete WHATWG HTML5 entity table (2,123 static entries + 2 bidi entities handled by codepoint)
+        // is strictly sorted so binary search is deterministic.
+        assert_eq!(NAMED_HTML_ENTITIES.len(), 2123);
         assert!(NAMED_HTML_ENTITIES.windows(2).all(|w| w[0].0 < w[1].0));
 
-        // Named, decimal, and hexadecimal character reference boundaries.
-        assert_eq!(decode_markdown_char_ref("&amp;tail"), Some(('&', 5)));
-        assert_eq!(decode_markdown_char_ref("&AMP;"), Some(('&', 5)));
-        assert_eq!(decode_markdown_char_ref("&eacute;"), Some(('é', 8)));
-        assert_eq!(decode_markdown_char_ref("&Eacute;"), Some(('É', 8)));
-        assert_eq!(decode_markdown_char_ref("&copy;"), Some(('©', 6)));
-        assert_eq!(decode_markdown_char_ref("&#233;"), Some(('é', 6)));
-        assert_eq!(decode_markdown_char_ref("&#xE9;"), Some(('é', 6)));
-        assert_eq!(decode_markdown_char_ref("&#Xe9;"), Some(('é', 6)));
-        assert_eq!(decode_markdown_char_ref("&#0;"), Some(('\u{FFFD}', 4)));
-        assert_eq!(decode_markdown_char_ref("&#x0;"), Some(('\u{FFFD}', 5)));
-        assert_eq!(decode_markdown_char_ref("&#xD800;"), Some(('\u{FFFD}', 8)));
+        // Named (including multi-codepoint and max-length), decimal, and hexadecimal boundaries.
+        assert_eq!(
+            decode_markdown_char_ref("&amp;tail"),
+            Some((DecodedCharRef::Str("&"), 5))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&AMP;"),
+            Some((DecodedCharRef::Str("&"), 5))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&eacute;"),
+            Some((DecodedCharRef::Str("\u{00E9}"), 8))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&Eacute;"),
+            Some((DecodedCharRef::Str("\u{00C9}"), 8))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&copy;"),
+            Some((DecodedCharRef::Str("\u{00A9}"), 6))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&alpha;"),
+            Some((DecodedCharRef::Str("\u{03B1}"), 7))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&NotEqualTilde;"),
+            Some((DecodedCharRef::Str("\u{2242}\u{0338}"), 15))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&fjlig;"),
+            Some((DecodedCharRef::Str("fj"), 7))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&CounterClockwiseContourIntegral;"),
+            Some((DecodedCharRef::Str("\u{2233}"), 33))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#233;"),
+            Some((DecodedCharRef::Char('\u{00E9}'), 6))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#xE9;"),
+            Some((DecodedCharRef::Char('\u{00E9}'), 6))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#Xe9;"),
+            Some((DecodedCharRef::Char('\u{00E9}'), 6))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#0;"),
+            Some((DecodedCharRef::Char('\u{FFFD}'), 4))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#x0;"),
+            Some((DecodedCharRef::Char('\u{FFFD}'), 5))
+        );
+        assert_eq!(
+            decode_markdown_char_ref("&#xD800;"),
+            Some((DecodedCharRef::Char('\u{FFFD}'), 8))
+        );
         assert_eq!(
             decode_markdown_char_ref("&#1114111;"),
-            Some(('\u{10FFFF}', 10))
+            Some((DecodedCharRef::Char('\u{10FFFF}'), 10))
         );
         assert_eq!(
             decode_markdown_char_ref("&#1114112;"),
-            Some(('\u{FFFD}', 10))
+            Some((DecodedCharRef::Char('\u{FFFD}'), 10))
         );
         assert_eq!(
             decode_markdown_char_ref("&#x10FFFF;"),
-            Some(('\u{10FFFF}', 10))
+            Some((DecodedCharRef::Char('\u{10FFFF}'), 10))
         );
         assert_eq!(
             decode_markdown_char_ref("&#x110000;"),
-            Some(('\u{FFFD}', 10))
+            Some((DecodedCharRef::Char('\u{FFFD}'), 10))
         );
         assert_eq!(decode_markdown_char_ref("&#12345678;"), None);
         assert_eq!(decode_markdown_char_ref("&#x010FFFF;"), None);
@@ -6674,18 +9227,21 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
         assert_eq!(decode_markdown_char_ref("&amp"), None);
         assert_eq!(decode_markdown_char_ref("plain"), None);
 
-        // Heading slug parity between character references and literal characters, while
-        // preserving escaped ampersands, code spans, and unrecognized syntax literally.
+        // Heading slug parity between character references (including HTML5 named & multi-codepoint
+        // entities) and literal characters, while preserving escaped ampersands, code spans, and
+        // unrecognized syntax literally.
         let md = concat!(
             "## Install &amp; Configure\n\n",
             "## Caf&#233;\n\n",
             "## Caf&#xE9;\n\n",
+            "## Greek &alpha; and &fjlig;ord\n\n",
             "## Escaped \\&amp; and `&amp;` and &unknown;\n",
         );
         let slugs = extract_markdown_heading_slugs(md);
         assert!(slugs.contains("install--configure"), "slugs={slugs:?}");
         assert!(slugs.contains("café"), "slugs={slugs:?}");
         assert!(slugs.contains("café-1"), "slugs={slugs:?}");
+        assert!(slugs.contains("greek-α-and-fjord"), "slugs={slugs:?}");
         assert!(
             slugs.contains("escaped-amp-and-amp-and-unknown"),
             "slugs={slugs:?}"
@@ -6696,7 +9252,8 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
             "[a](docs/entity&amp;note.md)\n",
             "[b][ref-ent]\n",
             "[c](docs/escaped\\&amp;note.md)\n",
-            "[d][ref-angle]\n\n",
+            "[d][ref-angle]\n",
+            "[e](docs/&fjlig;ord-&alpha;.md)\n\n",
             "[ref-ent]: docs/entity&#x26;note.md\n",
             "[ref-angle]: <docs/my\\>file&amp;1.md>\n",
             "[bad-angle]: <docs/bad<file.md>\n",
@@ -6709,6 +9266,7 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "docs/entity&note.md".to_owned(),
                 "docs/escaped&amp;note.md".to_owned(),
                 "docs/my>file&1.md".to_owned(),
+                "docs/fjord-α.md".to_owned(),
             ]
         );
         assert!(parse_markdown_destination("<unclosed").is_none());
@@ -6816,5 +9374,289 @@ and ref [docs][Guide Ref] plus [collapsed][] plus [shortcut] plus <https://examp
                 "expected failure for {broken}"
             );
         }
+    }
+
+    #[test]
+    fn case_insensitive_urls_multiline_ref_defs_and_underscore_emphasis() {
+        // 1. Case-insensitive URI schemes, hostnames, repo slugs, and leading/trailing slashes.
+        assert!(is_http_or_https_url("HTTPS://EXAMPLE.COM/a"));
+        assert!(is_http_or_https_url("Http://example.com/a"));
+        assert!(!is_http_or_https_url("ftp://example.com/a"));
+        assert_eq!(
+            extract_github_repo_subpath("HTTP://GITHUB.COM/ORG/REPO/discussions", "org/repo"),
+            Some("discussions")
+        );
+        assert_eq!(
+            extract_github_repo_subpath(
+                "https://WWW.GITHUB.COM/Org/Repo//Security/Advisories/new?x=1",
+                "org/repo"
+            ),
+            Some("/Security/Advisories/new?x=1")
+        );
+        assert_eq!(
+            extract_github_repo_subpath(
+                "https://github.com/org/repo-other/discussions",
+                "org/repo"
+            ),
+            None
+        );
+        assert_eq!(
+            github_repo_route_path("//Discussions/?q=1#top"),
+            "discussions"
+        );
+
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp_dir = base.join(format!("munio-docs-url-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(fs::create_dir_all(&tmp_dir).is_ok());
+        let disabled_all = RepoStateSnapshot {
+            has_discussions: false,
+            private_vulnerability_reporting: false,
+        };
+        assert_eq!(
+            validate_single_doc_links(
+                &tmp_dir,
+                "README.md",
+                "[Mail](MAILTO:security@example.com) and [Other](https://github.com/org/repo-other/discussions)\n",
+                "org/repo",
+                disabled_all,
+            ),
+            Ok(())
+        );
+        for blocked in [
+            "[D1](http://github.com/org/repo/discussions)",
+            "[D2](HTTPS://GITHUB.COM/ORG/REPO/discussions)",
+            "[D3](https://www.github.com/org/repo/discussions/12)",
+            "[D4](https://github.com/org/repo//discussions/)",
+            "<HTTPS://WWW.GITHUB.COM/ORG/REPO/discussions>",
+            "[A1](HTTP://WWW.GITHUB.COM/Org/Repo/Security/Advisories/new)",
+            "[A2](https://github.com/org/repo///security/advisories)",
+        ] {
+            assert_eq!(
+                validate_single_doc_links(&tmp_dir, "README.md", blocked, "org/repo", disabled_all),
+                Err("doc-link-broken".to_owned()),
+                "expected blocked repository feature URL: {blocked}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 2. GFM §4.7 multiline link reference definitions (next-line destination & multiline titles).
+        let multi_ref_md = concat!(
+            "[a][next-line-dest]\n",
+            "[b][multi-title]\n",
+            "[c][single-quoted]\n",
+            "[d][paren-title]\n",
+            "[e][unclosed-next]\n",
+            "[f][bad-trailing]\n",
+            "[g][no-space-title]\n\n",
+            "[next-line-dest]:\n",
+            "  docs/guide.md\n",
+            "  \"Guide Title\"\n\n",
+            "[multi-title]:\n",
+            "  <docs/multi guide.md>\n",
+            "  \"Line \\\"1\\\"\n",
+            "  Line 2\"\n\n",
+            "[single-quoted]: docs/single.md 'Line 1\n",
+            "Line 2'\n\n",
+            "[paren-title]: docs/paren.md\n",
+            "  (Paren Title)\n\n",
+            "[unclosed-next]: docs/kept.md\n",
+            "\"Not a closed title\n\n",
+            "[bad-trailing]: docs/ignored.md trailing-junk\n\n",
+            "[no-space-title]: <docs/nospace.md>\"t\"\n\n",
+            "[chained]: docs/first.md\n",
+            "[Next](docs/second.md)\n",
+            "[h][chained]\n",
+        );
+        let extracted = extract_markdown_links(multi_ref_md);
+        assert_eq!(
+            extracted,
+            vec![
+                "docs/guide.md".to_owned(),
+                "docs/multi guide.md".to_owned(),
+                "docs/single.md".to_owned(),
+                "docs/paren.md".to_owned(),
+                "docs/kept.md".to_owned(),
+                "docs/second.md".to_owned(),
+                "docs/first.md".to_owned(),
+            ]
+        );
+        // Nested '(' inside parenthesized title or unbalanced bare destination parens fail closed.
+        assert_eq!(
+            parse_markdown_reference_definition("[bad]: docs/a.md (bad (nested))"),
+            None
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[bad]: docs/a(b.md"),
+            None
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[bad]: docs/a)b.md"),
+            None
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[bad]: docs/a.md \"t\" trailing"),
+            None
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[ok]: docs/a(1).md \"t\"   "),
+            Some(("ok".to_owned(), "docs/a(1).md".to_owned()))
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[paren]: docs/p.md (Paren Title)"),
+            Some(("paren".to_owned(), "docs/p.md".to_owned()))
+        );
+        assert_eq!(
+            parse_markdown_reference_definition("[quoted]: docs/q.md \"Title (with parens)\""),
+            Some(("quoted".to_owned(), "docs/q.md".to_owned()))
+        );
+        // Direct multiline reference definition boundary checks (bq_depth, indent, blank lines, consumed lines).
+        let same_indent_dest = ["[s]:", "docs/same.md"];
+        assert_eq!(
+            try_parse_reference_definition(&same_indent_dest, 0, "[s]:", 0, 0),
+            Some(("s".to_owned(), "docs/same.md".to_owned(), 2))
+        );
+        let dedented_dest = ["  [s]:", "docs/dedent.md"];
+        assert_eq!(
+            try_parse_reference_definition(&dedented_dest, 0, "[s]:", 0, 2),
+            None
+        );
+        let blank_before_dest = ["[s]:", "", "docs/blank.md"];
+        assert_eq!(
+            try_parse_reference_definition(&blank_before_dest, 0, "[s]:", 0, 0),
+            None
+        );
+        let next_line_title_same_bq = ["[t]: docs/t.md", "  \"Title\""];
+        assert_eq!(
+            try_parse_reference_definition(&next_line_title_same_bq, 0, "[t]: docs/t.md", 0, 0),
+            Some(("t".to_owned(), "docs/t.md".to_owned(), 2))
+        );
+        let next_line_title_equal_indent = ["[t]: docs/t.md", "\"Title\""];
+        assert_eq!(
+            try_parse_reference_definition(
+                &next_line_title_equal_indent,
+                0,
+                "[t]: docs/t.md",
+                0,
+                0
+            ),
+            Some(("t".to_owned(), "docs/t.md".to_owned(), 2))
+        );
+        let next_line_title_diff_bq = ["> [t]: docs/t.md", "\"Not BQ\""];
+        assert_eq!(
+            try_parse_reference_definition(&next_line_title_diff_bq, 0, "[t]: docs/t.md", 1, 0),
+            Some(("t".to_owned(), "docs/t.md".to_owned(), 1))
+        );
+        let next_line_title_dedented = ["  [t]: docs/t.md", "\"Dedented\""];
+        assert_eq!(
+            try_parse_reference_definition(&next_line_title_dedented, 0, "[t]: docs/t.md", 0, 2),
+            Some(("t".to_owned(), "docs/t.md".to_owned(), 1))
+        );
+        let next_line_title_blank = ["[t]: docs/t.md", ""];
+        assert_eq!(
+            try_parse_reference_definition(&next_line_title_blank, 0, "[t]: docs/t.md", 0, 0),
+            Some(("t".to_owned(), "docs/t.md".to_owned(), 1))
+        );
+        // Multiline title continuation boundaries: indented continuation succeeds; bq break, dedent,
+        // or blank line inside an open multiline title fails closed.
+        let indented_multi_title = ["[m]: docs/m.md \"Line 1", "  Line 2\""];
+        assert_eq!(
+            try_parse_reference_definition(
+                &indented_multi_title,
+                0,
+                "[m]: docs/m.md \"Line 1",
+                0,
+                0
+            ),
+            Some(("m".to_owned(), "docs/m.md".to_owned(), 2))
+        );
+        let bq_break_multi_title = ["> [m]: docs/m.md \"Line 1", "Line 2\""];
+        assert_eq!(
+            try_parse_reference_definition(
+                &bq_break_multi_title,
+                0,
+                "[m]: docs/m.md \"Line 1",
+                1,
+                0
+            ),
+            None
+        );
+        let dedent_multi_title = ["  [m]: docs/m.md \"Line 1", "Line 2\""];
+        assert_eq!(
+            try_parse_reference_definition(&dedent_multi_title, 0, "[m]: docs/m.md \"Line 1", 0, 2),
+            None
+        );
+        let blank_multi_title = ["[m]: docs/m.md \"Line 1", "", "Line 2\""];
+        assert_eq!(
+            try_parse_reference_definition(&blank_multi_title, 0, "[m]: docs/m.md \"Line 1", 0, 0),
+            None
+        );
+        // Blockquoted multiline reference definition stays confined to same blockquote depth.
+        let bq_ref_md = concat!(
+            "> [q][bq-ref]\n",
+            ">\n",
+            "> [bq-ref]:\n",
+            ">   docs/bq.md\n",
+            ">   \"BQ Title\"\n",
+        );
+        assert_eq!(
+            extract_markdown_links(bq_ref_md),
+            vec!["docs/bq.md".to_owned()]
+        );
+        // Destination after blank line or broken blockquote depth must not match.
+        let broken_bq_md = "[m][miss]\n\n> [miss]:\ndocs/wrong.md\n";
+        assert!(extract_markdown_links(broken_bq_md).is_empty());
+
+        // 3. CommonMark §6.2 matched-delimiter underscore emphasis in heading slugs.
+        let empty_refs = BTreeMap::new();
+        for (heading_raw, expected_visible, expected_slug) in [
+            ("_Title", "_Title", "_title"),
+            ("Title_", "Title_", "title_"),
+            ("foo_bar_baz", "foo_bar_baz", "foo_bar_baz"),
+            ("foo__bar", "foo__bar", "foo__bar"),
+            ("_Title_", "Title", "title"),
+            ("__Title__", "Title", "title"),
+            ("___Title___", "Title", "title"),
+            ("__Title_", "_Title", "_title"),
+            ("___Title__", "_Title", "_title"),
+            ("(_Title_)", "(Title)", "title"),
+            ("_(a)_", "(a)", "a"),
+            ("foo_bar _baz_", "foo_bar baz", "foo_bar-baz"),
+            ("_a_b_", "a_b", "a_b"),
+            ("_a _b_", "_a b", "_a-b"),
+            ("_a_ _b_", "a b", "a-b"),
+            ("foo_bar_", "foo_bar_", "foo_bar_"),
+            ("\\_Title\\_", "_Title_", "_title_"),
+            ("`_Title_`", "_Title_", "_title_"),
+            ("(_a__)_", "(a_)_", "a__"),
+            ("(_)__", "(_)__", "___"),
+            ("(___a___)", "(a)", "a"),
+        ] {
+            let visible = markdown_inline_visible_text(heading_raw, &empty_refs);
+            assert_eq!(
+                visible, expected_visible,
+                "visible text mismatch for `{heading_raw}`"
+            );
+            let slugs = extract_markdown_heading_slugs(&format!("## {heading_raw}\n"));
+            assert!(
+                slugs.contains(expected_slug),
+                "expected slug `{expected_slug}` for `{heading_raw}`, got {slugs:?}"
+            );
+        }
+
+        // Bidi named HTML5 entities decode via codepoint values without raw bidi escapes.
+        let lrm_ref = format!("&{};", "lrm");
+        let rlm_ref = format!("&{};", "rlm");
+        assert_eq!(
+            decode_markdown_char_ref(&lrm_ref),
+            char::from_u32(0x200E).map(|ch| (DecodedCharRef::Char(ch), 5))
+        );
+        assert_eq!(
+            decode_markdown_char_ref(&rlm_ref),
+            char::from_u32(0x200F).map(|ch| (DecodedCharRef::Char(ch), 5))
+        );
     }
 }

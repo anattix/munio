@@ -61,6 +61,7 @@ pub(crate) struct WorkflowTriggers {
     pub(crate) pr_types: Option<Vec<String>>,
     pub(crate) has_push: bool,
     pub(crate) push_branches: Option<Vec<String>>,
+    pub(crate) schedule_crons: Vec<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -90,6 +91,7 @@ enum TopLevelSection {
 enum TriggerSection {
     PullRequest,
     Push,
+    Schedule,
 }
 
 #[derive(Clone, Copy)]
@@ -475,12 +477,34 @@ pub(crate) fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, S
                     }
                     top.triggers.has_push = true;
                     active_section = Some((TriggerSection::Push, indent));
+                } else if ev_key == "schedule" {
+                    if !ev_val.is_empty() {
+                        return Err("invalid-workflow-trigger".to_owned());
+                    }
+                    active_section = Some((TriggerSection::Schedule, indent));
                 }
             } else if top.events.is_empty() || indent == 1 {
                 return Err("malformed-workflow-yaml".to_owned());
             }
             continue;
         };
+        if section == TriggerSection::Schedule {
+            let Some(item_rest) = trimmed.strip_prefix("- ") else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            let Some((item_key, item_val)) = parse_yaml_kv_strict(item_rest)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if item_key != "cron" {
+                return Err("unsupported-schedule-trigger-property".to_owned());
+            }
+            let cron = unquote_yaml_scalar_strict(item_val)?;
+            if cron.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            top.triggers.schedule_crons.push(cron);
+            continue;
+        }
         let Some((field_key, field_val)) = parse_yaml_kv_strict(trimmed)? else {
             return Err("malformed-workflow-yaml".to_owned());
         };
@@ -526,6 +550,9 @@ pub(crate) fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, S
                     }
                     _ => return Err("unsupported-push-trigger-property".to_owned()),
                 }
+            }
+            TriggerSection::Schedule => {
+                return Err("malformed-workflow-yaml".to_owned());
             }
         }
     }
@@ -5066,6 +5093,7 @@ jobs:
                 pr_types: Some(vec!["opened".to_owned(), "synchronize".to_owned()]),
                 has_push: true,
                 push_branches: Some(vec!["main".to_owned()]),
+                schedule_crons: Vec::new(),
             })
         );
 
@@ -11660,5 +11688,59 @@ jobs:
             "rust-governance-linux",
             "native-platform-tests"
         ));
+    }
+
+    #[test]
+    fn parse_workflow_top_level_extracts_schedule_crons_and_fails_closed() {
+        let valid_yaml = "\
+name: CI
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: \"17 3 * * *\"
+    - cron: '0 4 * * 1'
+jobs:
+  ok:
+    runs-on: ubuntu-24.04
+";
+        let top = parse_workflow_top_level(valid_yaml);
+        assert!(top.is_ok());
+        if let Ok(top) = top {
+            assert!(top.events.contains("schedule"));
+            assert_eq!(
+                top.triggers.schedule_crons,
+                vec!["17 3 * * *".to_owned(), "0 4 * * 1".to_owned()]
+            );
+        }
+
+        for (bad_yaml, expected) in [
+            (
+                "name: CI\non:\n  schedule: []\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "invalid-workflow-trigger",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    cron: \"17 3 * * *\"\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    - bad-item\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    - timezone: \"UTC\"\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "unsupported-schedule-trigger-property",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    - cron: \"\"\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "malformed-workflow-yaml",
+            ),
+        ] {
+            assert_eq!(
+                parse_workflow_top_level(bad_yaml),
+                Err(expected.to_owned()),
+                "expected `{expected}` for:\n{bad_yaml}"
+            );
+        }
     }
 }
