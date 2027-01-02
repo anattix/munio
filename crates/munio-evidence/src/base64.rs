@@ -98,7 +98,33 @@ fn decode_val(b: u8, index: usize) -> Result<u8, Base64Error> {
 }
 
 /// Decode strict RFC 4648 standard Base64 bytes into caller-provided `out` slice.
-pub(crate) fn decode_standard_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, Base64Error> {
+///
+/// The caller must supply an output slice of at least `(bytes.len() / 4) * 3` bytes (for example
+/// a fixed-capacity zeroizing buffer when decoding secret material). On success, returns the
+/// exact number of decoded bytes written to `out[..written]`. On failure after partial progress,
+/// every byte written to `out[..written]` is scrubbed with
+/// [`munio_crypto::scrub::scrub_bytes`] before returning `Err`.
+///
+/// # Errors
+///
+/// Returns [`Base64Error::InvalidLength`] if `bytes.len()` is not a multiple of 4 or
+/// `out.len() < (bytes.len() / 4) * 3`, [`Base64Error::InvalidByte`] if an input byte is outside
+/// the RFC 4648 standard alphabet or padding is misplaced, or
+/// [`Base64Error::NonCanonicalPadding`] if trailing padding bits are non-zero.
+///
+/// # Example
+///
+/// ```
+/// use munio_evidence::base64::{Base64Error, decode_standard_into};
+///
+/// # fn main() -> Result<(), Base64Error> {
+/// let mut buf = [0u8; 6];
+/// let written = decode_standard_into(b"Zm9vYmFy", &mut buf)?;
+/// assert_eq!(&buf[..written], b"foobar");
+/// # Ok(())
+/// # }
+/// ```
+pub fn decode_standard_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, Base64Error> {
     if !bytes.len().is_multiple_of(4) {
         return Err(Base64Error::InvalidLength);
     }
@@ -110,6 +136,14 @@ pub(crate) fn decode_standard_into(bytes: &[u8], out: &mut [u8]) -> Result<usize
         return Err(Base64Error::InvalidLength);
     }
     let mut pos = 0usize;
+    if let Err(err) = decode_quads_into(bytes, out, &mut pos) {
+        munio_crypto::scrub::scrub_bytes(&mut out[..pos]);
+        return Err(err);
+    }
+    Ok(pos)
+}
+
+fn decode_quads_into(bytes: &[u8], out: &mut [u8], pos: &mut usize) -> Result<(), Base64Error> {
     let (quads, _) = bytes.as_chunks::<4>();
     let total_quads = quads.len();
     for (q_idx, quad) in quads.iter().enumerate() {
@@ -124,8 +158,8 @@ pub(crate) fn decode_standard_into(bytes: &[u8], out: &mut [u8]) -> Result<usize
             if (v1 & 0x0F) != 0 {
                 return Err(Base64Error::NonCanonicalPadding);
             }
-            out[pos] = (v0 << 2) + (v1 >> 4);
-            pos += 1;
+            out[*pos] = (v0 << 2) + (v1 >> 4);
+            *pos += 1;
         } else {
             let v2 = decode_val(quad[2], base + 2)?;
             if quad[3] == b'=' {
@@ -135,19 +169,19 @@ pub(crate) fn decode_standard_into(bytes: &[u8], out: &mut [u8]) -> Result<usize
                 if (v2 & 0x03) != 0 {
                     return Err(Base64Error::NonCanonicalPadding);
                 }
-                out[pos] = (v0 << 2) + (v1 >> 4);
-                out[pos + 1] = (v1 << 4) + (v2 >> 2);
-                pos += 2;
+                out[*pos] = (v0 << 2) + (v1 >> 4);
+                out[*pos + 1] = (v1 << 4) + (v2 >> 2);
+                *pos += 2;
             } else {
                 let v3 = decode_val(quad[3], base + 3)?;
-                out[pos] = (v0 << 2) + (v1 >> 4);
-                out[pos + 1] = (v1 << 4) + (v2 >> 2);
-                out[pos + 2] = (v2 << 6) + v3;
-                pos += 3;
+                out[*pos] = (v0 << 2) + (v1 >> 4);
+                out[*pos + 1] = (v1 << 4) + (v2 >> 2);
+                out[*pos + 2] = (v2 << 6) + v3;
+                *pos += 3;
             }
         }
     }
-    Ok(pos)
+    Ok(())
 }
 
 /// Decode strict RFC 4648 standard Base64 with canonical `=` padding.
@@ -316,5 +350,41 @@ mod tests {
             format!("{}", Base64Error::NonCanonicalPadding),
             "non-canonical trailing base64 bits"
         );
+    }
+
+    #[test]
+    fn decode_standard_into_scrubs_partial_output_on_error() {
+        let failure_cases: &[(&[u8], Base64Error)] = &[
+            (b"Zm9v!AAA", Base64Error::InvalidByte { index: 4 }),
+            (b"Zm9vA!AA", Base64Error::InvalidByte { index: 5 }),
+            (b"Zm9vAA!A", Base64Error::InvalidByte { index: 6 }),
+            (b"Zm9vAAA!", Base64Error::InvalidByte { index: 7 }),
+            (b"Zm9vZh==", Base64Error::NonCanonicalPadding),
+            (b"Zm9vZm9=", Base64Error::NonCanonicalPadding),
+            (b"Zm9vZg=A", Base64Error::InvalidByte { index: 6 }),
+            (b"Zm9vZg==AAAA", Base64Error::InvalidByte { index: 6 }),
+            (b"Zm9vZm8=AAAA", Base64Error::InvalidByte { index: 7 }),
+        ];
+        for &(input, ref expected) in failure_cases {
+            let mut out = [0xAAu8; 9];
+            assert_eq!(decode_standard_into(input, &mut out), Err(expected.clone()));
+            // The 3 bytes written by the first quad (`b"foo"`) MUST be scrubbed to zero,
+            // while untouched trailing bytes remain intact.
+            assert_eq!(&out[..3], &[0, 0, 0]);
+            assert_eq!(&out[3..], &[0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA]);
+        }
+
+        // Empty input succeeds with 0 written bytes and leaves buffer untouched.
+        let mut sentinel = [0x55u8; 3];
+        assert_eq!(decode_standard_into(b"", &mut sentinel), Ok(0));
+        assert_eq!(sentinel, [0x55, 0x55, 0x55]);
+
+        // Error in first quad writes nothing and leaves buffer untouched.
+        let mut first_quad_err = [0x55u8; 3];
+        assert_eq!(
+            decode_standard_into(b"!AAA", &mut first_quad_err),
+            Err(Base64Error::InvalidByte { index: 0 })
+        );
+        assert_eq!(first_quad_err, [0x55, 0x55, 0x55]);
     }
 }
