@@ -2288,6 +2288,37 @@ mod tests {
             validate_server_negotiate_response_token(&resp_no_state, false, true)?,
             NegotiateTokenKind::SpnegoNegTokenResp(None)
         );
+        // responseToken [2] and mechListMIC [3] must be non-empty OCTET STRINGs (tag 0x04),
+        // rejecting both a wrong DER tag (even wrapping a valid AP-REP body) and an empty value.
+        let resp_wrong_tag_valid_ap_rep = spnego_resp(&tlv(0xA2, &tlv(0x05, &nested_ap_rep)));
+        assert_eq!(
+            classify_negotiate_token(&resp_wrong_tag_valid_ap_rep),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp responseToken must be a non-empty OCTET STRING"
+            ))
+        );
+        let resp_empty_response_token = spnego_resp(&tlv(0xA2, &tlv(0x04, &[])));
+        assert_eq!(
+            classify_negotiate_token(&resp_empty_response_token),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp responseToken must be a non-empty OCTET STRING"
+            ))
+        );
+        let resp_wrong_tag_mic = spnego_resp(&tlv(0xA3, &tlv(0x05, &[0xAA])));
+        assert_eq!(
+            classify_negotiate_token(&resp_wrong_tag_mic),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp mechListMIC must be a non-empty OCTET STRING"
+            ))
+        );
+        let resp_empty_mic = spnego_resp(&tlv(0xA3, &tlv(0x04, &[])));
+        assert_eq!(
+            classify_negotiate_token(&resp_empty_mic),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp mechListMIC must be a non-empty OCTET STRING"
+            ))
+        );
+
         for bad_200 in [
             &init_tok,
             &ap_req_tok,
