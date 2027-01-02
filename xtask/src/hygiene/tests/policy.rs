@@ -78,11 +78,25 @@ fn cooldown_projection_accepts_valid_and_rejects_mismatches() {
     );
     assert_eq!(
         validate_cooldown_projection(cfg_7, "[dependency_updates\n"),
-        Err("invalid-gates-toml".to_owned())
+        Err("invalid-gates-toml: malformed-toml".to_owned())
+    );
+    assert_eq!(
+        validate_cooldown_projection(
+            cfg_7,
+            "[dependency_updates]\nminimum_publish_age_days = 7\n[dependency_updates]\n"
+        ),
+        Err("invalid-gates-toml: duplicate-table".to_owned())
+    );
+    assert_eq!(
+        validate_cooldown_projection(
+            cfg_7,
+            "[dependency_updates]\nminimum_publish_age_days = 7\nminimum_publish_age_days = 7\n"
+        ),
+        Err("invalid-gates-toml: duplicate-key".to_owned())
     );
     assert_eq!(
         validate_cooldown_projection("[registry\n", gates_7),
-        Err("invalid-cargo-config-toml".to_owned())
+        Err("invalid-cargo-config-toml: malformed-toml".to_owned())
     );
     assert_eq!(
         validate_cooldown_projection(
@@ -254,9 +268,21 @@ fn parse_xtask_glue_paths_validates_strict_toml_structure() {
             "xtask/src/lib.rs".to_owned()
         ])
     );
-    assert!(
-        parse_xtask_glue_paths("not = [valid")
-            .is_err_and(|e| e.starts_with("invalid-xtask-glue-paths:"))
+    assert_eq!(
+        parse_xtask_glue_paths("not = [valid"),
+        Err("invalid-gates-toml: malformed-toml".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths(
+            "[coverage.xtask_glue]\npaths = [\"xtask/src/main.rs\"]\n[coverage.xtask_glue]\n"
+        ),
+        Err("invalid-gates-toml: duplicate-table".to_owned())
+    );
+    assert_eq!(
+        parse_xtask_glue_paths(
+            "[coverage.xtask_glue]\npaths = [\"xtask/src/main.rs\"]\npaths = [\"xtask/src/lib.rs\"]\n"
+        ),
+        Err("invalid-gates-toml: duplicate-key".to_owned())
     );
     assert_eq!(
         parse_xtask_glue_paths("schema_version = 1\n"),
@@ -541,6 +567,7 @@ fn dependency_update_planner_validates_timestamp_and_age() {
     );
     assert!(plan_dependency_updates("2020-01-01T00:00:00Z", 1).is_ok());
     assert!(plan_dependency_updates("2026-12-31T23:59:59Z", 2).is_ok());
+    assert!(plan_dependency_updates("2028-02-29T12:34:56Z", 7).is_ok());
     assert_eq!(
         plan_dependency_updates("2026-12-02T00:00:00Z", 0),
         Err("invalid-minimum-publish-age".to_owned())
@@ -553,11 +580,18 @@ fn dependency_update_planner_validates_timestamp_and_age() {
         "2026-12-02T00-00:00Z",
         "2026-12-02T00:00-00Z",
         "2026-12-02T00:00:00+",
+        "2026-12-02T00:00:00.1Z",
+        "2026-12-02T00:00:00+00:00",
+        " 2026-12-02T00:00:00Z",
+        "2019-12-31T23:59:59Z",
         "2019-12-02T00:00:00Z",
         "2026-00-02T00:00:00Z",
         "2026-13-02T00:00:00Z",
         "2026-12-00T00:00:00Z",
         "2026-12-32T00:00:00Z",
+        "2026-02-29T00:00:00Z",
+        "2026-02-31T00:00:00Z",
+        "2026-04-31T00:00:00Z",
         "2026-12-02T24:00:00Z",
         "2026-12-02T00:60:00Z",
         "2026-12-02T00:00:60Z",
@@ -631,7 +665,7 @@ fn forbidden_domain_directive_enforces_baseline_and_rejects_malformed_values() -
 fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() {
     assert_eq!(
         validate_glue_ownership(
-            "// delegates to fn parse_cli and fn verify_x\nfn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() { let _ = \"resolves outside repository root\"; }\n}\n"
+            "// delegates to fn parse_cli and fn verify_x; deprecated-ban-package-spec\n/* nested /* fn validate_nested() */ invalid-mutant-shard */\nfn main<'a>(r#type: &'a str, cb: fn(usize) -> usize) {\n    let parse_ok = \"delegates to fn parse_cli() and \\\"fn verify_x()\\\"\";\n    let _ = r#\"multiline\nfn check_raw_string() {}\"#;\n    let _ = b\"fn classify_bytes()\";\n    let _ = c\"fn eval_cstr()\";\n    let _ = (parse_ok, r#type, cb(1));\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {\n        let _ = \"resolves outside repository root\";\n        fn parse_in_test() {}\n        parse_in_test();\n    }\n}\n"
         ),
         Ok(())
     );
@@ -649,6 +683,8 @@ fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() 
         "let _ = \"has non-directory parent\";",
         "let _ = \"is not a regular file\";",
         "let _ = \"unsupported llvm version\";",
+        "let _ = r#\"invalid-mutant-shard\"#;",
+        "let _ = b\"is not a regular file\";",
         "fn parse_extra_flags(args: &[String]) {}",
         "pub(crate) fn validate_extra_rule(x: &str) -> bool { !x.is_empty() }",
         "fn verify_confined_open_target() {}",
@@ -656,9 +692,16 @@ fn glue_ownership_rejects_decision_tokens_and_parser_or_validator_definitions() 
         "fn classify_target_entry() {}",
         "fn eval_policy_flag() {}",
         "fn enforce_limit() {}",
+        "/* leading block comment */ fn parse_after_block_comment() {}",
+        "let _ = \"fn parse_fake()\"; fn verify_after_string() {}",
+        "fn\n/* comment */\ncheck_multiline_decl() {}",
+        "fn r#eval_raw_ident() {}",
         "#[cfg(test)]\nmod tests {}\nfn verify_after_test_mod() {}",
         "macro_rules! emit_prod { (#[cfg(test)] $i:item) => { $i }; }\nemit_prod! {\n    #[cfg(test)]\n    fn verify_hidden_inside_macro_input() {}\n}\n",
         "fn unclosed( {",
+        "/* unterminated block comment",
+        "let _ = \"unterminated string",
+        "let _ = r#\"unterminated raw string",
     ] {
         assert_eq!(
             validate_glue_ownership(forbidden),

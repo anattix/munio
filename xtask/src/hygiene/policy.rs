@@ -377,7 +377,8 @@ pub(crate) fn validate_cooldown_projection(
 ) -> Result<(), String> {
     use crate::toml_doc::{TomlValue, parse_toml_document};
 
-    let gates_doc = parse_toml_document(gates_toml).map_err(|_| "invalid-gates-toml".to_owned())?;
+    let gates_doc =
+        parse_toml_document(gates_toml).map_err(|err| format!("invalid-gates-toml: {err}"))?;
     let Some(TomlValue::Table(dep_updates)) = gates_doc.get("dependency_updates") else {
         return Err("dependency-cooldown-projection-mismatch".to_owned());
     };
@@ -390,7 +391,7 @@ pub(crate) fn validate_cooldown_projection(
         .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
 
     let cfg_doc = parse_toml_document(cargo_config_toml)
-        .map_err(|_| "invalid-cargo-config-toml".to_owned())?;
+        .map_err(|err| format!("invalid-cargo-config-toml: {err}"))?;
     let Some(TomlValue::Table(registry)) = cfg_doc.get("registry") else {
         return Err("dependency-cooldown-projection-mismatch".to_owned());
     };
@@ -408,8 +409,8 @@ pub(crate) fn validate_cooldown_projection(
 pub(crate) fn parse_xtask_glue_paths(gates_toml: &str) -> Result<Vec<String>, String> {
     use crate::toml_doc::{TomlValue, parse_toml_document};
 
-    let doc = parse_toml_document(gates_toml)
-        .map_err(|err| format!("invalid-xtask-glue-paths: {err}"))?;
+    let doc =
+        parse_toml_document(gates_toml).map_err(|err| format!("invalid-gates-toml: {err}"))?;
     let Some(TomlValue::Table(coverage)) = doc.get("coverage") else {
         return Err("missing-xtask-glue-paths".to_owned());
     };
@@ -696,38 +697,29 @@ pub(crate) fn validate_glue_ownership(glue_src: &str) -> Result<(), String> {
         "unsupported llvm version",
     ];
     const FORBIDDEN_DECISION_FN_PREFIXES: [&str; 7] = [
-        "fn parse_",
-        "fn validate_",
-        "fn verify_",
-        "fn check_",
-        "fn classify_",
-        "fn eval_",
-        "fn enforce_",
+        "parse_",
+        "validate_",
+        "verify_",
+        "check_",
+        "classify_",
+        "eval_",
+        "enforce_",
     ];
-    let (_total_lines, test_only_lines) =
-        crate::evidence::classify_test_only_rust_lines(glue_src, "<glue>")
-            .map_err(|_| "hygiene-glue-ownership-violation".to_owned())?;
-    for (idx, raw_line) in glue_src.lines().enumerate() {
-        let line_no = (idx + 1) as u64;
-        if test_only_lines.contains(&line_no) {
-            continue;
-        }
-        if FORBIDDEN_DECISION_TOKENS
+    let surface = crate::evidence::classify_prod_rust_glue_surface(glue_src, "<glue>")
+        .map_err(|_| "hygiene-glue-ownership-violation".to_owned())?;
+    if surface.string_literals.iter().any(|lit| {
+        FORBIDDEN_DECISION_TOKENS
             .iter()
-            .any(|token| raw_line.contains(token))
-        {
-            return Err("hygiene-glue-ownership-violation".to_owned());
-        }
-        let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if FORBIDDEN_DECISION_FN_PREFIXES
+            .any(|token| lit.contains(token))
+    }) {
+        return Err("hygiene-glue-ownership-violation".to_owned());
+    }
+    if surface.fn_names.iter().any(|name| {
+        FORBIDDEN_DECISION_FN_PREFIXES
             .iter()
-            .any(|prefix| trimmed.contains(prefix))
-        {
-            return Err("hygiene-glue-ownership-violation".to_owned());
-        }
+            .any(|prefix| name.starts_with(prefix))
+    }) {
+        return Err("hygiene-glue-ownership-violation".to_owned());
     }
     Ok(())
 }
@@ -737,38 +729,12 @@ pub(crate) fn plan_dependency_updates(
     as_of_rfc3339: &str,
     min_age_days: u64,
 ) -> Result<String, String> {
+    const MIN_PLAN_UNIX: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
     let cooldown = canonical_cooldown_duration(min_age_days)
         .ok_or_else(|| "invalid-minimum-publish-age".to_owned())?;
-    let bytes = as_of_rfc3339.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
-        return Err("invalid-as-of-timestamp".to_owned());
-    }
-    let parse_part = |range: std::ops::Range<usize>| -> Result<u32, String> {
-        as_of_rfc3339
-            .get(range)
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| "invalid-as-of-timestamp".to_owned())
-    };
-    let year = parse_part(0..4)?;
-    let month = parse_part(5..7)?;
-    let day = parse_part(8..10)?;
-    let hour = parse_part(11..13)?;
-    let minute = parse_part(14..16)?;
-    let second = parse_part(17..19)?;
-    if year < 2020
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+    let unix = crate::toml_doc::parse_rfc3339_utc_unix(as_of_rfc3339)
+        .map_err(|_| "invalid-as-of-timestamp".to_owned())?;
+    if as_of_rfc3339.len() != 20 || unix < MIN_PLAN_UNIX {
         return Err("invalid-as-of-timestamp".to_owned());
     }
     Ok(format!(

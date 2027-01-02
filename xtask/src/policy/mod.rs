@@ -907,7 +907,7 @@ pub(crate) fn validate_registered_roles(
     let registered = parse_registered_roles(identities_toml)?
         .ok_or_else(|| "unmapped-governance-role".to_owned())?;
     let doc = crate::toml_doc::parse_toml_document(gates_toml)
-        .map_err(|_| "unmapped-governance-role".to_owned())?;
+        .map_err(|err| format!("invalid-gates-toml: {err}"))?;
     validate_toml_owners(&crate::toml_doc::TomlValue::Table(doc), &registered)
 }
 
@@ -1488,7 +1488,7 @@ fn validate_pr_hygiene_gates_for_policy(
 /// `provisioning_network` policy (`"none"` or `"declared-mirror"`).
 pub(crate) fn validate_gate_network_declarations(gates_toml: &str) -> Result<(), String> {
     let doc = crate::toml_doc::parse_toml_document(gates_toml)
-        .map_err(|_| "invalid-gate-network-policy".to_owned())?;
+        .map_err(|err| format!("invalid-gates-toml: {err}"))?;
     let Some(crate::toml_doc::TomlValue::Table(gates)) = doc.get("gates") else {
         return Err("missing-gate-network-policy".to_owned());
     };
@@ -3660,6 +3660,21 @@ mod tests {
         assert_eq!(
             validate_registered_roles(gates_ok, "[principals]\n"),
             Err("unmapped-governance-role".to_owned())
+        );
+        assert_eq!(
+            validate_registered_roles("[gates.bad\n", identities),
+            Err("invalid-gates-toml: malformed-toml".to_owned())
+        );
+        assert_eq!(
+            validate_registered_roles("[gates.a]\nowner = \"lead\"\n[gates.a]\n", identities),
+            Err("invalid-gates-toml: duplicate-table".to_owned())
+        );
+        assert_eq!(
+            validate_registered_roles(
+                "[gates.a]\nowner = \"lead\"\nowner = \"lead\"\n",
+                identities
+            ),
+            Err("invalid-gates-toml: duplicate-key".to_owned())
         );
     }
 

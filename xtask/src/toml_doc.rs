@@ -226,6 +226,17 @@ pub(crate) enum TomlParseError {
     Malformed,
 }
 
+impl TomlParseError {
+    /// Stable machine-readable reason code for this TOML parse error.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplicateTable => "duplicate-table",
+            Self::DuplicateKey => "duplicate-key",
+            Self::Malformed => "malformed-toml",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableOrigin {
     Root,
@@ -1043,7 +1054,7 @@ pub(crate) fn parse_toml_document_detailed(
 
 /// Strictly parse a TOML v1.0 document into a typed table hierarchy.
 pub(crate) fn parse_toml_document(input: &str) -> Result<BTreeMap<String, TomlValue>, String> {
-    parse_toml_document_detailed(input).map_err(|_| "malformed-toml".to_owned())
+    parse_toml_document_detailed(input).map_err(|err| err.as_str().to_owned())
 }
 
 #[cfg(test)]
@@ -1353,14 +1364,10 @@ mod tests {
             "arr = []\n[[arr]]\nx = 1\n",
             "arr = [{}]\n[[arr]]\nx = 1\n",
             "arr = [{}]\n[arr.sub]\nx = 1\n",
-            "[[arr]]\n[arr.meta]\na = 1\n[arr.meta]\nb = 2\n",
-            "[[arr]]\na = 1\n[arr]\nb = 2\n",
             "[arr]\na = 1\n[[arr]]\nb = 2\n",
             // General syntax & control-char rejections
             "a = ",
-            "a = 1\na = 2\n",
             "a = 1\na.b = 2\n",
-            "[t]\nk = 1\n[t]\nm = 2\n",
             "[t\nk = 1\n",
             "[[t]\nk = 1\n",
             "a = [1 2]",
@@ -1392,6 +1399,21 @@ mod tests {
                 "expected malformed-toml for: {bad:?}"
             );
         }
+        for dup_table in [
+            "[[arr]]\n[arr.meta]\na = 1\n[arr.meta]\nb = 2\n",
+            "[[arr]]\na = 1\n[arr]\nb = 2\n",
+            "[t]\nk = 1\n[t]\nm = 2\n",
+        ] {
+            assert_eq!(
+                parse_toml_document(dup_table),
+                Err("duplicate-table".to_owned()),
+                "expected duplicate-table for: {dup_table:?}"
+            );
+        }
+        assert_eq!(
+            parse_toml_document("a = 1\na = 2\n"),
+            Err("duplicate-key".to_owned())
+        );
         Ok(())
     }
 

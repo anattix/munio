@@ -35,18 +35,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     alternate-registry sources fail-closed, evaluate publish times strictly from the verified
     snapshot, and verify RustSec `[versions].patched` SemVer version ranges against `--advisory-db`
     or an unambiguous single `CARGO_HOME` advisory database before admitting a `dependency-age`
-    exemption (CI workflow and `ci/gates.toml` gate-table wiring follow once `xtask deps-age` is
-    available on the trusted base branch).
-  - Migrated `governance/exceptions.toml`, `governance/identities.toml`, `governance/ownership.toml`
-    (with strict CODEOWNERS pattern/owner syntax validation preventing newline/control/comment
-    injection), `[coverage.xtask_glue].paths`, cooldown projection, registered role checks, and
-    `[gates.*]` network policy validation onto the shared `toml_doc` parser, enforced
-    `[dependency_updates].minimum_publish_age_days` inside `cargo xtask policy-check`, and extended
-    exception validation to enforce inclusive 14-day (`1..=14` UTC calendar days) RustSec-backed
-    `kind = "dependency-age"` exceptions with full cross-entry renewal-chain validation (existing
-    predecessor, identical `(package, version, advisory)`, at most one renewal and 28 cumulative
-    UTC days, no cycles or forked renewals, and independent two-person approval distinct from both
-    the renewal and predecessor approvers).
+    exemption. CI workflow and `ci/gates.toml` gate-table enforcement (trusted-base online
+    provisioning followed by `deps-age --check --offline` with digest-bound snapshot input and
+    `network = "none"`) is tracked in issue `#242` once `xtask deps-age` lands on the trusted base
+    branch.
+  - Migrated `governance/exceptions.toml`, `governance/identities.toml` (registered roles and
+    identity registry), `governance/ownership.toml` (with strict CODEOWNERS pattern/owner syntax
+    validation preventing newline/control/comment injection), and `ci/gates.toml` consumers for
+    `[coverage.xtask_glue].paths`, `[dependency_updates].minimum_publish_age_days` cooldown
+    projection, registered `owner` role checks, and `[gates.*]` network policy validation onto the
+    shared `toml_doc` parser (remaining legacy line-oriented TOML scanners in `xtask` are tracked
+    for migration in issue `#254`). Enforced `[dependency_updates].minimum_publish_age_days` inside
+    `cargo xtask policy-check`, and extended exception validation to enforce inclusive 14-day
+    (`1..=14` UTC calendar days) RustSec-backed `kind = "dependency-age"` exceptions with full
+    cross-entry renewal-chain validation (existing predecessor, identical `(package, version,
+    advisory)`, at most one renewal and 28 cumulative UTC days, no cycles or forked renewals, and
+    independent two-person approval distinct from both the renewal and predecessor approvers).
 - **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
   and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
   - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,

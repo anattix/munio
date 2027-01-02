@@ -2039,7 +2039,7 @@ enum RustTokKind {
     Lifetime,
     Ident(String),
     RawIdent(String),
-    StringLit,
+    StringLit(String),
     Other,
 }
 
@@ -2218,9 +2218,11 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
                         "malformed rust source `{path}`: unterminated raw string literal"
                     ));
                 }
-                rest = consume_rust_literal_suffix(inner);
+                let after_lit = consume_rust_literal_suffix(inner);
+                let raw_lit = rest[..rest.len() - after_lit.len()].to_owned();
+                rest = after_lit;
                 tokens.push(RustToken {
-                    kind: RustTokKind::StringLit,
+                    kind: RustTokKind::StringLit(raw_lit),
                     start_line,
                     end_line: line,
                 });
@@ -2241,9 +2243,11 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
                     "malformed rust source `{path}`: unterminated string literal"
                 ));
             }
-            rest = consume_rust_literal_suffix(next_rest);
+            let after_lit = consume_rust_literal_suffix(next_rest);
+            let raw_lit = rest[..rest.len() - after_lit.len()].to_owned();
+            rest = after_lit;
             tokens.push(RustToken {
-                kind: RustTokKind::StringLit,
+                kind: RustTokKind::StringLit(raw_lit),
                 start_line,
                 end_line: line,
             });
@@ -2591,7 +2595,7 @@ fn eval_cfg_predicate(
                 ..
             },
             RustToken {
-                kind: RustTokKind::StringLit,
+                kind: RustTokKind::StringLit(_),
                 ..
             },
         ]
@@ -3228,7 +3232,7 @@ fn find_control_header_body_brace(
             }
             RustTokKind::Ident(_)
             | RustTokKind::RawIdent(_)
-            | RustTokKind::StringLit
+            | RustTokKind::StringLit(_)
             | RustTokKind::Other
             | RustTokKind::Question => {
                 expect_expr = false;
@@ -3476,7 +3480,7 @@ fn find_item_end(
                 let after_extern = idx + 1;
                 scan = if matches!(
                     scope.get(after_extern).map(|t| &t.kind),
-                    Some(RustTokKind::StringLit)
+                    Some(RustTokKind::StringLit(_))
                 ) {
                     after_extern + 1
                 } else {
@@ -3886,22 +3890,24 @@ impl RustScopeScan<'_> {
     }
 }
 
-/// Classify 1-based source lines of a Rust file, returning `(total_lines, test_only_lines)`.
-///
-/// A line is excluded as test-only only when every construct on that line is provably excluded
-/// from production builds (`#[cfg(...)]` evaluating to `False` when `test = false` under Kleene
-/// three-valued logic, `#![cfg(...)]` with the same property, or `#[test]`). Any line containing
-/// production tokens or ambiguous/platform-mixed `cfg` predicates (e.g. `#[cfg(any(unix, test))]`)
-/// remains classified as production.
-pub(crate) fn classify_test_only_rust_lines(
+/// Production-only Rust surface extracted from a source file for glue-ownership auditing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProdRustGlueSurface {
+    /// Raw source slices of string literals that are not strictly inside `#[cfg(test)]` / `#[test]` lines.
+    pub(crate) string_literals: Vec<String>,
+    /// Function identifier names immediately following a production `fn` keyword token.
+    pub(crate) fn_names: Vec<String>,
+}
+
+fn classify_test_only_rust_lines_with_tokens(
     source: &str,
     path: &str,
-) -> Result<(usize, BTreeSet<u64>), String> {
+) -> Result<(usize, Vec<RustToken>, BTreeSet<u64>), String> {
     let total_lines = source.lines().count();
     let tokens = tokenize_rust_source(source, path)?;
     let match_delim = precompute_matching_delims(&tokens, path)?;
     if total_lines == 0 {
-        return Ok((0, BTreeSet::new()));
+        return Ok((0, tokens, BTreeSet::new()));
     }
     let mut has_prod = vec![false; total_lines];
     let mut has_test_only = vec![false; total_lines];
@@ -3920,7 +3926,58 @@ pub(crate) fn classify_test_only_rust_lines(
             test_only_lines.insert((line_idx + 1) as u64);
         }
     }
+    Ok((total_lines, tokens, test_only_lines))
+}
+
+/// Classify 1-based source lines of a Rust file, returning `(total_lines, test_only_lines)`.
+///
+/// A line is excluded as test-only only when every construct on that line is provably excluded
+/// from production builds (`#[cfg(...)]` evaluating to `False` when `test = false` under Kleene
+/// three-valued logic, `#![cfg(...)]` with the same property, or `#[test]`). Any line containing
+/// production tokens or ambiguous/platform-mixed `cfg` predicates (e.g. `#[cfg(any(unix, test))]`)
+/// remains classified as production.
+pub(crate) fn classify_test_only_rust_lines(
+    source: &str,
+    path: &str,
+) -> Result<(usize, BTreeSet<u64>), String> {
+    let (total_lines, _tokens, test_only_lines) =
+        classify_test_only_rust_lines_with_tokens(source, path)?;
     Ok((total_lines, test_only_lines))
+}
+
+/// Extract production-only string literals and `fn <ident>` declarations from a Rust source file.
+///
+/// Comments (`//` and nested `/* ... */`) are discarded during lexing, string literals are
+/// separated from code tokens, and strictly test-only scopes (`#[cfg(test)]` / `#[test]`) are
+/// excluded using the same fail-closed scope classifier as coverage enforcement.
+pub(crate) fn classify_prod_rust_glue_surface(
+    source: &str,
+    path: &str,
+) -> Result<ProdRustGlueSurface, String> {
+    let (_total_lines, tokens, test_only_lines) =
+        classify_test_only_rust_lines_with_tokens(source, path)?;
+    let mut string_literals = Vec::new();
+    let mut fn_names = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let is_test_only =
+            (tok.start_line..=tok.end_line).all(|line| test_only_lines.contains(&(line as u64)));
+        if is_test_only {
+            continue;
+        }
+        match &tok.kind {
+            RustTokKind::StringLit(raw) => string_literals.push(raw.clone()),
+            RustTokKind::Ident(kw) if kw == "fn" => {
+                if let Some(name) = tokens.get(idx + 1).and_then(|next| next.kind.ident_name()) {
+                    fn_names.push(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ProdRustGlueSurface {
+        string_literals,
+        fn_names,
+    })
 }
 
 /// Verify per-file production-only line coverage floors declared in `ci/gates.toml` for the
@@ -8908,13 +8965,15 @@ VERIFICATION:- SUCCESSFUL
         assert!(toks.iter().any(|t| {
             t.kind == RustTokKind::Ident("let".to_owned()) && t.start_line == 4 && t.end_line == 4
         }));
-        assert!(
-            toks.iter().any(|t| {
-                t.kind == RustTokKind::StringLit && t.start_line == 4 && t.end_line == 5
-            })
-        );
         assert!(toks.iter().any(|t| {
-            t.kind == RustTokKind::StringLit && t.start_line == 10 && t.end_line == 11
+            matches!(&t.kind, RustTokKind::StringLit(raw) if raw == "r#\"raw\n\"quote\"\"#")
+                && t.start_line == 4
+                && t.end_line == 5
+        }));
+        assert!(toks.iter().any(|t| {
+            matches!(&t.kind, RustTokKind::StringLit(raw) if raw == "\"line1\nline2\"")
+                && t.start_line == 10
+                && t.end_line == 11
         }));
         assert_eq!(
             toks.iter()

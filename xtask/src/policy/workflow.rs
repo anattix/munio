@@ -5462,6 +5462,20 @@ jobs:
             validate_gate_network_declarations("[gates.a]\nnetwork = 123\n"),
             Err("invalid-gate-network-policy".to_owned())
         );
+        assert_eq!(
+            validate_gate_network_declarations("[gates.a\n"),
+            Err("invalid-gates-toml: malformed-toml".to_owned())
+        );
+        assert_eq!(
+            validate_gate_network_declarations("[gates.a]\nnetwork = \"none\"\n[gates.a]\n"),
+            Err("invalid-gates-toml: duplicate-table".to_owned())
+        );
+        assert_eq!(
+            validate_gate_network_declarations(
+                "[gates.a]\nnetwork = \"none\"\nnetwork = \"none\"\n"
+            ),
+            Err("invalid-gates-toml: duplicate-key".to_owned())
+        );
 
         // Ruleset applicability invariants (target=branch + present empty exclude array)
         // and GitHub API server metadata normalization.

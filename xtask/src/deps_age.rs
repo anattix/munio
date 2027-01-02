@@ -111,7 +111,7 @@ pub(crate) fn added_or_changed_registry_packages(
 /// strict TOML parser.
 pub(crate) fn parse_minimum_publish_age_days(gates_toml: &str) -> Result<u64, String> {
     let doc =
-        parse_toml_document(gates_toml).map_err(|_| "invalid-minimum-publish-age".to_owned())?;
+        parse_toml_document(gates_toml).map_err(|err| format!("invalid-gates-toml: {err}"))?;
     let Some(TomlValue::Table(dep_updates)) = doc.get("dependency_updates") else {
         return Err("invalid-minimum-publish-age".to_owned());
     };
@@ -821,8 +821,9 @@ pub(crate) fn crates_io_version_url(crate_name: &str, version: &str) -> Result<S
 }
 
 /// Construct the hardened `curl` argument list used for crates.io publish-time queries.
-pub(crate) fn crates_io_curl_args(url: &str) -> [&str; 13] {
+pub(crate) fn crates_io_curl_args(url: &str) -> [&str; 14] {
     [
+        "-q",
         "-sSL",
         "--proto",
         "=https",
@@ -1943,16 +1944,17 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
             );
         }
         let args = crates_io_curl_args("https://crates.io/api/v1/crates/bitflags/2.13.2");
-        assert_eq!(args[0], "-sSL");
-        assert_eq!(args[2], "=https");
-        assert_eq!(args[3], "--tlsv1.2");
-        assert_eq!(args[8], "-w");
-        assert_eq!(args[9], "\n%{http_code}");
+        assert_eq!(args[0], "-q");
+        assert_eq!(args[1], "-sSL");
+        assert_eq!(args[3], "=https");
+        assert_eq!(args[4], "--tlsv1.2");
+        assert_eq!(args[9], "-w");
+        assert_eq!(args[10], "\n%{http_code}");
         assert_eq!(
-            args[11],
+            args[12],
             "User-Agent: munio-xtask-deps-age (https://github.com/anattix/munio)"
         );
-        assert_eq!(args[12], "https://crates.io/api/v1/crates/bitflags/2.13.2");
+        assert_eq!(args[13], "https://crates.io/api/v1/crates/bitflags/2.13.2");
 
         assert_eq!(
             parse_curl_http_response("{\"ok\":1}\n200"),
@@ -2016,14 +2018,30 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
             "[dependency_updates]\nminimum_publish_age_days = 0\n",
             "[dependency_updates]\nminimum_publish_age_days = -5\n",
             "[dependency_updates]\nminimum_publish_age_days = \"7\"\n",
-            "[dependency_updates]\nminimum_publish_age_days = abc\n",
-            "[dependency_updates]\nminimum_publish_age_days = 7\nminimum_publish_age_days = 7\n",
         ] {
             assert_eq!(
                 parse_minimum_publish_age_days(bad),
                 Err("invalid-minimum-publish-age".to_owned())
             );
         }
+        assert_eq!(
+            parse_minimum_publish_age_days(
+                "[dependency_updates]\nminimum_publish_age_days = abc\n"
+            ),
+            Err("invalid-gates-toml: malformed-toml".to_owned())
+        );
+        assert_eq!(
+            parse_minimum_publish_age_days(
+                "[dependency_updates]\nminimum_publish_age_days = 7\nminimum_publish_age_days = 7\n"
+            ),
+            Err("invalid-gates-toml: duplicate-key".to_owned())
+        );
+        assert_eq!(
+            parse_minimum_publish_age_days(
+                "[dependency_updates]\nminimum_publish_age_days = 7\n[dependency_updates]\n"
+            ),
+            Err("invalid-gates-toml: duplicate-table".to_owned())
+        );
 
         let pub_ts = parse_rfc3339_utc_unix("2026-12-26T00:00:00Z")?;
         let seven_days = 7 * SECONDS_PER_DAY;

@@ -9,7 +9,8 @@ under the `Apache-2.0` license.
 This repository is on the continuous `0.1.x` compatibility train (`ADR-0003`):
 
 - **Governance & Verification (`xtask`):** `policy-check`, `hygiene`, `evidence-check`,
-  `ci`, `ruleset-drift`, `deps-update`, `verify-coverage`, `verify-mutants`, `verify-kani`.
+  `ci`, `ruleset-drift`, `deps-update`, `deps-age` (CI workflow and `ci/gates.toml` enforcement
+  pending issue `#242`), `verify-coverage`, `verify-mutants`, `verify-kani`.
 - **Core Foundation Crates:** `munio-contracts`, `munio-crypto`, `munio-kernel`, `munio-cli`,
   and the `munio` binary facade. Additional bounded-context crates land incrementally along
   the `0.1.x` compatibility train with full vertical slices, tests, and supply-chain audits.
