@@ -56,17 +56,18 @@ const CI_CONCURRENCY_GROUP: &str = "ci-${{ github.workflow }}-${{ github.event_n
 const CI_CONCURRENCY_CANCEL_IN_PROGRESS: &str = "${{ github.event_name == 'pull_request' }}";
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WorkflowTriggers {
-    pr_branches: Option<Vec<String>>,
-    pr_types: Option<Vec<String>>,
-    has_push: bool,
-    push_branches: Option<Vec<String>>,
+pub(crate) struct WorkflowTriggers {
+    pub(crate) pr_branches: Option<Vec<String>>,
+    pub(crate) pr_types: Option<Vec<String>>,
+    pub(crate) has_push: bool,
+    pub(crate) push_branches: Option<Vec<String>>,
+    pub(crate) schedule_crons: Vec<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WorkflowTopLevel {
-    triggers: WorkflowTriggers,
-    events: BTreeSet<String>,
+pub(crate) struct WorkflowTopLevel {
+    pub(crate) triggers: WorkflowTriggers,
+    pub(crate) events: BTreeSet<String>,
     has_permissions: bool,
     permissions_empty_map: bool,
     permissions_scalar: Option<String>,
@@ -90,6 +91,7 @@ enum TopLevelSection {
 enum TriggerSection {
     PullRequest,
     Push,
+    Schedule,
 }
 
 #[derive(Clone, Copy)]
@@ -305,7 +307,7 @@ fn inline_trigger_contains_forbidden_event(val: &str) -> bool {
         .is_ok_and(|ev| FORBIDDEN_WORKFLOW_TRIGGERS.contains(&ev.as_str()))
 }
 
-fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
+pub(crate) fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
     let mut seen_top_keys = BTreeSet::new();
     let mut seen_pr_keys = BTreeSet::new();
     let mut seen_push_keys = BTreeSet::new();
@@ -475,12 +477,34 @@ fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
                     }
                     top.triggers.has_push = true;
                     active_section = Some((TriggerSection::Push, indent));
+                } else if ev_key == "schedule" {
+                    if !ev_val.is_empty() {
+                        return Err("invalid-workflow-trigger".to_owned());
+                    }
+                    active_section = Some((TriggerSection::Schedule, indent));
                 }
             } else if top.events.is_empty() || indent == 1 {
                 return Err("malformed-workflow-yaml".to_owned());
             }
             continue;
         };
+        if section == TriggerSection::Schedule {
+            let Some(item_rest) = trimmed.strip_prefix("- ") else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            let Some((item_key, item_val)) = parse_yaml_kv_strict(item_rest)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if item_key != "cron" {
+                return Err("unsupported-schedule-trigger-property".to_owned());
+            }
+            let cron = unquote_yaml_scalar_strict(item_val)?;
+            if cron.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            top.triggers.schedule_crons.push(cron);
+            continue;
+        }
         let Some((field_key, field_val)) = parse_yaml_kv_strict(trimmed)? else {
             return Err("malformed-workflow-yaml".to_owned());
         };
@@ -527,46 +551,107 @@ fn parse_workflow_top_level(yaml: &str) -> Result<WorkflowTopLevel, String> {
                     _ => return Err("unsupported-push-trigger-property".to_owned()),
                 }
             }
+            TriggerSection::Schedule => {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
         }
     }
     Ok(top)
 }
 
+/// Parse top-level `permissions:` entries from a workflow YAML file without constraining trigger
+/// schemas (such as `push.tags` or `workflow_dispatch.inputs` in a release workflow). Fails
+/// closed on YAML hazards, duplicate top-level `permissions:` keys, or malformed/duplicate scopes.
+pub(crate) fn parse_workflow_top_level_permissions(
+    yaml: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut seen_permissions = false;
+    let mut in_permissions = false;
+    let mut perms = BTreeMap::new();
+
+    for raw_line in yaml.lines() {
+        reject_yaml_line_hazards(raw_line)?;
+        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if indent == 0 {
+            in_permissions = false;
+            let Some((key, val)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            if key == "permissions" {
+                if seen_permissions {
+                    return Err("duplicate-workflow-yaml-key".to_owned());
+                }
+                seen_permissions = true;
+                if is_empty_yaml_flow_mapping(val) {
+                    continue;
+                }
+                if !val.is_empty() {
+                    let _ = unquote_yaml_scalar_strict(val)?;
+                    continue;
+                }
+                in_permissions = true;
+            }
+            continue;
+        }
+        if in_permissions {
+            if indent != 2 {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            let Some((perm_key, perm_val)) = parse_yaml_kv_strict(trimmed)? else {
+                return Err("malformed-workflow-yaml".to_owned());
+            };
+            let perm_level = unquote_yaml_scalar_strict(perm_val)?;
+            if perm_level.is_empty() {
+                return Err("malformed-workflow-yaml".to_owned());
+            }
+            if perms.insert(perm_key, perm_level).is_some() {
+                return Err("duplicate-workflow-yaml-key".to_owned());
+            }
+        }
+    }
+    Ok(perms)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct WorkflowStep {
+pub(crate) struct WorkflowStep {
     pub(super) id: Option<String>,
-    pub(super) if_expr: Option<String>,
-    pub(super) continue_on_error: Option<String>,
+    pub(crate) if_expr: Option<String>,
+    pub(crate) continue_on_error: Option<String>,
     pub(super) shell: Option<String>,
-    pub(super) uses: Option<String>,
+    pub(crate) uses: Option<String>,
     pub(super) has_with: bool,
     pub(super) with: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
-    pub(super) run: Option<String>,
+    pub(crate) run: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct WorkflowJob {
-    pub(super) name: Option<String>,
+pub(crate) struct WorkflowJob {
+    pub(crate) name: Option<String>,
     pub(super) runs_on: Option<String>,
     pub(super) timeout_minutes: Option<u32>,
-    pub(super) has_permissions: bool,
+    pub(crate) has_permissions: bool,
     pub(super) permissions_empty_map: bool,
     pub(super) permissions_scalar: Option<String>,
-    pub(super) permissions: BTreeMap<String, String>,
+    pub(crate) permissions: BTreeMap<String, String>,
     pub(super) cache_mode: Option<String>,
-    pub(super) if_expr: Option<String>,
-    pub(super) continue_on_error: Option<String>,
-    pub(super) needs: Vec<String>,
+    pub(crate) if_expr: Option<String>,
+    pub(crate) continue_on_error: Option<String>,
+    pub(crate) needs: Vec<String>,
     pub(super) strategy_fail_fast: Option<String>,
     pub(super) strategy_max_parallel: Option<String>,
     pub(super) has_matrix_include: bool,
-    pub(super) matrix_include: Vec<BTreeMap<String, String>>,
+    pub(crate) matrix_include: Vec<BTreeMap<String, String>>,
     pub(super) matrix_axes: BTreeMap<String, String>,
     pub(super) outputs: BTreeMap<String, String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) container_images: Vec<String>,
-    pub(super) steps: Vec<WorkflowStep>,
+    pub(crate) steps: Vec<WorkflowStep>,
 }
 
 const MUTATION_SHARDS_MAX_PARALLEL_JOB_ID: &str = "mutation-shards";
@@ -779,7 +864,7 @@ fn parse_container_object_line(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum JobParseMode {
+pub(crate) enum JobParseMode {
     HygieneStrict,
     ScheduledStrict,
     AllJobsEnvAudit,
@@ -815,7 +900,7 @@ fn parse_workflow_job_by_id(yaml: &str, expected_id: &str) -> Result<Option<Work
     Ok(None)
 }
 
-pub(super) fn parse_workflow_jobs_raw(
+pub(crate) fn parse_workflow_jobs_raw(
     yaml: &str,
     mode: JobParseMode,
 ) -> Result<Vec<(String, WorkflowJob, Option<String>)>, String> {
@@ -1517,7 +1602,7 @@ pub(super) fn parse_workflow_jobs_raw(
     Ok(jobs_out)
 }
 
-pub(super) fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
+pub(crate) fn is_failure_suppressed_flag(val: Option<&str>) -> bool {
     val.is_some_and(|v| !v.eq_ignore_ascii_case("false"))
 }
 
@@ -4179,7 +4264,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     let all_custody_steps_active = custody_job.steps.iter().all(|step| {
         (step.if_expr.is_none()
             || step_is_allowed_cache_restore_condition(step)
-            || step_is_allowed_cache_miss_save_condition(step))
+            || step_is_allowed_cache_miss_save_condition(step)
+            || super::matrix::step_runs_crate_maturity_transition_check(step))
             && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
     });
     let custody_step_pos = custody_job.steps.iter().position(|step| {
@@ -5007,6 +5093,7 @@ jobs:
                 pr_types: Some(vec!["opened".to_owned(), "synchronize".to_owned()]),
                 has_push: true,
                 push_branches: Some(vec!["main".to_owned()]),
+                schedule_crons: Vec::new(),
             })
         );
 
@@ -7424,6 +7511,11 @@ jobs:
                 "      - name: Policy and hygiene gates\n        run: |\n",
                 "      - name: Policy and hygiene gates\n        env:\n          GITHUB_WORKSPACE: /tmp\n        run: |\n",
             ),
+            valid_ci.replacen(
+                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+                "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n      - name: Arbitrary conditional step\n        if: github.event_name == 'pull_request'\n        run: echo skip\n",
+                1,
+            ),
         ] {
             assert_eq!(
                 validate_ci_workflow_bindings(valid_gates, &bad_ci, valid_meta),
@@ -7431,6 +7523,17 @@ jobs:
                 "expected custody-seal job drift rejection for:\n{bad_ci}"
             );
         }
+
+        let with_maturity_step = valid_ci.replacen(
+            "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+            "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n      - name: Crate maturity transition check\n        if: github.event_name == 'pull_request'\n        env:\n          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n        run: cargo xtask docs-status --check --maturity-base-rev \"${PR_BASE_SHA}\"\n",
+            1,
+        );
+        assert_eq!(
+            validate_ci_workflow_bindings(valid_gates, &with_maturity_step, valid_meta),
+            Ok(()),
+            "expected exact crate maturity transition step to pass custody-seal job binding"
+        );
 
         // Workflow-level and step-level RUSTFLAGS / RUSTDOCFLAGS / Cargo override env injection
         // across all CI jobs (including non-hygiene jobs and step-level build envs) fails closed.
@@ -11585,5 +11688,59 @@ jobs:
             "rust-governance-linux",
             "native-platform-tests"
         ));
+    }
+
+    #[test]
+    fn parse_workflow_top_level_extracts_schedule_crons_and_fails_closed() {
+        let valid_yaml = "\
+name: CI
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: \"17 3 * * *\"
+    - cron: '0 4 * * 1'
+jobs:
+  ok:
+    runs-on: ubuntu-24.04
+";
+        let top = parse_workflow_top_level(valid_yaml);
+        assert!(top.is_ok());
+        if let Ok(top) = top {
+            assert!(top.events.contains("schedule"));
+            assert_eq!(
+                top.triggers.schedule_crons,
+                vec!["17 3 * * *".to_owned(), "0 4 * * 1".to_owned()]
+            );
+        }
+
+        for (bad_yaml, expected) in [
+            (
+                "name: CI\non:\n  schedule: []\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "invalid-workflow-trigger",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    cron: \"17 3 * * *\"\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    - bad-item\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "malformed-workflow-yaml",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    - timezone: \"UTC\"\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "unsupported-schedule-trigger-property",
+            ),
+            (
+                "name: CI\non:\n  schedule:\n    - cron: \"\"\njobs:\n  ok:\n    runs-on: ubuntu-24.04\n",
+                "malformed-workflow-yaml",
+            ),
+        ] {
+            assert_eq!(
+                parse_workflow_top_level(bad_yaml),
+                Err(expected.to_owned()),
+                "expected `{expected}` for:\n{bad_yaml}"
+            );
+        }
     }
 }

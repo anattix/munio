@@ -159,3 +159,42 @@ New issues enter triage under `status/triage` until maintainers confirm `kind/*`
 Pull requests undergo independent, automated, credential-free maintainer verification
 (`maintainer-review`) and separate authorization by the single human principal (`lead`) before
 signed publication by the Gatekeeper service (`ADR-0002`).
+
+## Release Preparation and Tagging Order
+
+When publishing a crate release (`vX.Y.Z`), run the following sequence so tracked documentation
+matches the signed release tag without creating a chicken-and-egg drift failure:
+
+1. Ensure the provenance-capable release workflow (`.github/workflows/release.yml`) is merged on
+   `main`.
+2. Open a release-preparation pull request updating `CHANGELOG.md` and `governance/crates.toml`,
+   and regenerate the tracked status blocks with `cargo xtask docs-status --write`. Pre-tag CI runs
+   `cargo xtask docs-status --check`, which renders deterministically from tracked repository files
+   without requiring the not-yet-created Git tag.
+3. Merge the release-preparation pull request into `main`.
+4. Mint the signed annotated release tag `vX.Y.Z` on the merged `main` commit (or an ancestor of
+   `HEAD`) and run `cargo xtask docs-status --check --require-release-evidence` as the post-tag
+   release verification gate to confirm that the annotated tag exists in `HEAD` history and that
+   `.github/workflows/release.yml` carries provenance attestation.
+
+## Crate Registry Transitions & Community Markdown Subset
+
+- **Structured `CHANGELOG.md` transition records (`governance/crates.toml`):** Whenever a pull
+  request changes a crate's `maturity` or `since` value, introduces a crate directly at `preview`
+  or `stable` maturity or with a released `since` version, or removes a crate from
+  `governance/crates.toml`, record each transition explicitly as a bullet (or semicolon-separated
+  segment within a bullet) under `## [Unreleased]` in `CHANGELOG.md` using one of these canonical
+  forms (each accepting an optional trailing `(...)` rationale):
+  - `` - `<package>` maturity: `<from>` -> `<to>` ``
+  - `` - `<package>` since: `<from>` -> `<to>` ``
+  - `` - `<package>` added maturity: `<to>` ``
+  - `` - `<package>` added since: `<to>` ``
+  - `` - `<package>` removed ``
+- **Supported community-doc Markdown subset (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`,
+  `GOVERNANCE.md`, `SUPPORT.md`):** The offline link and heading validator accepts ATX headings
+  (`#`..`######`), inline links and images (`[text](dest)` / `![alt](dest)` including `<...>`
+  destinations and optional titles), HTTP(S) autolinks (`<https://...>`), fenced/indented code
+  blocks, equal-length backtick code spans, HTML comments (`<!-- ... -->`, ignored), and standard
+  UTF-8 prose with backslash punctuation escapes. Setext headings, reference-style links/definitions,
+  raw HTML tags, HTML character references (`&amp;`, `&#...;`), and unclosed HTML comments fail
+  closed (`doc-markdown-unsupported: <construct>`).

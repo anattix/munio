@@ -102,6 +102,31 @@ pub(crate) struct NoticeArgs {
     pub(crate) mode: NoticeMode,
 }
 
+/// Operating mode for `xtask docs-status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocsStatusMode {
+    Check,
+    Write,
+}
+
+/// Parsed arguments for `xtask policy-check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PolicyCheckArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) maturity_base: Option<&'a str>,
+    pub(crate) maturity_base_rev: Option<&'a str>,
+}
+
+/// Parsed arguments for `xtask docs-status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocsStatusArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) mode: DocsStatusMode,
+    pub(crate) maturity_base: Option<&'a str>,
+    pub(crate) maturity_base_rev: Option<&'a str>,
+    pub(crate) require_release_evidence: bool,
+}
+
 /// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
 pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
     if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -110,8 +135,7 @@ pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a single Git commit-ish argument passed to `--diff-base`.
-pub(crate) fn validate_git_rev_arg(raw: &str) -> Result<(), String> {
+fn validate_git_rev_arg_with_error(raw: &str, err_code: &str) -> Result<(), String> {
     if raw.is_empty()
         || raw.starts_with('-')
         || raw.contains("..")
@@ -119,9 +143,14 @@ pub(crate) fn validate_git_rev_arg(raw: &str) -> Result<(), String> {
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
-        return Err("invalid-diff-base-argument".to_owned());
+        return Err(err_code.to_owned());
     }
     Ok(())
+}
+
+/// Validate a single Git commit-ish argument passed to `--diff-base`.
+pub(crate) fn validate_git_rev_arg(raw: &str) -> Result<(), String> {
+    validate_git_rev_arg_with_error(raw, "invalid-diff-base-argument")
 }
 
 fn parse_shard_count(raw: &str) -> Result<u32, String> {
@@ -839,6 +868,178 @@ pub(crate) fn parse_notice_args(
     Ok(NoticeArgs {
         root: root.unwrap_or_else(|| default_root.to_path_buf()),
         mode,
+    })
+}
+
+fn validate_relative_maturity_base_arg(raw: &str) -> Result<(), String> {
+    if raw.contains('\\')
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+    {
+        return Err("invalid-maturity-base-path".to_owned());
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("invalid-maturity-base-path".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn try_parse_maturity_base_flag<'a>(
+    flag: &str,
+    iter: &mut std::slice::Iter<'a, String>,
+    maturity_base: &mut Option<&'a str>,
+    maturity_base_rev: &mut Option<&'a str>,
+    duplicate_err: &str,
+) -> Result<bool, String> {
+    match flag {
+        "--maturity-base" => {
+            if maturity_base.is_some() {
+                return Err(duplicate_err.to_owned());
+            }
+            let path = next_non_flag(iter, "missing-maturity-base-argument")?;
+            validate_relative_maturity_base_arg(path)?;
+            *maturity_base = Some(path);
+            Ok(true)
+        }
+        "--maturity-base-rev" => {
+            if maturity_base_rev.is_some() {
+                return Err(duplicate_err.to_owned());
+            }
+            let rev = next_non_flag(iter, "missing-maturity-base-rev-argument")?;
+            validate_git_rev_arg_with_error(rev, "invalid-maturity-base-rev")?;
+            *maturity_base_rev = Some(rev);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Parse arguments for `xtask policy-check` (`--root <dir>`, optional `--maturity-base <path>`,
+/// or optional `--maturity-base-rev <rev>`).
+pub(crate) fn parse_policy_check_args<'a>(
+    args: &'a [String],
+    default_root: &Path,
+) -> Result<PolicyCheckArgs<'a>, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut maturity_base: Option<&'a str> = None;
+    let mut maturity_base_rev: Option<&'a str> = None;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        if flag == "--root" {
+            if root.is_some() {
+                return Err("duplicate-root-flag".to_owned());
+            }
+            root = Some(PathBuf::from(next_non_flag(
+                &mut iter,
+                "missing-root-argument",
+            )?));
+        } else if !try_parse_maturity_base_flag(
+            flag,
+            &mut iter,
+            &mut maturity_base,
+            &mut maturity_base_rev,
+            "duplicate-policy-check-flag",
+        )? {
+            return Err("unknown-flag".to_owned());
+        }
+    }
+
+    if maturity_base.is_some() && maturity_base_rev.is_some() {
+        return Err("conflicting-maturity-base-flags".to_owned());
+    }
+
+    Ok(PolicyCheckArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        maturity_base,
+        maturity_base_rev,
+    })
+}
+
+/// Parse arguments for `xtask docs-status` (`--root <dir>`, exactly one of `--check` or
+/// `--write`, optional `--maturity-base <path>` or `--maturity-base-rev <rev>`, and optional
+/// `--require-release-evidence`, allowed only with `--check`).
+pub(crate) fn parse_docs_status_args<'a>(
+    args: &'a [String],
+    default_root: &Path,
+) -> Result<DocsStatusArgs<'a>, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut check = false;
+    let mut write = false;
+    let mut maturity_base: Option<&'a str> = None;
+    let mut maturity_base_rev: Option<&'a str> = None;
+    let mut require_release_evidence = false;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-root-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--check" => {
+                if check {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                check = true;
+            }
+            "--write" => {
+                if write {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                write = true;
+            }
+            "--require-release-evidence" => {
+                if require_release_evidence {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                require_release_evidence = true;
+            }
+            _ => {
+                if !try_parse_maturity_base_flag(
+                    flag,
+                    &mut iter,
+                    &mut maturity_base,
+                    &mut maturity_base_rev,
+                    "duplicate-docs-status-flag",
+                )? {
+                    return Err("unknown-flag".to_owned());
+                }
+            }
+        }
+    }
+
+    let mode = match (check, write) {
+        (true, false) => DocsStatusMode::Check,
+        (false, true) => DocsStatusMode::Write,
+        (true, true) => return Err("conflicting-docs-status-modes".to_owned()),
+        (false, false) => return Err("missing-docs-status-mode".to_owned()),
+    };
+
+    if maturity_base.is_some() && maturity_base_rev.is_some() {
+        return Err("conflicting-maturity-base-flags".to_owned());
+    }
+
+    if mode == DocsStatusMode::Write && (maturity_base.is_some() || maturity_base_rev.is_some()) {
+        return Err("maturity-base-requires-check".to_owned());
+    }
+    if mode == DocsStatusMode::Write && require_release_evidence {
+        return Err("require-release-evidence-requires-check".to_owned());
+    }
+
+    Ok(DocsStatusArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        mode,
+        maturity_base,
+        maturity_base_rev,
+        require_release_evidence,
     })
 }
 
@@ -1879,6 +2080,293 @@ mod tests {
                 parse_notice_args(&args, def),
                 Err(expected.to_owned()),
                 "notice({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_policy_check_args_enforces_root_and_maturity_base_rules() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_policy_check_args(&[], def),
+            Ok(PolicyCheckArgs {
+                root: PathBuf::from("/default"),
+                maturity_base: None,
+                maturity_base_rev: None,
+            })
+        );
+        assert_eq!(
+            parse_policy_check_args(
+                &vec_s(&["--root", "/repo", "--maturity-base", "base.toml"]),
+                def,
+            ),
+            Ok(PolicyCheckArgs {
+                root: PathBuf::from("/repo"),
+                maturity_base: Some("base.toml"),
+                maturity_base_rev: None,
+            })
+        );
+        assert_eq!(
+            parse_policy_check_args(&vec_s(&["--maturity-base-rev", "origin/main"]), def),
+            Ok(PolicyCheckArgs {
+                root: PathBuf::from("/default"),
+                maturity_base: None,
+                maturity_base_rev: Some("origin/main"),
+            })
+        );
+        for (args, expected) in [
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (
+                vec_s(&["--root", "/a", "--root", "/b"]),
+                "duplicate-root-flag",
+            ),
+            (
+                vec_s(&["--maturity-base"]),
+                "missing-maturity-base-argument",
+            ),
+            (
+                vec_s(&["--maturity-base", "a", "--maturity-base", "b"]),
+                "duplicate-policy-check-flag",
+            ),
+            (
+                vec_s(&["--maturity-base-rev"]),
+                "missing-maturity-base-rev-argument",
+            ),
+            (
+                vec_s(&["--maturity-base-rev", "a", "--maturity-base-rev", "b"]),
+                "duplicate-policy-check-flag",
+            ),
+            (
+                vec_s(&["--maturity-base-rev", "a..b"]),
+                "invalid-maturity-base-rev",
+            ),
+            (
+                vec_s(&["--maturity-base-rev", "bad rev"]),
+                "invalid-maturity-base-rev",
+            ),
+            (
+                vec_s(&["--maturity-base", "a.toml", "--maturity-base-rev", "HEAD"]),
+                "conflicting-maturity-base-flags",
+            ),
+            (
+                vec_s(&["--maturity-base", "/abs/crates.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--maturity-base", "../escape.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--maturity-base", "C:crates.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (vec_s(&["--bogus"]), "unknown-flag"),
+        ] {
+            assert_eq!(
+                parse_policy_check_args(&args, def),
+                Err(expected.to_owned()),
+                "policy-check({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_docs_status_args_enforces_exact_mode_and_maturity_base_rules() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_docs_status_args(&vec_s(&["--check"]), def),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/default"),
+                mode: DocsStatusMode::Check,
+                maturity_base: None,
+                maturity_base_rev: None,
+                require_release_evidence: false,
+            })
+        );
+        assert_eq!(
+            parse_docs_status_args(&vec_s(&["--check", "--require-release-evidence"]), def,),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/default"),
+                mode: DocsStatusMode::Check,
+                maturity_base: None,
+                maturity_base_rev: None,
+                require_release_evidence: true,
+            })
+        );
+        assert_eq!(
+            parse_docs_status_args(
+                &vec_s(&[
+                    "--check",
+                    "--root",
+                    "/repo",
+                    "--maturity-base",
+                    "base/crates.toml",
+                ]),
+                def,
+            ),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/repo"),
+                mode: DocsStatusMode::Check,
+                maturity_base: Some("base/crates.toml"),
+                maturity_base_rev: None,
+                require_release_evidence: false,
+            })
+        );
+        assert_eq!(
+            parse_docs_status_args(&vec_s(&["--check", "--maturity-base-rev", "HEAD"]), def),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/default"),
+                mode: DocsStatusMode::Check,
+                maturity_base: None,
+                maturity_base_rev: Some("HEAD"),
+                require_release_evidence: false,
+            })
+        );
+        assert_eq!(
+            parse_docs_status_args(&vec_s(&["--write", "--root", "/repo"]), def),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/repo"),
+                mode: DocsStatusMode::Write,
+                maturity_base: None,
+                maturity_base_rev: None,
+                require_release_evidence: false,
+            })
+        );
+        for (args, expected) in [
+            (vec_s(&[]), "missing-docs-status-mode"),
+            (vec_s(&["--root", "/repo"]), "missing-docs-status-mode"),
+            (
+                vec_s(&["--require-release-evidence"]),
+                "missing-docs-status-mode",
+            ),
+            (
+                vec_s(&["--check", "--write"]),
+                "conflicting-docs-status-modes",
+            ),
+            (
+                vec_s(&["--write", "--maturity-base", "base.toml"]),
+                "maturity-base-requires-check",
+            ),
+            (
+                vec_s(&["--write", "--maturity-base-rev", "HEAD"]),
+                "maturity-base-requires-check",
+            ),
+            (
+                vec_s(&["--write", "--require-release-evidence"]),
+                "require-release-evidence-requires-check",
+            ),
+            (
+                vec_s(&["--require-release-evidence", "--write"]),
+                "require-release-evidence-requires-check",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--require-release-evidence",
+                    "--require-release-evidence",
+                ]),
+                "duplicate-docs-status-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--maturity-base",
+                    "base.toml",
+                    "--maturity-base-rev",
+                    "HEAD",
+                ]),
+                "conflicting-maturity-base-flags",
+            ),
+            (vec_s(&["--check", "--check"]), "duplicate-docs-status-flag"),
+            (vec_s(&["--write", "--write"]), "duplicate-docs-status-flag"),
+            (
+                vec_s(&["--root", "/a", "--root", "/b", "--check"]),
+                "duplicate-root-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--maturity-base",
+                    "a.toml",
+                    "--maturity-base",
+                    "b.toml",
+                ]),
+                "duplicate-docs-status-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--maturity-base-rev",
+                    "HEAD",
+                    "--maturity-base-rev",
+                    "main",
+                ]),
+                "duplicate-docs-status-flag",
+            ),
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (vec_s(&["--root", "--check"]), "missing-root-argument"),
+            (
+                vec_s(&["--check", "--maturity-base"]),
+                "missing-maturity-base-argument",
+            ),
+            (
+                vec_s(&["--maturity-base", "--check"]),
+                "missing-maturity-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base-rev"]),
+                "missing-maturity-base-rev-argument",
+            ),
+            (
+                vec_s(&["--maturity-base-rev", "--check"]),
+                "missing-maturity-base-rev-argument",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base-rev", "a..b"]),
+                "invalid-maturity-base-rev",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", ""]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "/etc/passwd"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a\\b.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a\nb.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "C:crates.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a//b.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "./a.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "../a.toml"]),
+                "invalid-maturity-base-path",
+            ),
+            (
+                vec_s(&["--check", "--maturity-base", "a/"]),
+                "invalid-maturity-base-path",
+            ),
+            (vec_s(&["--bogus"]), "unknown-flag"),
+        ] {
+            assert_eq!(
+                parse_docs_status_args(&args, def),
+                Err(expected.to_owned()),
+                "docs-status({args:?})"
             );
         }
     }

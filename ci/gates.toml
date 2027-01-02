@@ -5,6 +5,12 @@ owner = "lead"
 decision = "ADR-0006"
 paths = [
     "xtask/src/cli.rs",
+    "xtask/src/docs_status/mod.rs",
+    "xtask/src/docs_status/registry.rs",
+    "xtask/src/docs_status/evidence.rs",
+    "xtask/src/docs_status/render.rs",
+    "xtask/src/docs_status/markdown.rs",
+    "xtask/src/docs_status/links.rs",
     "xtask/src/policy/mod.rs",
     "xtask/src/policy/matrix.rs",
     "xtask/src/policy/workflow.rs",

@@ -1,0 +1,311 @@
+schema_version = 1
+
+[[crates]]
+package = "munio"
+path = "crates/munio"
+area = "cli"
+role = "binary"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Command-line interface binary"
+limitations = ""
+
+[[crates]]
+package = "munio-agent-proto"
+path = "crates/munio-agent-proto"
+area = "contracts"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Agent and CAS wire protocol framing, carriers, and session bounds"
+limitations = ""
+
+[[crates]]
+package = "munio-app"
+path = "crates/munio-app"
+area = "kernel"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Mode-neutral application orchestration for plans, bundles, and trust"
+limitations = ""
+
+[[crates]]
+package = "munio-approver"
+path = "crates/munio-approver"
+area = "approver"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Tenant hardware quorum approval ceremony and verification"
+limitations = ""
+
+[[crates]]
+package = "munio-approver-app"
+path = "crates/munio-approver-app"
+area = "approver"
+role = "binary"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Isolated approver and freshness-anchor host binary"
+limitations = ""
+
+[[crates]]
+package = "munio-approver-verify"
+path = "crates/munio-approver-verify"
+area = "approver"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Signing-free executor quorum and plan integrity verifier"
+limitations = ""
+
+[[crates]]
+package = "munio-authz"
+path = "crates/munio-authz"
+area = "authz"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Embedded fail-closed authorization policy decision point"
+limitations = ""
+
+[[crates]]
+package = "munio-authz-ref"
+path = "crates/munio-authz-ref"
+area = "authz"
+role = "test-support"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Zero-dependency reference authorization oracle for differential tests"
+limitations = ""
+
+[[crates]]
+package = "munio-bundle"
+path = "crates/munio-bundle"
+area = "contracts"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Deterministic POSIX ustar bundles and verified import transactions"
+limitations = ""
+
+[[crates]]
+package = "munio-cli"
+path = "crates/munio-cli"
+area = "cli"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Operator command dispatch and output formatting library"
+limitations = ""
+
+[[crates]]
+package = "munio-connector-ssh"
+path = "crates/munio-connector-ssh"
+area = "host"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "SSH-2.0 agentless connector policy, wire codecs, and transport seam"
+limitations = ""
+
+[[crates]]
+package = "munio-contracts"
+path = "crates/munio-contracts"
+area = "contracts"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Canonical domain models, JSON canonicalizer, digests, and port traits"
+limitations = ""
+
+[[crates]]
+package = "munio-crypto"
+path = "crates/munio-crypto"
+area = "crypto"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Pure-Rust cryptographic digest primitives and role registry"
+limitations = ""
+
+[[crates]]
+package = "munio-custody"
+path = "crates/munio-custody"
+area = "crypto"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Cryptographic custody boundary, envelope sealing, and co-signatures"
+limitations = ""
+
+[[crates]]
+package = "munio-evidence"
+path = "crates/munio-evidence"
+area = "evidence"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Five-profile evidence verifier and OCSF 1.10.0 projections"
+limitations = ""
+
+[[crates]]
+package = "munio-execution"
+path = "crates/munio-execution"
+area = "kernel"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Work-item verification, leases, runtime state, and host IPC boundary"
+limitations = ""
+
+[[crates]]
+package = "munio-host"
+path = "crates/munio-host"
+area = "host"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "OS-neutral plan-step contract and privileged local IPC server"
+limitations = ""
+
+[[crates]]
+package = "munio-host-linux"
+path = "crates/munio-host-linux"
+area = "host"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Linux privileged host adapter backend and SO_PEERCRED local IPC"
+limitations = ""
+
+[[crates]]
+package = "munio-inventory"
+path = "crates/munio-inventory"
+area = "host"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Tenant asset inventory, correlation, safety profiles, and OCSF 5001"
+limitations = ""
+
+[[crates]]
+package = "munio-kernel"
+path = "crates/munio-kernel"
+area = "kernel"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Pure IO-free planning, trust-floor, window, and quorum kernel"
+limitations = ""
+
+[[crates]]
+package = "munio-patch"
+path = "crates/munio-patch"
+area = "host"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Patch catalogs, release-age gates, rings, and execution evidence"
+limitations = ""
+
+[[crates]]
+package = "munio-policy"
+path = "crates/munio-policy"
+area = "policy"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Cross-OS policy compiler, scope inheritance, and compliance packs"
+limitations = ""
+
+[[crates]]
+package = "munio-secrets"
+path = "crates/munio-secrets"
+area = "crypto"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Secrets custody, secretref identifiers, and short-lived transport PKI"
+limitations = ""
+
+[[crates]]
+package = "munio-selfservice"
+path = "crates/munio-selfservice"
+area = "cli"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Self-service entitlements, multi-session targeting, and requests"
+limitations = ""
+
+[[crates]]
+package = "munio-store-local"
+path = "crates/munio-store-local"
+area = "store"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Local filesystem repository, trust-floor store, and receipt journal"
+limitations = ""
+
+[[crates]]
+package = "munio-support-profiles"
+path = "crates/munio-support-profiles"
+area = "policy"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Named support-profile register and capability resolver"
+limitations = ""
+
+[[crates]]
+package = "munio-telemetry"
+path = "crates/munio-telemetry"
+area = "evidence"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "OTLP 1.12.0, Splunk HEC, cardinality-guarded metrics, and OCSF bridges"
+limitations = ""
+
+[[crates]]
+package = "munio-tenancy"
+path = "crates/munio-tenancy"
+area = "authz"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Tenant lifecycle, hierarchy, sites, delegations, and break-glass"
+limitations = ""
+
+[[crates]]
+package = "munio-test-support"
+path = "crates/munio-test-support"
+area = "governance"
+role = "test-support"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Shared deterministic property-test helpers for workspace tests"
+limitations = ""
+
+[[crates]]
+package = "munio-trust-anchor"
+path = "crates/munio-trust-anchor"
+area = "crypto"
+role = "library"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Freshness-anchor log, signed checkpoints, and floor coordination"
+limitations = ""
+
+[[crates]]
+package = "xtask"
+path = "xtask"
+area = "governance"
+role = "tooling"
+maturity = "unassessed"
+since = "unreleased"
+summary = "Executable governance, hygiene, and quality gate runner"
+limitations = ""

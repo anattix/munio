@@ -897,6 +897,212 @@ pub(super) fn verify_git_commit_rev(repo_root: &Path, rev: &str) -> Result<Strin
     }
 }
 
+fn is_safe_git_tree_rel_path(rel_path: &str) -> bool {
+    !rel_path.is_empty()
+        && !rel_path.starts_with('/')
+        && !rel_path.ends_with('/')
+        && !rel_path.contains('\\')
+        && !rel_path.bytes().any(|b| b.is_ascii_control())
+        && rel_path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Read a single UTF-8 file at `<rev>:<rel_path>` from Git history.
+///
+/// Fails closed if `rev` does not resolve to a valid commit, if Git fails, if the path matches
+/// something other than `rel_path`, or if the blob exceeds `max_bytes` or is non-UTF-8. Returns
+/// `Ok(None)` strictly when `rev` is a valid commit that does not contain `rel_path`.
+pub(crate) fn read_git_file_at_rev_optional(
+    repo_root: &Path,
+    rev: &str,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    read_git_file_at_rev_optional_with_runner(rel_path, rev, max_bytes, |args, max_stdout| {
+        let mut cmd = git_command(repo_root)?;
+        cmd.args(args);
+        run_git_command_bounded(&mut cmd, max_stdout, MAX_GIT_STDERR_BYTES)
+    })
+}
+
+fn is_valid_git_object_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn is_valid_git_tag_name(tag_name: &str) -> bool {
+    !tag_name.is_empty()
+        && !tag_name.starts_with('-')
+        && !tag_name.starts_with('.')
+        && !tag_name.ends_with('.')
+        && !tag_name.contains("..")
+        && tag_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Verify whether a local annotated Git tag `refs/tags/<tag_name>` exists, resolves to a commit,
+/// and is an ancestor of `HEAD`.
+///
+/// Returns `Ok(true)` strictly when `refs/tags/<tag_name>` resolves as an annotated tag object
+/// (`^{tag}`) pointing to a commit (`^{commit}`) reachable from `HEAD` (`git merge-base
+/// --is-ancestor`), `Ok(false)` when the tag is absent, non-annotated, or points outside `HEAD`'s
+/// ancestry, and `Err(...)` on invalid tag names or Git repository/execution failures. Note that
+/// this local check does not prove remote release publication or cryptographic tag signatures.
+pub(crate) fn verify_git_annotated_tag_exists(
+    repo_root: &Path,
+    tag_name: &str,
+) -> Result<bool, String> {
+    verify_git_annotated_tag_exists_with_runner(tag_name, |args, max_stdout| {
+        let mut cmd = git_command(repo_root)?;
+        cmd.args(args);
+        run_git_command_bounded(&mut cmd, max_stdout, MAX_GIT_STDERR_BYTES)
+    })
+}
+
+fn verify_git_annotated_tag_exists_with_runner<F>(
+    tag_name: &str,
+    mut run_git: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&[&str], usize) -> Result<BoundedCommandOutput, String>,
+{
+    if !is_valid_git_tag_name(tag_name) {
+        return Err("invalid-git-tag".to_owned());
+    }
+    let mut commit_oid = String::new();
+    for suffix in ["^{tag}", "^{commit}"] {
+        let spec = format!("refs/tags/{tag_name}{suffix}");
+        let out = run_git(
+            &["rev-parse", "--verify", "--end-of-options", &spec],
+            MAX_GIT_STDERR_BYTES,
+        )?;
+        if !out.success {
+            let code = classify_git_command_failure(&out.stderr, "missing-git-tag");
+            if code == "missing-git-tag" {
+                return Ok(false);
+            }
+            return Err(code);
+        }
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !is_valid_git_object_id(&oid) {
+            return Ok(false);
+        }
+        if suffix == "^{commit}" {
+            commit_oid = oid;
+        }
+    }
+    let anc_out = run_git(
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            &commit_oid,
+            "HEAD",
+        ],
+        MAX_GIT_STDERR_BYTES,
+    )?;
+    if anc_out.success {
+        return Ok(true);
+    }
+    if String::from_utf8_lossy(&anc_out.stderr).trim().is_empty() {
+        return Ok(false);
+    }
+    Err(classify_git_command_failure(
+        &anc_out.stderr,
+        "git-command-failed",
+    ))
+}
+
+fn parse_git_ls_tree_regular_blob_oid(stdout: &[u8], rel_path: &str) -> Result<String, String> {
+    let raw = std::str::from_utf8(stdout).map_err(|_| "invalid-git-tree-entry".to_owned())?;
+    let entry = raw
+        .strip_suffix('\0')
+        .ok_or_else(|| "invalid-git-tree-entry".to_owned())?;
+    if entry.contains('\0') {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    let (meta, entry_path) = entry
+        .split_once('\t')
+        .ok_or_else(|| "invalid-git-tree-entry".to_owned())?;
+    if entry_path != rel_path {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    let mut fields = meta.split(' ');
+    let (Some(mode), Some(obj_type), Some(blob_oid), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err("invalid-git-tree-entry".to_owned());
+    };
+    if obj_type != "blob" || !matches!(mode, "100644" | "100755") {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    if !is_valid_git_object_id(blob_oid) {
+        return Err("invalid-git-tree-entry".to_owned());
+    }
+    Ok(blob_oid.to_owned())
+}
+
+fn read_git_file_at_rev_optional_with_runner<F>(
+    rel_path: &str,
+    rev: &str,
+    max_bytes: usize,
+    mut run_git: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(&[&str], usize) -> Result<BoundedCommandOutput, String>,
+{
+    if !is_safe_git_tree_rel_path(rel_path) {
+        return Err("invalid-git-tree-path".to_owned());
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let rev_out = run_git(
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+        MAX_GIT_STDERR_BYTES,
+    )?;
+    if !rev_out.success {
+        return Err(classify_git_command_failure(
+            &rev_out.stderr,
+            "invalid-git-rev",
+        ));
+    }
+    let commit_oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_owned();
+    if commit_oid.is_empty() {
+        return Err("invalid-git-rev".to_owned());
+    }
+
+    let ls_out = run_git(
+        &["ls-tree", "-z", &commit_oid, "--", rel_path],
+        MAX_GIT_STDERR_BYTES,
+    )?;
+    if !ls_out.success {
+        return Err(classify_git_command_failure(
+            &ls_out.stderr,
+            "invalid-git-rev",
+        ));
+    }
+    if ls_out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let blob_oid = parse_git_ls_tree_regular_blob_oid(&ls_out.stdout, rel_path)?;
+
+    let cat_out = run_git(
+        &["cat-file", "--end-of-options", "blob", &blob_oid],
+        max_bytes,
+    )?;
+    if !cat_out.success {
+        return Err(classify_git_command_failure(
+            &cat_out.stderr,
+            "invalid-git-rev",
+        ));
+    }
+    let text = String::from_utf8(cat_out.stdout).map_err(|_| "git-blob-not-utf8".to_owned())?;
+    Ok(Some(text))
+}
+
 /// Build the effective commit range `<merge_base>..<head_oid>` from `git merge-base` output.
 ///
 /// Scoping inspection to the merge-base rather than `base_oid..head_oid` keeps verification
@@ -2057,4 +2263,512 @@ fn scan_dir_no_symlinks_with_budget_cached(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GIT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_non_git_temp_dir(label: &str) -> PathBuf {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let id = GIT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(
+            "munio-xtask-git-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn safe_git_tree_rel_path_rejects_every_malformed_form() {
+        assert!(is_safe_git_tree_rel_path("README.md"));
+        assert!(is_safe_git_tree_rel_path("docs/crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path(""));
+        assert!(!is_safe_git_tree_rel_path("/docs/crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/"));
+        assert!(!is_safe_git_tree_rel_path("docs\\crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/a\nb.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs//crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/./crate-registry.toml"));
+        assert!(!is_safe_git_tree_rel_path("docs/../crate-registry.toml"));
+    }
+
+    #[test]
+    fn read_git_file_at_rev_optional_covers_every_branch_and_fail_closed_path() {
+        let rel = "docs/crate-registry.toml";
+        let commit_oid = "0123456789abcdef0123456789abcdef01234567";
+        let blob_oid = "fedcba9876543210fedcba9876543210fedcba98";
+        let blob_oid_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let valid_ls_entry = format!("100644 blob {blob_oid}\t{rel}\0");
+
+        // 1. Unsafe path fails before invoking runner with distinct invalid-git-tree-path error
+        let mut called = false;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner("../escape.toml", "HEAD", 1024, |_, _| {
+                called = true;
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Err("invalid-git-tree-path".to_owned())
+        );
+        assert!(!called);
+
+        // 2. rev-parse failure -> classified error
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"fatal: not a git repository".to_vec(),
+                })
+            }),
+            Err("git-repository-not-found".to_owned())
+        );
+
+        // 3. rev-parse empty stdout -> invalid-git-rev
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: b"   \n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Err("invalid-git-rev".to_owned())
+        );
+
+        // 4. ls-tree failure -> invalid-git-rev
+        let mut call = 0usize;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: bad tree".to_vec(),
+                    })
+                }
+            }),
+            Err("invalid-git-rev".to_owned())
+        );
+
+        // 5. ls-tree empty stdout -> Ok(None)
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+            }),
+            Ok(None)
+        );
+
+        // 6. ls-tree rejects non-regular-blob entries (tree, gitlink, symlink), wrong path,
+        //    extra entries, malformed metadata, and non-hex/wrong-length object IDs.
+        for bad_ls in [
+            // Tree entry
+            format!("040000 tree {blob_oid}\t{rel}\0").into_bytes(),
+            // Submodule / gitlink entry
+            format!("160000 commit {blob_oid}\t{rel}\0").into_bytes(),
+            // Symlink entry (mode 120000 blob)
+            format!("120000 blob {blob_oid}\t{rel}\0").into_bytes(),
+            // Wrong path
+            format!("100644 blob {blob_oid}\tdocs/other.toml\0").into_bytes(),
+            // Missing trailing NUL
+            format!("100644 blob {blob_oid}\t{rel}").into_bytes(),
+            // Multiple NUL-terminated entries
+            format!("100644 blob {blob_oid}\t{rel}\0100644 blob {blob_oid}\t{rel}\0").into_bytes(),
+            // Missing tab separator
+            format!("100644 blob {blob_oid} {rel}\0").into_bytes(),
+            // Extra metadata field
+            format!("100644 blob {blob_oid} extra\t{rel}\0").into_bytes(),
+            // Invalid OID length
+            format!("100644 blob 0123456789\t{rel}\0").into_bytes(),
+            // Non-lowercase-hex OID
+            format!("100644 blob {}\t{rel}\0", "G".repeat(40)).into_bytes(),
+            // Non-UTF-8 stdout
+            vec![0xff, 0x00],
+        ] {
+            call = 0;
+            assert_eq!(
+                read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                    call = call.saturating_add(1);
+                    if call == 1 {
+                        Ok(BoundedCommandOutput {
+                            success: true,
+                            stdout: format!("{commit_oid}\n").into_bytes(),
+                            stderr: Vec::new(),
+                        })
+                    } else {
+                        Ok(BoundedCommandOutput {
+                            success: true,
+                            stdout: bad_ls.clone(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                }),
+                Err("invalid-git-tree-entry".to_owned()),
+                "expected invalid-git-tree-entry for {bad_ls:?}"
+            );
+        }
+
+        // 7. cat-file failure -> classified error ("missing-git-object" for bad object)
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: valid_ls_entry.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: bad object".to_vec(),
+                    }),
+                }
+            }),
+            Err("missing-git-object".to_owned())
+        );
+
+        // 8. cat-file non-UTF-8 blob -> git-blob-not-utf8
+        call = 0;
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 1024, |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: valid_ls_entry.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: vec![0xff, 0xfe],
+                        stderr: Vec::new(),
+                    }),
+                }
+            }),
+            Err("git-blob-not-utf8".to_owned())
+        );
+
+        // 9. Happy path -> returns Ok(Some(text)) with verified command arguments (100644 + 100755/SHA-256)
+        call = 0;
+        let mut seen_cmds: Vec<Vec<String>> = Vec::new();
+        assert_eq!(
+            read_git_file_at_rev_optional_with_runner(rel, "HEAD", 4096, |args, max_stdout| {
+                call = call.saturating_add(1);
+                seen_cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: valid_ls_entry.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => {
+                        assert_eq!(max_stdout, 4096);
+                        Ok(BoundedCommandOutput {
+                            success: true,
+                            stdout: b"schema_version = 1\n".to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                }
+            }),
+            Ok(Some("schema_version = 1\n".to_owned()))
+        );
+        assert_eq!(seen_cmds.len(), 3);
+        assert_eq!(
+            seen_cmds[0],
+            vec!["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]
+        );
+        assert_eq!(seen_cmds[1], vec!["ls-tree", "-z", commit_oid, "--", rel]);
+        assert_eq!(
+            seen_cmds[2],
+            vec!["cat-file", "--end-of-options", "blob", blob_oid]
+        );
+
+        // Executable regular blob (100755) with 64-hex SHA-256 OID also succeeds
+        assert_eq!(
+            parse_git_ls_tree_regular_blob_oid(
+                format!("100755 blob {blob_oid_sha256}\t{rel}\0").as_bytes(),
+                rel
+            ),
+            Ok(blob_oid_sha256.to_owned())
+        );
+
+        // 10. Outer subprocess wrapper fails closed outside a Git repository
+        let non_git = unique_non_git_temp_dir("no-repo");
+        assert_eq!(
+            read_git_file_at_rev_optional(&non_git, "HEAD", rel, 1024),
+            Err("git-repository-not-found".to_owned())
+        );
+        let _ = fs::remove_dir_all(&non_git);
+    }
+
+    #[test]
+    fn verify_git_annotated_tag_exists_covers_every_branch_and_fail_closed_path() {
+        let tag_oid = "0123456789abcdef0123456789abcdef01234567";
+        let commit_oid = "fedcba9876543210fedcba9876543210fedcba98";
+
+        assert!(is_valid_git_tag_name("v0.1.0"));
+        assert!(is_valid_git_tag_name("v0.1.0_rc-1"));
+        for bad in ["", "-v0.1.0", ".v0.1.0", "v0.1.0.", "v0..1", "v0/1", "v0 1"] {
+            assert!(!is_valid_git_tag_name(bad), "expected invalid tag {bad:?}");
+            let mut called = false;
+            assert_eq!(
+                verify_git_annotated_tag_exists_with_runner(bad, |_, _| {
+                    called = true;
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }),
+                Err("invalid-git-tag".to_owned())
+            );
+            assert!(!called);
+        }
+
+        // Absent or lightweight tag -> Ok(false)
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"fatal: Needed a single revision".to_vec(),
+                })
+            }),
+            Ok(false)
+        );
+
+        // Non-git repository error propagates
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"fatal: not a git repository".to_vec(),
+                })
+            }),
+            Err("git-repository-not-found".to_owned())
+        );
+
+        // Invalid OID output -> Ok(false)
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                Ok(BoundedCommandOutput {
+                    success: true,
+                    stdout: b"not-an-oid\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }),
+            Ok(false)
+        );
+
+        // Tag resolves as ^{tag} but fails ^{commit} -> Ok(false)
+        let mut call = 0usize;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                if call == 1 {
+                    Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: Needed a single revision".to_vec(),
+                    })
+                }
+            }),
+            Ok(false)
+        );
+
+        // Annotated tag resolves ^{tag} and ^{commit}, but commit is NOT an ancestor of HEAD -> Ok(false)
+        call = 0;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"   \n".to_vec(),
+                    }),
+                }
+            }),
+            Ok(false)
+        );
+
+        // merge-base failure with stderr propagates classified Git error
+        call = 0;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: bad object HEAD".to_vec(),
+                    }),
+                }
+            }),
+            Err("missing-git-object".to_owned())
+        );
+
+        call = 0;
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |_, _| {
+                call = call.saturating_add(1);
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: b"fatal: unexpected merge-base error".to_vec(),
+                    }),
+                }
+            }),
+            Err("git-command-failed".to_owned())
+        );
+
+        // Happy path: annotated tag resolves ^{tag}, ^{commit}, and is ancestor of HEAD
+        call = 0;
+        let mut seen_cmds: Vec<Vec<String>> = Vec::new();
+        assert_eq!(
+            verify_git_annotated_tag_exists_with_runner("v0.1.0", |args, _| {
+                call = call.saturating_add(1);
+                seen_cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
+                match call {
+                    1 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{tag_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    2 => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: format!("{commit_oid}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(BoundedCommandOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    }),
+                }
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            seen_cmds,
+            vec![
+                vec![
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "refs/tags/v0.1.0^{tag}",
+                ],
+                vec![
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "refs/tags/v0.1.0^{commit}",
+                ],
+                vec![
+                    "merge-base",
+                    "--is-ancestor",
+                    "--end-of-options",
+                    commit_oid,
+                    "HEAD",
+                ],
+            ]
+        );
+
+        // Outer subprocess wrapper fails closed outside a Git repository
+        let non_git = unique_non_git_temp_dir("no-repo-tag");
+        assert_eq!(
+            verify_git_annotated_tag_exists(&non_git, "v0.1.0"),
+            Err("git-repository-not-found".to_owned())
+        );
+        let _ = fs::remove_dir_all(&non_git);
+    }
 }

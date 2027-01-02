@@ -15,6 +15,31 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Crate status registry, evidence-gated `README.md` blocks, and documentation drift enforcement
+  (`governance/crates.toml`, `governance/repository-state.toml`, `governance/inventory.toml`,
+  `README.md`, `.github/workflows/ci.yml`, `xtask`):**
+  - Added `governance/crates.toml` indexing every workspace crate in `Cargo.toml` member order with
+    its area, role, maturity, release baseline, summary, and limitations, and added a declared
+    `governance/repository-state.toml` snapshot (`has_discussions`,
+    `private_vulnerability_reporting`, synchronized via manual repository audits rather than
+    automated live API polling) checked fail-closed offline for repository-feature documentation
+    links.
+  - Replaced `README.md` with an evidence-gated layout whose badges, release status, crate table,
+    assurance bullets, and release verification blocks are deterministically rendered and validated
+    from repository configuration files (`Cargo.toml`, `rust-toolchain.toml`, `ci/gates.toml`,
+    `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `deny.toml`,
+    `supply-chain/config.toml`, `governance/exceptions.toml`, and `CHANGELOG.md`).
+  - Added `cargo xtask docs-status --check|--write` (with optional repository-relative
+    `--maturity-base <path>` or `--maturity-base-rev <rev>` verifying crate maturity transitions
+    against the pull-request base revision), wired the pull-request maturity-transition check in
+    `.github/workflows/ci.yml`, extended path confinement across policy configuration reads, and
+    wired `policy-check` enforcement for workspace registry parity, generated block parity, atomic
+    permission-preserving `README.md` synchronization, structured `[Unreleased]` changelog
+    transition records for maturity/removal/release-baseline changes, strict Markdown-subset
+    relative and repository-feature link integrity across community docs (ignoring HTML comments
+    and failing closed on unsupported constructs), decision-record inventory parity in
+    `governance/inventory.toml`, and product-name isolation outside generated blocks and code
+    fences.
 - **Non-initializing read-only floor store open (`munio-store-local`):**
   - Added `LocalFloorStore::open_existing`, `LocalFloorStore::open_existing_with_limits`,
     `LocalFloorStore::open_existing_with_tenant_limits`, and `LocalFloorStore::is_read_only` so

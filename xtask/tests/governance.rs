@@ -133,6 +133,13 @@ fn make_temp_seed(label: &str) -> Result<PathBuf, String> {
 fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
     let files = [
         "LICENSE",
+        "README.md",
+        "CHANGELOG.md",
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "CODE_OF_CONDUCT.md",
+        "docs/governance-charter.md",
         ".gitattributes",
         "deny.toml",
         ".cargo/config.toml",
@@ -151,6 +158,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "governance/inventory.toml",
         "governance/legal-register.toml",
         "governance/ownership.toml",
+        "governance/repository-state.toml",
         ".github/CODEOWNERS",
         ".github/labels.json",
         ".github/actions/verify-cargo-config/action.yml",
@@ -186,6 +194,9 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "docs/decisions/0004-rust.md",
         "docs/decisions/0005-supply-chain.md",
         "docs/decisions/0006-quality-proofs.md",
+        "docs/decisions/0007-mne01-envelope-framing.md",
+        "docs/decisions/0008-support-profiles.md",
+        "docs/decisions/0009-evidence-verification.md",
     ];
     for rel in files {
         let src = src_root.join(rel);
@@ -232,9 +243,95 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("mkdir minimal agent-proto: {e}"))?;
     fs::write(
         dst_root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-agent-proto\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-agent-proto\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\nrepository = \"https://github.com/anattix/munio\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| format!("write minimal Cargo.toml: {e}"))?;
+    fs::write(
+        dst_root.join("governance/crates.toml"),
+        concat!(
+            "schema_version = 1\n\n",
+            "[[crates]]\n",
+            "package = \"munio-contracts\"\n",
+            "path = \"crates/munio-contracts\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Canonical wire formats and domain identifiers\"\n",
+            "limitations = \"\"\n\n",
+            "[[crates]]\n",
+            "package = \"munio-custody\"\n",
+            "path = \"crates/munio-custody\"\n",
+            "area = \"crypto\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Secret custody envelopes and signing primitives\"\n",
+            "limitations = \"\"\n\n",
+            "[[crates]]\n",
+            "package = \"munio-kernel\"\n",
+            "path = \"crates/munio-kernel\"\n",
+            "area = \"kernel\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Pure scheduling, leasing, and trust-floor decisions\"\n",
+            "limitations = \"\"\n\n",
+            "[[crates]]\n",
+            "package = \"munio-execution\"\n",
+            "path = \"crates/munio-execution\"\n",
+            "area = \"kernel\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Target execution runtime and host IPC orchestration\"\n",
+            "limitations = \"\"\n\n",
+            "[[crates]]\n",
+            "package = \"munio-agent-proto\"\n",
+            "path = \"crates/munio-agent-proto\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Agent and CAS wire protocol contracts\"\n",
+            "limitations = \"\"\n",
+        ),
+    )
+    .map_err(|e| format!("write minimal crates.toml: {e}"))?;
+    let readme_path = dst_root.join("README.md");
+    if readme_path.is_file() {
+        let orig_readme =
+            fs::read_to_string(&readme_path).map_err(|e| format!("read minimal README.md: {e}"))?;
+        let mut updated = Vec::new();
+        let mut in_table = false;
+        for line in orig_readme
+            .strip_suffix('\n')
+            .unwrap_or(&orig_readme)
+            .split('\n')
+        {
+            if in_table {
+                if line == "<!-- END GENERATED: crate-table -->" {
+                    updated.push("| Crate | Area | Role | Maturity | Since | Summary |");
+                    updated.push("|---|---|---|---|---|---|");
+                    updated.push("| `munio-contracts` | contracts | library | unassessed | unreleased | Canonical wire formats and domain identifiers |");
+                    updated.push("| `munio-custody` | crypto | library | unassessed | unreleased | Secret custody envelopes and signing primitives |");
+                    updated.push("| `munio-kernel` | kernel | library | unassessed | unreleased | Pure scheduling, leasing, and trust-floor decisions |");
+                    updated.push("| `munio-execution` | kernel | library | unassessed | unreleased | Target execution runtime and host IPC orchestration |");
+                    updated.push("| `munio-agent-proto` | contracts | library | unassessed | unreleased | Agent and CAS wire protocol contracts |");
+                    updated.push(line);
+                    in_table = false;
+                }
+                continue;
+            }
+            updated.push(line);
+            if line.starts_with("<!-- BEGIN GENERATED: crate-table (") {
+                in_table = true;
+            }
+        }
+        let mut joined = updated.join("\n");
+        joined.push('\n');
+        fs::write(&readme_path, joined).map_err(|e| format!("write minimal README.md: {e}"))?;
+    }
     fs::write(
         dst_root.join("Cargo.lock"),
         "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"munio-agent-proto\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n]\n\n[[package]]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"munio-custody\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n]\n\n[[package]]\nname = \"munio-execution\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n \"munio-kernel\",\n]\n\n[[package]]\nname = \"munio-kernel\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n]\n",
@@ -799,6 +896,12 @@ fn is_process_alive(pid: &str) -> Result<bool, String> {
 #[cfg(unix)]
 const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/cli.rs",
+    "xtask/src/docs_status/mod.rs",
+    "xtask/src/docs_status/registry.rs",
+    "xtask/src/docs_status/evidence.rs",
+    "xtask/src/docs_status/render.rs",
+    "xtask/src/docs_status/markdown.rs",
+    "xtask/src/docs_status/links.rs",
     "xtask/src/policy/mod.rs",
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/matrix.rs",
@@ -1168,6 +1271,13 @@ impl CiFullFixture {
 
         for rel in [
             "LICENSE",
+            "README.md",
+            "CHANGELOG.md",
+            "SECURITY.md",
+            "CONTRIBUTING.md",
+            "GOVERNANCE.md",
+            "CODE_OF_CONDUCT.md",
+            "docs/governance-charter.md",
             ".gitattributes",
             "rust-toolchain.toml",
             "deny.toml",
@@ -1186,6 +1296,7 @@ impl CiFullFixture {
             "governance/exceptions.toml",
             "governance/legal-register.toml",
             "governance/ownership.toml",
+            "governance/repository-state.toml",
             ".github/CODEOWNERS",
             ".github/labels.json",
             ".github/actions/verify-cargo-config/action.yml",
@@ -1237,6 +1348,9 @@ impl CiFullFixture {
             "docs/decisions/0004-rust.md",
             "docs/decisions/0005-supply-chain.md",
             "docs/decisions/0006-quality-proofs.md",
+            "docs/decisions/0007-mne01-envelope-framing.md",
+            "docs/decisions/0008-support-profiles.md",
+            "docs/decisions/0009-evidence-verification.md",
         ] {
             let dst = fixture_root.join(adr);
             if let Some(parent) = dst.parent() {
@@ -6705,7 +6819,7 @@ fn policy_check_enforces_custody_seal_gate_allowlist_via_cargo_metadata() -> Res
     fs::write(seed.join("crates/munio-custody/src/lib.rs"), "").map_err(|e| e.to_string())?;
     fs::write(
         seed.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-agent-proto\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-agent-proto\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\nrepository = \"https://github.com/anattix/munio\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
@@ -7300,9 +7414,23 @@ fn policy_check_rejects_lifetime_adjacent_smuggling_and_aligns_cargo_config_subs
     fs::create_dir_all(seed.join("crates/munio-sample/src")).map_err(|e| e.to_string())?;
     fs::write(
         seed.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-agent-proto\", \"crates/munio-sample\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/munio-contracts\", \"crates/munio-custody\", \"crates/munio-kernel\", \"crates/munio-execution\", \"crates/munio-agent-proto\", \"crates/munio-sample\"]\n\n[workspace.package]\nlicense = \"Apache-2.0\"\nrepository = \"https://github.com/anattix/munio\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
     )
     .map_err(|e| e.to_string())?;
+    let mut updated_crates =
+        fs::read_to_string(seed.join("governance/crates.toml")).map_err(|e| e.to_string())?;
+    updated_crates.push_str(concat!(
+        "\n[[crates]]\n",
+        "package = \"munio-sample\"\n",
+        "path = \"crates/munio-sample\"\n",
+        "area = \"contracts\"\n",
+        "role = \"library\"\n",
+        "maturity = \"unassessed\"\n",
+        "since = \"unreleased\"\n",
+        "summary = \"Synthetic lifetime scanner test fixture crate\"\n",
+        "limitations = \"\"\n",
+    ));
+    fs::write(seed.join("governance/crates.toml"), updated_crates).map_err(|e| e.to_string())?;
     fs::write(
         seed.join("Cargo.lock"),
         "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"munio-agent-proto\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n]\n\n[[package]]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"munio-custody\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n]\n\n[[package]]\nname = \"munio-execution\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n \"munio-kernel\",\n]\n\n[[package]]\nname = \"munio-kernel\"\nversion = \"0.1.0\"\ndependencies = [\n \"munio-contracts\",\n]\n\n[[package]]\nname = \"munio-sample\"\nversion = \"0.1.0\"\n",
@@ -7314,6 +7442,8 @@ fn policy_check_rejects_lifetime_adjacent_smuggling_and_aligns_cargo_config_subs
     )
     .map_err(|e| e.to_string())?;
     let sample_lib = seed.join("crates/munio-sample/src/lib.rs");
+    fs::write(&sample_lib, "pub fn placeholder() {}\n").map_err(|e| e.to_string())?;
+    run_docs_status_clean_env(&["--root", seed_str, "--write"])?;
 
     // Benign Rust 2024 lifetime, raw-lifetime, loop-label, and lifetime-adjacent string macro
     // forms pass cleanly.
@@ -12954,6 +13084,28 @@ fn policy_check_enforces_labels_contract_across_catalog_templates_and_optional_f
     );
     fs::remove_file(&dependabot_path).map_err(|e| format!("remove dependabot: {e}"))?;
 
+    // Undeclared area in `governance/crates.toml` fails closed.
+    let crates_toml_path = seed.join("governance/crates.toml");
+    let orig_crates_toml =
+        fs::read_to_string(&crates_toml_path).map_err(|e| format!("read crates.toml: {e}"))?;
+    let bad_crates_toml =
+        orig_crates_toml.replacen("area = \"contracts\"", "area = \"not-declared\"", 1);
+    assert_ne!(
+        bad_crates_toml, orig_crates_toml,
+        "expected governance/crates.toml to declare an area = \"contracts\" entry"
+    );
+    fs::write(&crates_toml_path, &bad_crates_toml)
+        .map_err(|e| format!("write bad crates.toml: {e}"))?;
+    let bad_area_err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected crate-registry-invalid on undeclared area".to_owned())?;
+    assert!(
+        bad_area_err.starts_with("crate-registry-invalid: ") && bad_area_err.contains("area"),
+        "unexpected error: {bad_area_err}"
+    );
+    fs::write(&crates_toml_path, &orig_crates_toml)
+        .map_err(|e| format!("restore crates.toml: {e}"))?;
+
     // Optional `.github/release.{yml,yaml}` validates declared labels (admitting `*` wildcard),
     // while failing closed on undeclared labels and non-regular paths.
     for rel in [".github/release.yml", ".github/release.yaml"] {
@@ -13485,5 +13637,421 @@ assert non_ascii_undeclared == sorted(["STRASSE", "Straße", "\u212aind/bug"]), 
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    Ok(())
+}
+
+fn run_docs_status_clean_env(args: &[&str]) -> Result<(), String> {
+    let neutral_cwd = std::env::var_os("MUNIO_TEST_TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    cmd.current_dir(&neutral_cwd)
+        .env_clear()
+        .arg("docs-status")
+        .args(args);
+    for key in [
+        "PATH",
+        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO",
+        "RUSTC",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "MUNIO_TEST_TMPDIR",
+        "SystemRoot",
+        "USERPROFILE",
+        "PATHEXT",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn xtask docs-status: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let trimmed = stderr.trim();
+        let error_line = trimmed
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("xtask error:").map(str::trim))
+            .unwrap_or(trimmed);
+        Err(error_line.to_owned())
+    }
+}
+
+#[test]
+fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Result<(), String> {
+    let seed = make_temp_seed("docs-status")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-seed-path".to_owned())?;
+
+    // Baseline seed passes both `policy-check` and `docs-status --check`.
+    run_policy_check_clean_env(seed_str)?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+
+    // Stale generated block fails `--check`, is repaired by `--write`, and becomes idempotent.
+    let readme_path = seed.join("README.md");
+    let orig_readme = fs::read_to_string(&readme_path).map_err(|e| format!("read README: {e}"))?;
+    let drifted = orig_readme.replace("No releases yet.", "Stale release note.");
+    assert_ne!(drifted, orig_readme);
+    fs::write(&readme_path, &drifted).map_err(|e| format!("write drifted README: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("readme-generated-block-drift".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("readme-generated-block-drift".to_owned())
+    );
+    run_docs_status_clean_env(&["--root", seed_str, "--write"])?;
+    let rewritten = fs::read_to_string(&readme_path).map_err(|e| format!("read rewritten: {e}"))?;
+    assert_eq!(rewritten, orig_readme);
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+
+    // Workspace crate registry drift (missing member) fails closed.
+    let crates_path = seed.join("governance/crates.toml");
+    let orig_crates =
+        fs::read_to_string(&crates_path).map_err(|e| format!("read crates.toml: {e}"))?;
+    let truncated = orig_crates
+        .split_once("\n[[crates]]\npackage = \"munio-execution\"")
+        .map(|(head, _)| format!("{head}\n"))
+        .ok_or_else(|| "missing munio-execution entry in seed".to_owned())?;
+    fs::write(&crates_path, &truncated).map_err(|e| format!("write truncated crates: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("crate-registry-drift".to_owned())
+    );
+    fs::write(&crates_path, &orig_crates).map_err(|e| format!("restore crates.toml: {e}"))?;
+
+    // Invalid crate registry field (summary containing product name) fails closed.
+    let bad_summary = orig_crates.replace(
+        "Canonical wire formats and domain identifiers",
+        "Munio wire formats",
+    );
+    assert_ne!(bad_summary, orig_crates);
+    fs::write(&crates_path, &bad_summary).map_err(|e| format!("write bad summary: {e}"))?;
+    let bad_summary_err = run_policy_check_clean_env(seed_str)
+        .err()
+        .ok_or_else(|| "expected crate-registry-invalid on summary with product name".to_owned())?;
+    assert!(
+        bad_summary_err.starts_with("crate-registry-invalid: ")
+            && bad_summary_err.contains("summary"),
+        "unexpected error: {bad_summary_err}"
+    );
+    fs::write(&crates_path, &orig_crates).map_err(|e| format!("restore crates.toml: {e}"))?;
+
+    // Maturity transition without matching `[Unreleased]` changelog bullet fails `--maturity-base`.
+    let base_path = seed.join("base-crates.toml");
+    let base_crates = orig_crates.replacen(
+        "maturity = \"unassessed\"",
+        "maturity = \"experimental\"",
+        1,
+    );
+    fs::write(&base_path, &base_crates).map_err(|e| format!("write base crates: {e}"))?;
+    let base_str = base_path
+        .to_str()
+        .ok_or_else(|| "non-utf8-base-path".to_owned())?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check", "--maturity-base", base_str]),
+        Err("invalid-maturity-base-path".to_owned())
+    );
+    assert_eq!(
+        run_docs_status_clean_env(&[
+            "--root",
+            seed_str,
+            "--check",
+            "--maturity-base",
+            "base-crates.toml",
+        ]),
+        Err("changelog-transition-missing".to_owned())
+    );
+    // Incidental prose mentioning the package and maturity tokens fails closed.
+    let changelog_path = seed.join("CHANGELOG.md");
+    let orig_changelog =
+        fs::read_to_string(&changelog_path).map_err(|e| format!("read CHANGELOG: {e}"))?;
+    let incidental_changelog = orig_changelog.replacen(
+        "## [Unreleased]\n",
+        "## [Unreleased]\n\n### Changed\n- Documented `munio-contracts` tests covering `experimental` vs `unassessed` labels.\n",
+        1,
+    );
+    fs::write(&changelog_path, &incidental_changelog)
+        .map_err(|e| format!("write incidental CHANGELOG: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&[
+            "--root",
+            seed_str,
+            "--check",
+            "--maturity-base",
+            "base-crates.toml",
+        ]),
+        Err("changelog-transition-missing".to_owned())
+    );
+    // Structured transition record satisfies `--maturity-base`.
+    let noted_changelog = orig_changelog.replacen(
+        "## [Unreleased]\n",
+        "## [Unreleased]\n\n### Changed\n- `munio-contracts` maturity: `experimental` -> `unassessed` (reclassified before initial release)\n",
+        1,
+    );
+    fs::write(&changelog_path, &noted_changelog)
+        .map_err(|e| format!("write noted CHANGELOG: {e}"))?;
+    run_docs_status_clean_env(&[
+        "--root",
+        seed_str,
+        "--check",
+        "--maturity-base",
+        "base-crates.toml",
+    ])?;
+    fs::write(&changelog_path, &orig_changelog).map_err(|e| format!("restore CHANGELOG: {e}"))?;
+    fs::remove_file(&base_path).map_err(|e| format!("remove base crates: {e}"))?;
+
+    // Broken relative link in community docs fails closed.
+    let broken_link = orig_readme.replace("CONTRIBUTING.md", "DOES_NOT_EXIST.md");
+    assert_ne!(broken_link, orig_readme);
+    fs::write(&readme_path, &broken_link).map_err(|e| format!("write broken link: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("doc-link-broken".to_owned())
+    );
+    fs::write(&readme_path, &orig_readme).map_err(|e| format!("restore README: {e}"))?;
+
+    // Product name repeated in prose outside H1 and generated blocks fails closed.
+    let leaky_prose = orig_readme.replace(
+        "A Rust platform for policy-driven endpoint operations",
+        "Munio is a Rust platform for policy-driven endpoint operations",
+    );
+    assert_ne!(leaky_prose, orig_readme);
+    fs::write(&readme_path, &leaky_prose).map_err(|e| format!("write leaky prose: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("readme-name-isolation".to_owned())
+    );
+    fs::write(&readme_path, &orig_readme).map_err(|e| format!("restore README: {e}"))?;
+
+    // Unlisted ADR file in `docs/decisions/` fails closed with `adr-inventory-drift`.
+    let extra_adr = seed.join("docs/decisions/0099-extra.md");
+    fs::write(&extra_adr, "# Extra ADR\n").map_err(|e| format!("write extra adr: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("adr-inventory-drift".to_owned())
+    );
+    fs::remove_file(&extra_adr).map_err(|e| format!("remove extra adr: {e}"))?;
+
+    // Release heading without provenance workflow or published tag fails closed on both commands.
+    let released_changelog = orig_changelog.replacen(
+        "## [Unreleased]\n",
+        "## [Unreleased]\n\n## [0.1.0] - 2026-12-27\n",
+        1,
+    );
+    assert_ne!(released_changelog, orig_changelog);
+    fs::write(&changelog_path, &released_changelog)
+        .map_err(|e| format!("write released CHANGELOG: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("release-evidence-missing".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("release-evidence-missing".to_owned())
+    );
+    // Provenance workflow allows pre-tag release-prep `--write`/`--check` deterministically,
+    // while `--check --require-release-evidence` still fails closed until the signed tag exists.
+    let release_wf_path = seed.join(".github/workflows/release.yml");
+    let release_wf = concat!(
+        "name: Release\n",
+        "on:\n",
+        "  workflow_dispatch:\n",
+        "permissions:\n",
+        "  contents: read\n",
+        "cache-mode: none\n",
+        "jobs:\n",
+        "  release:\n",
+        "    runs-on: ubuntu-24.04\n",
+        "    timeout-minutes: 20\n",
+        "    permissions:\n",
+        "      id-token: write\n",
+        "      attestations: write\n",
+        "    steps:\n",
+        "      - uses: actions/attest-build-provenance@0123456789abcdef0123456789abcdef01234567\n",
+    );
+    fs::write(&release_wf_path, release_wf).map_err(|e| format!("write release.yml: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("readme-generated-block-drift".to_owned())
+    );
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--write", "--require-release-evidence"]),
+        Err("require-release-evidence-requires-check".to_owned())
+    );
+    run_docs_status_clean_env(&["--root", seed_str, "--write"])?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("release.yml: forbidden-job-permission".to_owned())
+    );
+    // Strict post-tag verification propagates verbatim git errors rather than masking them.
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check", "--require-release-evidence"]),
+        Err("git-repository-not-found".to_owned())
+    );
+    fs::write(&readme_path, &orig_readme).map_err(|e| format!("restore README: {e}"))?;
+    fs::remove_file(&release_wf_path).map_err(|e| format!("remove release.yml: {e}"))?;
+    fs::write(&changelog_path, &orig_changelog).map_err(|e| format!("restore CHANGELOG: {e}"))?;
+
+    // Colliding Markdown heading anchors pass both `docs-status --check` and `policy-check`
+    // for both `Item, Item-1, Item` -> `#item-2` and `Item, Item, Item-1` -> `#item-1-1`.
+    let support_path = seed.join("SUPPORT.md");
+    let slug_doc_a = concat!(
+        "# Support\n\n",
+        "## Item\n\n## Item-1\n\n## Item\n\n",
+        "See [first](#item), [second](#item-1), and [third](#item-2).\n",
+    );
+    fs::write(&support_path, slug_doc_a).map_err(|e| format!("write SUPPORT.md (A): {e}"))?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let slug_doc_b = concat!(
+        "# Support\n\n",
+        "## Item\n\n## Item\n\n## Item-1\n\n",
+        "See [first](#item), [second](#item-1), and [third](#item-1-1).\n",
+    );
+    fs::write(&support_path, slug_doc_b).map_err(|e| format!("write SUPPORT.md (B): {e}"))?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let bad_slug_doc = concat!(
+        "# Support\n\n",
+        "## Item\n\n## Item\n\n## Item-1\n\n",
+        "See [invalid](#item-2).\n",
+    );
+    fs::write(&support_path, bad_slug_doc).map_err(|e| format!("write SUPPORT.md (bad): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("doc-link-broken".to_owned())
+    );
+
+    // Supported community-doc Markdown subset: literal UTF-8 headings, HTML comments (block &
+    // inline ignored), and percent-encoded local paths/fragments pass both `docs-status --check`
+    // and `policy-check`.
+    let docs_dir = seed.join("docs");
+    fs::create_dir_all(docs_dir.join("nested")).map_err(|e| format!("mkdir docs/nested: {e}"))?;
+    let space_doc = docs_dir.join("my guide.md");
+    let unicode_doc = docs_dir.join("café.md");
+    let pct_doc = docs_dir.join("100%.md");
+    let entity_doc = docs_dir.join("entity&note.md");
+    fs::write(&space_doc, "# My Guide\n\n## Café\n")
+        .map_err(|e| format!("write my guide.md: {e}"))?;
+    fs::write(&unicode_doc, "# Café\n").map_err(|e| format!("write café.md: {e}"))?;
+    fs::write(&pct_doc, "# Percent\n").map_err(|e| format!("write 100%.md: {e}"))?;
+    fs::write(&entity_doc, "# Entity\n").map_err(|e| format!("write entity&note.md: {e}"))?;
+
+    let supported_links_doc = concat!(
+        "# Support\n\n",
+        "<!--\n",
+        "## Hidden Comment Heading\n",
+        "[ignored](DOES_NOT_EXIST.md)\n",
+        "-->\n\n",
+        "## Install & Configure\n\n",
+        "## Café\n\n",
+        "## Café\n\n",
+        "Inline <!-- [ignored](NOPE.md) --> comment.\n\n",
+        "- [amp-lit](#install--configure)\n",
+        "- [cafe-lit](#café)\n",
+        "- [cafe-pct](#caf%C3%A9-1)\n",
+        "- [space-pct](docs/my%20guide.md#caf%C3%A9)\n",
+        "- [space-lit](<docs/my guide.md#café>)\n",
+        "- [unicode-pct](docs/caf%C3%A9.md)\n",
+        "- [unicode-lit](docs/café.md)\n",
+        "- [pct-encoded](docs/100%25.md)\n",
+        "- [entity-lit](docs/entity&note.md)\n",
+        "- [parent-relative](docs/nested/../my%20guide.md)\n",
+    );
+    fs::write(&support_path, supported_links_doc)
+        .map_err(|e| format!("write SUPPORT.md (supported): {e}"))?;
+    run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Unsupported Markdown constructs fail closed with explicit `doc-markdown-unsupported:` codes
+    // across both `docs-status --check` and `policy-check`.
+    for (snippet, expected_err) in [
+        (
+            "# Support\n\n## Install &amp; Configure\n",
+            "doc-markdown-unsupported: html-char-ref",
+        ),
+        (
+            "# Support\n\n[ref][ent]\n\n[ent]: docs/café.md\n",
+            "doc-markdown-unsupported: reference-link-definition",
+        ),
+        (
+            "# Support\n\nSetext Heading\n--------------\n",
+            "doc-markdown-unsupported: setext-heading",
+        ),
+        (
+            "# Support\n\n<a href=\"docs/café.md\">raw</a>\n",
+            "doc-markdown-unsupported: raw-html",
+        ),
+        (
+            "# Support\n\n<!-- unclosed comment\n",
+            "doc-markdown-unsupported: unclosed-html-comment",
+        ),
+    ] {
+        fs::write(&support_path, snippet)
+            .map_err(|e| format!("write SUPPORT.md (unsupported): {e}"))?;
+        assert_eq!(
+            run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+            Err(expected_err.to_owned())
+        );
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err(expected_err.to_owned())
+        );
+    }
+
+    // Bare unescaped `%`, malformed percent escape, and encoded traversal escape fail closed via CLI.
+    fs::write(&support_path, "# Support\n\nSee [bare](docs/100%.md).\n")
+        .map_err(|e| format!("write SUPPORT.md (bare pct): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+    fs::write(
+        &support_path,
+        "# Support\n\nSee [bad](docs/my%2guide.md).\n",
+    )
+    .map_err(|e| format!("write SUPPORT.md (bad pct): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+    fs::write(
+        &support_path,
+        "# Support\n\nSee [escape](docs/%2e%2e/%2e%2e/etc/passwd).\n",
+    )
+    .map_err(|e| format!("write SUPPORT.md (encoded escape): {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+        Err("doc-link-broken".to_owned())
+    );
+
+    fs::remove_file(&space_doc).map_err(|e| format!("remove my guide.md: {e}"))?;
+    fs::remove_file(&unicode_doc).map_err(|e| format!("remove café.md: {e}"))?;
+    fs::remove_file(&pct_doc).map_err(|e| format!("remove 100%.md: {e}"))?;
+    fs::remove_file(&entity_doc).map_err(|e| format!("remove entity&note.md: {e}"))?;
+    fs::remove_dir(docs_dir.join("nested")).map_err(|e| format!("rmdir docs/nested: {e}"))?;
+    fs::remove_file(&support_path).map_err(|e| format!("remove SUPPORT.md: {e}"))?;
+
+    run_policy_check_clean_env(seed_str)?;
     Ok(())
 }

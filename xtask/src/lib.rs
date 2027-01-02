@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod cli;
+pub(crate) mod docs_status;
 pub(crate) mod evidence;
 pub(crate) mod hygiene;
 pub(crate) mod mutants;
@@ -240,13 +241,31 @@ where
     let default_root = default_repo_root();
     match cmd {
         "policy-check" => {
-            let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
-            policy::run_policy_check(&root).map_err(XtaskError::new)
+            let parsed =
+                cli::parse_policy_check_args(rest, &default_root).map_err(XtaskError::new)?;
+            policy::run_policy_check_with_maturity_base(
+                &parsed.root,
+                parsed.maturity_base,
+                parsed.maturity_base_rev,
+            )
+            .map_err(XtaskError::new)
         }
         "notice" => {
             let parsed = cli::parse_notice_args(rest, &default_root).map_err(XtaskError::new)?;
             policy::run_notice(&parsed.root, parsed.mode == cli::NoticeMode::Write)
                 .map_err(XtaskError::new)
+        }
+        "docs-status" => {
+            let parsed =
+                cli::parse_docs_status_args(rest, &default_root).map_err(XtaskError::new)?;
+            docs_status::run_docs_status(
+                &parsed.root,
+                parsed.mode,
+                parsed.maturity_base,
+                parsed.maturity_base_rev,
+                parsed.require_release_evidence,
+            )
+            .map_err(XtaskError::new)
         }
         "hygiene" => run_hygiene_cmd(rest),
         "evidence-check" => run_evidence_check(rest),
