@@ -1094,7 +1094,7 @@ impl PgConnection for MockRlsConn {
             });
         }
         if sql == munio_store_pg::tenant_tx::pre_commit_guc_reread_sql() {
-            if !self.in_tx {
+            if !self.in_tx || self.tx_gucs.is_empty() {
                 let leaked = self.hooks.borrow().session_baseline_guc.clone();
                 let cols = ContextGucStatement::ALL
                     .iter()
@@ -2152,8 +2152,35 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         ));
     }
 
+    let expected_server_uid: u32 = match std::env::var("MUNIO_TEST_PG_EXPECTED_UID") {
+        Ok(raw) => raw.trim().parse::<u32>().map_err(|_| {
+            PgStoreError::InvalidInput(format!("invalid MUNIO_TEST_PG_EXPECTED_UID value `{raw}`"))
+        })?,
+        Err(_) => {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&socket_path)
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
+                .uid()
+        }
+    };
+
+    // Negative server-custody check: mismatched expected_server_uid fails closed before startup.
+    let bad_uid_res = PgStreamConnection::connect_unix_socket(
+        std::path::Path::new(&socket_path),
+        expected_server_uid.wrapping_add(1),
+        &bootstrap_user,
+        &database,
+        "munio-live-bad-uid",
+        PgUnixAuth::Peer,
+    );
+    assert!(matches!(
+        bad_uid_res,
+        Err(PgStoreError::AuthenticationFailed(_))
+    ));
+
     let mut admin_conn = PgStreamConnection::connect_unix_socket(
         std::path::Path::new(&socket_path),
+        expected_server_uid,
         &bootstrap_user,
         &database,
         "munio-live-bootstrap",
@@ -2204,6 +2231,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     let mut migrator_conn =
         VerifiedMigratorConnection::establish(PgStreamConnection::connect_unix_socket(
             std::path::Path::new(&socket_path),
+            expected_server_uid,
             MIGRATOR_ROLE_NAME,
             &database,
             "munio-live-migrator",
@@ -2227,6 +2255,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         |role: RuntimeRole| -> Result<VerifiedCatalogConnection<_>, PgStoreError> {
             let raw = PgStreamConnection::connect_unix_socket(
                 std::path::Path::new(&socket_path),
+                expected_server_uid,
                 role.as_str(),
                 &database,
                 "munio-live-runtime",
@@ -2240,6 +2269,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     let mut role_conn = VerifiedRoleConnection::establish(
         PgStreamConnection::connect_unix_socket(
             std::path::Path::new(&socket_path),
+            expected_server_uid,
             RuntimeRole::App.as_str(),
             &database,
             "munio-live-catalog",
@@ -2378,6 +2408,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     {
         let mut rls_probe_conn = PgStreamConnection::connect_unix_socket(
             std::path::Path::new(&socket_path),
+            expected_server_uid,
             RuntimeRole::App.as_str(),
             &database,
             "munio-live-rls-probe",
@@ -2409,13 +2440,19 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
             salt_bytes(0x84),
         )?,
     )?;
-    ob_app.enqueue(&NewOutboxEvent {
-        tenant_id: ta.clone(),
-        event_id: "live-evt-1".to_owned(),
-        event_kind: "policy.applied".to_owned(),
-        payload_digest: sha512(0x41).to_hex(),
-        expires_at_unix_secs: 500,
-    })?;
+    for (evt_id, digest_byte) in [
+        ("live-evt-z", 0x41u8),
+        ("live-evt-b", 0x42u8),
+        ("live-evt-a", 0x43u8),
+    ] {
+        ob_app.enqueue(&NewOutboxEvent {
+            tenant_id: ta.clone(),
+            event_id: evt_id.to_owned(),
+            event_kind: "policy.applied".to_owned(),
+            payload_digest: sha512(digest_byte).to_hex(),
+            expires_at_unix_secs: 500,
+        })?;
+    }
     clean_journal.extend(ob_app.drain_journal()?);
 
     let ob_wk_conn = connect_verified(RuntimeRole::WorkerOutbox)?;
@@ -2431,9 +2468,12 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
         )?,
     )?;
     let claimed = ob_wk.claim_pending("live-worker-1", 100, 30, 5)?;
-    assert_eq!(claimed.len(), 1);
-    assert!(!ob_wk.mark_delivered("other-worker", "live-evt-1")?);
-    assert!(ob_wk.mark_delivered("live-worker-1", "live-evt-1")?);
+    let claimed_ids: Vec<&str> = claimed.iter().map(|r| r.event_id.as_str()).collect();
+    assert_eq!(claimed_ids, vec!["live-evt-a", "live-evt-b", "live-evt-z"]);
+    assert!(!ob_wk.mark_delivered("other-worker", "live-evt-a")?);
+    for evt_id in ["live-evt-a", "live-evt-b", "live-evt-z"] {
+        assert!(ob_wk.mark_delivered("live-worker-1", evt_id)?);
+    }
     clean_journal.extend(ob_wk.drain_journal()?);
 
     let ret_conn = connect_verified(RuntimeRole::WorkerRetention)?;
@@ -2495,6 +2535,7 @@ fn live_postgres_store_conformance() -> Result<(), PgStoreError> {
     //    `munio_guc_guard` via InitPlan gating rather than skipping CTE `g`).
     let mut mu001_conn = PgStreamConnection::connect_unix_socket(
         std::path::Path::new(&socket_path),
+        expected_server_uid,
         RuntimeRole::App.as_str(),
         &database,
         "munio-live-mu001-probe",

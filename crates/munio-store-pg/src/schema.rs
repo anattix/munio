@@ -3889,6 +3889,10 @@ pub(crate) fn mock_canonical_catalog_query(sql: &str) -> Option<crate::wire::Que
 mod kani_proofs {
     use super::*;
 
+    /// Proves that the 8-input boolean table RLS posture combinator [`table_rls_posture_core`]
+    /// requires all eight table-level RLS invariants simultaneously (SQL lexing and statement
+    /// extraction in `validate_schema_admission` are verified separately by unit and integration
+    /// tests).
     #[kani::proof]
     #[kani::solver(cadical)]
     fn kani_schema_admission_requires_all_rls_invariants() {

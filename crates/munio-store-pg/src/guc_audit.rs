@@ -361,36 +361,159 @@ pub struct GuardLogRecord {
     pub arg_digest_hex: String,
 }
 
-/// Shared durable in-memory audit sink collecting every [`GuardJournalEntry`] emitted across
-/// committed, rolled-back, failed (`MU001`/`40001`/`23505`), and dropped transactions.
-#[derive(Debug, Default, Clone)]
+/// Default maximum number of buffered [`GuardJournalEntry`] records retained by a
+/// [`GuardAuditSink`] before subsequent guarded statements fail closed with
+/// [`PgStoreError::AuditSinkOverflow`].
+pub const DEFAULT_MAX_GUARD_AUDIT_ENTRIES: usize = 65_536;
+
+#[derive(Debug)]
+struct GuardAuditSinkState {
+    entries: Vec<GuardJournalEntry>,
+    overflow_count: u64,
+}
+
+/// Shared bounded durable in-memory audit sink collecting every [`GuardJournalEntry`] emitted
+/// across committed, rolled-back, failed (`MU001`/`40001`/`23505`), and dropped transactions.
+///
+/// Capacity is bounded to prevent unbounded memory growth when callers fail to drain the sink;
+/// overflow and mutex poisoning both fail closed uniformly across every method.
+#[derive(Debug, Clone)]
 pub struct GuardAuditSink {
-    entries: Arc<Mutex<Vec<GuardJournalEntry>>>,
+    max_entries: usize,
+    state: Arc<Mutex<GuardAuditSinkState>>,
+}
+
+impl Default for GuardAuditSink {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GuardAuditSink {
-    /// Create a new empty [`GuardAuditSink`].
+    /// Create a new empty [`GuardAuditSink`] with [`DEFAULT_MAX_GUARD_AUDIT_ENTRIES`] capacity.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            max_entries: DEFAULT_MAX_GUARD_AUDIT_ENTRIES,
+            state: Arc::new(Mutex::new(GuardAuditSinkState {
+                entries: Vec::new(),
+                overflow_count: 0,
+            })),
+        }
+    }
+
+    /// Create a new empty [`GuardAuditSink`] with an explicit non-zero maximum entry capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::InvalidInput`] if `max_entries == 0` or exceeds
+    /// [`DEFAULT_MAX_GUARD_AUDIT_ENTRIES`].
+    pub fn with_capacity_limit(max_entries: usize) -> Result<Self, PgStoreError> {
+        if max_entries == 0 || max_entries > DEFAULT_MAX_GUARD_AUDIT_ENTRIES {
+            return Err(PgStoreError::InvalidInput(format!(
+                "guard audit sink capacity must be in 1..={DEFAULT_MAX_GUARD_AUDIT_ENTRIES}"
+            )));
+        }
+        Ok(Self {
+            max_entries,
+            state: Arc::new(Mutex::new(GuardAuditSinkState {
+                entries: Vec::new(),
+                overflow_count: 0,
+            })),
+        })
+    }
+
+    /// Return the configured maximum buffered entry capacity of this sink.
+    #[must_use]
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Return the cumulative number of overflow refusals recorded by this sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned.
+    pub fn overflow_count(&self) -> Result<u64, PgStoreError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?;
+        Ok(guard.overflow_count)
+    }
+
+    /// Verify that the sink is healthy (unpoisoned) and has room for at least one additional
+    /// [`GuardJournalEntry`] before executing a guarded SQL statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned, or
+    /// [`PgStoreError::AuditSinkOverflow`] if the sink is already at capacity.
+    pub(crate) fn check_available(&self) -> Result<(), PgStoreError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?;
+        if guard.entries.len() >= self.max_entries {
+            guard.overflow_count = guard.overflow_count.saturating_add(1);
+            return Err(PgStoreError::AuditSinkOverflow {
+                capacity: self.max_entries,
+                overflow_count: guard.overflow_count,
+            });
+        }
+        Ok(())
     }
 
     /// Append a single [`GuardJournalEntry`] to the sink (retaining entries across errors and
-    /// `Drop`). If the lock was previously poisoned by another thread panic, recovers the inner
-    /// buffer so audit entries are never silently dropped.
-    pub fn push(&self, entry: GuardJournalEntry) {
-        match self.entries.lock() {
-            Ok(mut guard) => guard.push(entry),
-            Err(poisoned) => poisoned.into_inner().push(entry),
+    /// `Drop`), failing closed if the sink is at capacity or its lock was poisoned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned, or
+    /// [`PgStoreError::AuditSinkOverflow`] if the configured capacity would be exceeded.
+    pub fn push(&self, entry: GuardJournalEntry) -> Result<(), PgStoreError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?;
+        if guard.entries.len() >= self.max_entries {
+            guard.overflow_count = guard.overflow_count.saturating_add(1);
+            return Err(PgStoreError::AuditSinkOverflow {
+                capacity: self.max_entries,
+                overflow_count: guard.overflow_count,
+            });
         }
+        guard.entries.push(entry);
+        Ok(())
     }
 
-    /// Extend the sink with multiple [`GuardJournalEntry`] items.
-    pub fn extend<I: IntoIterator<Item = GuardJournalEntry>>(&self, entries: I) {
-        match self.entries.lock() {
-            Ok(mut guard) => guard.extend(entries),
-            Err(poisoned) => poisoned.into_inner().extend(entries),
+    /// Atomically extend the sink with multiple [`GuardJournalEntry`] items, failing closed
+    /// without partial insertion if capacity would be exceeded or the lock was poisoned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned, or
+    /// [`PgStoreError::AuditSinkOverflow`] if adding all entries would exceed capacity.
+    pub fn extend<I: IntoIterator<Item = GuardJournalEntry>>(
+        &self,
+        entries: I,
+    ) -> Result<(), PgStoreError> {
+        let batch: Vec<GuardJournalEntry> = entries.into_iter().collect();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PgStoreError::ConnectionPoisoned)?;
+        let total = guard.entries.len().saturating_add(batch.len());
+        if total > self.max_entries {
+            let excess = u64::try_from(total - self.max_entries).unwrap_or(u64::MAX);
+            guard.overflow_count = guard.overflow_count.saturating_add(excess);
+            return Err(PgStoreError::AuditSinkOverflow {
+                capacity: self.max_entries,
+                overflow_count: guard.overflow_count,
+            });
         }
+        guard.entries.extend(batch);
+        Ok(())
     }
 
     /// Drain and return all currently recorded [`GuardJournalEntry`] items.
@@ -400,10 +523,10 @@ impl GuardAuditSink {
     /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned.
     pub fn drain(&self) -> Result<Vec<GuardJournalEntry>, PgStoreError> {
         let mut guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| PgStoreError::ConnectionPoisoned)?;
-        Ok(core::mem::take(&mut *guard))
+        Ok(core::mem::take(&mut guard.entries))
     }
 
     /// Clone a point-in-time snapshot of all recorded [`GuardJournalEntry`] items without
@@ -414,10 +537,10 @@ impl GuardAuditSink {
     /// Returns [`PgStoreError::ConnectionPoisoned`] if the internal mutex was poisoned.
     pub fn snapshot(&self) -> Result<Vec<GuardJournalEntry>, PgStoreError> {
         let guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| PgStoreError::ConnectionPoisoned)?;
-        Ok(guard.clone())
+        Ok(guard.entries.clone())
     }
 }
 
@@ -1453,11 +1576,11 @@ mod tests {
             context_digest_hex: ctx.clone(),
             arg_digest_hex: arg.clone(),
         };
-        sink.push(entry.clone());
+        sink.push(entry.clone())?;
         sink.extend([GuardJournalEntry {
             sequence: 2,
             ..entry.clone()
-        }]);
+        }])?;
         assert_eq!(sink.snapshot()?.len(), 2);
         let drained = sink.drain()?;
         assert_eq!(drained.len(), 2);
@@ -1710,22 +1833,93 @@ mod tests {
             })
         );
 
-        // Poisoned mutex recovery on push/extend and fail-closed ConnectionPoisoned on drain/snapshot.
+        // Bounded capacity enforcement and atomic overflow handling on GuardAuditSink.
+        assert!(matches!(
+            GuardAuditSink::with_capacity_limit(0),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            GuardAuditSink::with_capacity_limit(DEFAULT_MAX_GUARD_AUDIT_ENTRIES + 1),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        let max_bounded = GuardAuditSink::with_capacity_limit(DEFAULT_MAX_GUARD_AUDIT_ENTRIES)?;
+        assert_eq!(max_bounded.max_entries(), DEFAULT_MAX_GUARD_AUDIT_ENTRIES);
+        let default_sink = GuardAuditSink::default();
+        assert_eq!(default_sink.max_entries(), DEFAULT_MAX_GUARD_AUDIT_ENTRIES);
+        assert_eq!(default_sink.overflow_count()?, 0);
+
+        let bounded = GuardAuditSink::with_capacity_limit(2)?;
+        assert_eq!(bounded.max_entries(), 2);
+        bounded.check_available()?;
+        bounded.push(entry.clone())?;
+        assert_eq!(bounded.snapshot()?.len(), 1);
+        // Atomic extend exceeding remaining capacity refuses without partial insertion and
+        // reports the exact excess count (total 5 - capacity 2 = 3, distinguishing `-` from `/`).
+        assert!(matches!(
+            bounded.extend([entry.clone(), entry.clone(), entry.clone(), entry.clone()]),
+            Err(PgStoreError::AuditSinkOverflow {
+                capacity: 2,
+                overflow_count: 3,
+            })
+        ));
+        assert_eq!(bounded.snapshot()?.len(), 1);
+        assert_eq!(bounded.overflow_count()?, 3);
+        // Exact remaining capacity succeeds.
+        bounded.extend([entry.clone()])?;
+        assert_eq!(bounded.snapshot()?.len(), 2);
+        // Subsequent check_available and push fail closed with AuditSinkOverflow.
+        assert!(matches!(
+            bounded.check_available(),
+            Err(PgStoreError::AuditSinkOverflow {
+                capacity: 2,
+                overflow_count: 4,
+            })
+        ));
+        assert!(matches!(
+            bounded.push(entry.clone()),
+            Err(PgStoreError::AuditSinkOverflow {
+                capacity: 2,
+                overflow_count: 5,
+            })
+        ));
+        assert_eq!(bounded.overflow_count()?, 5);
+        // Draining frees capacity while retaining monotonic overflow_count visibility.
+        assert_eq!(bounded.drain()?.len(), 2);
+        bounded.check_available()?;
+        bounded.push(entry.clone())?;
+        assert_eq!(bounded.overflow_count()?, 5);
+
+        // Uniform fail-closed ConnectionPoisoned across push, extend, check_available, drain,
+        // snapshot, and overflow_count when the internal mutex is poisoned.
         let poisoned_sink = std::sync::Arc::new(GuardAuditSink::new());
         let poisoner = std::sync::Arc::clone(&poisoned_sink);
         let _ = std::thread::spawn(move || {
-            let _guard = poisoner.entries.lock();
+            let _guard = poisoner.state.lock();
             std::panic::resume_unwind(Box::new("intentional mutex poison for audit sink test"));
         })
         .join();
-        poisoned_sink.push(entry.clone());
-        poisoned_sink.extend([entry]);
+        assert!(matches!(
+            poisoned_sink.check_available(),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+        assert!(matches!(
+            poisoned_sink.push(entry.clone()),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+        assert!(matches!(
+            poisoned_sink.extend([entry]),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
         assert!(matches!(
             poisoned_sink.drain(),
             Err(PgStoreError::ConnectionPoisoned)
         ));
         assert!(matches!(
             poisoned_sink.snapshot(),
+            Err(PgStoreError::ConnectionPoisoned)
+        ));
+        assert!(matches!(
+            poisoned_sink.overflow_count(),
             Err(PgStoreError::ConnectionPoisoned)
         ));
 

@@ -330,7 +330,7 @@ impl QueryTemplate {
                    SELECT o.event_id FROM \"munio\".\"outbox_events\" o \
                    WHERE (SELECT g.ok FROM g) AND o.tenant_id = $6::uuid \
                      AND (o.status = 'pending' OR (o.status = 'claimed' AND COALESCE(o.lease_expires_at_unix_secs, 0) <= $8::bigint)) \
-                   ORDER BY o.event_id ASC LIMIT $10::bigint \
+                   ORDER BY o.event_id COLLATE \"C\" ASC LIMIT $10::bigint \
                    FOR UPDATE OF o SKIP LOCKED\
                  ) \
                  UPDATE \"munio\".\"outbox_events\" o \
@@ -749,7 +749,9 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
     /// - [`PgStoreError::InvalidGuardSalt`] if `guard_salt` is outside `16..=64` bytes or all zero.
     /// - [`PgStoreError::TenancyScope`] if `context` does not authorize `(action, target_org_unit)`.
     /// - [`PgStoreError::NonEmptySessionBaseline`] if ANY of the 8 canonical `munio.*` GUCs is
-    ///   non-empty before `BEGIN` (poisons `conn`).
+    ///   non-empty immediately after `BEGIN` before context GUC binding (rolls back and poisons
+    ///   `conn`; running inside the pinned transaction ensures PgBouncer transaction-mode poolers
+    ///   cannot reassign the server backend between the baseline check and `BEGIN`).
     /// - [`PgStoreError::ServerError`] / [`PgStoreError::TransportIo`] / [`PgStoreError::WireProtocol`]
     ///   if `conn` is not idle or transaction startup / GUC binding fails (poisons `conn`).
     pub fn begin(
@@ -824,17 +826,27 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             ));
         }
 
-        // Baseline check BEFORE BEGIN: ALL 8 canonical `munio.*` GUCs must be empty (`''`)
-        // because `COALESCE(current_setting(..., true), '')` always yields non-NULL text.
+        if let Err(err) = raw.query_simple(isolation.begin_sql()) {
+            raw.mark_poisoned();
+            return Err(err);
+        }
+
+        // Baseline check INSIDE the pinned transaction immediately after `BEGIN` (before binding
+        // any `munio.*` GUCs): ALL 8 canonical `munio.*` GUCs must be empty (`''`) because
+        // `COALESCE(current_setting(..., true), '')` always yields non-NULL text. Running after
+        // `BEGIN` guarantees transaction-mode poolers (PgBouncer) check the exact backend pinned
+        // to this transaction rather than an arbitrary pooled backend.
         let baseline_sql = pre_commit_guc_reread_sql();
         let baseline = match raw.query_simple(&baseline_sql) {
             Ok(res) => res,
             Err(err) => {
+                rollback_if_healthy(raw);
                 raw.mark_poisoned();
                 return Err(err);
             }
         };
         if baseline.rows.len() != 1 {
+            rollback_if_healthy(raw);
             raw.mark_poisoned();
             return Err(PgStoreError::WireProtocol(format!(
                 "session baseline check returned {} row(s), expected 1",
@@ -843,6 +855,7 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         }
         let row = &baseline.rows[0];
         if row.columns().len() != ContextGucStatement::ALL.len() {
+            rollback_if_healthy(raw);
             raw.mark_poisoned();
             return Err(PgStoreError::WireProtocol(format!(
                 "session baseline check returned {} column(s), expected {}",
@@ -854,22 +867,19 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             let observed = match row.get_str(idx) {
                 Ok(v) => v,
                 Err(err) => {
+                    rollback_if_healthy(raw);
                     raw.mark_poisoned();
                     return Err(err);
                 }
             };
             if !observed.is_empty() {
+                rollback_if_healthy(raw);
                 raw.mark_poisoned();
                 return Err(PgStoreError::NonEmptySessionBaseline {
                     guc_name: stmt.guc_name(),
                     observed_len: observed.len(),
                 });
             }
-        }
-
-        if let Err(err) = raw.query_simple(isolation.begin_sql()) {
-            raw.mark_poisoned();
-            return Err(err);
         }
 
         let pid_res = match raw.query_simple(TX_BACKEND_PID_SQL) {
@@ -990,22 +1000,24 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         &self.journal
     }
 
-    fn record_guard_entry(&mut self, entry: GuardJournalEntry) {
+    fn record_guard_entry(&mut self, entry: GuardJournalEntry) -> Result<(), PgStoreError> {
         if let Some(sink) = self.audit_sink {
-            sink.push(entry.clone());
+            sink.push(entry.clone())?;
         }
         self.journal.push(entry);
+        Ok(())
     }
 
     /// Execute a closed [`QueryTemplate`] guarded in-band by `munio.munio_guc_guard`.
     ///
     /// # Errors
     ///
-    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::RoleOperationDenied`],
-    /// [`PgStoreError::InvalidInput`], [`PgStoreError::InBandGuardMismatch`] (on SQLSTATE
-    /// `MU001`, poisoning the connection), [`PgStoreError::SerializationConflict`] (on `40001`,
-    /// rolling back cleanly without poisoning so callers may retry), or
-    /// [`PgStoreError::ServerError`].
+    /// Returns [`PgStoreError::ConnectionPoisoned`], [`PgStoreError::AuditSinkOverflow`] (when an
+    /// attached [`GuardAuditSink`] is at capacity, rolling back and poisoning the connection),
+    /// [`PgStoreError::RoleOperationDenied`], [`PgStoreError::InvalidInput`],
+    /// [`PgStoreError::InBandGuardMismatch`] (on SQLSTATE `MU001`, poisoning the connection),
+    /// [`PgStoreError::SerializationConflict`] (on `40001`, rolling back cleanly without poisoning
+    /// so callers may retry), or [`PgStoreError::ServerError`].
     pub fn execute(
         &mut self,
         template: QueryTemplate,
@@ -1094,6 +1106,15 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
             arg_digest_hex,
         };
 
+        if let Some(sink) = self.audit_sink
+            && let Err(err) = sink.check_available()
+        {
+            rollback_if_healthy(self.conn.conn_mut());
+            self.conn.conn_mut().mark_poisoned();
+            self.finished = true;
+            return Err(err);
+        }
+
         let query_res = {
             let mut params: Vec<Option<&str>> = Vec::with_capacity(args.len() + 5);
             params.push(Some(self.context_digest_hex.as_str()));
@@ -1108,14 +1129,19 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
         match query_res {
             Ok(res) => {
                 self.sequence = next_seq;
-                self.record_guard_entry(entry);
+                if let Err(audit_err) = self.record_guard_entry(entry) {
+                    rollback_if_healthy(self.conn.conn_mut());
+                    self.conn.conn_mut().mark_poisoned();
+                    self.finished = true;
+                    return Err(audit_err);
+                }
                 Ok(res)
             }
             Err(PgStoreError::ServerError { ref sqlstate, .. })
                 if sqlstate == SQLSTATE_GUC_GUARD_MISMATCH =>
             {
                 self.sequence = next_seq;
-                self.record_guard_entry(entry);
+                let _ = self.record_guard_entry(entry);
                 rollback_if_healthy(self.conn.conn_mut());
                 self.conn.conn_mut().mark_poisoned();
                 self.finished = true;
@@ -1128,14 +1154,24 @@ impl<'conn, C: PgConnection> TenantTx<'conn, C> {
                 if sqlstate == SQLSTATE_SERIALIZATION_FAILURE =>
             {
                 self.sequence = next_seq;
-                self.record_guard_entry(entry);
+                if let Err(audit_err) = self.record_guard_entry(entry) {
+                    rollback_if_healthy(self.conn.conn_mut());
+                    self.conn.conn_mut().mark_poisoned();
+                    self.finished = true;
+                    return Err(audit_err);
+                }
                 rollback_if_healthy(self.conn.conn_mut());
                 self.finished = true;
                 Err(PgStoreError::SerializationConflict)
             }
             Err(err @ PgStoreError::ServerError { .. }) => {
                 self.sequence = next_seq;
-                self.record_guard_entry(entry);
+                if let Err(audit_err) = self.record_guard_entry(entry) {
+                    rollback_if_healthy(self.conn.conn_mut());
+                    self.conn.conn_mut().mark_poisoned();
+                    self.finished = true;
+                    return Err(audit_err);
+                }
                 Err(err)
             }
             Err(err) => Err(err),
@@ -1600,6 +1636,8 @@ mod tests {
         pid_responses: Vec<Result<QueryResult, PgStoreError>>,
         simple: Vec<Result<QueryResult, PgStoreError>>,
         params: Vec<Result<QueryResult, PgStoreError>>,
+        simple_log: Vec<String>,
+        params_log: Vec<String>,
     }
 
     impl ScriptConn {
@@ -1616,6 +1654,8 @@ mod tests {
                 pid_responses: Vec::new(),
                 simple,
                 params,
+                simple_log: Vec::new(),
+                params_log: Vec::new(),
             }
         }
     }
@@ -1688,6 +1728,7 @@ mod tests {
                 });
             }
             if sql == TX_BACKEND_PID_SQL {
+                self.simple_log.push(sql.to_owned());
                 if !self.pid_responses.is_empty() {
                     return self.pid_responses.remove(0);
                 }
@@ -1696,6 +1737,7 @@ mod tests {
                     command_tag: "SELECT 1".to_owned(),
                 });
             }
+            self.simple_log.push(sql.to_owned());
             if self.simple.is_empty() {
                 return Ok(QueryResult::default());
             }
@@ -1704,7 +1746,7 @@ mod tests {
 
         fn query_params(
             &mut self,
-            _sql: &str,
+            sql: &str,
             _params: &[Option<&str>],
         ) -> Result<QueryResult, PgStoreError> {
             if self.health == ConnectionHealth::Poisoned {
@@ -1716,6 +1758,7 @@ mod tests {
                     ))
                 };
             }
+            self.params_log.push(sql.to_owned());
             if self.params.is_empty() {
                 return Ok(QueryResult::default());
             }
@@ -1904,17 +1947,23 @@ mod tests {
             ));
         }
 
-        // 4. Non-empty session baseline on ANY of the 8 GUCs (including non-tenant_id) poisons conn.
+        // 4. Non-empty session baseline on ANY of the 8 GUCs (including non-tenant_id) rolls back
+        //    and poisons conn inside the pinned transaction.
         let mut leaky_cols = vec![Some(String::new()); ContextGucStatement::ALL.len()];
         leaky_cols[3] = Some("stale-scope".to_owned());
         let mut leaky = verify_script(
             RuntimeRole::App,
-            vec![Ok(QueryResult {
-                rows: vec![PgRow::new(leaky_cols)],
-                command_tag: "SELECT 1".to_owned(),
-            })],
+            vec![
+                Ok(QueryResult::default()), // BEGIN
+                Ok(QueryResult {
+                    rows: vec![PgRow::new(leaky_cols)],
+                    command_tag: "SELECT 1".to_owned(),
+                }),
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
             vec![],
         )?;
+        leaky.conn_mut().simple_log.clear();
         assert!(matches!(
             TenantTx::begin(
                 &mut leaky,
@@ -1930,10 +1979,25 @@ mod tests {
             }) if guc_name == ContextGucStatement::ALL[3].guc_name()
         ));
         assert_eq!(leaky.health(), ConnectionHealth::Poisoned);
+        assert_eq!(
+            leaky.conn_mut().simple_log,
+            vec![
+                TxIsolation::ReadCommitted.begin_sql().to_owned(),
+                pre_commit_guc_reread_sql(),
+                "ROLLBACK".to_owned(),
+            ]
+        );
 
-        // 5. Baseline returning zero rows or I/O error poisons connection.
-        let mut no_baseline_rows =
-            verify_script(RuntimeRole::App, vec![Ok(QueryResult::default())], vec![])?;
+        // 5. Baseline returning zero rows or I/O error rolls back and poisons connection.
+        let mut no_baseline_rows = verify_script(
+            RuntimeRole::App,
+            vec![
+                Ok(QueryResult::default()), // BEGIN
+                Ok(QueryResult::default()), // 0 rows
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
+            vec![],
+        )?;
         assert!(matches!(
             TenantTx::begin(
                 &mut no_baseline_rows,
@@ -1949,7 +2013,11 @@ mod tests {
 
         let mut baseline_io_err = verify_script(
             RuntimeRole::App,
-            vec![Err(PgStoreError::TransportIo("baseline io".to_owned()))],
+            vec![
+                Ok(QueryResult::default()), // BEGIN
+                Err(PgStoreError::TransportIo("baseline io".to_owned())),
+                Ok(QueryResult::default()), // ROLLBACK
+            ],
             vec![],
         )?;
         assert!(matches!(
@@ -1965,13 +2033,10 @@ mod tests {
         ));
         assert_eq!(baseline_io_err.health(), ConnectionHealth::Poisoned);
 
-        // 6. BEGIN failure poisons connection.
+        // 6. BEGIN failure poisons connection before touching baseline.
         let mut begin_err = verify_script(
             RuntimeRole::App,
-            vec![
-                empty_baseline_result(),
-                Err(PgStoreError::TransportIo("begin fail".to_owned())),
-            ],
+            vec![Err(PgStoreError::TransportIo("begin fail".to_owned()))],
             vec![],
         )?;
         assert!(matches!(
@@ -1990,7 +2055,7 @@ mod tests {
         // 7. GUC binding failure rolls back & poisons connection.
         let mut guc_err = verify_script(
             RuntimeRole::App,
-            vec![empty_baseline_result(), Ok(QueryResult::default())],
+            vec![Ok(QueryResult::default()), empty_baseline_result()],
             vec![Err(PgStoreError::TransportIo("set_config fail".to_owned()))],
         )?;
         assert!(matches!(
@@ -2007,13 +2072,13 @@ mod tests {
         assert_eq!(guc_err.health(), ConnectionHealth::Poisoned);
 
         // 8. Execute wrong arg count, generic server error, audit sink retention, savepoint error,
-        //    and clean rollback.
+        //    and clean rollback, plus exact BEGIN -> baseline -> pg_backend_pid ordering.
         let sink = GuardAuditSink::new();
         let mut exec_conn = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Err(PgStoreError::TransportIo("sp fail".to_owned())),
                 Ok(QueryResult::default()), // ROLLBACK
             ],
@@ -2033,6 +2098,7 @@ mod tests {
                 Ok(QueryResult::default()),
             ],
         )?;
+        exec_conn.conn_mut().simple_log.clear();
         let mut tx = TenantTx::begin_with_audit_sink(
             &mut exec_conn,
             &resolved,
@@ -2042,6 +2108,14 @@ mod tests {
             TxIsolation::ReadCommitted,
             Some(&sink),
         )?;
+        assert_eq!(
+            tx.conn.conn_mut().simple_log,
+            vec![
+                TxIsolation::ReadCommitted.begin_sql().to_owned(),
+                pre_commit_guc_reread_sql(),
+                TX_BACKEND_PID_SQL.to_owned(),
+            ]
+        );
         assert_eq!(tx.tenant_id().as_str(), tenant_str);
         assert_eq!(tx.role(), RuntimeRole::App);
         assert_eq!(tx.virtual_xid().len(), 32);
@@ -2082,8 +2156,8 @@ mod tests {
         let mut exec_40001 = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Ok(QueryResult::default()), // ROLLBACK
             ],
             vec![
@@ -2124,8 +2198,8 @@ mod tests {
         let mut commit_reread_err = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Err(PgStoreError::TransportIo("reread fail".to_owned())),
             ],
             vec![],
@@ -2144,8 +2218,8 @@ mod tests {
         let mut commit_reread_empty = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Ok(QueryResult::default()),
             ],
             vec![],
@@ -2167,8 +2241,8 @@ mod tests {
         let mut commit_aborted_rollback_tag = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Ok(QueryResult {
                     rows: vec![matching_row.clone()],
                     command_tag: "SELECT 1".to_owned(),
@@ -2197,8 +2271,8 @@ mod tests {
         let mut commit_40001 = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Ok(QueryResult {
                     rows: vec![matching_row.clone()],
                     command_tag: "SELECT 1".to_owned(),
@@ -2224,8 +2298,8 @@ mod tests {
         let mut commit_non_40001 = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Ok(QueryResult {
                     rows: vec![matching_row.clone()],
                     command_tag: "SELECT 1".to_owned(),
@@ -2254,8 +2328,8 @@ mod tests {
         let mut commit_gen_err = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Ok(QueryResult {
                     rows: vec![matching_row],
                     command_tag: "SELECT 1".to_owned(),
@@ -2278,8 +2352,8 @@ mod tests {
         let mut rb_err_conn = verify_script(
             RuntimeRole::App,
             vec![
+                Ok(QueryResult::default()), // BEGIN
                 empty_baseline_result(),
-                Ok(QueryResult::default()),
                 Err(PgStoreError::TransportIo("rb io".to_owned())),
             ],
             vec![],
@@ -2299,7 +2373,7 @@ mod tests {
         //     at the TenantTx guard BEFORE reaching the wire (including Drop skipping ROLLBACK).
         let mut mid_poison = verify_script(
             RuntimeRole::App,
-            vec![empty_baseline_result(), Ok(QueryResult::default())],
+            vec![Ok(QueryResult::default()), empty_baseline_result()],
             vec![],
         )?;
         mid_poison.conn_mut().reject_poisoned_wire_calls = false;
@@ -2334,7 +2408,7 @@ mod tests {
 
         let mut mid_poison_rb = verify_script(
             RuntimeRole::App,
-            vec![empty_baseline_result(), Ok(QueryResult::default())],
+            vec![Ok(QueryResult::default()), empty_baseline_result()],
             vec![],
         )?;
         mid_poison_rb.conn_mut().reject_poisoned_wire_calls = false;
@@ -2363,8 +2437,8 @@ mod tests {
         let mut pgbouncer_conn = verify_script(
             RuntimeRole::App,
             vec![
-                empty_baseline_result(),
                 Ok(QueryResult::default()), // BEGIN
+                empty_baseline_result(),
                 Ok(QueryResult {
                     rows: vec![PgRow::new(vec![
                         Some(
@@ -2436,8 +2510,8 @@ mod tests {
             let mut bad_pid_conn = verify_script(
                 RuntimeRole::App,
                 vec![
-                    empty_baseline_result(),
                     Ok(QueryResult::default()), // BEGIN
+                    empty_baseline_result(),
                     Ok(QueryResult::default()), // ROLLBACK
                 ],
                 vec![],
@@ -2462,8 +2536,8 @@ mod tests {
         let mut clean_rb_open = verify_script(
             RuntimeRole::App,
             vec![
-                empty_baseline_result(),
                 Ok(QueryResult::default()), // BEGIN
+                empty_baseline_result(),
                 Ok(QueryResult::default()), // ROLLBACK
             ],
             vec![],
@@ -2482,8 +2556,8 @@ mod tests {
         let mut fail_rb_open = verify_script(
             RuntimeRole::App,
             vec![
-                empty_baseline_result(),
                 Ok(QueryResult::default()), // BEGIN
+                empty_baseline_result(),
                 Err(PgStoreError::TransportIo("rollback io fail".to_owned())),
             ],
             vec![],
@@ -2502,8 +2576,8 @@ mod tests {
         let mut already_finished = verify_script(
             RuntimeRole::App,
             vec![
-                empty_baseline_result(),
                 Ok(QueryResult::default()), // BEGIN
+                empty_baseline_result(),
                 Ok(QueryResult::default()), // ROLLBACK on 40001
             ],
             vec![
@@ -2545,8 +2619,8 @@ mod tests {
         let mut non_ser_conn = verify_script(
             RuntimeRole::App,
             vec![
-                empty_baseline_result(),
                 Ok(QueryResult::default()), // BEGIN
+                empty_baseline_result(),
                 Ok(QueryResult::default()), // ROLLBACK
             ],
             vec![],
@@ -2586,8 +2660,15 @@ mod tests {
                 command_tag: "SELECT 1".to_owned(),
             },
         ] {
-            let mut bad_base_conn =
-                verify_script(RuntimeRole::App, vec![Ok(bad_baseline)], vec![])?;
+            let mut bad_base_conn = verify_script(
+                RuntimeRole::App,
+                vec![
+                    Ok(QueryResult::default()), // BEGIN
+                    Ok(bad_baseline),
+                    Ok(QueryResult::default()), // ROLLBACK
+                ],
+                vec![],
+            )?;
             assert!(matches!(
                 TenantTx::begin(
                     &mut bad_base_conn,
@@ -2622,8 +2703,8 @@ mod tests {
             let mut bad_rr_conn = verify_script(
                 RuntimeRole::App,
                 vec![
-                    empty_baseline_result(),
                     Ok(QueryResult::default()), // BEGIN
+                    empty_baseline_result(),
                     Ok(bad_reread),
                     Ok(QueryResult::default()), // ROLLBACK
                 ],
@@ -2640,6 +2721,51 @@ mod tests {
             assert!(matches!(tx_rr.commit(), Err(PgStoreError::WireProtocol(_))));
             assert_eq!(bad_rr_conn.health(), ConnectionHealth::Poisoned);
         }
+
+        // 17. Bounded GuardAuditSink saturation fails closed BEFORE executing the next statement,
+        //     rolls back, and poisons the connection.
+        let small_sink = GuardAuditSink::with_capacity_limit(1)?;
+        let mut cap_conn = verify_script(
+            RuntimeRole::App,
+            vec![
+                Ok(QueryResult::default()), // BEGIN
+                empty_baseline_result(),
+                Ok(QueryResult::default()), // ROLLBACK on overflow
+            ],
+            vec![],
+        )?;
+        let mut tx_cap = TenantTx::begin_with_audit_sink(
+            &mut cap_conn,
+            &resolved,
+            &action,
+            None,
+            &good_salt,
+            TxIsolation::ReadCommitted,
+            Some(&small_sink),
+        )?;
+        let _ = tx_cap.execute(
+            QueryTemplate::SelectLatestTrustFloor,
+            &[Some(tenant_str.as_str())],
+        )?;
+        assert_eq!(small_sink.snapshot()?.len(), 1);
+        let params_before_overflow = tx_cap.conn.conn_mut().params_log.len();
+        assert_eq!(
+            tx_cap.execute(
+                QueryTemplate::SelectLatestTrustFloor,
+                &[Some(tenant_str.as_str())]
+            ),
+            Err(PgStoreError::AuditSinkOverflow {
+                capacity: 1,
+                overflow_count: 1,
+            })
+        );
+        // Must have rejected before dispatching the SQL statement over the wire.
+        assert_eq!(
+            tx_cap.conn.conn_mut().params_log.len(),
+            params_before_overflow
+        );
+        drop(tx_cap);
+        assert_eq!(cap_conn.health(), ConnectionHealth::Poisoned);
 
         Ok(())
     }

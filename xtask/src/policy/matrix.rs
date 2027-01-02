@@ -1868,7 +1868,7 @@ fn step_runs_postgres_rls_conformance(step: &WorkflowStep) -> bool {
             "rm -f \"$tmp\"",
             "psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT pg_reload_conf();\" >/dev/null",
             "'",
-            "MUNIO_TEST_PG_SOCKET=\"${pg_run_dir}/.s.PGSQL.5432\" MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.json\" MUNIO_TEST_PG_TLS_ADDR=\"127.0.0.1:5432\" MUNIO_TEST_PG_TLS_CA_PATH=\"${pg_run_dir}/tls-pub/ca.crt\" MUNIO_TEST_PG_TLS_SERVER_DER_PATH=\"${pg_run_dir}/tls-pub/server.der\" cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture",
+            "MUNIO_TEST_PG_SOCKET=\"${pg_run_dir}/.s.PGSQL.5432\" MUNIO_TEST_PG_EXPECTED_UID=\"${pg_uid}\" MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.json\" MUNIO_TEST_PG_TLS_ADDR=\"127.0.0.1:5432\" MUNIO_TEST_PG_TLS_CA_PATH=\"${pg_run_dir}/tls-pub/ca.crt\" MUNIO_TEST_PG_TLS_SERVER_DER_PATH=\"${pg_run_dir}/tls-pub/server.der\" cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture",
         ]
 }
 
@@ -3164,6 +3164,7 @@ jobs:
             psql -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT pg_reload_conf();\" >/dev/null
           '
           MUNIO_TEST_PG_SOCKET=\"${pg_run_dir}/.s.PGSQL.5432\" \\
+          MUNIO_TEST_PG_EXPECTED_UID=\"${pg_uid}\" \\
           MUNIO_TEST_PG_LOG_PATH=\"${pg_run_dir}/log/pg.json\" \\
           MUNIO_TEST_PG_TLS_ADDR=\"127.0.0.1:5432\" \\
           MUNIO_TEST_PG_TLS_CA_PATH=\"${pg_run_dir}/tls-pub/ca.crt\" \\

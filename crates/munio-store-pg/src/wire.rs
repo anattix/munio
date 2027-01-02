@@ -12,13 +12,17 @@
 //! strings.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::PgStoreError;
@@ -61,6 +65,13 @@ pub const PG_DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Hard maximum number of backend wire frames accepted during startup before `ReadyForQuery`.
 pub const PG_MAX_STARTUP_FRAMES: usize = 64;
+
+/// Hard maximum number of concurrent OS threads owned by the bounded startup DNS resolver pool.
+pub const PG_DNS_MAX_WORKERS: usize = 4;
+
+/// Hard maximum number of pending startup DNS resolution requests queued while all resolver
+/// workers are busy; additional requests fail closed immediately without spawning extra threads.
+pub const PG_DNS_MAX_QUEUED: usize = 16;
 
 /// Minimum supported PostgreSQL 15 minor release (`15.20`).
 pub const MIN_PG_15_MINOR: u32 = 20;
@@ -1366,6 +1377,214 @@ fn validate_tls_server_name(server_name: &str) -> Result<(), PgStoreError> {
     Ok(())
 }
 
+type DnsResolverFn = Box<dyn FnOnce(String) -> std::io::Result<Vec<SocketAddr>> + Send + 'static>;
+
+struct DnsTask {
+    addr: String,
+    deadline: Instant,
+    resolver: DnsResolverFn,
+    reply_tx: mpsc::SyncSender<std::io::Result<Vec<SocketAddr>>>,
+}
+
+struct DnsPoolState {
+    queue: VecDeque<DnsTask>,
+    busy_workers: usize,
+    closed: bool,
+}
+
+struct BusyWorkerGuard<'a> {
+    shared: &'a (Mutex<DnsPoolState>, Condvar),
+}
+
+impl Drop for BusyWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.busy_workers = guard.busy_workers.saturating_sub(1);
+            self.shared.1.notify_all();
+        }
+    }
+}
+
+struct BoundedDnsResolverPool {
+    max_workers: usize,
+    max_queued: usize,
+    shared: Arc<(Mutex<DnsPoolState>, Condvar)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl BoundedDnsResolverPool {
+    fn new(max_workers: usize, max_queued: usize) -> Result<Self, PgStoreError> {
+        if max_workers == 0 {
+            return Err(PgStoreError::InvalidInput(
+                "DNS resolver pool max_workers must be >= 1".to_owned(),
+            ));
+        }
+        let shared = Arc::new((
+            Mutex::new(DnsPoolState {
+                queue: VecDeque::with_capacity(max_queued),
+                busy_workers: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut workers = Vec::with_capacity(max_workers);
+        for idx in 0..max_workers {
+            let shared_clone = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name(format!("munio-pg-dns-{idx}"))
+                .spawn(move || run_dns_worker(shared_clone))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    if let Ok(mut guard) = shared.0.lock() {
+                        guard.closed = true;
+                        guard.queue.clear();
+                        shared.1.notify_all();
+                    }
+                    for handle in workers {
+                        let _ = handle.join();
+                    }
+                    return Err(PgStoreError::TransportIo(format!(
+                        "spawn bounded DNS resolver worker failed: {err}"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            max_workers,
+            max_queued,
+            shared,
+            workers,
+        })
+    }
+
+    fn dns_task_within_deadline(now: Instant, deadline: Instant) -> bool {
+        now < deadline
+    }
+
+    fn resolve<F>(
+        &self,
+        addr: &str,
+        deadline: Instant,
+        resolver: F,
+    ) -> Result<Vec<SocketAddr>, PgStoreError>
+    where
+        F: FnOnce(String) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+    {
+        let rem = remaining_budget(deadline, "startup DNS resolution")?;
+        if let Ok(sock) = addr.parse::<SocketAddr>() {
+            return Ok(vec![sock]);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.shared.0.lock().map_err(|_| {
+                PgStoreError::TransportIo("PostgreSQL DNS resolver pool lock poisoned".to_owned())
+            })?;
+            let now = Instant::now();
+            guard
+                .queue
+                .retain(|t| Self::dns_task_within_deadline(now, t.deadline));
+            if guard.closed {
+                return Err(PgStoreError::TransportIo(
+                    "PostgreSQL DNS resolver pool is closed".to_owned(),
+                ));
+            }
+            let in_flight = guard.busy_workers.saturating_add(guard.queue.len());
+            let max_in_flight = self.max_workers.saturating_add(self.max_queued);
+            if in_flight >= max_in_flight {
+                return Err(PgStoreError::TransportIo(format!(
+                    "PostgreSQL startup DNS resolver pool saturated (busy={}, queued={})",
+                    guard.busy_workers,
+                    guard.queue.len()
+                )));
+            }
+            guard.queue.push_back(DnsTask {
+                addr: addr.to_owned(),
+                deadline,
+                resolver: Box::new(resolver),
+                reply_tx: tx,
+            });
+            self.shared.1.notify_one();
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Ok(addrs)) => {
+                if addrs.is_empty() {
+                    return Err(PgStoreError::TransportIo(format!(
+                        "resolve `{addr}` returned no socket addresses"
+                    )));
+                }
+                Ok(addrs)
+            }
+            Ok(Err(err)) => Err(PgStoreError::TransportIo(format!(
+                "resolve `{addr}` failed: {err}"
+            ))),
+            Err(RecvTimeoutError::Timeout) => Err(PgStoreError::TransportIo(
+                "PostgreSQL startup DNS resolution exceeded total timeout budget".to_owned(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(PgStoreError::TransportIo(format!(
+                "resolve `{addr}` worker terminated unexpectedly"
+            ))),
+        }
+    }
+}
+
+impl Drop for BoundedDnsResolverPool {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.closed = true;
+            guard.queue.clear();
+            self.shared.1.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_dns_worker(shared: Arc<(Mutex<DnsPoolState>, Condvar)>) {
+    loop {
+        let maybe_task = {
+            let Ok(mut guard) = shared.0.lock() else {
+                return;
+            };
+            loop {
+                if let Some(task) = guard.queue.pop_front() {
+                    if Instant::now() >= task.deadline {
+                        continue;
+                    }
+                    guard.busy_workers = guard.busy_workers.saturating_add(1);
+                    break Some(task);
+                }
+                if guard.closed {
+                    break None;
+                }
+                let Ok(next_guard) = shared.1.wait(guard) else {
+                    return;
+                };
+                guard = next_guard;
+            }
+        };
+        let Some(task) = maybe_task else {
+            return;
+        };
+        let _busy = BusyWorkerGuard { shared: &shared };
+        let outcome = (task.resolver)(task.addr);
+        let _ = task.reply_tx.send(outcome);
+    }
+}
+
+fn global_dns_resolver_pool() -> Result<&'static BoundedDnsResolverPool, PgStoreError> {
+    static POOL: OnceLock<BoundedDnsResolverPool> = OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let created = BoundedDnsResolverPool::new(PG_DNS_MAX_WORKERS, PG_DNS_MAX_QUEUED)?;
+    let _ = POOL.set(created);
+    POOL.get().ok_or_else(|| {
+        PgStoreError::TransportIo("PostgreSQL DNS resolver pool unavailable".to_owned())
+    })
+}
+
 fn resolve_addrs_with_deadline<F>(
     addr: &str,
     deadline: Instant,
@@ -1374,39 +1593,7 @@ fn resolve_addrs_with_deadline<F>(
 where
     F: FnOnce(String) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
-    let rem = remaining_budget(deadline, "startup DNS resolution")?;
-    if let Ok(sock) = addr.parse::<SocketAddr>() {
-        return Ok(vec![sock]);
-    }
-    let owned_addr = addr.to_owned();
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("munio-pg-dns".to_owned())
-        .spawn(move || {
-            let _ = tx.send(resolver(owned_addr));
-        })
-        .map_err(|err| {
-            PgStoreError::TransportIo(format!("spawn DNS resolver for `{addr}` failed: {err}"))
-        })?;
-    match rx.recv_timeout(rem) {
-        Ok(Ok(addrs)) => {
-            if addrs.is_empty() {
-                return Err(PgStoreError::TransportIo(format!(
-                    "resolve `{addr}` returned no socket addresses"
-                )));
-            }
-            Ok(addrs)
-        }
-        Ok(Err(err)) => Err(PgStoreError::TransportIo(format!(
-            "resolve `{addr}` failed: {err}"
-        ))),
-        Err(RecvTimeoutError::Timeout) => Err(PgStoreError::TransportIo(
-            "PostgreSQL startup DNS resolution exceeded total timeout budget".to_owned(),
-        )),
-        Err(RecvTimeoutError::Disconnected) => Err(PgStoreError::TransportIo(format!(
-            "resolve `{addr}` worker terminated unexpectedly"
-        ))),
-    }
+    global_dns_resolver_pool()?.resolve(addr, deadline, resolver)
 }
 
 fn remaining_budget(deadline: Instant, phase: &'static str) -> Result<Duration, PgStoreError> {
@@ -2367,29 +2554,218 @@ impl<S: PgTimeoutStream> PgStreamConnection<S> {
 }
 
 #[cfg(unix)]
+fn validate_unix_dir_posture(
+    uid: u32,
+    mode: u32,
+    expected_server_uid: u32,
+) -> Result<(), &'static str> {
+    if uid != 0 && uid != expected_server_uid {
+        return Err("directory owner is neither root nor expected_server_uid");
+    }
+    let group_or_other_writable = (mode & 0o022) != 0;
+    if group_or_other_writable {
+        let root_sticky = uid == 0 && (mode & 0o1000) != 0;
+        if !root_sticky {
+            return Err("directory is group- or world-writable without root sticky bit");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_socket_identity_unchanged(
+    is_symlink: bool,
+    is_socket: bool,
+    dev: u64,
+    ino: u64,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> bool {
+    !is_symlink && is_socket && dev == expected_dev && ino == expected_ino
+}
+
+#[cfg(unix)]
+fn verify_peer_uid(
+    actual_uid: u32,
+    expected_uid: u32,
+    label: &'static str,
+) -> Result<(), PgStoreError> {
+    if actual_uid != expected_uid {
+        return Err(PgStoreError::AuthenticationFailed(format!(
+            "{label} UID mismatch: expected {expected_uid}, observed {actual_uid}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 impl PgStreamConnection<UnixStream> {
-    /// Connect to a local PostgreSQL server over a Unix domain socket (`socket_path`), perform
-    /// startup authentication (`PgUnixAuth::Peer` or `PgUnixAuth::ScramSha256`), and enforce
+    /// Connect to a local PostgreSQL server over a Unix domain socket (`socket_path`), verify
+    /// server custody against `expected_server_uid`, perform startup authentication
+    /// (`PgUnixAuth::Peer` or `PgUnixAuth::ScramSha256`), and enforce
     /// [`enforce_postgres_version_floor`].
+    ///
+    /// Before transmitting any startup or authentication bytes, this method validates that:
+    /// 1. `socket_path` is absolute, is not a symlink, is a Unix domain socket, and is owned by
+    ///    `expected_server_uid`;
+    /// 2. every ancestor directory of the canonicalized parent directory is owned by `root`
+    ///    (`uid == 0`) or `expected_server_uid` and is not group- or world-writable (except
+    ///    `root`-owned sticky directories such as `/tmp`);
+    /// 3. on Linux, kernel `SO_PEERCRED` (`rustix::net::sockopt::socket_peercred`) confirms the
+    ///    listening server process UID equals `expected_server_uid`; and
+    /// 4. post-connect `lstat` confirms the canonical socket path still resolves to the exact
+    ///    same `(dev, ino)` socket owned by `expected_server_uid`.
     ///
     /// # Errors
     ///
-    /// Returns [`PgStoreError::TransportIo`], [`PgStoreError::AuthenticationFailed`],
-    /// [`PgStoreError::UnsupportedServerVersion`], [`PgStoreError::WireProtocol`], or
-    /// [`PgStoreError::ServerError`].
+    /// Returns [`PgStoreError::InvalidInput`], [`PgStoreError::TransportIo`],
+    /// [`PgStoreError::AuthenticationFailed`], [`PgStoreError::UnsupportedServerVersion`],
+    /// [`PgStoreError::WireProtocol`], or [`PgStoreError::ServerError`].
     pub fn connect_unix_socket(
         socket_path: &Path,
+        expected_server_uid: u32,
         user: &str,
         database: &str,
         application_name: &str,
         auth: PgUnixAuth,
     ) -> Result<Self, PgStoreError> {
-        let mut stream = UnixStream::connect(socket_path).map_err(|err| {
-            PgStoreError::TransportIo(format!(
-                "connect unix socket `{}` failed: {err}",
+        if !socket_path.is_absolute() {
+            return Err(PgStoreError::InvalidInput(format!(
+                "unix socket path `{}` must be absolute",
+                socket_path.display()
+            )));
+        }
+        let parent = socket_path.parent().ok_or_else(|| {
+            PgStoreError::InvalidInput(format!(
+                "unix socket path `{}` has no parent directory",
                 socket_path.display()
             ))
         })?;
+        let file_name = socket_path.file_name().ok_or_else(|| {
+            PgStoreError::InvalidInput(format!(
+                "unix socket path `{}` has no socket file name",
+                socket_path.display()
+            ))
+        })?;
+
+        let pre_meta = std::fs::symlink_metadata(socket_path).map_err(|err| {
+            PgStoreError::TransportIo(format!(
+                "stat unix socket `{}` failed: {err}",
+                socket_path.display()
+            ))
+        })?;
+        if pre_meta.file_type().is_symlink() {
+            return Err(PgStoreError::AuthenticationFailed(format!(
+                "unix socket path `{}` must not be a symlink",
+                socket_path.display()
+            )));
+        }
+        if !pre_meta.file_type().is_socket() {
+            return Err(PgStoreError::AuthenticationFailed(format!(
+                "unix socket path `{}` is not a Unix domain socket",
+                socket_path.display()
+            )));
+        }
+        verify_peer_uid(pre_meta.uid(), expected_server_uid, "unix socket owner")?;
+
+        let canon_parent = std::fs::canonicalize(parent).map_err(|err| {
+            PgStoreError::TransportIo(format!(
+                "canonicalize unix socket parent `{}` failed: {err}",
+                parent.display()
+            ))
+        })?;
+        for anc in canon_parent.ancestors() {
+            let meta = std::fs::symlink_metadata(anc).map_err(|err| {
+                PgStoreError::TransportIo(format!(
+                    "stat unix socket ancestor `{}` failed: {err}",
+                    anc.display()
+                ))
+            })?;
+            if !meta.file_type().is_dir() {
+                return Err(PgStoreError::AuthenticationFailed(format!(
+                    "unix socket ancestor `{}` is not a directory",
+                    anc.display()
+                )));
+            }
+            validate_unix_dir_posture(meta.uid(), meta.mode(), expected_server_uid).map_err(
+                |reason| {
+                    PgStoreError::AuthenticationFailed(format!(
+                        "untrusted unix socket ancestor `{}`: {reason}",
+                        anc.display()
+                    ))
+                },
+            )?;
+        }
+
+        let canon_sock = canon_parent.join(file_name);
+        let pre_canon_meta = std::fs::symlink_metadata(&canon_sock).map_err(|err| {
+            PgStoreError::TransportIo(format!(
+                "stat canonical unix socket `{}` failed: {err}",
+                canon_sock.display()
+            ))
+        })?;
+        if !unix_socket_identity_unchanged(
+            pre_canon_meta.file_type().is_symlink(),
+            pre_canon_meta.file_type().is_socket(),
+            pre_canon_meta.dev(),
+            pre_canon_meta.ino(),
+            pre_meta.dev(),
+            pre_meta.ino(),
+        ) {
+            return Err(PgStoreError::AuthenticationFailed(format!(
+                "unix socket `{}` changed identity during path verification",
+                canon_sock.display()
+            )));
+        }
+        verify_peer_uid(
+            pre_canon_meta.uid(),
+            expected_server_uid,
+            "canonical unix socket owner",
+        )?;
+
+        let mut stream = UnixStream::connect(&canon_sock).map_err(|err| {
+            PgStoreError::TransportIo(format!(
+                "connect unix socket `{}` failed: {err}",
+                canon_sock.display()
+            ))
+        })?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let ucred = rustix::net::sockopt::socket_peercred(&stream).map_err(|err| {
+                PgStoreError::TransportIo(format!(
+                    "query SO_PEERCRED on unix socket `{}` failed: {err}",
+                    canon_sock.display()
+                ))
+            })?;
+            verify_peer_uid(ucred.uid.as_raw(), expected_server_uid, "SO_PEERCRED peer")?;
+        }
+
+        let post_meta = std::fs::symlink_metadata(&canon_sock).map_err(|err| {
+            PgStoreError::TransportIo(format!(
+                "re-stat unix socket `{}` after connect failed: {err}",
+                canon_sock.display()
+            ))
+        })?;
+        if !unix_socket_identity_unchanged(
+            post_meta.file_type().is_symlink(),
+            post_meta.file_type().is_socket(),
+            post_meta.dev(),
+            post_meta.ino(),
+            pre_meta.dev(),
+            pre_meta.ino(),
+        ) {
+            return Err(PgStoreError::AuthenticationFailed(format!(
+                "unix socket `{}` changed identity after connect",
+                canon_sock.display()
+            )));
+        }
+        verify_peer_uid(
+            post_meta.uid(),
+            expected_server_uid,
+            "post-connect unix socket owner",
+        )?;
+
         PgTimeoutStream::set_read_timeout(&mut stream, Some(PG_DEFAULT_IO_TIMEOUT))
             .map_err(|err| PgStoreError::TransportIo(format!("set_read_timeout failed: {err}")))?;
         PgTimeoutStream::set_write_timeout(&mut stream, Some(PG_DEFAULT_IO_TIMEOUT))
@@ -4346,24 +4722,53 @@ mod tests {
             ));
         }
 
-        // 6. Unix domain socket peer + SCRAM auth tests.
+        // 6. Unix domain socket peer + SCRAM auth + server custody verification tests.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
             use std::os::unix::net::UnixListener;
+
+            // Pure directory posture and peer UID predicate matrix.
+            assert!(validate_unix_dir_posture(0, 0o755, 999).is_ok());
+            assert!(validate_unix_dir_posture(999, 0o755, 999).is_ok());
+            assert!(validate_unix_dir_posture(999, 0o700, 999).is_ok());
+            assert!(validate_unix_dir_posture(0, 0o1777, 999).is_ok());
+            assert!(validate_unix_dir_posture(1000, 0o755, 999).is_err());
+            assert!(validate_unix_dir_posture(999, 0o775, 999).is_err());
+            assert!(validate_unix_dir_posture(999, 0o757, 999).is_err());
+            assert!(validate_unix_dir_posture(999, 0o1777, 999).is_err());
+            assert!(validate_unix_dir_posture(0, 0o777, 999).is_err());
+            assert!(validate_unix_dir_posture(0, 0o775, 999).is_err());
+            assert!(validate_unix_dir_posture(0, 0o757, 999).is_err());
+            assert!(verify_peer_uid(999, 999, "peer").is_ok());
+            assert!(matches!(
+                verify_peer_uid(1000, 999, "peer"),
+                Err(PgStoreError::AuthenticationFailed(ref m))
+                    if m.contains("expected 999, observed 1000")
+            ));
 
             let base_dir = std::env::var_os("MUNIO_TEST_TMPDIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
-            let sock_path = base_dir.join(format!(
-                "munio-pg-wire-test-{}-{}.sock",
+            let test_dir = base_dir.join(format!(
+                "mpw-{}-{:08x}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
+                    .map_or(0, |d| u32::try_from(d.as_nanos() & 0xFFFF_FFFF)
+                        .unwrap_or(0))
             ));
-            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_dir_all(&test_dir);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&test_dir)
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            let sock_path = test_dir.join("pg.sock");
             let listener = UnixListener::bind(&sock_path)
                 .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            let expected_uid = std::fs::symlink_metadata(&sock_path)
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?
+                .uid();
             let srv = thread::spawn(move || {
                 // Connection 1: Peer auth
                 if let Ok((mut s, _)) = listener.accept() {
@@ -4393,8 +4798,67 @@ mod tests {
                 }
             });
 
+            // Relative path rejected before touching filesystem.
+            assert!(matches!(
+                PgStreamConnection::connect_unix_socket(
+                    Path::new("relative.sock"),
+                    expected_uid,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgUnixAuth::Peer,
+                ),
+                Err(PgStoreError::InvalidInput(_))
+            ));
+
+            // Mismatched expected_server_uid rejected before connecting.
+            assert!(matches!(
+                PgStreamConnection::connect_unix_socket(
+                    &sock_path,
+                    expected_uid.wrapping_add(1),
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgUnixAuth::Peer,
+                ),
+                Err(PgStoreError::AuthenticationFailed(ref m)) if m.contains("UID mismatch")
+            ));
+
+            // Symlink to socket rejected before connecting.
+            let link_path = test_dir.join("pg-link.sock");
+            symlink(&sock_path, &link_path)
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            assert!(matches!(
+                PgStreamConnection::connect_unix_socket(
+                    &link_path,
+                    expected_uid,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgUnixAuth::Peer,
+                ),
+                Err(PgStoreError::AuthenticationFailed(ref m)) if m.contains("symlink")
+            ));
+
+            // Regular file (non-socket) rejected before connecting.
+            let regular_path = test_dir.join("not-a-socket");
+            std::fs::write(&regular_path, b"not a socket")
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            assert!(matches!(
+                PgStreamConnection::connect_unix_socket(
+                    &regular_path,
+                    expected_uid,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgUnixAuth::Peer,
+                ),
+                Err(PgStoreError::AuthenticationFailed(ref m)) if m.contains("not a Unix domain socket")
+            ));
+
             let conn = PgStreamConnection::connect_unix_socket(
                 &sock_path,
+                expected_uid,
                 "munio_app",
                 "munio",
                 "test",
@@ -4409,6 +4873,7 @@ mod tests {
 
             let res2 = PgStreamConnection::connect_unix_socket(
                 &sock_path,
+                expected_uid,
                 "munio_app",
                 "munio",
                 "test",
@@ -4416,12 +4881,13 @@ mod tests {
             );
             assert!(matches!(res2, Err(PgStoreError::AuthenticationFailed(_))));
             let _ = srv.join();
-            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_dir_all(&test_dir);
 
             let bad_sock = base_dir.join("munio-nonexistent-pg-socket.sock");
             assert!(matches!(
                 PgStreamConnection::connect_unix_socket(
                     &bad_sock,
+                    expected_uid,
                     "munio_app",
                     "munio",
                     "test",
@@ -5301,6 +5767,140 @@ mod tests {
             slow_tls_res,
             Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget")
         ));
+
+        // Bounded DNS resolver pool enforces fixed worker ceiling, retains busy slot after
+        // caller timeout, fails closed immediately when saturated, and drops expired queued
+        // requests without invoking their resolver.
+        assert!(matches!(
+            BoundedDnsResolverPool::new(0, 1),
+            Err(PgStoreError::InvalidInput(_))
+        ));
+        assert_eq!(PG_DNS_MAX_WORKERS, 4);
+        assert_eq!(PG_DNS_MAX_QUEUED, 16);
+
+        let pool = Arc::new(BoundedDnsResolverPool::new(1, 1)?);
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        struct ReleaseGate(Arc<(Mutex<(bool, bool)>, Condvar)>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.0.lock() {
+                    g.1 = true;
+                    self.0.1.notify_all();
+                }
+            }
+        }
+        let release_guard = ReleaseGate(Arc::clone(&gate));
+
+        // Request 1 occupies the single worker and times out on the caller side while the
+        // worker remains busy holding its slot until released.
+        let gate_worker = Arc::clone(&gate);
+        let r1_deadline = checked_deadline(Duration::from_millis(25), "dns")?;
+        let r1_res = pool.resolve("blocked.munio.example:5432", r1_deadline, move |_| {
+            if let Ok(mut g) = gate_worker.0.lock() {
+                g.0 = true;
+                gate_worker.1.notify_all();
+                let wait_deadline = Instant::now() + Duration::from_secs(2);
+                while !g.1 {
+                    let Some(rem) = wait_deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let Ok((next, _)) = gate_worker.1.wait_timeout(g, rem) else {
+                        break;
+                    };
+                    g = next;
+                }
+            }
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 5432))])
+        });
+        assert!(matches!(
+            r1_res,
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget")
+        ));
+
+        // Wait until worker 1 has definitely started executing.
+        {
+            let Ok(mut g) = gate.0.lock() else {
+                return Err(Box::new(PgStoreError::TransportIo(
+                    "gate mutex poisoned".to_owned(),
+                )));
+            };
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while !g.0 {
+                let Some(rem) = wait_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let Ok((next, _)) = gate.1.wait_timeout(g, rem) else {
+                    return Err(Box::new(PgStoreError::TransportIo(
+                        "gate condvar poisoned".to_owned(),
+                    )));
+                };
+                g = next;
+            }
+            assert!(g.0, "bounded DNS worker should have started request 1");
+        }
+
+        // Request 2 fills the single queued slot while worker 1 is still busy; it will expire
+        // before worker 1 is released and its resolver must never execute.
+        let queued_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued_ran_bg = Arc::clone(&queued_ran);
+        let pool_q2 = Arc::clone(&pool);
+        let q2_handle = std::thread::spawn(move || {
+            let Ok(dl) = checked_deadline(Duration::from_millis(80), "dns") else {
+                return Err(PgStoreError::InvalidInput("deadline".to_owned()));
+            };
+            pool_q2.resolve("queued.munio.example:5432", dl, move |_| {
+                queued_ran_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 5432))])
+            })
+        });
+
+        // Wait until request 2 is parked in the bounded queue (busy=1, queued=1).
+        let q2_wait_dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            let queued_len = pool
+                .shared
+                .0
+                .lock()
+                .map(|g| g.queue.len())
+                .unwrap_or_default();
+            if queued_len == 1 || Instant::now() >= q2_wait_dl {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // Request 3 hits saturation (busy=1 + queued=1 == max_workers + max_queued) and fails
+        // closed immediately without waiting or spawning a thread.
+        let r3_deadline = checked_deadline(Duration::from_secs(1), "dns")?;
+        let r3_res = pool.resolve("saturated.munio.example:5432", r3_deadline, |_| {
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 5432))])
+        });
+        assert!(matches!(
+            r3_res,
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("saturated")
+        ));
+
+        // Wait for request 2 to time out, then release worker 1 and confirm request 2's expired
+        // resolver was skipped cleanly.
+        let q2_res = q2_handle
+            .join()
+            .map_err(|_| PgStoreError::TransportIo("queued DNS test thread panicked".to_owned()))?;
+        assert!(matches!(
+            q2_res,
+            Err(PgStoreError::TransportIo(ref m)) if m.contains("exceeded total timeout budget")
+        ));
+        drop(release_guard);
+
+        // Once worker 1 finishes, the pool is healthy again and serves a fresh request.
+        let r4_deadline = checked_deadline(Duration::from_secs(2), "dns")?;
+        let r4_addrs = pool.resolve("recovered.munio.example:5432", r4_deadline, |_| {
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 5432))])
+        })?;
+        assert_eq!(r4_addrs, vec![SocketAddr::from(([127, 0, 0, 1], 5432))]);
+        assert!(
+            !queued_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "expired queued DNS task must be dropped without invoking its resolver"
+        );
         Ok(())
     }
 
@@ -5421,6 +6021,420 @@ mod tests {
                 decode_data_row_with_budget(&cell_row, 1, base + 7),
                 Err(PgStoreError::WireProtocol(ref m)) if m.contains("decoded memory cap")
             ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn wire_error_and_unix_socket_edge_paths_fail_closed() -> Result<(), PgStoreError> {
+        // 1. Oversized frontend frames and extended-query parameter ceiling.
+        let oversized_app = "a".repeat(PG_MAX_FRAME_BYTES);
+        assert!(matches!(
+            encode_startup_message("u", "db", &oversized_app),
+            Err(PgStoreError::WireProtocol(ref m)) if m.contains("maximum frame size")
+        ));
+        let oversized_sasl = vec![b'x'; PG_MAX_FRAME_BYTES];
+        assert!(matches!(
+            encode_sasl_response(&oversized_sasl),
+            Err(PgStoreError::WireProtocol(ref m)) if m.contains("maximum frame size")
+        ));
+        let too_many_params = vec![None; usize::from(i16::MAX as u16) + 1];
+        assert!(matches!(
+            encode_extended_query("SELECT 1", &too_many_params),
+            Err(PgStoreError::InvalidInput(ref m)) if m.contains("too many query parameters")
+        ));
+
+        // 2. DataRow cell truncation, invalid UTF-8 cell, and trailing payload bytes.
+        assert!(matches!(
+            decode_data_row_with_budget(&[0, 1, 0, 0, 0, 4, b'a', b'b'], 1, 4096),
+            Err(PgStoreError::WireProtocol(ref m)) if m.contains("truncated")
+        ));
+        assert!(matches!(
+            decode_data_row_with_budget(&[0, 1, 0, 0, 0, 2, 0xFF, 0xFE], 1, 4096),
+            Err(PgStoreError::WireProtocol(ref m)) if m.contains("UTF-8")
+        ));
+        assert!(matches!(
+            decode_data_row_with_budget(&[0, 1, 0, 0, 0, 1, b'a', 0, 0], 1, 4096),
+            Err(PgStoreError::WireProtocol(ref m)) if m.contains("trailing bytes")
+        ));
+
+        // 3. probe_connection_pooling skips ROLLBACK when the first probe poisons the connection.
+        {
+            let mut q = Vec::new();
+            push_backend_frame(&mut q, b'C', b"BEGIN\0");
+            push_backend_frame(&mut q, b'Z', b"T");
+            push_backend_frame(&mut q, b'D', &[0, 0]);
+            let mut conn = open_mem_conn(
+                {
+                    let mut rx = Vec::new();
+                    push_backend_frame(&mut rx, b'R', &0_i32.to_be_bytes());
+                    push_backend_frame(&mut rx, b'S', b"server_version\x0018.7\0");
+                    push_backend_frame(&mut rx, b'Z', b"I");
+                    rx.extend_from_slice(&q);
+                    rx
+                },
+                None,
+                PgTcpAuth::VerifiedClientCertMtls,
+            )?;
+            assert!(matches!(
+                probe_connection_pooling(&mut conn),
+                Err(PgStoreError::WireProtocol(_))
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+        }
+
+        // 4. BoundedDnsResolverPool closed, worker-terminated, and poisoned-lock paths.
+        {
+            let pool = BoundedDnsResolverPool::new(1, 1)?;
+            if let Ok(mut guard) = pool.shared.0.lock() {
+                guard.closed = true;
+            }
+            assert!(matches!(
+                pool.resolve(
+                    "pg.munio.example:5432",
+                    Instant::now() + Duration::from_secs(1),
+                    |_| Ok(Vec::new()),
+                ),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("pool is closed")
+            ));
+        }
+        {
+            let pool = BoundedDnsResolverPool::new(1, 1)?;
+            assert!(matches!(
+                pool.resolve(
+                    "pg.munio.example:5432",
+                    Instant::now() + Duration::from_secs(2),
+                    |_| std::panic::resume_unwind(Box::new("dns-worker-exit")),
+                ),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("worker terminated unexpectedly")
+            ));
+        }
+        {
+            let pool = BoundedDnsResolverPool::new(1, 1)?;
+            let shared = Arc::clone(&pool.shared);
+            let poisoner = thread::spawn(move || {
+                let _guard = shared.0.lock();
+                std::panic::resume_unwind(Box::new("poison-dns-pool"));
+            });
+            let _ = poisoner.join();
+            pool.shared.1.notify_all();
+            assert!(matches!(
+                pool.resolve(
+                    "pg.munio.example:5432",
+                    Instant::now() + Duration::from_secs(1),
+                    |_| Ok(Vec::new()),
+                ),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("lock poisoned")
+            ));
+        }
+
+        // 5. Stream timeout-setter errors and zero-byte write failure.
+        {
+            struct FaultyTimeoutStream {
+                fail_write_timeout_on: Option<usize>,
+                write_timeout_calls: usize,
+                write_zero: bool,
+                fail_read_timeout: bool,
+            }
+            impl Read for FaultyTimeoutStream {
+                fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                    Ok(0)
+                }
+            }
+            impl Write for FaultyTimeoutStream {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if self.write_zero {
+                        Ok(0)
+                    } else {
+                        Ok(buf.len())
+                    }
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            impl PgTimeoutStream for FaultyTimeoutStream {
+                fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    if self.fail_read_timeout {
+                        Err(std::io::Error::other("read-timeout-denied"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    self.write_timeout_calls += 1;
+                    if self.fail_write_timeout_on == Some(self.write_timeout_calls) {
+                        Err(std::io::Error::other("write-timeout-denied"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+
+            let future = Instant::now() + Duration::from_secs(2);
+            let mut s1 = FaultyTimeoutStream {
+                fail_write_timeout_on: Some(1),
+                write_timeout_calls: 0,
+                write_zero: false,
+                fail_read_timeout: false,
+            };
+            assert!(matches!(
+                write_all_stream_with_deadline(&mut s1, b"hi", future, "query"),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("set_write_timeout failed")
+            ));
+
+            let mut s2 = FaultyTimeoutStream {
+                fail_write_timeout_on: None,
+                write_timeout_calls: 0,
+                write_zero: true,
+                fail_read_timeout: false,
+            };
+            assert!(matches!(
+                write_all_stream_with_deadline(&mut s2, b"hi", future, "query"),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("write zero")
+            ));
+
+            let mut s3 = FaultyTimeoutStream {
+                fail_write_timeout_on: Some(2),
+                write_timeout_calls: 0,
+                write_zero: false,
+                fail_read_timeout: false,
+            };
+            assert!(matches!(
+                write_all_stream_with_deadline(&mut s3, b"hi", future, "query"),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("set_write_timeout failed")
+            ));
+
+            let mut s4 = FaultyTimeoutStream {
+                fail_write_timeout_on: None,
+                write_timeout_calls: 0,
+                write_zero: false,
+                fail_read_timeout: true,
+            };
+            let mut buf = [0u8; 4];
+            assert!(matches!(
+                read_exact_stream_with_deadline(&mut s4, &mut buf, future, "query", "read frame"),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("set_read_timeout failed")
+            ));
+        }
+
+        // 6. TLS connector returning a mismatched attested server_name fails closed.
+        {
+            struct MismatchedServerNameTls;
+            impl PgTlsConnector for MismatchedServerNameTls {
+                type Stream = TcpStream;
+                fn upgrade_tls(
+                    &self,
+                    stream: TcpStream,
+                    _server_name: &str,
+                    _deadline: Instant,
+                ) -> Result<VerifiedTlsSession<Self::Stream>, PgStoreError> {
+                    VerifiedTlsSession::from_connector_attestation(
+                        stream,
+                        "other.munio.example",
+                        true,
+                        None,
+                    )
+                }
+            }
+            let srv = BoundedLoopbackServer::spawn(move |mut sock| {
+                let mut ssl_req = [0u8; 8];
+                if sock.read_exact(&mut ssl_req).is_ok() {
+                    let _ = sock.write_all(b"S");
+                }
+            })?;
+            let err = PgStreamConnection::connect_tls_addrs_with_timeout(
+                &[srv.addr],
+                "pg.munio.example",
+                &MismatchedServerNameTls,
+                "munio_app",
+                "munio",
+                "test",
+                PgTcpAuth::VerifiedClientCertMtls,
+                Duration::from_secs(2),
+            );
+            assert!(matches!(
+                err,
+                Err(PgStoreError::TlsRequired(ref m)) if m.contains("TLS session server_name")
+            ));
+        }
+
+        // 7. Startup deadline checks, malformed NoticeResponse, and expired query-read budget.
+        {
+            struct SlowStepStream {
+                rx: std::io::Cursor<Vec<u8>>,
+                sleep_on_flush: Duration,
+                sleep_on_read_second: Duration,
+                read_calls: usize,
+            }
+            impl Read for SlowStepStream {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    self.read_calls += 1;
+                    let n = self.rx.read(buf)?;
+                    if self.read_calls == 2 && !self.sleep_on_read_second.is_zero() {
+                        thread::sleep(self.sleep_on_read_second);
+                    }
+                    Ok(n)
+                }
+            }
+            impl Write for SlowStepStream {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    if !self.sleep_on_flush.is_zero() {
+                        thread::sleep(self.sleep_on_flush);
+                    }
+                    Ok(())
+                }
+            }
+            impl PgTimeoutStream for SlowStepStream {
+                fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let slow_flush_stream = SlowStepStream {
+                rx: std::io::Cursor::new(Vec::new()),
+                sleep_on_flush: Duration::from_millis(30),
+                sleep_on_read_second: Duration::ZERO,
+                read_calls: 0,
+            };
+            assert!(matches!(
+                PgStreamConnection::handshake_with_deadline(
+                    slow_flush_stream,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    StartupAuthMode::AllowAuthOk,
+                    Instant::now() + Duration::from_millis(15),
+                    8,
+                ),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("timeout budget")
+            ));
+
+            let mut notice_rx = Vec::new();
+            push_backend_frame(&mut notice_rx, b'N', b"SNOTICE\0Mhi\0\0");
+            let slow_read_stream = SlowStepStream {
+                rx: std::io::Cursor::new(notice_rx),
+                sleep_on_flush: Duration::ZERO,
+                sleep_on_read_second: Duration::from_millis(30),
+                read_calls: 0,
+            };
+            assert!(matches!(
+                PgStreamConnection::handshake_with_deadline(
+                    slow_read_stream,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    StartupAuthMode::AllowAuthOk,
+                    Instant::now() + Duration::from_millis(15),
+                    8,
+                ),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("timeout budget")
+            ));
+
+            let mut bad_notice = Vec::new();
+            push_backend_frame(&mut bad_notice, b'N', b"SNO");
+            assert!(matches!(
+                open_mem_conn(bad_notice, None, PgTcpAuth::VerifiedClientCertMtls),
+                Err(PgStoreError::WireProtocol(_))
+            ));
+
+            let mut ok_rx = Vec::new();
+            push_backend_frame(&mut ok_rx, b'R', &0_i32.to_be_bytes());
+            push_backend_frame(&mut ok_rx, b'S', b"server_version\x0018.7\0");
+            push_backend_frame(&mut ok_rx, b'Z', b"I");
+            let mut conn = open_mem_conn(ok_rx, None, PgTcpAuth::VerifiedClientCertMtls)?;
+            let past = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now);
+            assert!(matches!(
+                conn.read_query_response_with_limits(past, 4),
+                Err(PgStoreError::TransportIo(ref m)) if m.contains("timeout budget")
+            ));
+            assert_eq!(conn.health(), ConnectionHealth::Poisoned);
+
+            let t0 = Instant::now();
+            assert!(!BoundedDnsResolverPool::dns_task_within_deadline(t0, t0));
+            assert!(BoundedDnsResolverPool::dns_task_within_deadline(
+                t0,
+                t0 + Duration::from_nanos(1)
+            ));
+            assert!(!BoundedDnsResolverPool::dns_task_within_deadline(
+                t0 + Duration::from_nanos(1),
+                t0
+            ));
+        }
+
+        // 8. Unix socket path validation, identity guard, and stale-socket connect error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+            use std::os::unix::net::UnixListener;
+
+            assert!(unix_socket_identity_unchanged(false, true, 7, 42, 7, 42));
+            assert!(!unix_socket_identity_unchanged(true, true, 7, 42, 7, 42));
+            assert!(!unix_socket_identity_unchanged(false, false, 7, 42, 7, 42));
+            assert!(!unix_socket_identity_unchanged(false, true, 8, 42, 7, 42));
+            assert!(!unix_socket_identity_unchanged(false, true, 7, 43, 7, 42));
+
+            assert!(matches!(
+                PgStreamConnection::connect_unix_socket(
+                    Path::new("/"),
+                    0,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgUnixAuth::Peer,
+                ),
+                Err(PgStoreError::InvalidInput(ref m)) if m.contains("has no parent directory")
+            ));
+            assert!(matches!(
+                PgStreamConnection::connect_unix_socket(
+                    Path::new("/tmp/.."),
+                    0,
+                    "munio_app",
+                    "munio",
+                    "test",
+                    PgUnixAuth::Peer,
+                ),
+                Err(PgStoreError::InvalidInput(ref m)) if m.contains("has no socket file name")
+            ));
+
+            let tmp_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let sock_dir = tmp_root.join(format!("mpw-e-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&sock_dir);
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            if builder.create(&sock_dir).is_ok() {
+                let sock_path = sock_dir.join("s.sock");
+                if let Ok(listener) = UnixListener::bind(&sock_path) {
+                    drop(listener);
+                    if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+                        let err = PgStreamConnection::connect_unix_socket(
+                            &sock_path,
+                            meta.uid(),
+                            "munio_app",
+                            "munio",
+                            "test",
+                            PgUnixAuth::Peer,
+                        );
+                        assert!(matches!(
+                            err,
+                            Err(PgStoreError::TransportIo(ref m)) if m.contains("connect unix socket")
+                        ));
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&sock_dir);
+            }
         }
 
         Ok(())

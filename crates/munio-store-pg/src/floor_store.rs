@@ -1118,9 +1118,10 @@ impl<C: PgConnection> PgOutboxStore<C> {
     /// Atomically claim and lease up to `limit` pending (or lease-expired) outbox events for
     /// `worker_id` using `FOR UPDATE OF o SKIP LOCKED`.
     ///
-    /// Events are claimed in deterministic lexical `event_id ASC` order; callers requiring
-    /// chronological claim order should encode lexicographically ordered identifiers (such as
-    /// UUIDv7 or ULID).
+    /// Events are selected in deterministic bytewise lexical `event_id COLLATE "C" ASC` order and
+    /// re-sorted by `event_id` bytes before returning (since PostgreSQL `UPDATE ... FROM ...
+    /// RETURNING` does not guarantee output row ordering). Callers requiring chronological claim
+    /// order should encode lexicographically ordered identifiers (such as UUIDv7 or ULID).
     ///
     /// # Errors
     ///
@@ -1191,6 +1192,7 @@ impl<C: PgConnection> PgOutboxStore<C> {
                         lease_expires_at_unix_secs,
                     });
                 }
+                out.sort_by(|a, b| a.event_id.as_bytes().cmp(b.event_id.as_bytes()));
                 Ok(out)
             },
         )
@@ -1581,7 +1583,7 @@ mod tests {
                 });
             }
             if sql == crate::tenant_tx::pre_commit_guc_reread_sql() {
-                let vals = if self.in_tx {
+                let vals = if self.in_tx && !self.bound_gucs.is_empty() {
                     self.bound_gucs.iter().cloned().map(Some).collect()
                 } else {
                     vec![Some(String::new()); ContextGucStatement::ALL.len()]
@@ -2431,6 +2433,60 @@ mod tests {
             Err(PgStoreError::WireProtocol(_))
         ));
         assert!(rcpt_seq_check.append_idempotent(good_rcpt)?);
+
+        // claim_pending deterministically sorts returned outbox events by bytewise event_id
+        // even when PostgreSQL UPDATE ... FROM ... RETURNING yields rows out of order.
+        let (outbox_resolved, outbox_action) =
+            build_resolved("0193a8b2-7c4d-7e01-8a9b-0123456789ee")?;
+        let outbox_worker_ctx = PgStoreContext::new(
+            RuntimeRole::WorkerOutbox,
+            outbox_resolved,
+            outbox_action,
+            None,
+            vec![0x66u8; 16],
+        )?;
+        let outbox_rows = vec![
+            PgRow::new(vec![
+                Some("evt-z".to_owned()),
+                Some("policy.applied".to_owned()),
+                Some("aa".repeat(64)),
+                Some("claimed".to_owned()),
+                Some("500".to_owned()),
+                Some("worker-1".to_owned()),
+                Some("130".to_owned()),
+            ]),
+            PgRow::new(vec![
+                Some("evt-b".to_owned()),
+                Some("policy.applied".to_owned()),
+                Some("bb".repeat(64)),
+                Some("claimed".to_owned()),
+                Some("500".to_owned()),
+                Some("worker-1".to_owned()),
+                Some("130".to_owned()),
+            ]),
+            PgRow::new(vec![
+                Some("evt-a".to_owned()),
+                Some("policy.applied".to_owned()),
+                Some("cc".repeat(64)),
+                Some("claimed".to_owned()),
+                Some("500".to_owned()),
+                Some("worker-1".to_owned()),
+                Some("130".to_owned()),
+            ]),
+        ];
+        let mut outbox_store = PgOutboxStore::try_new(
+            MiniPgConn::with_results(
+                RuntimeRole::WorkerOutbox,
+                vec![Ok(QueryResult {
+                    rows: outbox_rows,
+                    command_tag: "UPDATE 3".to_owned(),
+                })],
+            )?,
+            outbox_worker_ctx,
+        )?;
+        let claimed = outbox_store.claim_pending("worker-1", 100, 30, 10)?;
+        let claimed_ids: Vec<&str> = claimed.iter().map(|r| r.event_id.as_str()).collect();
+        assert_eq!(claimed_ids, vec!["evt-a", "evt-b", "evt-z"]);
         Ok(())
     }
 }

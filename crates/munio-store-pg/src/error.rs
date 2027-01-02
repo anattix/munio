@@ -26,7 +26,7 @@ pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
 pub const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 /// Fail-closed error returned by `munio-store-pg` operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PgStoreError {
     /// Wire-protocol framing or encoding failure.
@@ -122,16 +122,23 @@ pub enum PgStoreError {
     TrustFloorRejected(String),
     /// Store is execution-fenced after restore admission refusal and requires anchored replay.
     ExecutionFenced(String),
+    /// Durable in-memory [`crate::guc_audit::GuardAuditSink`] reached its configured capacity
+    /// bound and refused to silently drop audit records.
+    AuditSinkOverflow {
+        /// Configured maximum entry capacity of the audit sink.
+        capacity: usize,
+        /// Cumulative number of refused overflow records since sink creation.
+        overflow_count: u64,
+    },
     /// Receipt or idempotency record conflicted with an already persisted digest for the same key.
     ///
     /// # Diagnostic Redaction Policy
     ///
-    /// [`fmt::Display`] intentionally omits raw `key` bytes and emits only the byte length plus a
-    /// truncated SHA-256 hex digest (`key_len=<n>, key_sha256=<16-hex>`) so untrusted or
-    /// sensitive identifiers (including control characters or oversized values) cannot inject
-    /// forged log lines or leak raw key material into logs. Callers that need the exact key
-    /// programmatically may inspect the `key` field directly; avoid logging [`fmt::Debug`] for
-    /// sensitive identifiers.
+    /// Both [`fmt::Display`] and [`fmt::Debug`] intentionally omit raw `key` bytes and emit only
+    /// the byte length plus a truncated SHA-256 hex digest (`key_len=<n>, key_sha256=<16-hex>`) so
+    /// untrusted or sensitive identifiers (including control characters or oversized values) cannot
+    /// inject forged log lines or leak raw key material into logs or panic/debug diagnostics.
+    /// Callers that need the exact key programmatically may inspect the `key` field directly.
     ConflictingDuplicate {
         /// Logical resource kind (`receipt`, `idempotency`, or `outbox`).
         kind: &'static str,
@@ -182,6 +189,7 @@ impl PgStoreError {
                 | Self::SchemaAdmissionFailed(_)
                 | Self::CatalogVerificationFailed(_)
                 | Self::ExecutionFenced(_)
+                | Self::AuditSinkOverflow { .. }
         )
     }
 }
@@ -275,14 +283,15 @@ impl fmt::Display for PgStoreError {
             Self::SerializationConflict => f.write_str("postgresql serialization conflict (40001)"),
             Self::TrustFloorRejected(msg) => write!(f, "trust-floor advance rejected: {msg}"),
             Self::ExecutionFenced(msg) => write!(f, "store is execution-fenced: {msg}"),
+            Self::AuditSinkOverflow {
+                capacity,
+                overflow_count,
+            } => write!(
+                f,
+                "guard audit sink capacity ({capacity}) exceeded (overflow_count={overflow_count})"
+            ),
             Self::ConflictingDuplicate { kind, key } => {
-                let prefix = try_sha256(key.as_bytes()).ok().map(|digest| {
-                    let bytes = digest.as_bytes();
-                    [
-                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
-                        bytes[7],
-                    ]
-                });
+                let prefix = duplicate_key_sha256_prefix(key);
                 write_redacted_duplicate_key(f, kind, key.len(), prefix)
             }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
@@ -290,7 +299,132 @@ impl fmt::Display for PgStoreError {
     }
 }
 
+impl fmt::Debug for PgStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WireProtocol(msg) => f.debug_tuple("WireProtocol").field(msg).finish(),
+            Self::TransportIo(msg) => f.debug_tuple("TransportIo").field(msg).finish(),
+            Self::ServerError { sqlstate, message } => f
+                .debug_struct("ServerError")
+                .field("sqlstate", sqlstate)
+                .field("message", message)
+                .finish(),
+            Self::UnsupportedServerVersion {
+                major,
+                minor,
+                is_prerelease,
+                minimum_floor,
+            } => f
+                .debug_struct("UnsupportedServerVersion")
+                .field("major", major)
+                .field("minor", minor)
+                .field("is_prerelease", is_prerelease)
+                .field("minimum_floor", minimum_floor)
+                .finish(),
+            Self::AuthenticationFailed(msg) => {
+                f.debug_tuple("AuthenticationFailed").field(msg).finish()
+            }
+            Self::TlsRequired(msg) => f.debug_tuple("TlsRequired").field(msg).finish(),
+            Self::StatementPoolingRefused => f.write_str("StatementPoolingRefused"),
+            Self::ConnectionPoisoned => f.write_str("ConnectionPoisoned"),
+            Self::NonEmptySessionBaseline {
+                guc_name,
+                observed_len,
+            } => f
+                .debug_struct("NonEmptySessionBaseline")
+                .field("guc_name", guc_name)
+                .field("observed_len", observed_len)
+                .finish(),
+            Self::InvalidTenantId(err) => f.debug_tuple("InvalidTenantId").field(err).finish(),
+            Self::TenancyScope(err) => f.debug_tuple("TenancyScope").field(err).finish(),
+            Self::InvalidGuardSalt => f.write_str("InvalidGuardSalt"),
+            Self::IncompleteContextBindings => f.write_str("IncompleteContextBindings"),
+            Self::Digest(err) => f.debug_tuple("Digest").field(err).finish(),
+            Self::RolePostureViolation {
+                expected_role,
+                reason,
+            } => f
+                .debug_struct("RolePostureViolation")
+                .field("expected_role", expected_role)
+                .field("reason", reason)
+                .finish(),
+            Self::RoleOperationDenied { role, operation } => f
+                .debug_struct("RoleOperationDenied")
+                .field("role", role)
+                .field("operation", operation)
+                .finish(),
+            Self::ForbiddenSessionCarrier(carrier) => f
+                .debug_tuple("ForbiddenSessionCarrier")
+                .field(carrier)
+                .finish(),
+            Self::InvalidSavepoint(name) => f.debug_tuple("InvalidSavepoint").field(name).finish(),
+            Self::PreBindingSavepointRollback => f.write_str("PreBindingSavepointRollback"),
+            Self::GucRebindDetected(alert) => {
+                f.debug_tuple("GucRebindDetected").field(alert).finish()
+            }
+            Self::InBandGuardMismatch {
+                sequence,
+                template_id,
+            } => f
+                .debug_struct("InBandGuardMismatch")
+                .field("sequence", sequence)
+                .field("template_id", template_id)
+                .finish(),
+            Self::SchemaAdmissionFailed(violations) => f
+                .debug_tuple("SchemaAdmissionFailed")
+                .field(violations)
+                .finish(),
+            Self::CatalogVerificationFailed(issues) => f
+                .debug_tuple("CatalogVerificationFailed")
+                .field(issues)
+                .finish(),
+            Self::RlsDdl(err) => f.debug_tuple("RlsDdl").field(err).finish(),
+            Self::SerializationConflict => f.write_str("SerializationConflict"),
+            Self::TrustFloorRejected(msg) => {
+                f.debug_tuple("TrustFloorRejected").field(msg).finish()
+            }
+            Self::ExecutionFenced(msg) => f.debug_tuple("ExecutionFenced").field(msg).finish(),
+            Self::AuditSinkOverflow {
+                capacity,
+                overflow_count,
+            } => f
+                .debug_struct("AuditSinkOverflow")
+                .field("capacity", capacity)
+                .field("overflow_count", overflow_count)
+                .finish(),
+            Self::ConflictingDuplicate { kind, key } => {
+                let prefix_hex =
+                    format_duplicate_key_sha256_prefix(duplicate_key_sha256_prefix(key));
+                f.debug_struct("ConflictingDuplicate")
+                    .field("kind", kind)
+                    .field("key_len", &key.len())
+                    .field("key_sha256", &prefix_hex)
+                    .finish()
+            }
+            Self::InvalidInput(msg) => f.debug_tuple("InvalidInput").field(msg).finish(),
+        }
+    }
+}
+
 impl std::error::Error for PgStoreError {}
+
+fn duplicate_key_sha256_prefix(key: &str) -> Option<[u8; 8]> {
+    try_sha256(key.as_bytes()).ok().map(|digest| {
+        let bytes = digest.as_bytes();
+        [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]
+    })
+}
+
+fn format_duplicate_key_sha256_prefix(digest_prefix: Option<[u8; 8]>) -> String {
+    match digest_prefix {
+        Some([b0, b1, b2, b3, b4, b5, b6, b7]) => {
+            format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}{b4:02x}{b5:02x}{b6:02x}{b7:02x}")
+        }
+        None => "unavailable".to_owned(),
+    }
+}
 
 fn write_redacted_duplicate_key(
     f: &mut fmt::Formatter<'_>,
@@ -298,16 +432,11 @@ fn write_redacted_duplicate_key(
     key_len: usize,
     digest_prefix: Option<[u8; 8]>,
 ) -> fmt::Result {
-    match digest_prefix {
-        Some([b0, b1, b2, b3, b4, b5, b6, b7]) => write!(
-            f,
-            "conflicting duplicate {kind} (key_len={key_len}, key_sha256={b0:02x}{b1:02x}{b2:02x}{b3:02x}{b4:02x}{b5:02x}{b6:02x}{b7:02x})"
-        ),
-        None => write!(
-            f,
-            "conflicting duplicate {kind} (key_len={key_len}, key_sha256=unavailable)"
-        ),
-    }
+    let hex = format_duplicate_key_sha256_prefix(digest_prefix);
+    write!(
+        f,
+        "conflicting duplicate {kind} (key_len={key_len}, key_sha256={hex})"
+    )
 }
 
 impl From<TenantIdError> for PgStoreError {
@@ -367,6 +496,7 @@ impl ReceiptStoreError for PgStoreError {
             | Self::SerializationConflict
             | Self::TrustFloorRejected(_)
             | Self::ExecutionFenced(_)
+            | Self::AuditSinkOverflow { .. }
             | Self::ConflictingDuplicate { .. }
             | Self::InvalidInput(_) => ReceiptStoreErrorKind::Storage,
         }
@@ -582,6 +712,15 @@ mod tests {
                 "key_len=3, key_sha256=",
             ),
             (
+                PgStoreError::AuditSinkOverflow {
+                    capacity: 4,
+                    overflow_count: 2,
+                },
+                false,
+                true,
+                "overflow_count=2",
+            ),
+            (
                 PgStoreError::InvalidInput("empty".to_owned()),
                 false,
                 false,
@@ -608,6 +747,10 @@ mod tests {
                 err.to_string().contains(needle),
                 "expected `{needle}` in `{err}`"
             );
+            assert!(
+                !format!("{err:?}").is_empty(),
+                "expected non-empty Debug output for `{err}`"
+            );
         }
 
         assert_eq!(SQLSTATE_GUC_GUARD_MISMATCH, "MU001");
@@ -624,6 +767,7 @@ mod tests {
             key: secret_key.to_owned(),
         };
         let rendered = err.to_string();
+        let debug_rendered = format!("{err:?}");
         let expected_digest = try_sha256(secret_key.as_bytes()).ok();
         assert!(expected_digest.is_some());
         if let Some(digest) = expected_digest {
@@ -636,31 +780,45 @@ mod tests {
                 rendered,
                 format!("conflicting duplicate receipt (key_len=16, key_sha256={expected_hex})")
             );
+            assert!(debug_rendered.contains("ConflictingDuplicate"));
+            assert!(debug_rendered.contains("key_len: 16"));
+            assert!(debug_rendered.contains(&expected_hex));
         }
         assert!(!rendered.contains(secret_key));
+        assert!(!debug_rendered.contains(secret_key));
 
         let long_key = "A".repeat(4096);
-        let long_rendered = PgStoreError::ConflictingDuplicate {
+        let long_err = PgStoreError::ConflictingDuplicate {
             kind: "idempotency",
             key: long_key.clone(),
-        }
-        .to_string();
+        };
+        let long_rendered = long_err.to_string();
+        let long_debug = format!("{long_err:?}");
         assert!(long_rendered.contains("key_len=4096, key_sha256="));
         assert!(long_rendered.len() < 128);
         assert!(!long_rendered.contains("AAAA"));
+        assert!(long_debug.contains("key_len: 4096"));
+        assert!(long_debug.len() < 160);
+        assert!(!long_debug.contains("AAAA"));
 
         let control_key = "hdr\r\nFAKE_LOG\x1b[31m\0tail";
-        let control_rendered = PgStoreError::ConflictingDuplicate {
+        let control_err = PgStoreError::ConflictingDuplicate {
             kind: "outbox",
             key: control_key.to_owned(),
-        }
-        .to_string();
+        };
+        let control_rendered = control_err.to_string();
+        let control_debug = format!("{control_err:?}");
         assert!(control_rendered.contains("key_len=23, key_sha256="));
         assert!(!control_rendered.contains("FAKE_LOG"));
         assert!(!control_rendered.contains('\r'));
         assert!(!control_rendered.contains('\n'));
         assert!(!control_rendered.contains('\x1b'));
         assert!(!control_rendered.contains('\0'));
+        assert!(!control_debug.contains("FAKE_LOG"));
+        assert!(!control_debug.contains('\r'));
+        assert!(!control_debug.contains('\n'));
+        assert!(!control_debug.contains('\x1b'));
+        assert!(!control_debug.contains('\0'));
 
         struct UnavailableProbe;
         impl fmt::Display for UnavailableProbe {

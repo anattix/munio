@@ -670,8 +670,9 @@ impl ScramClient {
             };
             match attr {
                 "e" => {
+                    let sanitized = sanitize_scram_diagnostic_token(value, 64);
                     return Err(PgStoreError::AuthenticationFailed(format!(
-                        "SCRAM server rejected authentication: {value}"
+                        "SCRAM server rejected authentication: {sanitized}"
                     )));
                 }
                 "v" => {
@@ -682,8 +683,9 @@ impl ScramClient {
                     }
                 }
                 _ => {
+                    let sanitized_attr = sanitize_scram_diagnostic_token(attr, 16);
                     return Err(PgStoreError::AuthenticationFailed(format!(
-                        "unexpected SCRAM server-final attribute `{attr}`"
+                        "unexpected SCRAM server-final attribute `{sanitized_attr}`"
                     )));
                 }
             }
@@ -770,6 +772,29 @@ mod kani_proofs {
         kani::cover!(!valid && iterations < SCRAM_MIN_ITERATIONS);
         kani::cover!(!valid && iterations > SCRAM_MAX_ITERATIONS);
     }
+}
+
+/// Sanitize a server-controlled SCRAM diagnostic token (`e=` error value or unexpected attribute
+/// name) to a bounded printable US-ASCII token (`0x21..=0x7E` excluding `,`), replacing any
+/// control, whitespace, comma, or non-ASCII byte with `?` and appending `...` when truncated.
+fn sanitize_scram_diagnostic_token(raw: &str, max_bytes: usize) -> String {
+    if raw.is_empty() {
+        return "<empty>".to_owned();
+    }
+    let truncated = raw.len() > max_bytes;
+    let take_len = raw.len().min(max_bytes);
+    let mut out = String::with_capacity(take_len + if truncated { 3 } else { 0 });
+    for &b in &raw.as_bytes()[..take_len] {
+        if (0x21..=0x7E).contains(&b) && b != b',' {
+            out.push(char::from(b));
+        } else {
+            out.push('?');
+        }
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1216,6 +1241,69 @@ mod tests {
                 .is_err()
         );
         assert_eq!(TEST_SCRUB_STATS.with(core::cell::Cell::get), (1, 7));
+
+        // Sanitized SCRAM server-final `e=` and unknown attributes block log/control injection
+        // and bound diagnostic length even when called directly outside wire framing.
+        assert_eq!(sanitize_scram_diagnostic_token("", 64), "<empty>");
+        assert_eq!(
+            sanitize_scram_diagnostic_token("invalid-proof", 64),
+            "invalid-proof"
+        );
+        let exact_64 = "a".repeat(64);
+        assert_eq!(sanitize_scram_diagnostic_token(&exact_64, 64), exact_64);
+        let over_64 = "b".repeat(120);
+        let over_sanitized = sanitize_scram_diagnostic_token(&over_64, 64);
+        assert_eq!(over_sanitized.len(), 67);
+        assert!(over_sanitized.ends_with("..."));
+        let injected = format!("bad\r\nFAKE\x1b[31m\0\t{}", "x".repeat(200));
+        let mut inj_client = ScramClient::with_nonce(
+            "user",
+            ScramSecret::new(&pw)?,
+            ScramChannelBinding::None,
+            runtime_test_ascii(16),
+        )?;
+        let inj_nonce = inj_client
+            .client_first_message()
+            .split("r=")
+            .nth(1)
+            .unwrap_or("")
+            .to_owned();
+        let _ = inj_client
+            .process_server_first(&format!("r={inj_nonce}srvnonce,s={min_salt_b64},i=4096"))?;
+        let inj_err = inj_client.verify_server_final(&format!("e={injected}"));
+        assert!(matches!(
+            inj_err,
+            Err(PgStoreError::AuthenticationFailed(ref msg))
+                if msg.contains("SCRAM server rejected authentication: bad??FAKE?[31m??")
+                    && msg.ends_with("...")
+                    && !msg.contains('\r')
+                    && !msg.contains('\n')
+                    && !msg.contains('\x1b')
+                    && !msg.contains('\0')
+                    && !msg.contains('\t')
+                    && msg.len() < 128
+        ));
+
+        let mut bad_attr_client = ScramClient::with_nonce(
+            "user",
+            ScramSecret::new(&pw)?,
+            ScramChannelBinding::None,
+            runtime_test_ascii(16),
+        )?;
+        let ba_nonce = bad_attr_client
+            .client_first_message()
+            .split("r=")
+            .nth(1)
+            .unwrap_or("")
+            .to_owned();
+        let _ = bad_attr_client
+            .process_server_first(&format!("r={ba_nonce}srvnonce,s={min_salt_b64},i=4096"))?;
+        let attr_err = bad_attr_client.verify_server_final(&format!("x\r\n{}=val", "z".repeat(40)));
+        assert!(matches!(
+            attr_err,
+            Err(PgStoreError::AuthenticationFailed(ref msg))
+                if !msg.contains('\r') && !msg.contains('\n') && msg.contains("...") && msg.len() < 96
+        ));
         Ok(())
     }
 }
