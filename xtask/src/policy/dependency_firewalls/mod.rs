@@ -28,10 +28,11 @@ const CONTRACTS_CRATE: &str = "munio-contracts";
 const KERNEL_CRATE: &str = "munio-kernel";
 
 const STORE_LOCAL_CRATE: &str = "munio-store-local";
+const STORE_PG_CRATE: &str = "munio-store-pg";
 const TRUST_ANCHOR_CRATE: &str = "munio-trust-anchor";
 const HOST_LINUX_CRATE: &str = "munio-host-linux";
 const AGENT_PROTO_CRATE: &str = "munio-agent-proto";
-const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, "munio-store-pg"];
+const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, STORE_PG_CRATE];
 const APPROVER_APP_CRATE: &str = "munio-approver-app";
 const APPROVER_LIB_CRATE: &str = "munio-approver";
 const APP_CRATE: &str = "munio-app";
@@ -50,10 +51,8 @@ const AGENT_PROTO_ALLOWED_RUNTIME_CRATES: [&str; 3] =
 ///
 /// Once a planned crate lands in the workspace, it MUST be removed from this list so stale
 /// reservations fail closed under [`validate_firewall_crate_names`]:
-/// - `munio-store-pg`: PostgreSQL management-plane store (must remain isolated from
-///   `munio-trust-anchor`).
 /// - `munio-api`: management-plane HTTP/gRPC API surface crate (must never reach approver crates).
-const RESERVED_PLANNED_CRATES: [&str; 2] = ["munio-store-pg", "munio-api"];
+const RESERVED_PLANNED_CRATES: [&str; 1] = ["munio-api"];
 
 /// Pure foundation crates permitted in `xtask`'s resolved workspace closure for offline hashing
 /// and contract validation (no custody, store, anchor, approver, or runtime surfaces).
@@ -129,9 +128,29 @@ const HOST_LINUX_ALLOWED_EXTERNAL_CRATES: [&str; 7] = [
     "windows-sys",
 ];
 
+/// Allowed third-party (non-workspace) crates in the non-dev transitive dependency closure of
+/// `munio-store-pg` (tightly scoped to the audited OS CSPRNG primitives used for SCRAM-SHA-256
+/// client nonces and target-gated Linux `rustix` `SO_PEERCRED` verification for Unix sockets).
+const STORE_PG_ALLOWED_EXTERNAL_CRATES: [&str; 10] = [
+    "bitflags",
+    "cfg-if",
+    "errno",
+    "getrandom",
+    "libc",
+    "linux-raw-sys",
+    "r-efi",
+    "rustix",
+    "windows-link",
+    "windows-sys",
+];
 /// Exact admitted feature allowlist for direct non-dev dependencies on `rustix` (with
 /// `default-features = false` required) across non-host-adapter crates.
 const ADMITTED_RUSTIX_FEATURES: [&str; 4] = ["fs", "process", "std", "use-libc"];
+
+/// Exact admitted feature allowlist for direct non-dev dependencies on `rustix` from
+/// `munio-store-pg` (`net` for Linux `SO_PEERCRED` Unix domain socket server UID verification,
+/// with `default-features = false` required).
+const STORE_PG_ADMITTED_RUSTIX_FEATURES: [&str; 3] = ["net", "std", "use-libc"];
 
 /// Exact admitted feature allowlist for direct non-dev dependencies on `rustix` from
 /// `munio-host-linux` (`net` for `SO_PEERCRED` Unix domain socket peer identity and `system` for
@@ -142,7 +161,7 @@ const HOST_LINUX_ADMITTED_RUSTIX_FEATURES: [&str; 6] =
 /// Exact admitted resolved feature closure for `rustix` in `cargo metadata` `resolve.nodes[]`
 /// for non-host-adapter crates (`std` implies `alloc`; `use-libc` implies `libc` and
 /// `libc_errno`). Additional `net`/`system` features are admitted in the workspace-unified
-/// resolve node ONLY when `munio-host-linux` itself explicitly requests them.
+/// resolve node ONLY when `munio-host-linux` or `munio-store-pg` explicitly requests them.
 const ADMITTED_RUSTIX_RESOLVED_FEATURES: [&str; 7] = [
     "alloc",
     "fs",
@@ -363,26 +382,27 @@ fn validate_admitted_os_ffi_package_edges(
     Ok(())
 }
 
-fn host_linux_requested_extra_rustix_features<'a>(
+fn extra_admitted_rustix_features<'a>(
     name_to_id: &BTreeMap<&'a str, &'a str>,
     workspace_id_to_pkg: &BTreeMap<&'a str, &'a MetadataPackage<'a>>,
 ) -> BTreeSet<&'static str> {
     let mut extras = BTreeSet::new();
-    let Some(&host_linux_id) = name_to_id.get(HOST_LINUX_CRATE) else {
-        return extras;
-    };
-    let Some(&pkg) = workspace_id_to_pkg.get(host_linux_id) else {
-        return extras;
-    };
-    for dep in &pkg.dependencies {
-        if dep.kind == Some("dev") || dep.name != "rustix" {
-            continue;
-        }
-        for &feat in &dep.features {
-            if feat == "net" {
-                extras.insert("net");
-            } else if feat == "system" {
-                extras.insert("system");
+    for &(crate_name, allowed_features) in &[
+        (HOST_LINUX_CRATE, &["net", "system"][..]),
+        (STORE_PG_CRATE, &["net"][..]),
+    ] {
+        if let Some(&crate_id) = name_to_id.get(crate_name)
+            && let Some(&pkg) = workspace_id_to_pkg.get(crate_id)
+        {
+            for dep in &pkg.dependencies {
+                if dep.kind == Some("dev") || dep.name != "rustix" {
+                    continue;
+                }
+                for &feat in &dep.features {
+                    if let Some(&admitted) = allowed_features.iter().find(|&&f| f == feat) {
+                        extras.insert(admitted);
+                    }
+                }
             }
         }
     }
@@ -708,7 +728,7 @@ fn validate_dependency_firewalls_graph(
 
     let mut admitted_resolved_rustix: BTreeSet<&str> =
         ADMITTED_RUSTIX_RESOLVED_FEATURES.iter().copied().collect();
-    for extra in host_linux_requested_extra_rustix_features(&name_to_id, &workspace_id_to_pkg) {
+    for extra in extra_admitted_rustix_features(&name_to_id, &workspace_id_to_pkg) {
         admitted_resolved_rustix.insert(extra);
     }
 
@@ -791,6 +811,25 @@ fn validate_dependency_firewalls_graph(
             &all_id_to_name,
             &all_id_to_pkg,
             &HOST_LINUX_ADMITTED_RUSTIX_FEATURES,
+            &admitted_resolved_rustix,
+        )?;
+    }
+    if let Some(&store_pg_id) = name_to_id.get(STORE_PG_CRATE) {
+        let external_closure =
+            non_dev_external_closure(store_pg_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        for (dep_name, dep_source) in &external_closure {
+            if !STORE_PG_ALLOWED_EXTERNAL_CRATES.contains(dep_name)
+                || *dep_source != Some(CRATES_IO_REGISTRY_SOURCE)
+            {
+                return Err("firewall-store-pg-disallowed-external-dep".to_owned());
+            }
+        }
+        validate_admitted_os_ffi_closure_features(
+            store_pg_id,
+            graph,
+            &all_id_to_name,
+            &all_id_to_pkg,
+            &STORE_PG_ADMITTED_RUSTIX_FEATURES,
             &admitted_resolved_rustix,
         )?;
     }
@@ -926,6 +965,8 @@ fn validate_dependency_firewalls_graph(
     for pkg in workspace_id_to_pkg.values() {
         let allowed_rustix: &[&str] = if pkg.name == HOST_LINUX_CRATE {
             &HOST_LINUX_ADMITTED_RUSTIX_FEATURES
+        } else if pkg.name == STORE_PG_CRATE {
+            &STORE_PG_ADMITTED_RUSTIX_FEATURES
         } else {
             &ADMITTED_RUSTIX_FEATURES
         };
@@ -1066,6 +1107,14 @@ mod tests {
                     ],
                 ),
                 (
+                    "munio-store-pg",
+                    &[
+                        ("munio-contracts", None),
+                        ("munio-crypto", None),
+                        ("munio-kernel", None),
+                    ],
+                ),
+                (
                     "munio-trust-anchor",
                     &[
                         ("munio-contracts", None),
@@ -1134,6 +1183,10 @@ mod tests {
                     &["munio-contracts", "munio-kernel", "munio-test-support"],
                 ),
                 (
+                    "munio-store-pg",
+                    &["munio-contracts", "munio-crypto", "munio-kernel"],
+                ),
+                (
                     "munio-trust-anchor",
                     &[
                         "munio-contracts",
@@ -1197,6 +1250,7 @@ mod tests {
             "munio-custody",
             "munio-test-support",
             "munio-store-local",
+            "munio-store-pg",
             "munio-trust-anchor",
             "munio-approver-verify",
             "munio-approver",
@@ -1223,11 +1277,11 @@ mod tests {
             Err("firewall-unknown-crate-name".to_owned())
         );
         // Stale reservation once a planned crate lands in the workspace fails closed.
-        let mut workspace_with_pg = workspace.clone();
-        workspace_with_pg.insert("munio-store-pg");
+        let mut workspace_with_api = workspace.clone();
+        workspace_with_api.insert("munio-api");
         assert_eq!(
             validate_firewall_crate_names(
-                &workspace_with_pg,
+                &workspace_with_api,
                 &referenced,
                 &RESERVED_PLANNED_CRATES,
                 true,
@@ -1239,7 +1293,7 @@ mod tests {
             validate_firewall_crate_names(
                 &workspace,
                 &referenced,
-                &["munio-store-pg", "munio-store-pg"],
+                &["munio-api", "munio-api"],
                 true,
             ),
             Err("firewall-duplicate-reserved-planned-crate".to_owned())
@@ -1268,8 +1322,8 @@ mod tests {
             Ok(())
         );
         let stale_synthetic = make_metadata(
-            &[("munio-contracts", &[]), ("munio-store-pg", &[])],
-            &[("munio-contracts", &[]), ("munio-store-pg", &[])],
+            &[("munio-contracts", &[]), ("munio-api", &[])],
+            &[("munio-contracts", &[]), ("munio-api", &[])],
         );
         assert_eq!(
             validate_workspace_dependency_firewalls(&stale_synthetic),
@@ -3238,6 +3292,95 @@ mod tests {
     }
 
     #[test]
+    fn store_pg_enforces_external_allowlist_and_getrandom_features() {
+        for allowed in STORE_PG_ALLOWED_EXTERNAL_CRATES {
+            let ok_meta = format!(
+                "{{\"workspace_root\":\"/repo\",\"workspace_members\":[\"munio-store-pg#0.1.0\"],\"packages\":[{{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{{}},\"dependencies\":[{{\"name\":\"{allowed}\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}}]}},{{\"id\":\"{allowed}#1.0.0\",\"name\":\"{allowed}\",\"source\":\"{CRATES_IO_REGISTRY_SOURCE}\",\"features\":{{}},\"dependencies\":[]}}],\"resolve\":{{\"nodes\":[{{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"{allowed}#1.0.0\"],\"features\":[]}},{{\"id\":\"{allowed}#1.0.0\",\"dependencies\":[],\"features\":[]}}]}}}}"
+            );
+            assert_eq!(validate_graph_only(&ok_meta), Ok(()));
+        }
+
+        let disallowed_store_pg_ext = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"serde\",\"kind\":null,\"features\":[],\"uses_default_features\":true,\"optional\":false}]},",
+            "{\"id\":\"serde#1.0.0\",\"name\":\"serde\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"serde#1.0.0\"],\"features\":[]},",
+            "{\"id\":\"serde#1.0.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(disallowed_store_pg_ext),
+            Err("firewall-store-pg-disallowed-external-dep".to_owned())
+        );
+
+        let non_crates_io_store_pg_ext = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"getrandom\",\"kind\":null,\"features\":[],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"getrandom#0.4.4\",\"name\":\"getrandom\",\"source\":\"git+https://example.invalid/getrandom\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"getrandom#0.4.4\"],\"features\":[]},",
+            "{\"id\":\"getrandom#0.4.4\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(non_crates_io_store_pg_ext),
+            Err("firewall-store-pg-disallowed-external-dep".to_owned())
+        );
+
+        let disallowed_getrandom_features = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"getrandom\",\"kind\":null,\"features\":[\"std\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"getrandom#0.4.4\",\"name\":\"getrandom\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{\"std\":[]},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"getrandom#0.4.4\"],\"features\":[]},",
+            "{\"id\":\"getrandom#0.4.4\",\"dependencies\":[],\"features\":[\"std\"]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(disallowed_getrandom_features),
+            Err("firewall-disallowed-getrandom-features".to_owned())
+        );
+
+        let allowed_rustix_net = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"rustix\",\"kind\":null,\"features\":[\"net\",\"std\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}]},",
+            "{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]},",
+            "{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"alloc\",\"libc\",\"libc_errno\",\"net\",\"std\",\"use-libc\"]}",
+            "]}}"
+        );
+        assert_eq!(validate_graph_only(allowed_rustix_net), Ok(()));
+
+        for forbidden_feat in ["fs", "process", "system"] {
+            let bad_rustix = format!(
+                "{{\"workspace_root\":\"/repo\",\"workspace_members\":[\"munio-store-pg#0.1.0\"],\"packages\":[{{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{{}},\"dependencies\":[{{\"name\":\"rustix\",\"kind\":null,\"features\":[\"{forbidden_feat}\",\"use-libc\"],\"uses_default_features\":false,\"optional\":false}}]}},{{\"id\":\"rustix#1.1.6\",\"name\":\"rustix\",\"source\":\"{CRATES_IO_REGISTRY_SOURCE}\",\"features\":{{}},\"dependencies\":[]}}],\"resolve\":{{\"nodes\":[{{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[\"rustix#1.1.6\"],\"features\":[]}},{{\"id\":\"rustix#1.1.6\",\"dependencies\":[],\"features\":[\"{forbidden_feat}\",\"use-libc\"]}}]}}}}"
+            );
+            assert_eq!(
+                validate_graph_only(&bad_rustix),
+                Err("firewall-disallowed-rustix-features".to_owned())
+            );
+        }
+    }
+
+    #[test]
     fn agent_proto_firewall_enforces_pure_no_std_runtime_dependency_boundary() {
         let valid_agent_proto = make_metadata(
             &[
@@ -3487,6 +3630,54 @@ mod tests {
             Err("firewall-anchor-witness-gate-enabled-by-feature".to_owned())
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn extra_admitted_rustix_features_respects_per_crate_allowlist_and_dep_kind()
+    -> Result<(), String> {
+        let disallowed_meta = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},\"dependencies\":[",
+            "{\"name\":\"rustix\",\"kind\":\"dev\",\"features\":[\"net\"],\"uses_default_features\":false,\"optional\":false},",
+            "{\"name\":\"other-crate\",\"kind\":null,\"features\":[\"net\"],\"uses_default_features\":false,\"optional\":false},",
+            "{\"name\":\"rustix\",\"kind\":null,\"features\":[\"system\"],\"uses_default_features\":false,\"optional\":false}",
+            "]}",
+            "],\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        let disallowed_json = crate::evidence::parse_json_strict(disallowed_meta)?;
+        let graph = parse_cargo_metadata_graph(&disallowed_json)?;
+        let name_to_id: BTreeMap<&str, &str> =
+            graph.packages.iter().map(|p| (p.name, p.id)).collect();
+        let id_to_pkg: BTreeMap<&str, &MetadataPackage<'_>> =
+            graph.packages.iter().map(|p| (p.id, p)).collect();
+        assert!(extra_admitted_rustix_features(&name_to_id, &id_to_pkg).is_empty());
+
+        let admitted_meta = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-store-pg#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"name\":\"munio-store-pg\",\"source\":null,\"features\":{},\"dependencies\":[",
+            "{\"name\":\"rustix\",\"kind\":null,\"features\":[\"net\",\"system\"],\"uses_default_features\":false,\"optional\":false}",
+            "]}",
+            "],\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-store-pg#0.1.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        let admitted_json = crate::evidence::parse_json_strict(admitted_meta)?;
+        let graph_ok = parse_cargo_metadata_graph(&admitted_json)?;
+        let name_to_id_ok: BTreeMap<&str, &str> =
+            graph_ok.packages.iter().map(|p| (p.name, p.id)).collect();
+        let id_to_pkg_ok: BTreeMap<&str, &MetadataPackage<'_>> =
+            graph_ok.packages.iter().map(|p| (p.id, p)).collect();
+        assert_eq!(
+            extra_admitted_rustix_features(&name_to_id_ok, &id_to_pkg_ok),
+            BTreeSet::from(["net"])
+        );
         Ok(())
     }
 }

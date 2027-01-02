@@ -295,6 +295,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-store-pg"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "munio-contracts",
+ "munio-crypto",
+ "munio-kernel",
+ "munio-tenancy",
+ "rustix",
+]
+
+[[package]]
 name = "munio-support-profiles"
 version = "0.1.0"
 dependencies = [

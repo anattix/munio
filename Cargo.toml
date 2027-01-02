@@ -25,6 +25,7 @@ members = [
     "crates/munio-secrets",
     "crates/munio-selfservice",
     "crates/munio-store-local",
+    "crates/munio-store-pg",
     "crates/munio-support-profiles",
     "crates/munio-telemetry",
     "crates/munio-tenancy",

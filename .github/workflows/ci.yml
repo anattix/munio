@@ -720,8 +720,11 @@ jobs:
         run: |
           set -euo pipefail
           container_name="munio-pg-rls-${PG_VERSION}"
+          pg_run_dir="$(mktemp -d)"
+          mkdir -p "${pg_run_dir}/log" "${pg_run_dir}/tls" "${pg_run_dir}/tls-pub"
           cleanup() {
             docker rm -f "${container_name}" >/dev/null 2>&1 || true
+            sudo rm -rf "${pg_run_dir}" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
           pulled=0
@@ -738,16 +741,44 @@ jobs:
             echo "Failed to pull pinned PostgreSQL ${PG_VERSION} image after 3 attempts" >&2
             exit 1
           fi
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj "/CN=munio-test-ca" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout "${pg_run_dir}/tls/ca.key" -out "${pg_run_dir}/tls-pub/ca.crt"
+          openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "${pg_run_dir}/tls/server.key" -out "${pg_run_dir}/tls/server.csr"
+          printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "${pg_run_dir}/tls/server.ext"
+          openssl x509 -req -in "${pg_run_dir}/tls/server.csr" -CA "${pg_run_dir}/tls-pub/ca.crt" -CAkey "${pg_run_dir}/tls/ca.key" -CAcreateserial -CAserial "${pg_run_dir}/tls/ca.srl" -out "${pg_run_dir}/tls-pub/server.crt" -days 1 -sha256 -extfile "${pg_run_dir}/tls/server.ext"
+          openssl x509 -in "${pg_run_dir}/tls-pub/server.crt" -outform DER -out "${pg_run_dir}/tls-pub/server.der"
+          rm -f "${pg_run_dir}/tls/ca.key" "${pg_run_dir}/tls/server.csr" "${pg_run_dir}/tls/server.ext" "${pg_run_dir}/tls/ca.srl"
+          chmod 0755 "${pg_run_dir}" "${pg_run_dir}/log" "${pg_run_dir}/tls-pub"
+          chmod 0700 "${pg_run_dir}/tls"
+          chmod 0644 "${pg_run_dir}/tls-pub/ca.crt" "${pg_run_dir}/tls-pub/server.crt" "${pg_run_dir}/tls-pub/server.der"
+          chmod 0600 "${pg_run_dir}/tls/server.key"
+          docker run --rm --entrypoint id "${PG_IMAGE}" -u postgres > "${pg_run_dir}/pg_uid"
+          docker run --rm --entrypoint id "${PG_IMAGE}" -g postgres > "${pg_run_dir}/pg_gid"
+          pg_uid="$(cat "${pg_run_dir}/pg_uid")"
+          pg_gid="$(cat "${pg_run_dir}/pg_gid")"
+          rm -f "${pg_run_dir}/pg_uid" "${pg_run_dir}/pg_gid"
+          sudo chown -R "${pg_uid}:${pg_gid}" "${pg_run_dir}"
           docker run --rm -d \
             --name "${container_name}" \
             -p 127.0.0.1:5432:5432 \
+            -v "${pg_run_dir}:/var/run/postgresql" \
             -e POSTGRES_HOST_AUTH_METHOD=trust \
             -e POSTGRES_USER="${MUNIO_TEST_PG_USER}" \
             -e POSTGRES_DB="${MUNIO_TEST_PG_DB}" \
-            "${PG_IMAGE}"
+            "${PG_IMAGE}" \
+            postgres \
+              -c logging_collector=on \
+              -c log_destination=jsonlog \
+              -c log_directory=/var/run/postgresql/log \
+              -c log_filename=pg.log \
+              -c log_file_mode=0644 \
+              -c password_encryption=scram-sha-256 \
+              -c ssl=on \
+              -c ssl_cert_file=/var/run/postgresql/tls-pub/server.crt \
+              -c ssl_key_file=/var/run/postgresql/tls/server.key \
+              -c ssl_min_protocol_version=TLSv1.3
           ready=0
           for _ in $(seq 1 60); do
-            if docker exec "${container_name}" pg_isready -U "${MUNIO_TEST_PG_USER}" -d "${MUNIO_TEST_PG_DB}" >/dev/null 2>&1; then
+            if docker exec "${container_name}" psql -h 127.0.0.1 -U "${MUNIO_TEST_PG_USER}" -d "${MUNIO_TEST_PG_DB}" -At -c "SELECT 1;" >/dev/null 2>&1; then
               ready=1
               break
             fi
@@ -760,6 +791,29 @@ jobs:
           fi
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture
           cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture
+          docker exec "${container_name}" sh -eu -c '
+            hba="$(psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "SHOW hba_file;")"
+            tmp="$(mktemp)"
+            {
+              printf "local all postgres trust\n"
+              printf "local %s all scram-sha-256\n" "$POSTGRES_DB"
+              printf "hostssl %s all all scram-sha-256\n" "$POSTGRES_DB"
+              printf "hostnossl all all all reject\n"
+            } > "$tmp"
+            cat "$tmp" > "$hba"
+            rm -f "$tmp"
+            psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_reload_conf();" >/dev/null
+          '
+          # The official PostgreSQL entrypoint widens /var/run/postgresql to 0775 at boot;
+          # restore non-group-writable 0755 custody before enforcing ancestor-directory checks.
+          sudo chmod 0755 "${pg_run_dir}"
+          MUNIO_TEST_PG_SOCKET="${pg_run_dir}/.s.PGSQL.5432" \
+          MUNIO_TEST_PG_EXPECTED_UID="${pg_uid}" \
+          MUNIO_TEST_PG_LOG_PATH="${pg_run_dir}/log/pg.json" \
+          MUNIO_TEST_PG_TLS_ADDR="127.0.0.1:5432" \
+          MUNIO_TEST_PG_TLS_CA_PATH="${pg_run_dir}/tls-pub/ca.crt" \
+          MUNIO_TEST_PG_TLS_SERVER_DER_PATH="${pg_run_dir}/tls-pub/server.der" \
+          cargo test -p munio-store-pg --test pg_store_lifecycle --locked -- --ignored --nocapture
 
   postgres-rls-conformance:
     name: PostgreSQL RLS Conformance
