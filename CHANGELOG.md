@@ -5,6 +5,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ## [Unreleased]
 
+### Fixed
+- **Scoped mutation shard scaling (`xtask`):**
+  - Scaled `MutationMode::Scoped` shard counts in `cargo xtask verify-mutants --plan` to at most
+    `MAX_SCOPED_TARGETS_PER_SHARD = 2` declared target files per shard (clamped to
+    `[pr_shards, full_shards]`) so pull requests touching foundational crates with wide
+    reverse-dependency closures stay well inside the per-shard CI wall-clock budget.
+
 ### Documentation
 - **Manual recovery from committed freshness-anchor log corruption (`docs/decisions/0001-topology.md`):**
   Documented the fail-closed manual recovery procedure distinguishing unterminated torn-tail

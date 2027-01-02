@@ -398,8 +398,23 @@ fn closure_contains_xtask(closure: &BTreeSet<String>) -> bool {
     closure.iter().any(|pkg| matches_dir_prefix(pkg, "xtask"))
 }
 
+/// Maximum declared mutation target files assigned per shard in `Scoped` mode before scaling
+/// shard count above `pr_shards` (bounded by `full_shards`), keeping per-shard CI runtime inside
+/// the 120-minute job timeout when a foundational crate has a wide reverse-dependency closure.
+pub(crate) const MAX_SCOPED_TARGETS_PER_SHARD: usize = 2;
+
 fn exceeds_scoped_target_threshold(scoped_count: usize, total_count: usize) -> bool {
     scoped_count > total_count / 2
+}
+
+pub(crate) fn select_scoped_shard_count(
+    scoped_target_count: usize,
+    pr_shards: u32,
+    full_shards: u32,
+) -> u32 {
+    let scaled = u32::try_from(scoped_target_count.div_ceil(MAX_SCOPED_TARGETS_PER_SHARD))
+        .unwrap_or(full_shards);
+    scaled.clamp(pr_shards, full_shards)
 }
 
 fn select_targets_for_packages(
@@ -774,7 +789,8 @@ fn build_signed_plan(
 ///   build, and target-specific workspace edges). Any metadata error, `xtask` inclusion in the
 ///   closure, empty target set for changed packages, or closure exceeding 50% of declared
 ///   workspace targets fails closed to a full-workspace sweep; otherwise selects `Scoped` mode in
-///   canonical `declared_targets` order across `pr_shards`.
+///   canonical `declared_targets` order with shard count scaled to at most
+///   [`MAX_SCOPED_TARGETS_PER_SHARD`] targets per shard (clamped to `[pr_shards, full_shards]`).
 /// - Diagnostics are purely observational and never influence the canonical plan or its digest.
 pub(crate) fn plan_mutations_with_diagnostics(
     git: &dyn GitRunner,
@@ -786,7 +802,7 @@ pub(crate) fn plan_mutations_with_diagnostics(
     full_shards: u32,
 ) -> Result<(MutationPlan, MutationPlanDiagnostics), String> {
     validate_declared_targets(declared_targets, package_roots)?;
-    let pr_shard_specs = build_shard_specs(pr_shards)?;
+    let _ = build_shard_specs(pr_shards)?;
     let full_shard_specs = build_shard_specs(full_shards)?;
     if pr_shards > full_shards {
         return Err("invalid-shard-count".to_owned());
@@ -941,11 +957,14 @@ pub(crate) fn plan_mutations_with_diagnostics(
         );
     }
 
+    let scoped_shards =
+        select_scoped_shard_count(classification.closure_target_count, pr_shards, full_shards);
+    let scoped_shard_specs = build_shard_specs(scoped_shards)?;
     classification.finish(
         MutationMode::Scoped,
         "target-files-scoped",
         scoped_targets,
-        pr_shard_specs,
+        scoped_shard_specs,
         None,
     )
 }
@@ -1909,6 +1928,19 @@ mod tests {
         assert!(exceeds_scoped_target_threshold(4, 6));
         assert!(exceeds_scoped_target_threshold(usize::MAX, usize::MAX));
 
+        // Scoped shard scaling boundary checks (at most MAX_SCOPED_TARGETS_PER_SHARD per shard,
+        // clamped to [pr_shards, full_shards]).
+        assert_eq!(select_scoped_shard_count(0, 8, 64), 8);
+        assert_eq!(select_scoped_shard_count(1, 8, 64), 8);
+        assert_eq!(select_scoped_shard_count(16, 8, 64), 8);
+        assert_eq!(select_scoped_shard_count(17, 8, 64), 9);
+        assert_eq!(select_scoped_shard_count(66, 8, 64), 33);
+        assert_eq!(select_scoped_shard_count(128, 8, 64), 64);
+        assert_eq!(select_scoped_shard_count(129, 8, 64), 64);
+        assert_eq!(select_scoped_shard_count(usize::MAX, 8, 64), 64);
+        assert_eq!(select_scoped_shard_count(4, 2, 4), 2);
+        assert_eq!(select_scoped_shard_count(5, 2, 4), 3);
+
         // Invalid package_roots fail closed.
         assert_eq!(
             parse_workspace_reverse_dependencies(&unix_meta, &[]),
@@ -2457,6 +2489,27 @@ members = [
                     "crates/leaf/src/b.rs",
                 ])
             );
+            assert_eq!(plan.shards, vec_s(&["0/2", "1/2"]));
+            assert_eq!(validate_plan_digest(&plan.plan_digest), Ok(()));
+        }
+
+        // Wide scoped closure scales shard count proportionally above pr_shards (clamped by
+        // full_shards): 4 targets with pr_shards=1, full_shards=4 -> ceil(4/2) = 2 shards;
+        // 6 targets in a 12-target workspace with pr_shards=1, full_shards=4 -> ceil(6/2) = 3.
+        let wide_scaled_plan = plan_only(
+            &mid_test_git,
+            Some("origin/main"),
+            &targets,
+            &packages,
+            meta,
+            1,
+            4,
+        );
+        assert!(wide_scaled_plan.is_ok());
+        if let Ok(plan) = wide_scaled_plan {
+            assert_eq!(plan.mode, MutationMode::Scoped);
+            assert_eq!(plan.reason, "target-files-scoped");
+            assert_eq!(plan.targets.len(), 4);
             assert_eq!(plan.shards, vec_s(&["0/2", "1/2"]));
             assert_eq!(validate_plan_digest(&plan.plan_digest), Ok(()));
         }
