@@ -896,7 +896,12 @@ fn is_process_alive(pid: &str) -> Result<bool, String> {
 #[cfg(unix)]
 const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/cli.rs",
-    "xtask/src/docs_status.rs",
+    "xtask/src/docs_status/mod.rs",
+    "xtask/src/docs_status/registry.rs",
+    "xtask/src/docs_status/evidence.rs",
+    "xtask/src/docs_status/render.rs",
+    "xtask/src/docs_status/markdown.rs",
+    "xtask/src/docs_status/links.rs",
     "xtask/src/policy/mod.rs",
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/matrix.rs",
@@ -13769,12 +13774,31 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
         ]),
         Err("changelog-transition-missing".to_owned())
     );
+    // Incidental prose mentioning the package and maturity tokens fails closed.
     let changelog_path = seed.join("CHANGELOG.md");
     let orig_changelog =
         fs::read_to_string(&changelog_path).map_err(|e| format!("read CHANGELOG: {e}"))?;
+    let incidental_changelog = orig_changelog.replacen(
+        "## [Unreleased]\n",
+        "## [Unreleased]\n\n### Changed\n- Documented `munio-contracts` tests covering `experimental` vs `unassessed` labels.\n",
+        1,
+    );
+    fs::write(&changelog_path, &incidental_changelog)
+        .map_err(|e| format!("write incidental CHANGELOG: {e}"))?;
+    assert_eq!(
+        run_docs_status_clean_env(&[
+            "--root",
+            seed_str,
+            "--check",
+            "--maturity-base",
+            "base-crates.toml",
+        ]),
+        Err("changelog-transition-missing".to_owned())
+    );
+    // Structured transition record satisfies `--maturity-base`.
     let noted_changelog = orig_changelog.replacen(
         "## [Unreleased]\n",
-        "## [Unreleased]\n\n### Changed\n- Reclassified `munio-contracts` maturity from `experimental` to `unassessed`.\n",
+        "## [Unreleased]\n\n### Changed\n- `munio-contracts` maturity: `experimental` -> `unassessed` (reclassified before initial release)\n",
         1,
     );
     fs::write(&changelog_path, &noted_changelog)
@@ -13918,8 +13942,9 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
         Err("doc-link-broken".to_owned())
     );
 
-    // Character references in headings & destinations plus percent-encoded local paths/fragments
-    // pass both `docs-status --check` and `policy-check` alongside their literal controls.
+    // Supported community-doc Markdown subset: literal UTF-8 headings, HTML comments (block &
+    // inline ignored), and percent-encoded local paths/fragments pass both `docs-status --check`
+    // and `policy-check`.
     let docs_dir = seed.join("docs");
     fs::create_dir_all(docs_dir.join("nested")).map_err(|e| format!("mkdir docs/nested: {e}"))?;
     let space_doc = docs_dir.join("my guide.md");
@@ -13932,28 +13957,67 @@ fn docs_status_check_write_and_policy_check_enforce_all_contract_rules() -> Resu
     fs::write(&pct_doc, "# Percent\n").map_err(|e| format!("write 100%.md: {e}"))?;
     fs::write(&entity_doc, "# Entity\n").map_err(|e| format!("write entity&note.md: {e}"))?;
 
-    let gfm_links_doc = concat!(
+    let supported_links_doc = concat!(
         "# Support\n\n",
-        "## Install &amp; Configure\n\n",
-        "## Caf&#233;\n\n",
-        "## Caf&#xE9;\n\n",
-        "- [amp-ref](#install--configure)\n",
-        "- [cafe-dec](#café)\n",
-        "- [cafe-hex-pct](#caf%C3%A9-1)\n",
+        "<!--\n",
+        "## Hidden Comment Heading\n",
+        "[ignored](DOES_NOT_EXIST.md)\n",
+        "-->\n\n",
+        "## Install & Configure\n\n",
+        "## Café\n\n",
+        "## Café\n\n",
+        "Inline <!-- [ignored](NOPE.md) --> comment.\n\n",
+        "- [amp-lit](#install--configure)\n",
+        "- [cafe-lit](#café)\n",
+        "- [cafe-pct](#caf%C3%A9-1)\n",
         "- [space-pct](docs/my%20guide.md#caf%C3%A9)\n",
         "- [space-lit](<docs/my guide.md#café>)\n",
         "- [unicode-pct](docs/caf%C3%A9.md)\n",
         "- [unicode-lit](docs/café.md)\n",
         "- [pct-encoded](docs/100%25.md)\n",
-        "- [entity-inline](docs/entity&amp;note.md)\n",
-        "- [entity-ref][ent]\n",
         "- [entity-lit](docs/entity&note.md)\n",
-        "- [parent-relative](docs/nested/../my%20guide.md)\n\n",
-        "[ent]: docs/entity&amp;note.md\n",
+        "- [parent-relative](docs/nested/../my%20guide.md)\n",
     );
-    fs::write(&support_path, gfm_links_doc).map_err(|e| format!("write SUPPORT.md (GFM): {e}"))?;
+    fs::write(&support_path, supported_links_doc)
+        .map_err(|e| format!("write SUPPORT.md (supported): {e}"))?;
     run_docs_status_clean_env(&["--root", seed_str, "--check"])?;
     run_policy_check_clean_env(seed_str)?;
+
+    // Unsupported Markdown constructs fail closed with explicit `doc-markdown-unsupported:` codes
+    // across both `docs-status --check` and `policy-check`.
+    for (snippet, expected_err) in [
+        (
+            "# Support\n\n## Install &amp; Configure\n",
+            "doc-markdown-unsupported: html-char-ref",
+        ),
+        (
+            "# Support\n\n[ref][ent]\n\n[ent]: docs/café.md\n",
+            "doc-markdown-unsupported: reference-link-definition",
+        ),
+        (
+            "# Support\n\nSetext Heading\n--------------\n",
+            "doc-markdown-unsupported: setext-heading",
+        ),
+        (
+            "# Support\n\n<a href=\"docs/café.md\">raw</a>\n",
+            "doc-markdown-unsupported: raw-html",
+        ),
+        (
+            "# Support\n\n<!-- unclosed comment\n",
+            "doc-markdown-unsupported: unclosed-html-comment",
+        ),
+    ] {
+        fs::write(&support_path, snippet)
+            .map_err(|e| format!("write SUPPORT.md (unsupported): {e}"))?;
+        assert_eq!(
+            run_docs_status_clean_env(&["--root", seed_str, "--check"]),
+            Err(expected_err.to_owned())
+        );
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err(expected_err.to_owned())
+        );
+    }
 
     // Bare unescaped `%`, malformed percent escape, and encoded traversal escape fail closed via CLI.
     fs::write(&support_path, "# Support\n\nSee [bare](docs/100%.md).\n")

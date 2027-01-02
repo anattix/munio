@@ -176,3 +176,25 @@ matches the signed release tag without creating a chicken-and-egg drift failure:
    `HEAD`) and run `cargo xtask docs-status --check --require-release-evidence` as the post-tag
    release verification gate to confirm that the annotated tag exists in `HEAD` history and that
    `.github/workflows/release.yml` carries provenance attestation.
+
+## Crate Registry Transitions & Community Markdown Subset
+
+- **Structured `CHANGELOG.md` transition records (`governance/crates.toml`):** Whenever a pull
+  request changes a crate's `maturity` or `since` value, introduces a crate directly at `preview`
+  or `stable` maturity or with a released `since` version, or removes a crate from
+  `governance/crates.toml`, record each transition explicitly as a bullet (or semicolon-separated
+  segment within a bullet) under `## [Unreleased]` in `CHANGELOG.md` using one of these canonical
+  forms (each accepting an optional trailing `(...)` rationale):
+  - `` - `<package>` maturity: `<from>` -> `<to>` ``
+  - `` - `<package>` since: `<from>` -> `<to>` ``
+  - `` - `<package>` added maturity: `<to>` ``
+  - `` - `<package>` added since: `<to>` ``
+  - `` - `<package>` removed ``
+- **Supported community-doc Markdown subset (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`,
+  `GOVERNANCE.md`, `SUPPORT.md`):** The offline link and heading validator accepts ATX headings
+  (`#`..`######`), inline links and images (`[text](dest)` / `![alt](dest)` including `<...>`
+  destinations and optional titles), HTTP(S) autolinks (`<https://...>`), fenced/indented code
+  blocks, equal-length backtick code spans, HTML comments (`<!-- ... -->`, ignored), and standard
+  UTF-8 prose with backslash punctuation escapes. Setext headings, reference-style links/definitions,
+  raw HTML tags, HTML character references (`&amp;`, `&#...;`), and unclosed HTML comments fail
+  closed (`doc-markdown-unsupported: <construct>`).

@@ -34,10 +34,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     against the pull-request base revision), wired the pull-request maturity-transition check in
     `.github/workflows/ci.yml`, extended path confinement across policy configuration reads, and
     wired `policy-check` enforcement for workspace registry parity, generated block parity, atomic
-    permission-preserving `README.md` synchronization, maturity/removal/release-baseline changelog
-    records, relative and repository-feature link integrity across community docs, decision-record
-    inventory parity in `governance/inventory.toml`, and product-name isolation outside generated
-    blocks and code fences.
+    permission-preserving `README.md` synchronization, structured `[Unreleased]` changelog
+    transition records for maturity/removal/release-baseline changes, strict Markdown-subset
+    relative and repository-feature link integrity across community docs (ignoring HTML comments
+    and failing closed on unsupported constructs), decision-record inventory parity in
+    `governance/inventory.toml`, and product-name isolation outside generated blocks and code
+    fences.
 - **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
   and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
   - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,
