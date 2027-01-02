@@ -2631,18 +2631,20 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn percent_decode_utf8_once(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' {
-            let hi = decode_hex_nibble(*bytes.get(idx + 1)?)?;
-            let lo = decode_hex_nibble(*bytes.get(idx + 2)?)?;
+    let mut rest = input.as_bytes();
+    let mut decoded = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        if first == b'%' {
+            let [hi_b, lo_b, remaining @ ..] = tail else {
+                return None;
+            };
+            let hi = decode_hex_nibble(*hi_b)?;
+            let lo = decode_hex_nibble(*lo_b)?;
             decoded.push(hi * 16 + lo);
-            idx += 3;
+            rest = remaining;
         } else {
-            decoded.push(bytes[idx]);
-            idx += 1;
+            decoded.push(first);
+            rest = tail;
         }
     }
     String::from_utf8(decoded).ok()
