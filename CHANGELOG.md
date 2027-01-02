@@ -15,6 +15,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Public zeroizing-friendly Base64 decoder (`munio-evidence`):**
+  - Exposed `munio_evidence::base64::decode_standard_into` so callers decoding secret material can
+    write strict RFC 4648 standard Base64 directly into caller-owned zeroizing buffers without
+    intermediate `Vec<u8>` allocations, scrubbing any partially written prefix via
+    `munio_crypto::scrub::scrub_bytes` on every decode error path.
 - **Non-initializing read-only floor store open (`munio-store-local`):**
   - Added `LocalFloorStore::open_existing`, `LocalFloorStore::open_existing_with_limits`,
     `LocalFloorStore::open_existing_with_tenant_limits`, and `LocalFloorStore::is_read_only` so
