@@ -804,6 +804,9 @@ jobs:
             rm -f "$tmp"
             psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_reload_conf();" >/dev/null
           '
+          # The official PostgreSQL entrypoint widens /var/run/postgresql to 0775 at boot;
+          # restore non-group-writable 0755 custody before enforcing ancestor-directory checks.
+          sudo chmod 0755 "${pg_run_dir}"
           MUNIO_TEST_PG_SOCKET="${pg_run_dir}/.s.PGSQL.5432" \
           MUNIO_TEST_PG_EXPECTED_UID="${pg_uid}" \
           MUNIO_TEST_PG_LOG_PATH="${pg_run_dir}/log/pg.json" \
