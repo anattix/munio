@@ -208,6 +208,7 @@ impl LocalFloorStore {
                 max_tenants,
                 max_floor_generation_archives: DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
                 max_pending_generation_archives: DEFAULT_MAX_PENDING_GENERATION_ARCHIVES,
+                read_only: false,
                 pending_durability: Mutex::new(PendingDurability::default()),
                 floor_cache: Mutex::new(FloorJournalCache::default()),
             };
@@ -306,6 +307,7 @@ impl LocalFloorStore {
                 max_tenants,
                 max_floor_generation_archives: DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
                 max_pending_generation_archives: DEFAULT_MAX_PENDING_GENERATION_ARCHIVES,
+                read_only: false,
                 pending_durability: Mutex::new(PendingDurability::default()),
                 floor_cache: Mutex::new(FloorJournalCache::default()),
             };

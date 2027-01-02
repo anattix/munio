@@ -5255,3 +5255,299 @@ fn withdraw_exact_pending_intent_enforces_exact_match_and_archives_prior_journal
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn open_existing_fails_closed_with_zero_writes_on_missing_empty_wiped_and_wrong_kind()
+-> Result<(), LocalStoreError> {
+    // 1. Missing directory -> StoreNotFound, directory is NOT created.
+    let missing = temp_dir("floor-open-existing-missing");
+    assert!(!missing.exists());
+    assert!(matches!(
+        LocalFloorStore::open_existing(&missing),
+        Err(LocalStoreError::StoreNotFound)
+    ));
+    assert!(!missing.exists());
+
+    // 2. Empty/wiped existing directory -> StoreNotFound, zero files created.
+    let empty = temp_dir("floor-open-existing-empty");
+    crate::staging::test_create_dir_all_owner_only(&empty)?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&empty),
+        Err(LocalStoreError::StoreNotFound)
+    ));
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
+    let _ = fs::remove_dir_all(&empty);
+
+    // 3. Parent traversal (`..`) -> InvalidInput.
+    let traversal = missing.join("..").join("escaped");
+    assert!(matches!(
+        LocalFloorStore::open_existing(&traversal),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+
+    // 4. Wrong store kind (LocalStagingStore & DurableReceiptJournal) -> StoreKindMismatch.
+    let staging_dir = temp_dir("floor-open-existing-staging");
+    let _staging = LocalStagingStore::open(&staging_dir)?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&staging_dir),
+        Err(LocalStoreError::StoreKindMismatch {
+            expected: crate::staging::FLOOR_STORE_KIND,
+            ..
+        })
+    ));
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    let receipt_dir = temp_dir("floor-open-existing-receipt");
+    let _receipt = DurableReceiptJournal::open(&receipt_dir)?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&receipt_dir),
+        Err(LocalStoreError::StoreKindMismatch {
+            expected: crate::staging::FLOOR_STORE_KIND,
+            ..
+        })
+    ));
+    let _ = fs::remove_dir_all(&receipt_dir);
+
+    // 5. Forbidden layout entry without store-kind marker -> StoreKindMismatch, no `.munio.lock`.
+    let foreign_dir = temp_dir("floor-open-existing-foreign");
+    crate::staging::test_create_dir_all_owner_only(&foreign_dir)?;
+    fs::write(foreign_dir.join("receipts.journal"), b"")?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&foreign_dir),
+        Err(LocalStoreError::StoreKindMismatch {
+            expected: crate::staging::FLOOR_STORE_KIND,
+            ..
+        })
+    ));
+    assert!(!foreign_dir.join(".munio.lock").exists());
+    let _ = fs::remove_dir_all(&foreign_dir);
+
+    // 6. Missing `floors/` subdirectory inside initialized root -> StoreNotFound, `floors/` NOT created.
+    let no_floors = temp_dir("floor-open-existing-no-floors");
+    let _init = LocalFloorStore::open(&no_floors)?;
+    fs::remove_dir_all(no_floors.join("floors"))?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&no_floors),
+        Err(LocalStoreError::StoreNotFound)
+    ));
+    assert!(!no_floors.join("floors").exists());
+    let _ = fs::remove_dir_all(&no_floors);
+
+    // 7. Missing `.munio.lock` inside initialized root -> CorruptedRecord, `.munio.lock` NOT recreated.
+    let no_lock = temp_dir("floor-open-existing-no-lock");
+    let _init2 = LocalFloorStore::open(&no_lock)?;
+    fs::remove_file(no_lock.join(".munio.lock"))?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&no_lock),
+        Err(LocalStoreError::CorruptedRecord(_))
+    ));
+    assert!(!no_lock.join(".munio.lock").exists());
+    let _ = fs::remove_dir_all(&no_lock);
+
+    Ok(())
+}
+
+#[test]
+fn open_existing_reads_committed_state_preserves_orphans_and_forbids_mutations()
+-> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-open-existing-valid");
+    let tenant = sample_tenant("71")?;
+    let (p1, ack1, cp1) = make_pending_and_ack(&tenant, 1, 0x71);
+    {
+        let mut rw = LocalFloorStore::open(&dir)?;
+        assert!(!rw.is_read_only());
+        rw.record_pending_intent(&p1)?;
+        rw.commit_anchored_advance(&p1, &ack1, cp1.clone(), Some(&asserted_anchor(&cp1)?))?;
+    }
+
+    // Plant a valid orphan temp file in root and floors/; `open_existing` MUST NOT delete either.
+    let root_orphan = dir.join(".tmp.floors.journal.1234.1");
+    let floor_orphan = dir.join("floors").join(".tmp.orphan.1234.2");
+    fs::write(&root_orphan, b"orphan-root")?;
+    fs::write(&floor_orphan, b"orphan-floor")?;
+
+    // Two concurrent read-only handles succeed simultaneously (shared lock).
+    let mut ro1 = LocalFloorStore::open_existing(&dir)?;
+    let ro2 = LocalFloorStore::open_existing_with_limits(
+        &dir,
+        MAX_STAGED_FILE_BYTES,
+        DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+    )?;
+    let ro3 = LocalFloorStore::open_existing_with_tenant_limits(
+        &dir,
+        MAX_STAGED_FILE_BYTES,
+        DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+        4,
+    )?;
+    assert!(ro1.is_read_only());
+    assert!(ro1.clone().is_read_only());
+    assert_eq!(ro3.max_tenants(), 4);
+    assert_eq!(ro1.current_floor(&tenant)?, Some(cp1.clone()));
+    assert_eq!(ro2.current_floor(&tenant)?, Some(cp1.clone()));
+    assert_eq!(ro1.read_journal()?, vec![cp1.clone()]);
+    assert_eq!(ro1.journal_status()?.tenant_count, 1);
+    assert!(root_orphan.exists());
+    assert!(floor_orphan.exists());
+
+    // Every mutating operation fails closed with PermissionDenied on an `open_existing` handle.
+    let (p2, ack2, cp2) = make_pending_and_ack(&tenant, 2, 0x72);
+    assert!(matches!(
+        ro1.record_pending_intent(&p2),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.withdraw_pending_intent(&tenant, 2),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.withdraw_exact_pending_intent(&p2),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.commit_anchored_advance(&p2, &ack2, cp2.clone(), None),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.compact_floor_journal(),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.compact_if_needed(),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.prune_floor_generation_archives(1),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ro1.recover_pending(),
+        Err(LocalStoreError::PermissionDenied(_))
+    ));
+
+    // Invalid bounds fail closed before touching disk.
+    assert!(matches!(
+        LocalFloorStore::open_existing_with_limits(&dir, 0, 1),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        LocalFloorStore::open_existing_with_tenant_limits(&dir, MAX_STAGED_FILE_BYTES, 1, 0),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+
+    // Exclusive lock contention surfaces LockContended on `open_existing`.
+    let exclusive = crate::ExclusiveDirLock::acquire(&dir)?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&dir),
+        Err(LocalStoreError::LockContended)
+    ));
+    drop(exclusive);
+
+    // Unrecovered `commit.wal` fails closed WITHOUT mutating disk on both `open_existing` and
+    // subsequent read calls on an already-opened read-only handle.
+    let wal_entry = CommitWalEntry {
+        pending: p2,
+        anchor: None,
+    };
+    let wal_bytes = encode_wal(&wal_entry);
+    atomic_write_raw_unchecked(
+        &dir,
+        COMMIT_WAL_FILE,
+        wal_bytes.as_bytes(),
+        MAX_COMMIT_WAL_BYTES,
+    )?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&dir),
+        Err(LocalStoreError::CorruptedRecord(_))
+    ));
+    assert!(matches!(
+        ro1.current_floor(&tenant),
+        Err(LocalStoreError::CorruptedRecord(_))
+    ));
+    assert!(matches!(
+        ro1.read_journal(),
+        Err(LocalStoreError::CorruptedRecord(_))
+    ));
+    assert!(matches!(
+        ro1.journal_status(),
+        Err(LocalStoreError::CorruptedRecord(_))
+    ));
+    // Verify `commit.wal` and active floor were NOT mutated by any read-only call.
+    assert!(dir.join(COMMIT_WAL_FILE).exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("floors").join(floor_file_name(&tenant)))?,
+        encode_checkpoint(&cp1)
+    );
+
+    // Remove WAL and corrupt journal tail -> TornJournalTail without modifying journal.
+    fs::remove_file(dir.join(COMMIT_WAL_FILE))?;
+    let mut journal_bytes = fs::read(dir.join(FLOORS_JOURNAL_FILE))?;
+    journal_bytes.extend_from_slice(b"v1|partial-unterminated");
+    atomic_write_raw_unchecked(
+        &dir,
+        FLOORS_JOURNAL_FILE,
+        &journal_bytes,
+        MAX_STAGED_FILE_BYTES,
+    )?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&dir),
+        Err(LocalStoreError::TornJournalTail(_))
+    ));
+    assert_eq!(fs::read(dir.join(FLOORS_JOURNAL_FILE))?, journal_bytes);
+
+    // Removing `.munio.lock` after open causes subsequent read-only calls to fail closed
+    // without recreating `.munio.lock`.
+    fs::remove_file(dir.join(".munio.lock"))?;
+    assert!(matches!(
+        ro1.current_floor(&tenant),
+        Err(LocalStoreError::CorruptedRecord(_))
+    ));
+    assert!(!dir.join(".munio.lock").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn open_existing_rejects_symlinked_root_and_floors_subdir() -> Result<(), LocalStoreError> {
+    use std::os::unix::fs::symlink;
+
+    let real = temp_dir("floor-open-existing-sym-real");
+    let _init = LocalFloorStore::open(&real)?;
+    let link_root = temp_dir("floor-open-existing-sym-link");
+    symlink(&real, &link_root)?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&link_root),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+
+    // Replace `.munio.lock` with a symlink -> fails closed with InvalidInput.
+    let decoy_lock = temp_dir("floor-open-existing-sym-lock-target");
+    crate::staging::test_create_dir_all_owner_only(&decoy_lock)?;
+    let decoy_file = decoy_lock.join("decoy");
+    fs::write(&decoy_file, b"")?;
+    fs::remove_file(real.join(".munio.lock"))?;
+    symlink(&decoy_file, real.join(".munio.lock"))?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&real),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+    fs::remove_file(real.join(".munio.lock"))?;
+    let _reinit = LocalFloorStore::open(&real)?;
+
+    // Replace `floors/` with a symlink -> fails closed with InvalidInput.
+    let target_floors = temp_dir("floor-open-existing-sym-floors-target");
+    crate::staging::test_create_dir_all_owner_only(&target_floors)?;
+    fs::remove_dir_all(real.join("floors"))?;
+    symlink(&target_floors, real.join("floors"))?;
+    assert!(matches!(
+        LocalFloorStore::open_existing(&real),
+        Err(LocalStoreError::InvalidInput(_))
+    ));
+
+    let _ = fs::remove_file(&link_root);
+    let _ = fs::remove_dir_all(&decoy_lock);
+    let _ = fs::remove_dir_all(&target_floors);
+    let _ = fs::remove_dir_all(&real);
+    Ok(())
+}
