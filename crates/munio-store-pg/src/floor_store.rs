@@ -2327,6 +2327,74 @@ mod tests {
             Err(PgStoreError::TrustFloorRejected(_))
         ));
 
+        // Fenced anchored replay enforces strict `anchor_cp.epoch < fence.required_epoch`:
+        // below-fence epoch (4 < 5) fails closed while exact-fence (5 == 5) and above-fence
+        // (6 > 5) epochs succeed and clear the fence.
+        let fenced_at_5 = || QueryResult {
+            rows: vec![PgRow::new(vec![
+                Some("t".to_owned()),
+                Some("5".to_owned()),
+                Some("replay-required".to_owned()),
+                Some("5".to_owned()),
+            ])],
+            command_tag: "SELECT 1".to_owned(),
+        };
+        let mut floor_fenced_replay = PgMonotonicFloorStore::try_new(
+            MiniPgConn::with_results(
+                RuntimeRole::App,
+                vec![
+                    // sequence 4 < required_epoch 5 -> rejected before reading floor
+                    Ok(fenced_at_5()),
+                    // sequence 5 == required_epoch 5 -> admitted and clears fence
+                    Ok(fenced_at_5()),
+                    Ok(QueryResult::default()),
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![Some("5".to_owned())])],
+                        command_tag: "INSERT 0 1".to_owned(),
+                    }),
+                    Ok(QueryResult::default()),
+                    // sequence 6 > required_epoch 5 -> admitted and clears fence
+                    Ok(fenced_at_5()),
+                    Ok(QueryResult::default()),
+                    Ok(QueryResult {
+                        rows: vec![PgRow::new(vec![Some("6".to_owned())])],
+                        command_tag: "INSERT 0 1".to_owned(),
+                    }),
+                    Ok(QueryResult::default()),
+                ],
+            )?,
+            ctx.clone(),
+        )?;
+        let mk_replay = |seq: u64, byte: u8| {
+            let digest = Sha512Digest::from_bytes([byte; 64]);
+            let pending = PendingAdvance {
+                tenant_id: ctx.tenant_id().clone(),
+                trust_root_id: 1,
+                role_id: 1,
+                sequence: seq,
+                checkpoint_digest: digest,
+            };
+            let ack = AnchorAckState::asserted_verified(
+                munio_contracts::ports::AnchorAckRecord::asserted_verified(
+                    ctx.tenant_id().clone(),
+                    1,
+                    1,
+                    seq,
+                    digest,
+                ),
+            );
+            (pending, ack)
+        };
+        let (p4, a4) = mk_replay(4, 0x44);
+        assert!(matches!(
+            floor_fenced_replay.complete_anchored_replay(&p4, &a4),
+            Err(PgStoreError::TrustFloorRejected(_))
+        ));
+        let (p5, a5) = mk_replay(5, 0x55);
+        floor_fenced_replay.complete_anchored_replay(&p5, &a5)?;
+        let (p6, a6) = mk_replay(6, 0x66);
+        floor_fenced_replay.complete_anchored_replay(&p6, &a6)?;
+
         // InsertReceipt must return exactly 1 row with a positive allocated seq.
         let mut rcpt_seq_check = PgDurableReceiptStore::try_new(
             MiniPgConn::with_results(

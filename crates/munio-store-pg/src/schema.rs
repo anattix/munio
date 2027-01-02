@@ -5609,6 +5609,54 @@ mod tests {
                     && issues.iter().any(|i| i.contains("expected exactly 1 `munio.munio_guc_guard`"))
         ));
 
+        // Check 7 single-defect isolation: either `!tenant_exec_all` alone OR wrong
+        // `tenant_role_count` alone must trigger the missing-EXECUTE issue.
+        for (tenant_exec_all, tenant_role_count) in [
+            (
+                "f".to_owned(),
+                RuntimeRole::TENANT_RUNTIME_ROLES.len().to_string(),
+            ),
+            ("t".to_owned(), "2".to_owned()),
+        ] {
+            let single_defect_guard = crate::wire::QueryResult {
+                rows: vec![crate::wire::PgRow::new(vec![
+                    Some("text, text, bigint, text, text".to_owned()),
+                    Some("boolean".to_owned()),
+                    Some("f".to_owned()),
+                    Some("plpgsql".to_owned()),
+                    Some("search_path=pg_catalog, pg_temp".to_owned()),
+                    Some(MIGRATOR_ROLE_NAME.to_owned()),
+                    Some(render_guc_guard_body_sql()),
+                    Some("f".to_owned()),
+                    Some("f".to_owned()),
+                    Some(tenant_exec_all),
+                    Some(tenant_role_count),
+                ])],
+                command_tag: "SELECT 1".to_owned(),
+            };
+            let mut single_defect_conn = CatalogStubConn::with_catalog_responses(vec![
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(single_defect_guard),
+                Ok(crate::wire::QueryResult::default()),
+                Ok(crate::wire::QueryResult::default()),
+            ])?;
+            let single_defect_err =
+                verify_installed_catalog_with_targets(&mut single_defect_conn, &[], &[], &[]);
+            assert!(matches!(
+                single_defect_err,
+                Err(PgStoreError::CatalogVerificationFailed(ref issues))
+                    if issues.iter().any(|i| {
+                        i.contains(
+                            "not all canonical tenant runtime roles hold EXECUTE on `munio.munio_guc_guard`",
+                        )
+                    })
+            ));
+        }
+
         // Additional lexer, helper, and DDL admission fail-closed branches.
         assert_eq!(parse_dollar_tag("$_tag1$body"), Some("$_tag1$"));
         assert_eq!(parse_dollar_tag("$1"), None);
