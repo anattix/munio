@@ -2021,7 +2021,10 @@ mod tests {
                 );
             }
 
-            if Path::new("/bin/sh").is_file() {
+            if Path::new("/bin/sh").exists() {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+
                 struct AlwaysFailWriter;
                 impl io::Write for AlwaysFailWriter {
                     fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
@@ -2031,14 +2034,19 @@ mod tests {
                         Ok(())
                     }
                 }
-                let args: Vec<String> = vec![
-                    "anchor".to_owned(),
-                    "--approver-bin".to_owned(),
-                    "/bin/sh".to_owned(),
-                    "--".to_owned(),
-                    "-c".to_owned(),
-                    "printf out".to_owned(),
-                ];
+
+                let emit_out = dir.join("emit-out");
+                let mut f_out = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o700)
+                    .open(&emit_out)?;
+                f_out.write_all(b"#!/bin/sh\nprintf out\n")?;
+                drop(f_out);
+                let emit_out_s = emit_out.to_string_lossy().into_owned();
+
+                let args: Vec<String> =
+                    vec!["anchor".to_owned(), "--approver-bin".to_owned(), emit_out_s];
                 let mut fail_out = AlwaysFailWriter;
                 let mut err_buf = Vec::new();
                 let mut stdin: &[u8] = b"";
@@ -2052,14 +2060,18 @@ mod tests {
                     MunioExitCode::GeneralError
                 );
 
-                let args_err: Vec<String> = vec![
-                    "anchor".to_owned(),
-                    "--approver-bin".to_owned(),
-                    "/bin/sh".to_owned(),
-                    "--".to_owned(),
-                    "-c".to_owned(),
-                    "printf err >&2".to_owned(),
-                ];
+                let emit_err = dir.join("emit-err");
+                let mut f_err = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o700)
+                    .open(&emit_err)?;
+                f_err.write_all(b"#!/bin/sh\nprintf err >&2\n")?;
+                drop(f_err);
+                let emit_err_s = emit_err.to_string_lossy().into_owned();
+
+                let args_err: Vec<String> =
+                    vec!["anchor".to_owned(), "--approver-bin".to_owned(), emit_err_s];
                 let mut out_buf = Vec::new();
                 let mut fail_err = AlwaysFailWriter;
                 let mut stdin2: &[u8] = b"";
