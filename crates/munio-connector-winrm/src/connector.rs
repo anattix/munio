@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::is_canonical_identifier;
 use munio_contracts::mcj1::{self, JsonValue};
-use munio_crypto::digest::try_sha256;
+use munio_crypto::kdf::HmacSha256Key;
 use munio_custody::secret::{SecretBytes, SecretVec, scrub_bytes};
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
@@ -74,6 +74,10 @@ pub const MAX_ORPHANED_SHELL_RECORDS: usize = 64;
 /// Default conservative clock-uncertainty margin in seconds applied when enforcing
 /// [`BoundCredential`] validity windows.
 pub const DEFAULT_CLOCK_UNCERTAINTY_SECS: u64 = 0;
+
+/// Domain-separation prefix for keyed RFC 2104 `HMAC-SHA-256` WinRM/PSRP identifier and
+/// invocation-nonce derivations.
+const WINRM_DERIVE_CONTEXT_PREFIX: &[u8] = b"munio.winrm.derive.v1\0";
 
 /// Maximum configurable clock-uncertainty margin in seconds (`5` minutes).
 pub const MAX_CLOCK_UNCERTAINTY_SECS: u64 = 300;
@@ -787,8 +791,41 @@ impl<T, A, C> WinRmConnector<T, A, C> {
         }
     }
 
-    /// Derive a 16-byte `.NET` / `[MS-DTYP]` mixed-endian RFC 4122 v4 GUID by hashing
-    /// `nonce_seed || instance_entropy || domain || counter_a || counter_b`.
+    /// Compute a 32-byte RFC 2104 `HMAC-SHA-256` value keyed by `nonce_seed || instance_entropy`
+    /// over the explicitly domain-separated, length-framed message
+    /// `WINRM_DERIVE_CONTEXT_PREFIX || u32_be(domain.len()) || domain || counter_a || counter_b`.
+    fn derive_hmac_sha256(
+        &self,
+        domain: &[u8],
+        counter_a: u64,
+        counter_b: u64,
+    ) -> Result<[u8; 32], WinRmError> {
+        let domain_len = u32::try_from(domain.len())
+            .map_err(|_| WinRmError::Psrp("derivation domain exceeds u32 length"))?
+            .to_be_bytes();
+        let mut key_material = [0u8; 64];
+        key_material[..32].copy_from_slice(self.config.nonce_seed.as_bytes());
+        key_material[32..].copy_from_slice(self.instance_entropy.as_bytes());
+        let hmac_res = HmacSha256Key::try_new(&key_material);
+        scrub_bytes(&mut key_material);
+        let hmac = hmac_res.map_err(|_| WinRmError::Psrp("failed to initialize winrm hmac key"))?;
+        let mut digest = [0u8; 32];
+        hmac.mac_parts_into(
+            &[
+                WINRM_DERIVE_CONTEXT_PREFIX,
+                &domain_len,
+                domain,
+                &counter_a.to_be_bytes(),
+                &counter_b.to_be_bytes(),
+            ],
+            &mut digest,
+        )
+        .map_err(|_| WinRmError::Psrp("failed to compute winrm hmac derivation"))?;
+        Ok(digest)
+    }
+
+    /// Derive a 16-byte `.NET` / `[MS-DTYP]` mixed-endian RFC 4122 v4 GUID using
+    /// [`Self::derive_hmac_sha256`].
     ///
     /// Because `.NET` `Guid.ToByteArray()` encodes `Data3` (`bytes[6..8]`) in little-endian order,
     /// the RFC 4122 version nibble (`4`) is placed in the high nibble of `out[7]`, while the
@@ -799,18 +836,10 @@ impl<T, A, C> WinRmConnector<T, A, C> {
         counter_a: u64,
         counter_b: u64,
     ) -> Result<[u8; 16], WinRmError> {
-        let mut preimage = Vec::with_capacity(64 + domain.len() + 16);
-        preimage.extend_from_slice(self.config.nonce_seed.as_bytes());
-        preimage.extend_from_slice(self.instance_entropy.as_bytes());
-        preimage.extend_from_slice(domain);
-        preimage.extend_from_slice(&counter_a.to_be_bytes());
-        preimage.extend_from_slice(&counter_b.to_be_bytes());
-        let digest_res = try_sha256(&preimage);
-        scrub_bytes(&mut preimage);
-        let digest =
-            digest_res.map_err(|_| WinRmError::Psrp("failed to derive deterministic psrp guid"))?;
+        let mut digest = self.derive_hmac_sha256(domain, counter_a, counter_b)?;
         let mut out = [0u8; 16];
-        out.copy_from_slice(&digest.as_bytes()[..16]);
+        out.copy_from_slice(&digest[..16]);
+        scrub_bytes(&mut digest);
         // .NET mixed-endian Data3 is bytes[6..8] LE -> version nibble is high nibble of out[7].
         out[7] = (out[7] & 0x0F) + 0x40;
         out[8] = (out[8] & 0x3F) + 0x80;
@@ -819,21 +848,13 @@ impl<T, A, C> WinRmConnector<T, A, C> {
 
     fn derive_invocation_nonce(&self, session_id: u64, seq: u64) -> Result<String, WinRmError> {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut preimage = Vec::with_capacity(64 + 20 + 16);
-        preimage.extend_from_slice(self.config.nonce_seed.as_bytes());
-        preimage.extend_from_slice(self.instance_entropy.as_bytes());
-        preimage.extend_from_slice(b"munio-psrp-inv-nonce");
-        preimage.extend_from_slice(&session_id.to_be_bytes());
-        preimage.extend_from_slice(&seq.to_be_bytes());
-        let digest_res = try_sha256(&preimage);
-        scrub_bytes(&mut preimage);
-        let digest = digest_res
-            .map_err(|_| WinRmError::Psrp("failed to derive deterministic invocation nonce"))?;
+        let mut digest = self.derive_hmac_sha256(b"munio-psrp-inv-nonce", session_id, seq)?;
         let mut hex = String::with_capacity(64);
-        for &b in digest.as_bytes() {
+        for &b in &digest {
             hex.push(char::from(HEX[usize::from(b >> 4)]));
             hex.push(char::from(HEX[usize::from(b & 0x0F)]));
         }
+        scrub_bytes(&mut digest);
         Ok(hex)
     }
 }

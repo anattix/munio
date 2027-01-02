@@ -1245,23 +1245,36 @@ fn derive_guid_mixed_endian_v4_entropy_and_http500_soap_fault()
         conn_b.derive_guid(b"munio-test", 1, 0)?
     );
 
-    // 2. Verify .NET mixed-endian RFC 4122 v4 bit placement (out[7] version, out[8] variant).
+    // 2. Verify keyed HMAC-SHA-256 KAT, .NET mixed-endian RFC 4122 v4 bit placement,
+    //    and pairwise disjointness across all five production derivation domains.
     let mut saw_upper_7_nonzero = false;
     let mut saw_lower_7_nonzero = false;
     let mut saw_upper_8_nonzero = false;
     let mut saw_lower_8_nonzero = false;
+    let mut key_material = [0u8; 64];
+    key_material[..32].copy_from_slice(&[0x37; 32]);
+    key_material[32..].copy_from_slice(conn_a.instance_entropy.as_bytes());
+    let expected_hmac = munio_crypto::kdf::HmacSha256Key::try_new(&key_material)?;
+    let test_domain = b"munio-test";
+    let test_domain_len = u32::try_from(test_domain.len())?.to_be_bytes();
     for c in 0u64..32 {
-        let g = conn_a.derive_guid(b"munio-test", 1, c)?;
-        let mut pre = Vec::new();
-        pre.extend_from_slice(&[0x37; 32]);
-        pre.extend_from_slice(conn_a.instance_entropy.as_bytes());
-        pre.extend_from_slice(b"munio-test");
-        pre.extend_from_slice(&1u64.to_be_bytes());
-        pre.extend_from_slice(&c.to_be_bytes());
-        let raw = try_sha256(&pre)?;
-        let raw_b = raw.as_bytes();
-        assert_eq!(g[7], (raw_b[7] & 0x0F) | 0x40);
-        assert_eq!(g[8], (raw_b[8] & 0x3F) | 0x80);
+        let g = conn_a.derive_guid(test_domain, 1, c)?;
+        let mut raw_b = [0u8; 32];
+        expected_hmac.mac_parts_into(
+            &[
+                WINRM_DERIVE_CONTEXT_PREFIX,
+                &test_domain_len,
+                test_domain,
+                &1u64.to_be_bytes(),
+                &c.to_be_bytes(),
+            ],
+            &mut raw_b,
+        )?;
+        let mut expected_guid = [0u8; 16];
+        expected_guid.copy_from_slice(&raw_b[..16]);
+        expected_guid[7] = (expected_guid[7] & 0x0F) | 0x40;
+        expected_guid[8] = (expected_guid[8] & 0x3F) | 0x80;
+        assert_eq!(g, expected_guid);
         let formatted = format_dotnet_guid_upper(&g);
         assert_eq!(formatted.as_bytes()[14], b'4');
         assert!(matches!(
@@ -1275,6 +1288,56 @@ fn derive_guid_mixed_endian_v4_entropy_and_http500_soap_fault()
     }
     assert!(
         saw_upper_7_nonzero && saw_lower_7_nonzero && saw_upper_8_nonzero && saw_lower_8_nonzero
+    );
+
+    // Exact KAT for derive_invocation_nonce and pairwise disjointness across all five domains.
+    let inv_nonce = conn_a.derive_invocation_nonce(7, 11)?;
+    let mut expected_inv_raw = [0u8; 32];
+    let inv_domain = b"munio-psrp-inv-nonce";
+    let inv_domain_len = u32::try_from(inv_domain.len())?.to_be_bytes();
+    expected_hmac.mac_parts_into(
+        &[
+            WINRM_DERIVE_CONTEXT_PREFIX,
+            &inv_domain_len,
+            inv_domain,
+            &7u64.to_be_bytes(),
+            &11u64.to_be_bytes(),
+        ],
+        &mut expected_inv_raw,
+    )?;
+    let mut expected_inv_hex = String::with_capacity(64);
+    for b in expected_inv_raw {
+        use std::fmt::Write as _;
+        let _ = write!(expected_inv_hex, "{b:02x}");
+    }
+    assert_eq!(inv_nonce, expected_inv_hex);
+
+    let all_five_domains: [&[u8]; 5] = [
+        b"munio-psrp-rpid",
+        b"munio-psrp-pid",
+        b"munio-wsman-mid",
+        b"munio-wsman-del",
+        b"munio-psrp-inv-nonce",
+    ];
+    let mut raw_outputs = std::collections::BTreeSet::new();
+    let mut guid_outputs = std::collections::BTreeSet::new();
+    for domain in all_five_domains {
+        assert!(raw_outputs.insert(conn_a.derive_hmac_sha256(domain, 7, 11)?));
+        assert!(guid_outputs.insert(conn_a.derive_guid(domain, 7, 11)?));
+    }
+    assert_eq!(raw_outputs.len(), 5);
+    assert_eq!(guid_outputs.len(), 5);
+    assert_ne!(
+        conn_a.derive_hmac_sha256(b"munio-wsman", 7, 11)?,
+        conn_a.derive_hmac_sha256(b"munio-wsman-mid", 7, 11)?
+    );
+    assert_ne!(
+        conn_a.derive_hmac_sha256(b"munio-wsman-mid", 7, 11)?,
+        conn_a.derive_hmac_sha256(b"munio-wsman-mid", 8, 11)?
+    );
+    assert_ne!(
+        conn_a.derive_hmac_sha256(b"munio-wsman-mid", 7, 11)?,
+        conn_a.derive_hmac_sha256(b"munio-wsman-mid", 7, 12)?
     );
 
     // 3. HTTP 500 with SOAP Fault surfaces WinRmError::SoapFault; empty body returns WsMan
