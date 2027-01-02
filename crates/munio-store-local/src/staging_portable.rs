@@ -506,6 +506,29 @@ fn open_existing_lock_file(lock_path: &Path, lmeta: &Metadata) -> Result<File, L
     Ok(file)
 }
 
+pub(crate) fn open_existing_readonly_lock_file_portable(
+    lock_path: &Path,
+) -> Result<File, LocalStoreError> {
+    let lmeta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LocalStoreError::CorruptedRecord(
+                "existing store is missing .munio.lock",
+            ));
+        }
+        Err(err) => return Err(LocalStoreError::Io(err)),
+    };
+    check_plain_regular_file(&lmeta)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    let file = apply_safe_open_flags(&mut open_opts)
+        .open(lock_path)
+        .map_err(map_open_error)?;
+    let fmeta = file.metadata()?;
+    verify_same_regular_file(&lmeta, &fmeta)?;
+    Ok(file)
+}
+
 pub(crate) fn handle_lock_create_error(
     lock_path: &Path,
     err: std::io::Error,

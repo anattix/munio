@@ -157,6 +157,7 @@ impl LocalFloorStore {
                 return self.compute_journal_status_locked();
             }
         }
+        self.fail_if_read_only_wal_present()?;
         let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         self.compute_journal_status_locked()
