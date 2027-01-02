@@ -8,7 +8,6 @@ use super::rust_lexer::{
     RustToken, next_rust_token, next_rust_token_for_edition, parse_plain_rust_string_literal,
     skip_balanced_rust_group, skip_rust_ws_and_comments, strip_rust_bom_and_shebang,
 };
-use super::{extract_toml_array, unquote_toml_string};
 
 pub(super) const CUSTODY_SEAL_GATE_CRATE: &str = "munio-contracts";
 pub(super) const CUSTODY_SEAL_GATE_FEATURE: &str = "custody-seal-gate";
@@ -20,26 +19,22 @@ fn parse_custody_seal_crate_list(
     missing_err: &str,
     invalid_err: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let array_body = extract_toml_array(gates_toml, "gates.custody_seal_gate", key)
-        .map_err(|_| invalid_err.to_owned())?
+    let doc =
+        crate::toml_doc::parse_toml_document(gates_toml).map_err(|_| invalid_err.to_owned())?;
+    let table = crate::toml_doc::lookup_toml_table(&doc, "gates.custody_seal_gate")
+        .map_err(|()| invalid_err.to_owned())?
         .ok_or_else(|| missing_err.to_owned())?;
-    let trimmed = array_body.trim();
-    if trimmed.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let mut raw_items: Vec<&str> = trimmed.split(',').collect();
-    if raw_items.last().is_some_and(|tail| tail.trim().is_empty()) {
-        raw_items.pop();
-    }
+    let raw_items = crate::toml_doc::toml_table_string_array(table, key)
+        .map_err(|()| invalid_err.to_owned())?
+        .ok_or_else(|| missing_err.to_owned())?;
     let mut allowed = BTreeSet::new();
-    for item in raw_items {
-        let name = unquote_toml_string(item.trim()).ok_or_else(|| invalid_err.to_owned())?;
+    for name in raw_items {
         if name.is_empty()
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             || name == CUSTODY_SEAL_GATE_CRATE
-            || !allowed.insert(name.to_owned())
+            || !allowed.insert(name)
         {
             return Err(invalid_err.to_owned());
         }
@@ -3451,7 +3446,22 @@ mod tests {
             validate_custody_seal_gate_allowlist("[gates.other]\n", &clean_meta),
             Err("missing-custody-seal-gate-policy".to_owned())
         );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(
+                "[gates.other]\nnote = \"\"\"\n[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\"]\n\"\"\"\n",
+                &clean_meta,
+            ),
+            Err("missing-custody-seal-gate-policy".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_gate_allowlist(
+                "[\"gates\".\"custody_seal_gate\"]\nallowed_crates = [\"munio-custody\"]\n",
+                &clean_meta,
+            ),
+            Ok(())
+        );
         for bad_allowlist in [
+            "gates = 42\n",
             "[gates.custody_seal_gate]\nallowed_crates = [123]\n",
             "[gates.custody_seal_gate]\nallowed_crates = [,]\n",
             "[gates.custody_seal_gate]\nallowed_crates = [\"\"]\n",

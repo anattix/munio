@@ -129,16 +129,20 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
    - Before `review_by`, the `lead` principal must either resolve the underlying risk and update
      the exception to `status = "closed"`, or open a dedicated risk-review pull request renewing
      `review_by` (for example, on a quarterly 90-day cadence) with updated compensating controls.
-   - Security-advisory cooldown overrides use a separate `kind = "dependency-age"` exception schema
-     in `governance/exceptions.toml` declaring `id`, `kind = "dependency-age"`, `package`,
-     `version`, `advisory` (`RUSTSEC-YYYY-NNNN`), `approved_by` (a registered active principal),
-     `issued_at` (`YYYY-MM-DD`), and `expires` (`YYYY-MM-DD`), with optional `renewed_from` and
+   - Security-advisory overrides for the 7-day publish-age threshold (`[dependency_updates].minimum_publish_age_days`
+     in `ci/gates.toml`, enforced by `cargo xtask deps-age --check`) use a separate
+     `kind = "dependency-age"` exception schema in `governance/exceptions.toml` (validated by
+     `cargo xtask policy-check`) declaring `id`, `kind = "dependency-age"`, `package`, `version`,
+     `advisory` (`RUSTSEC-YYYY-NNNN`), `approved_by` (a registered active principal), `issued_at`
+     (`YYYY-MM-DD`), and `expires` (`YYYY-MM-DD`), with optional `renewed_from` and
      `renewal_approved_by` for a single renewal. Standard risk-exception fields (`status`, `owner`,
      `scope`, `risk`, `compensating_controls`, `review_by`) are rejected on `dependency-age`
-     entries. Each entry spans `1..=14` inclusive UTC calendar days (`issued_at..=expires`); at
-     most one renewal is permitted (no cycles or forks, identical `(package, version, advisory)`,
-     and at most `28` cumulative inclusive UTC calendar days across the predecessor and renewal),
-     and `renewal_approved_by` must be an active principal distinct from both the renewal's
+     entries. Each entry spans `1..=14` inclusive UTC calendar days (`issued_at..=expires`); across
+     chains retained in the current `governance/exceptions.toml` file, at most one renewal is
+     permitted (no cycles or forks, identical `(package, version, advisory)`, and at most `28`
+     cumulative inclusive UTC calendar days across the predecessor and renewal; historical removal
+     of expired entries across commits is governed by pull-request review and Git history), and
+     `renewal_approved_by` must be an active principal distinct from both the renewal's
      `approved_by` and the predecessor's `approved_by` after alias resolution.
 
 ## Labels and Triage

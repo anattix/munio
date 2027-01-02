@@ -147,15 +147,27 @@ fn is_valid_crate_name(name: &str) -> bool {
 }
 
 fn collect_governed_packages(gates_toml: &str) -> Result<BTreeSet<String>, String> {
-    let mut packages = BTreeSet::new();
-    let mut in_coverage_section = false;
-    let mut saw_paths_in_section = false;
-    let mut collector = super::TomlArrayCollector::default();
+    use crate::toml_doc::{TomlValue, parse_toml_document, toml_table_string_array};
 
-    let mut record_paths = |array_body: &str| -> Result<(), String> {
-        for rel in super::parse_string_list(array_body)
-            .map_err(|err| format!("invalid-coverage-paths: {err}"))?
-        {
+    let doc = parse_toml_document(gates_toml)
+        .map_err(|_| "invalid-coverage-paths: invalid-toml-array".to_owned())?;
+    let mut packages = BTreeSet::new();
+    let Some(coverage_val) = doc.get("coverage") else {
+        return Ok(packages);
+    };
+    let TomlValue::Table(coverage_sections) = coverage_val else {
+        return Err("invalid-coverage-paths: invalid-toml-array".to_owned());
+    };
+    for section_val in coverage_sections.values() {
+        let TomlValue::Table(section_tbl) = section_val else {
+            continue;
+        };
+        let Some(paths) = toml_table_string_array(section_tbl, "paths")
+            .map_err(|()| "invalid-coverage-paths: invalid-toml-array".to_owned())?
+        else {
+            continue;
+        };
+        for rel in paths {
             if rel.starts_with("xtask/") {
                 packages.insert("xtask".to_owned());
             } else if let Some(rest) = rel.strip_prefix("crates/")
@@ -165,47 +177,6 @@ fn collect_governed_packages(gates_toml: &str) -> Result<BTreeSet<String>, Strin
                 packages.insert(pkg.to_owned());
             }
         }
-        Ok(())
-    };
-
-    for raw_line in gates_toml.lines() {
-        let line = crate::evidence::strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if collector.is_active() {
-            if let Some(body) = collector
-                .push_line(line)
-                .map_err(|()| "invalid-coverage-paths: invalid-toml-array".to_owned())?
-            {
-                record_paths(&body)?;
-            }
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = line.trim_matches(|c| c == '[' || c == ']').trim();
-            in_coverage_section = section.starts_with("coverage.");
-            saw_paths_in_section = false;
-            continue;
-        }
-        if in_coverage_section
-            && let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == "paths"
-        {
-            if saw_paths_in_section {
-                return Err("invalid-coverage-paths: invalid-toml-array".to_owned());
-            }
-            saw_paths_in_section = true;
-            if let Some(body) = collector
-                .start(rhs)
-                .map_err(|()| "invalid-coverage-paths: invalid-toml-array".to_owned())?
-            {
-                record_paths(&body)?;
-            }
-        }
-    }
-    if collector.is_active() {
-        return Err("invalid-coverage-paths: invalid-toml-array".to_owned());
     }
     Ok(packages)
 }
@@ -216,6 +187,11 @@ fn toml_first_segment_is_ci_capacity(raw: &str) -> bool {
 }
 
 fn parse_ci_capacity_pr_mutation_max_parallel(gates_toml: &str) -> Result<u32, String> {
+    let doc = crate::toml_doc::parse_toml_document(gates_toml)
+        .map_err(|_| "invalid-ci-capacity".to_owned())?;
+    if !doc.contains_key("ci_capacity") {
+        return Err("missing-ci-capacity".to_owned());
+    }
     let mut in_any_table = false;
     let mut in_ci_capacity = false;
     let mut seen_ci_capacity = false;
@@ -4853,8 +4829,12 @@ jobs:
                 "invalid-coverage-paths: invalid-toml-array",
             ),
             (
+                "coverage = 42\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+            (
                 "[coverage.bad]\npaths = [\"xtask/src/quality.rs\\q\"]\n",
-                "invalid-coverage-paths: invalid-toml-string-list",
+                "invalid-coverage-paths: invalid-toml-array",
             ),
             (
                 "[coverage.bad]\npaths = [\"xtask/src/quality.rs\"] trailing\n",
@@ -4883,6 +4863,17 @@ jobs:
                 "expected {expected} for {bad_coverage_paths:?}"
             );
         }
+
+        assert_eq!(
+            collect_governed_packages(
+                "[other]\nnote = \"\"\"\n[coverage.decoy]\npaths = [\"crates/fake-crate/src/lib.rs\"]\n\"\"\"\n[coverage.\"quoted\"]\npaths = [\"crates/munio-contracts/src/ids.rs\"]\n[coverage]\nscalar = 1\n[coverage.empty]\nmin_percent = 95\n"
+            ),
+            Ok(BTreeSet::from(["munio-contracts".to_owned()]))
+        );
+        assert_eq!(
+            collect_governed_packages("[other]\nx = 1\n"),
+            Ok(BTreeSet::new())
+        );
 
         // Direct step predicate guards for non-run / id / uses / if / continue-on-error / dangling line.
         let base_host_entry = WorkflowStep {
@@ -6775,6 +6766,12 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
         );
         assert_eq!(
             parse_ci_capacity_pr_mutation_max_parallel("[ci_capacity]\n[other]\n"),
+            Err("missing-ci-capacity".to_owned())
+        );
+        assert_eq!(
+            parse_ci_capacity_pr_mutation_max_parallel(
+                "[other]\nnote = \"\"\"\n[ci_capacity]\npr_mutation_max_parallel = 12\n\"\"\"\n"
+            ),
             Err("missing-ci-capacity".to_owned())
         );
         for bad_toml in [

@@ -64,25 +64,21 @@ fn parse_crate_name_array(
     missing_err: &str,
     invalid_err: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let array_body = extract_toml_array(gates_toml, section, key)
-        .map_err(|_| invalid_err.to_owned())?
+    let doc =
+        crate::toml_doc::parse_toml_document(gates_toml).map_err(|_| invalid_err.to_owned())?;
+    let table = crate::toml_doc::lookup_toml_table(&doc, section)
+        .map_err(|()| invalid_err.to_owned())?
         .ok_or_else(|| missing_err.to_owned())?;
-    let trimmed = array_body.trim();
-    if trimmed.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let mut raw_items: Vec<&str> = trimmed.split(',').collect();
-    if raw_items.last().is_some_and(|tail| tail.trim().is_empty()) {
-        raw_items.pop();
-    }
+    let raw_items = crate::toml_doc::toml_table_string_array(table, key)
+        .map_err(|()| invalid_err.to_owned())?
+        .ok_or_else(|| missing_err.to_owned())?;
     let mut names = BTreeSet::new();
-    for item in raw_items {
-        let name = unquote_toml_string(item.trim()).ok_or_else(|| invalid_err.to_owned())?;
+    for name in raw_items {
         if name.is_empty()
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || !names.insert(name.to_owned())
+            || !names.insert(name)
         {
             return Err(invalid_err.to_owned());
         }
@@ -1412,6 +1408,9 @@ fn validate_pr_hygiene_gates_for_policy(
         gatekeeper_policy.expected_app_id,
     )?;
 
+    let gates_doc = crate::toml_doc::parse_toml_document(gates_toml)
+        .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?;
+
     for &PrHygieneGateSpec {
         section,
         expected_checkout_mode,
@@ -1422,53 +1421,50 @@ fn validate_pr_hygiene_gates_for_policy(
         context,
     } in required_gates
     {
-        let base_rev = extract_toml_string(gates_toml, section, "base_revision_source")
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+        let table = crate::toml_doc::lookup_toml_table(&gates_doc, section)
+            .map_err(|()| "invalid-pr-hygiene-input-contract".to_owned())?
+            .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
+        let base_rev = crate::toml_doc::toml_table_string(table, "base_revision_source")
+            .map_err(|()| "invalid-pr-hygiene-input-contract".to_owned())?
             .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
         if base_rev != PR_HYGIENE_BASE_REVISION_SOURCE {
             return Err("invalid-pr-hygiene-base-contract".to_owned());
         }
-        let checkout_mode = extract_toml_string(gates_toml, section, "checkout_mode")
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+        let checkout_mode = crate::toml_doc::toml_table_string(table, "checkout_mode")
+            .map_err(|()| "invalid-pr-hygiene-input-contract".to_owned())?
             .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
         if checkout_mode != expected_checkout_mode {
             return Err("invalid-pr-hygiene-base-contract".to_owned());
         }
-        let rules_path_mode = extract_toml_string(gates_toml, section, "rules_path_mode")
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+        let rules_path_mode = crate::toml_doc::toml_table_string(table, "rules_path_mode")
+            .map_err(|()| "invalid-pr-hygiene-input-contract".to_owned())?
             .ok_or_else(|| "missing-pr-hygiene-base-contract".to_owned())?;
         if rules_path_mode != PR_HYGIENE_RULES_PATH_MODE {
             return Err("invalid-pr-hygiene-base-contract".to_owned());
         }
         if let Some(expected_tree) = expected_tree_cmd {
-            let tree_cmd_body = extract_toml_array(gates_toml, section, "tree_command")
-                .map_err(|_| "invalid-pr-hygiene-gate-command".to_owned())?
+            let tree_cmd = crate::toml_doc::toml_table_string_array(table, "tree_command")
+                .map_err(|()| "invalid-pr-hygiene-gate-command".to_owned())?
                 .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-            let tree_cmd = parse_string_list(&tree_cmd_body)
-                .map_err(|_| "invalid-pr-hygiene-gate-command".to_owned())?;
             if tree_cmd != expected_tree {
                 return Err("invalid-pr-hygiene-gate-command".to_owned());
             }
         }
-        let cmd_body = extract_toml_array(gates_toml, section, "command")
-            .map_err(|_| "invalid-pr-hygiene-gate-command".to_owned())?
+        let cmd = crate::toml_doc::toml_table_string_array(table, "command")
+            .map_err(|()| "invalid-pr-hygiene-gate-command".to_owned())?
             .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-        let cmd = parse_string_list(&cmd_body)
-            .map_err(|_| "invalid-pr-hygiene-gate-command".to_owned())?;
         if cmd != expected_cmd {
             return Err("invalid-pr-hygiene-gate-command".to_owned());
         }
-        let input_val = extract_toml_string(gates_toml, section, input_key)
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+        let input_val = crate::toml_doc::toml_table_string(table, input_key)
+            .map_err(|()| "invalid-pr-hygiene-input-contract".to_owned())?
             .ok_or_else(|| "missing-pr-hygiene-input-contract".to_owned())?;
         if input_val != expected_input {
             return Err("invalid-pr-hygiene-input-contract".to_owned());
         }
-        let req_body = extract_toml_array(gates_toml, section, "required_at")
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?
+        let req = crate::toml_doc::toml_table_string_array(table, "required_at")
+            .map_err(|()| "invalid-pr-hygiene-input-contract".to_owned())?
             .ok_or_else(|| "missing-pr-hygiene-gate".to_owned())?;
-        let req = parse_string_list(&req_body)
-            .map_err(|_| "invalid-pr-hygiene-input-contract".to_owned())?;
         if !req.iter().any(|s| s == "every-change") {
             return Err("pr-hygiene-gate-not-required".to_owned());
         }
@@ -1698,17 +1694,20 @@ fn validate_dependency_age_fields(
     })
 }
 
-/// Validate cross-entry invariants across all `kind = "dependency-age"` exceptions before any
-/// active-window filtering:
+/// Validate cross-entry invariants across all `kind = "dependency-age"` exceptions retained in
+/// the current `governance/exceptions.toml` document before any active-window filtering:
 /// - At most one unchained root exception per `(package, version)` pair.
-/// - Every `renewed_from` references an existing `dependency-age` predecessor with identical
-///   `(package, version, advisory)`.
+/// - Every `renewed_from` references an existing `dependency-age` predecessor in the same file
+///   with identical `(package, version, advisory)`.
 /// - At most one renewal per root (`pred.renewed_from.is_none()`, which also makes cycles
 ///   impossible) and at most one renewal child per predecessor (no forked renewals).
 /// - Temporal progression (`entry.issued_at >= pred.issued_at && entry.expires > pred.expires`)
 ///   and cumulative inclusive span `<= 28` UTC calendar days across root..renewal.
 /// - Two-person independence against both the renewal's `approved_by` and the predecessor's
 ///   `approved_by` after alias canonicalization.
+///
+/// This validator operates strictly on the chains present in the current document; historical
+/// removal of expired entries across commits is governed by pull-request review and Git history.
 ///
 /// Returns a map from superseded predecessor ID to its renewal child's `expires` date.
 fn validate_dependency_age_renewal_chains(
@@ -1900,22 +1899,27 @@ fn finalize_governance_exception(
     })
 }
 
-/// Extract and validate active `kind = "dependency-age"` exceptions from a base-revision
-/// `governance/exceptions.toml` document without inspecting candidate filesystem `scope` paths or
-/// unrelated standard exception `review_by` deadlines.
-///
-/// Not-yet-active (`today_utc < issued_at`) and expired (`expires < today_utc`) `dependency-age`
-/// exceptions in the base document are omitted as inactive strictly for base-revision
-/// dependency-age evaluation so out-of-window entries do not grant exemptions or break unrelated
-/// pull requests, whereas malformed entries, unknown `kind` values, duplicate IDs, unregistered
-/// approvers, invalid windows, or malformed renewal pairs fail closed. Full repository exception
-/// lifecycle housekeeping (`future-dependency-age-exception` / `expired-dependency-age-exception`)
-/// remains enforced separately by [`validate_governance_exceptions`] inside `cargo xtask policy-check`.
-pub(crate) fn extract_active_dependency_age_exceptions(
+fn toml_string(val: &crate::toml_doc::TomlValue) -> Result<String, String> {
+    match val {
+        crate::toml_doc::TomlValue::String(s) => Ok(s.clone()),
+        _ => Err("malformed-governance-exception".to_owned()),
+    }
+}
+
+fn toml_string_array(val: &crate::toml_doc::TomlValue) -> Result<Vec<String>, String> {
+    let crate::toml_doc::TomlValue::Array(items) = val else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(toml_string(item)?);
+    }
+    Ok(out)
+}
+
+fn parse_governance_exception_drafts(
     exceptions_toml: &str,
-    identities_toml: &str,
-    today_utc: (u32, u32, u32),
-) -> Result<Vec<ValidatedDependencyAgeException>, String> {
+) -> Result<Vec<GovernanceExceptionDraft>, String> {
     use crate::toml_doc::{TomlValue, parse_toml_document};
 
     let root = parse_toml_document(exceptions_toml)
@@ -1934,47 +1938,74 @@ pub(crate) fn extract_active_dependency_age_exceptions(
     let TomlValue::Array(entries) = raw_entries else {
         return Err("malformed-governance-exception".to_owned());
     };
-    let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
-    let mut seen_ids = BTreeSet::new();
-    let mut all_dep_age = Vec::new();
+    let mut drafts = Vec::with_capacity(entries.len());
     for entry_val in entries {
         let TomlValue::Table(table) = entry_val else {
             return Err("malformed-governance-exception".to_owned());
         };
-        let id = match table.get("id") {
-            Some(TomlValue::String(s)) if !s.trim().is_empty() => s.clone(),
-            _ => return Err("malformed-governance-exception".to_owned()),
-        };
+        let mut draft = GovernanceExceptionDraft::default();
+        for (key, value) in table {
+            match key.as_str() {
+                "id" => draft.id = Some(toml_string(value)?),
+                "kind" => draft.kind = Some(toml_string(value)?),
+                "status" => draft.status = Some(toml_string(value)?),
+                "owner" => draft.owner = Some(toml_string(value)?),
+                "risk" => draft.risk = Some(toml_string(value)?),
+                "review_by" => draft.review_by = Some(toml_string(value)?),
+                "package" => draft.package = Some(toml_string(value)?),
+                "version" => draft.version = Some(toml_string(value)?),
+                "advisory" => draft.advisory = Some(toml_string(value)?),
+                "approved_by" => draft.approved_by = Some(toml_string(value)?),
+                "issued_at" => draft.issued_at = Some(toml_string(value)?),
+                "expires" => draft.expires = Some(toml_string(value)?),
+                "renewed_from" => draft.renewed_from = Some(toml_string(value)?),
+                "renewal_approved_by" => draft.renewal_approved_by = Some(toml_string(value)?),
+                "scope" => draft.scope = Some(toml_string_array(value)?),
+                "vet_exemptions" => draft.vet_exemptions = Some(toml_string_array(value)?),
+                "compensating_controls" => {
+                    draft.compensating_controls = Some(toml_string_array(value)?);
+                }
+                _ => return Err("malformed-governance-exception".to_owned()),
+            }
+        }
+        drafts.push(draft);
+    }
+    Ok(drafts)
+}
+
+/// Extract and validate active `kind = "dependency-age"` exceptions from a base-revision
+/// `governance/exceptions.toml` document without inspecting candidate filesystem `scope` paths or
+/// unrelated standard exception `review_by` deadlines.
+///
+/// Not-yet-active (`today_utc < issued_at`) and expired (`expires < today_utc`) `dependency-age`
+/// exceptions in the base document are omitted as inactive strictly for base-revision
+/// dependency-age evaluation so out-of-window entries do not grant exemptions or break unrelated
+/// pull requests, whereas malformed entries, unknown `kind` values, duplicate IDs, unregistered
+/// approvers, invalid windows, or malformed renewal pairs fail closed. Full repository exception
+/// lifecycle housekeeping (`future-dependency-age-exception` / `expired-dependency-age-exception`)
+/// remains enforced separately by [`validate_governance_exceptions`] inside `cargo xtask policy-check`.
+pub(crate) fn extract_active_dependency_age_exceptions(
+    exceptions_toml: &str,
+    identities_toml: &str,
+    today_utc: (u32, u32, u32),
+) -> Result<Vec<ValidatedDependencyAgeException>, String> {
+    let drafts = parse_governance_exception_drafts(exceptions_toml)?;
+    let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
+    let mut seen_ids = BTreeSet::new();
+    let mut all_dep_age = Vec::new();
+    for draft in drafts {
+        let id = draft
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "malformed-governance-exception".to_owned())?;
         if !seen_ids.insert(id.clone()) {
             return Err("duplicate-governance-exception-id".to_owned());
         }
-        match table.get("kind") {
+        match draft.kind.as_deref() {
             None => continue,
-            Some(TomlValue::String(kind)) if kind == "dependency-age" => {}
-            Some(TomlValue::String(_)) => {
-                return Err("invalid-governance-exception-kind".to_owned());
-            }
-            Some(_) => return Err("malformed-governance-exception".to_owned()),
-        }
-        let mut draft = GovernanceExceptionDraft::default();
-        for (k, v) in table {
-            if k == "id" || k == "kind" {
-                continue;
-            }
-            let TomlValue::String(s) = v else {
-                return Err("malformed-governance-exception".to_owned());
-            };
-            match k.as_str() {
-                "package" => draft.package = Some(s.clone()),
-                "version" => draft.version = Some(s.clone()),
-                "advisory" => draft.advisory = Some(s.clone()),
-                "approved_by" => draft.approved_by = Some(s.clone()),
-                "issued_at" => draft.issued_at = Some(s.clone()),
-                "expires" => draft.expires = Some(s.clone()),
-                "renewed_from" => draft.renewed_from = Some(s.clone()),
-                "renewal_approved_by" => draft.renewal_approved_by = Some(s.clone()),
-                _ => return Err("malformed-governance-exception".to_owned()),
-            }
+            Some("dependency-age") => {}
+            Some(_) => return Err("invalid-governance-exception-kind".to_owned()),
         }
         let identities = match &cached_identities {
             Some(existing) => existing,
@@ -1993,20 +2024,6 @@ pub(crate) fn extract_active_dependency_age_exceptions(
     Ok(active)
 }
 
-fn toml_string_array(val: &crate::toml_doc::TomlValue) -> Result<Vec<String>, String> {
-    let crate::toml_doc::TomlValue::Array(items) = val else {
-        return Err("malformed-governance-exception".to_owned());
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let crate::toml_doc::TomlValue::String(s) = item else {
-            return Err("malformed-governance-exception".to_owned());
-        };
-        out.push(s.clone());
-    }
-    Ok(out)
-}
-
 /// Validate `governance/exceptions.toml` schema, unique IDs, recognized status, registered
 /// owner role, existing scope paths, non-empty compensating controls, and non-overdue review dates,
 /// returning the typed validated exception records.
@@ -2016,82 +2033,16 @@ pub(crate) fn validate_governance_exceptions(
     identities_toml: &str,
     today_utc: (u32, u32, u32),
 ) -> Result<Vec<ValidatedGovernanceException>, String> {
-    use crate::toml_doc::{TomlValue, parse_toml_document};
-
     let registered_roles: BTreeSet<String> = parse_registered_roles(identities_toml)?
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let root = parse_toml_document(exceptions_toml)
-        .map_err(|_| "malformed-governance-exception".to_owned())?;
-    let Some(TomlValue::Integer(1)) = root.get("schema_version") else {
-        return Err("malformed-governance-exception".to_owned());
-    };
-    for key in root.keys() {
-        if key != "schema_version" && key != "exceptions" {
-            return Err("malformed-governance-exception".to_owned());
-        }
-    }
-    let Some(raw_entries) = root.get("exceptions") else {
-        return Ok(Vec::new());
-    };
-    let TomlValue::Array(entries) = raw_entries else {
-        return Err("malformed-governance-exception".to_owned());
-    };
+    let drafts = parse_governance_exception_drafts(exceptions_toml)?;
     let mut cached_identities: Option<crate::evidence::IdentityRegistry> = None;
     let mut seen_ids = BTreeSet::new();
-    let mut validated = Vec::with_capacity(entries.len());
+    let mut validated = Vec::with_capacity(drafts.len());
 
-    for entry_val in entries {
-        let TomlValue::Table(table) = entry_val else {
-            return Err("malformed-governance-exception".to_owned());
-        };
-        let mut draft = GovernanceExceptionDraft::default();
-        for (key, value) in table {
-            match key.as_str() {
-                "id"
-                | "kind"
-                | "status"
-                | "owner"
-                | "risk"
-                | "review_by"
-                | "package"
-                | "version"
-                | "advisory"
-                | "approved_by"
-                | "issued_at"
-                | "expires"
-                | "renewed_from"
-                | "renewal_approved_by" => {
-                    let TomlValue::String(s) = value else {
-                        return Err("malformed-governance-exception".to_owned());
-                    };
-                    match key.as_str() {
-                        "id" => draft.id = Some(s.clone()),
-                        "kind" => draft.kind = Some(s.clone()),
-                        "status" => draft.status = Some(s.clone()),
-                        "owner" => draft.owner = Some(s.clone()),
-                        "risk" => draft.risk = Some(s.clone()),
-                        "review_by" => draft.review_by = Some(s.clone()),
-                        "package" => draft.package = Some(s.clone()),
-                        "version" => draft.version = Some(s.clone()),
-                        "advisory" => draft.advisory = Some(s.clone()),
-                        "approved_by" => draft.approved_by = Some(s.clone()),
-                        "issued_at" => draft.issued_at = Some(s.clone()),
-                        "expires" => draft.expires = Some(s.clone()),
-                        "renewed_from" => draft.renewed_from = Some(s.clone()),
-                        "renewal_approved_by" => draft.renewal_approved_by = Some(s.clone()),
-                        _ => return Err("malformed-governance-exception".to_owned()),
-                    }
-                }
-                "scope" => draft.scope = Some(toml_string_array(value)?),
-                "vet_exemptions" => draft.vet_exemptions = Some(toml_string_array(value)?),
-                "compensating_controls" => {
-                    draft.compensating_controls = Some(toml_string_array(value)?);
-                }
-                _ => return Err("malformed-governance-exception".to_owned()),
-            }
-        }
+    for draft in drafts {
         validated.push(finalize_governance_exception(
             draft,
             repo_root,
@@ -4081,6 +4032,61 @@ required_at = [\"every-change\"]
         assert_eq!(
             validate_pr_hygiene_gates(&unquoted_input, valid_ruleset),
             Err("invalid-pr-hygiene-input-contract".to_owned())
+        );
+
+        // Unified `toml_doc` parsing: quoted table headers are accepted identically to bare keys,
+        // while fake `[gates.*]` headers/assignments inside multiline strings cannot mask weakened
+        // or missing real gate definitions.
+        let quoted_headers = valid_gates
+            .replace(
+                "[gates.pr_tree_and_commits_neutrality]",
+                "[gates.\"pr_tree_and_commits_neutrality\"]",
+            )
+            .replace(
+                "[gates.pr_metadata_neutrality]",
+                "[\"gates\".\"pr_metadata_neutrality\"]",
+            );
+        assert_eq!(
+            validate_pr_hygiene_gates(&quoted_headers, valid_ruleset),
+            Ok(())
+        );
+        let decoy_with_weakened_real = format!(
+            "[gates.decoy]\nnetwork = \"none\"\nnote = \"\"\"\n{valid_gates}\n\"\"\"\n\n{}",
+            quoted_headers.replace("--check-git-range", "--weakened-flag")
+        );
+        assert_eq!(
+            validate_pr_hygiene_gates(&decoy_with_weakened_real, valid_ruleset),
+            Err("invalid-pr-hygiene-gate-command".to_owned())
+        );
+        let decoy_only =
+            format!("[gates.decoy]\nnetwork = \"none\"\nnote = \"\"\"\n{valid_gates}\n\"\"\"\n");
+        assert_eq!(
+            validate_pr_hygiene_gates(&decoy_only, valid_ruleset),
+            Err("missing-pr-hygiene-base-contract".to_owned())
+        );
+        let non_table_gate = "gates = 42\n";
+        assert_eq!(
+            validate_pr_hygiene_gates(non_table_gate, valid_ruleset),
+            Err("invalid-pr-hygiene-input-contract".to_owned())
+        );
+        let malformed_gates = "[gates.pr_tree_and_commits_neutrality\n";
+        assert_eq!(
+            validate_pr_hygiene_gates(malformed_gates, valid_ruleset),
+            Err("invalid-pr-hygiene-input-contract".to_owned())
+        );
+
+        // Approver-boundary policy also parses via `toml_doc`: quoted headers work and multiline
+        // decoy headers cannot spoof an allowlist.
+        let decoy_approver = "[gates.decoy]\nnote = \"\"\"\n[gates.approver_boundary]\nallowed_crates = [\"munio-cli\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n\"\"\"\n";
+        assert_eq!(
+            parse_approver_boundary_policy(decoy_approver),
+            Err("missing-approver-boundary-policy".to_owned())
+        );
+        let quoted_approver = "[\"gates\".\"approver_boundary\"]\nallowed_crates = [\"munio-cli\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n";
+        assert!(parse_approver_boundary_policy(quoted_approver).is_ok());
+        assert_eq!(
+            parse_approver_boundary_policy("gates = 42\n"),
+            Err("invalid-approver-boundary-allowlist".to_owned())
         );
     }
     #[test]
@@ -6291,6 +6297,7 @@ cover_exempt_harnesses = []
             "[gates.approver_boundary]\nallowed_crates = [\"munio-approver-verify\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
             "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\", \"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
             "[gates.approver_boundary]\nallowed_crates = [unquoted]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [unquoted]\n",
         ] {
             assert_eq!(
                 validate_approver_boundary(bad_policy, valid_graph),
@@ -6303,7 +6310,8 @@ cover_exempt_harnesses = []
             "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-custody\"]\n",
             "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\", \"munio-approver-verify\"]\n",
             "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\", \"munio-custody\"]\n",
-            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [unquoted]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [123]\n",
+            "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = \"munio-approver\"\n",
         ] {
             assert_eq!(
                 validate_approver_boundary(bad_forbidden, valid_graph),

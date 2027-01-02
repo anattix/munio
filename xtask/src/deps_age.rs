@@ -29,7 +29,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -552,21 +552,82 @@ pub(crate) fn parse_pubtimes_snapshot_json(
     Ok(out)
 }
 
+fn ensure_regular_pubtimes_file_type(is_regular: bool) -> Result<(), String> {
+    if !is_regular {
+        return Err("invalid-pubtimes-file".to_owned());
+    }
+    Ok(())
+}
+
 fn read_pubtimes_snapshot_file(
     path: &Path,
     expected_sha256: &str,
 ) -> Result<BTreeMap<(String, String), u64>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
-    if !meta.file_type().is_file() || meta.len() > MAX_PUBTIMES_SNAPSHOT_BYTES {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(crate::supervisor::UNIX_SAFE_OPEN_FLAGS);
+    }
+    #[cfg(not(unix))]
+    {
+        let lmeta = fs::symlink_metadata(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
+        ensure_regular_pubtimes_file_type(lmeta.file_type().is_file())?;
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| "invalid-pubtimes-file".to_owned())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "invalid-pubtimes-file".to_owned())?;
+    ensure_regular_pubtimes_file_type(meta.file_type().is_file())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PUBTIMES_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "invalid-pubtimes-file".to_owned())?;
+    let len_u64 = u64::try_from(bytes.len()).map_err(|_| "invalid-pubtimes-file".to_owned())?;
+    if len_u64 > MAX_PUBTIMES_SNAPSHOT_BYTES {
         return Err("invalid-pubtimes-file".to_owned());
     }
-    let raw = fs::read_to_string(path).map_err(|_| "invalid-pubtimes-file".to_owned())?;
+    let raw = String::from_utf8(bytes).map_err(|_| "invalid-pubtimes-file".to_owned())?;
     let actual = try_sha256_hex(raw.as_bytes())
         .map_err(|_| "pubtimes-snapshot-digest-mismatch".to_owned())?;
     if actual != expected_sha256 {
         return Err("pubtimes-snapshot-digest-mismatch".to_owned());
     }
     parse_pubtimes_snapshot_json(&raw)
+}
+
+fn resolve_provision_output_identity(
+    path: &Path,
+    invalid_err: &str,
+) -> Result<(PathBuf, std::ffi::OsString), String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| invalid_err.to_owned())?
+        .to_os_string();
+    validate_atomic_output_target(path, invalid_err)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent).map_err(|_| invalid_err.to_owned())?;
+    Ok((canonical_parent, file_name))
+}
+
+fn validate_distinct_provision_output_paths(
+    pubtimes_out: &Path,
+    pubtimes_sha256_out: Option<&Path>,
+) -> Result<(), String> {
+    let pubtimes_id = resolve_provision_output_identity(pubtimes_out, "invalid-pubtimes-out")?;
+    if let Some(sha_out) = pubtimes_sha256_out {
+        let sha_id = resolve_provision_output_identity(sha_out, "invalid-pubtimes-sha256-out")?;
+        if pubtimes_id == sha_id {
+            return Err("colliding-pubtimes-output-paths".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn validate_atomic_output_target(path: &Path, invalid_err: &str) -> Result<(), String> {
@@ -863,8 +924,13 @@ fn crates_io_retry_backoff(attempt_index: usize) -> Duration {
     }
 }
 
-/// Parse `version.created_at` from a crates.io `/api/v1/crates/<name>/<version>` JSON response.
-pub(crate) fn parse_crates_io_version_created_at(body: &str) -> Result<u64, String> {
+/// Parse `version.created_at` from a crates.io `/api/v1/crates/<name>/<version>` JSON response,
+/// verifying that `version.crate` and `version.num` match the queried package identity.
+pub(crate) fn parse_crates_io_version_created_at(
+    body: &str,
+    expected_crate: &str,
+    expected_version: &str,
+) -> Result<u64, String> {
     let parsed =
         parse_json_strict(body).map_err(|_| "dependency-publish-age-unknown".to_owned())?;
     let JsonValue::Object(root) = parsed else {
@@ -873,6 +939,15 @@ pub(crate) fn parse_crates_io_version_created_at(body: &str) -> Result<u64, Stri
     let Some(JsonValue::Object(version)) = root.get("version") else {
         return Err("dependency-publish-age-unknown".to_owned());
     };
+    let Some(JsonValue::String(resp_crate)) = version.get("crate") else {
+        return Err("dependency-publish-age-unknown".to_owned());
+    };
+    let Some(JsonValue::String(resp_num)) = version.get("num") else {
+        return Err("dependency-publish-age-unknown".to_owned());
+    };
+    if resp_crate != expected_crate || resp_num != expected_version {
+        return Err("dependency-publish-age-unknown".to_owned());
+    }
     let Some(JsonValue::String(created_at)) = version.get("created_at") else {
         return Err("dependency-publish-age-unknown".to_owned());
     };
@@ -902,7 +977,7 @@ where
             .map_err(|_| "dependency-publish-age-unknown".to_owned())?;
         let (body, status) = parse_curl_http_response(&raw)?;
         if status == 200 {
-            return parse_crates_io_version_created_at(body);
+            return parse_crates_io_version_created_at(body, crate_name, version);
         }
         if !is_retryable_crates_io_status(status) {
             return Err("dependency-publish-age-unknown".to_owned());
@@ -1111,6 +1186,7 @@ fn run_deps_age_provision_with_bins_and_sleep<S>(
 where
     S: FnMut(Duration),
 {
+    validate_distinct_provision_output_paths(pubtimes_out, pubtimes_sha256_out)?;
     let base_oid = resolve_git_commit_oid_with_bin(git_bin, repo_root, diff_base)?;
     let changed = diff_changed_registry_packages_with_bin(repo_root, &base_oid, git_bin)?;
     let mut pubtimes = BTreeMap::new();
@@ -1979,9 +2055,9 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         assert_eq!(crates_io_retry_backoff(0), Duration::from_secs(1));
         assert_eq!(crates_io_retry_backoff(1), Duration::from_secs(2));
 
-        let ok_body = r#"{"version":{"num":"2.13.2","created_at":"2026-09-10T01:11:38.500809Z"}}"#;
+        let ok_body = r#"{"version":{"crate":"bitflags","num":"2.13.2","created_at":"2026-09-10T01:11:38.500809Z"}}"#;
         assert_eq!(
-            parse_crates_io_version_created_at(ok_body),
+            parse_crates_io_version_created_at(ok_body, "bitflags", "2.13.2"),
             Ok(1_789_002_698)
         );
         for bad in [
@@ -1989,10 +2065,15 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
             "[]",
             "{}",
             r#"{"version":{}}"#,
-            r#"{"version":{"created_at":"bad"}}"#,
+            r#"{"version":{"num":"2.13.2","created_at":"2026-09-10T01:11:38Z"}}"#,
+            r#"{"version":{"crate":"bitflags","created_at":"2026-09-10T01:11:38Z"}}"#,
+            r#"{"version":{"crate":"other","num":"2.13.2","created_at":"2026-09-10T01:11:38Z"}}"#,
+            r#"{"version":{"crate":"bitflags","num":"2.13.3","created_at":"2026-09-10T01:11:38Z"}}"#,
+            r#"{"version":{"crate":"bitflags","num":"2.13.2","created_at":"bad"}}"#,
+            r#"{"version":{"crate":"bitflags","num":"2.13.2","created_at":" 2026-09-10T01:11:38Z"}}"#,
         ] {
             assert_eq!(
-                parse_crates_io_version_created_at(bad),
+                parse_crates_io_version_created_at(bad, "bitflags", "2.13.2"),
                 Err("dependency-publish-age-unknown".to_owned())
             );
         }
@@ -2230,7 +2311,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         let ok_curl = dir.path().join("fake-curl-ok.sh");
         write_executable_script(
             &ok_curl,
-            b"#!/bin/sh\nprintf '%s\\n200' '{\"version\":{\"created_at\":\"2026-09-10T01:11:38Z\"}}'\n",
+            b"#!/bin/sh\nprintf '%s\\n200' '{\"version\":{\"crate\":\"bitflags\",\"num\":\"2.13.2\",\"created_at\":\"2026-09-10T01:11:38Z\"}}'\n",
         )?;
         let mut sleeps = Vec::new();
         assert_eq!(
@@ -2263,7 +2344,7 @@ patched = [\">=2.0.0\", \">=1.5.2, <1.6.0\"]
         let counter_file = dir.path().join("retry-count.txt");
         let retry_ok_curl = dir.path().join("fake-curl-retry-ok.sh");
         let retry_script = format!(
-            "#!/bin/sh\nc=0\nif [ -f \"{}\" ]; then c=$(cat \"{}\"); fi\nc=$((c + 1))\nprintf '%s' \"$c\" > \"{}\"\nif [ \"$c\" -eq 1 ]; then printf 'rate-limited\\n429'; elif [ \"$c\" -eq 2 ]; then printf 'unavailable\\n503'; else printf '%s\\n200' '{{\"version\":{{\"created_at\":\"2026-09-10T01:11:38Z\"}}}}'; fi\n",
+            "#!/bin/sh\nc=0\nif [ -f \"{}\" ]; then c=$(cat \"{}\"); fi\nc=$((c + 1))\nprintf '%s' \"$c\" > \"{}\"\nif [ \"$c\" -eq 1 ]; then printf 'rate-limited\\n429'; elif [ \"$c\" -eq 2 ]; then printf 'unavailable\\n503'; else printf '%s\\n200' '{{\"version\":{{\"crate\":\"bitflags\",\"num\":\"2.13.2\",\"created_at\":\"2026-09-10T01:11:38Z\"}}}}'; fi\n",
             counter_file.display(),
             counter_file.display(),
             counter_file.display(),
@@ -2544,7 +2625,7 @@ expires = \"2026-08-14\"
         let fake_curl = dir.path().join("fake-curl.sh");
         write_executable_script(
             &fake_curl,
-            b"#!/bin/sh\nprintf '%s\\n200' '{\"version\":{\"created_at\":\"2026-09-01T00:00:00Z\"}}'\n",
+            b"#!/bin/sh\nurl=\"\"\nfor arg in \"$@\"; do url=\"$arg\"; done\npath=\"${url#https://crates.io/api/v1/crates/}\"\ncrate=\"${path%%/*}\"\nver=\"${path#*/}\"\nprintf '{\"version\":{\"crate\":\"%s\",\"num\":\"%s\",\"created_at\":\"2026-09-01T00:00:00Z\"}}\\n200' \"$crate\" \"$ver\"\n",
         )?;
         let fail_curl = dir.path().join("fail-curl.sh");
         write_executable_script(&fail_curl, b"#!/bin/sh\nexit 99\n")?;
@@ -2554,6 +2635,103 @@ expires = \"2026-08-14\"
         let cargo_home = dir.path().join("cargo-home");
         let snapshot = dir.path().join("pubtimes.json");
         let snapshot_sha = dir.path().join("pubtimes.sha256");
+
+        // 0. Colliding `--pubtimes-out` and `--pubtimes-sha256-out` paths fail closed BEFORE any
+        // git query, network fetch, or file mutation (covering identical, parent-alias, symlinked
+        // parent directory, and relative-vs-absolute paths).
+        let sentinel = dir.path().join("preexisting.json");
+        fs::write(&sentinel, "untouched-sentinel").map_err(|e| e.to_string())?;
+        let subdir = dir.path().join("sub");
+        fs::create_dir_all(&subdir).map_err(|e| e.to_string())?;
+        let parent_alias = subdir.join("..").join("preexisting.json");
+        let symlink_parent = dir.path().join("parent-link");
+        std::os::unix::fs::symlink(dir.path(), &symlink_parent).map_err(|e| e.to_string())?;
+        let via_symlink_parent = symlink_parent.join("preexisting.json");
+        for (out_a, out_b) in [
+            (sentinel.as_path(), sentinel.as_path()),
+            (sentinel.as_path(), parent_alias.as_path()),
+            (sentinel.as_path(), via_symlink_parent.as_path()),
+        ] {
+            assert_eq!(
+                run_deps_age_provision_with_bins_and_sleep(
+                    &repo,
+                    "HEAD~1",
+                    out_a,
+                    Some(out_b),
+                    &fail_curl,
+                    &fail_curl,
+                    |_| {},
+                ),
+                Err("colliding-pubtimes-output-paths".to_owned())
+            );
+        }
+        // Relative bare filename vs canonical current-directory path collides cleanly too.
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let bare_name = Path::new("munio-deps-age-nonexistent-collision-probe.json");
+        let abs_cwd_name = cwd.join(bare_name);
+        assert_eq!(
+            validate_distinct_provision_output_paths(bare_name, Some(&abs_cwd_name)),
+            Err("colliding-pubtimes-output-paths".to_owned())
+        );
+        assert_eq!(
+            validate_distinct_provision_output_paths(Path::new(""), None),
+            Err("invalid-pubtimes-out".to_owned())
+        );
+        assert_eq!(
+            validate_distinct_provision_output_paths(
+                &dir.path().join("missing-parent/out.json"),
+                None,
+            ),
+            Err("invalid-pubtimes-out".to_owned())
+        );
+        assert_eq!(
+            validate_distinct_provision_output_paths(
+                &sentinel,
+                Some(&dir.path().join("missing-parent/out.sha256"))
+            ),
+            Err("invalid-pubtimes-sha256-out".to_owned())
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel).map_err(|e| e.to_string())?,
+            "untouched-sentinel"
+        );
+
+        // Snapshot reader enforces exact `MAX_PUBTIMES_SNAPSHOT_BYTES` ceiling and rejects
+        // directories and symlinks on the open handle.
+        let exact_max_path = dir.path().join("exact-max.json");
+        let prefix = "{\"schema_version\":1,\"pubtimes\":{}}";
+        let pad_len = usize::try_from(MAX_PUBTIMES_SNAPSHOT_BYTES)
+            .map_err(|e| e.to_string())?
+            .saturating_sub(prefix.len());
+        let mut exact_max_body = String::with_capacity(prefix.len() + pad_len);
+        exact_max_body.push_str(prefix);
+        for _ in 0..pad_len {
+            exact_max_body.push(' ');
+        }
+        fs::write(&exact_max_path, &exact_max_body).map_err(|e| e.to_string())?;
+        let exact_max_sha = try_sha256_hex(exact_max_body.as_bytes()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_pubtimes_snapshot_file(&exact_max_path, &exact_max_sha),
+            Ok(BTreeMap::new())
+        );
+        let over_max_path = dir.path().join("over-max.json");
+        exact_max_body.push(' ');
+        fs::write(&over_max_path, &exact_max_body).map_err(|e| e.to_string())?;
+        let over_max_sha = try_sha256_hex(exact_max_body.as_bytes()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_pubtimes_snapshot_file(&over_max_path, &over_max_sha),
+            Err("invalid-pubtimes-file".to_owned())
+        );
+        assert_eq!(
+            read_pubtimes_snapshot_file(&subdir, &exact_max_sha),
+            Err("invalid-pubtimes-file".to_owned())
+        );
+        let snap_symlink = dir.path().join("snap-symlink.json");
+        std::os::unix::fs::symlink(&exact_max_path, &snap_symlink).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_pubtimes_snapshot_file(&snap_symlink, &exact_max_sha),
+            Err("invalid-pubtimes-file".to_owned())
+        );
 
         // 1. Provision fetches publish time strictly from crates.io (via curl) and atomically
         // writes both the canonical snapshot and its SHA-256 digest file.

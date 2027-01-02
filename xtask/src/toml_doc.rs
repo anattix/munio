@@ -95,15 +95,14 @@ pub(crate) fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
     )
 }
 
-/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|+00:00|-00:00)`) into whole
-/// Unix epoch seconds.
+/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|+00:00|-00:00)`) with no
+/// leading or trailing whitespace into whole Unix epoch seconds.
 pub(crate) fn parse_rfc3339_utc_unix(raw: &str) -> Result<u64, String> {
-    let trimmed = raw.trim();
-    let without_tz = if let Some(s) = trimmed.strip_suffix('Z') {
+    let without_tz = if let Some(s) = raw.strip_suffix('Z') {
         s
-    } else if let Some(s) = trimmed.strip_suffix("+00:00") {
+    } else if let Some(s) = raw.strip_suffix("+00:00") {
         s
-    } else if let Some(s) = trimmed.strip_suffix("-00:00") {
+    } else if let Some(s) = raw.strip_suffix("-00:00") {
         s
     } else {
         return Err("invalid-rfc3339-timestamp".to_owned());
@@ -216,6 +215,60 @@ pub(crate) enum TomlValue {
     DateTime(String),
     Array(Vec<TomlValue>),
     Table(BTreeMap<String, TomlValue>),
+}
+
+/// Traverse a dot-separated table path inside a parsed TOML document.
+///
+/// Returns `Ok(Some(table))` when the path resolves to a table, `Ok(None)` when any segment is
+/// absent, and `Err(())` when any segment resolves to a non-table value.
+pub(crate) fn lookup_toml_table<'a>(
+    doc: &'a BTreeMap<String, TomlValue>,
+    dotted_path: &str,
+) -> Result<Option<&'a BTreeMap<String, TomlValue>>, ()> {
+    let mut current = doc;
+    for segment in dotted_path.split('.') {
+        match current.get(segment) {
+            Some(TomlValue::Table(next)) => current = next,
+            Some(_) => return Err(()),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(current))
+}
+
+/// Extract an optional string entry from a parsed TOML table, returning `Err(())` when the key is
+/// present with a non-string value.
+pub(crate) fn toml_table_string<'a>(
+    table: &'a BTreeMap<String, TomlValue>,
+    key: &str,
+) -> Result<Option<&'a str>, ()> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(TomlValue::String(val)) => Ok(Some(val.as_str())),
+        Some(_) => Err(()),
+    }
+}
+
+/// Extract an optional string-array entry from a parsed TOML table, returning `Err(())` when the
+/// key is present with a non-array value or contains any non-string element.
+pub(crate) fn toml_table_string_array(
+    table: &BTreeMap<String, TomlValue>,
+    key: &str,
+) -> Result<Option<Vec<String>>, ()> {
+    let Some(val) = table.get(key) else {
+        return Ok(None);
+    };
+    let TomlValue::Array(items) = val else {
+        return Err(());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let TomlValue::String(s) = item else {
+            return Err(());
+        };
+        out.push(s.clone());
+    }
+    Ok(Some(out))
 }
 
 /// Structured parse failure returned by [`parse_toml_document_detailed`].
@@ -1626,6 +1679,43 @@ mod tests {
             days_from_civil_utc(2026, 2, 30),
             Err("invalid-rfc3339-timestamp".to_owned())
         );
+
+        // `parse_rfc3339_utc_unix` rejects surrounding whitespace strictly.
+        for padded in [
+            " 2026-09-10T01:11:38Z",
+            "2026-09-10T01:11:38Z ",
+            "2026-09-10T01:11:38Z\n",
+            "\t2026-09-10T01:11:38+00:00",
+        ] {
+            assert_eq!(
+                parse_rfc3339_utc_unix(padded),
+                Err("invalid-rfc3339-timestamp".to_owned()),
+                "expected whitespace rejection for {padded:?}"
+            );
+        }
+
+        // Shared table lookup and typed scalar/array extraction helpers.
+        let sample = parse_toml_document(
+            "flat = 1\n[gates.demo]\nname = \"ok\"\nitems = [\"a\", \"b\"]\ncount = 3\nmixed = [\"a\", 2]\n[gates.scalar]\n",
+        )?;
+        let demo = lookup_toml_table(&sample, "gates.demo")
+            .map_err(|()| "expected table".to_owned())?
+            .ok_or_else(|| "expected Some(table)".to_owned())?;
+        assert_eq!(toml_table_string(demo, "name"), Ok(Some("ok")));
+        assert_eq!(toml_table_string(demo, "missing"), Ok(None));
+        assert_eq!(toml_table_string(demo, "count"), Err(()));
+        assert_eq!(
+            toml_table_string_array(demo, "items"),
+            Ok(Some(vec!["a".to_owned(), "b".to_owned()]))
+        );
+        assert_eq!(toml_table_string_array(demo, "missing"), Ok(None));
+        assert_eq!(toml_table_string_array(demo, "name"), Err(()));
+        assert_eq!(toml_table_string_array(demo, "mixed"), Err(()));
+        assert_eq!(lookup_toml_table(&sample, "gates.absent"), Ok(None));
+        assert_eq!(lookup_toml_table(&sample, "absent.child"), Ok(None));
+        assert_eq!(lookup_toml_table(&sample, "flat"), Err(()));
+        assert_eq!(lookup_toml_table(&sample, "flat.child"), Err(()));
+        assert_eq!(lookup_toml_table(&sample, "gates.demo.count"), Err(()));
         Ok(())
     }
 }
