@@ -6,8 +6,9 @@
 
 use munio_connector_winrm::{
     MAX_PSRP_FRAGMENT_BYTES, MAX_XML_RETAINED_BYTES, PsrpFragmenter, PsrpReassembler,
-    decode_base64_strict, decode_fragment_stream, decode_http_soap_response, encode_base64_strict,
-    escape_xml_attr, escape_xml_text, parse_document,
+    TlsChannelBinding, WinRmError, classify_negotiate_token, decode_base64_strict,
+    decode_fragment_stream, decode_http_soap_response, encode_base64_strict, escape_xml_attr,
+    escape_xml_text, parse_document,
 };
 
 struct SplitMix64(u64);
@@ -353,4 +354,93 @@ fn base64_strict_fuzz_and_canonical_bijection_properties() {
             );
         }
     }
+}
+
+#[test]
+fn der_x509_and_spnego_parsers_fuzz_corpus_mutations_never_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + val.len());
+        out.push(tag);
+        let len = val.len();
+        if len < 0x80 {
+            out.push(u8::try_from(len).unwrap_or(0));
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(u8::try_from(len).unwrap_or(0));
+        } else {
+            out.push(0x82);
+            let [hi, lo] = u16::try_from(len).unwrap_or(0).to_be_bytes();
+            out.extend_from_slice(&[hi, lo]);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    // Minimal valid X.509 certificate DER seed (SHA-256 with RSA).
+    let sig_alg = {
+        let mut inner = der_tlv(
+            0x06,
+            &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B],
+        );
+        inner.extend_from_slice(&der_tlv(0x05, &[]));
+        der_tlv(0x30, &inner)
+    };
+    let mut tbs = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    tbs.extend_from_slice(&der_tlv(0x02, &[0x01]));
+    tbs.extend_from_slice(&sig_alg);
+    let mut cert_body = der_tlv(0x30, &tbs);
+    cert_body.extend_from_slice(&sig_alg);
+    cert_body.extend_from_slice(&der_tlv(0x03, &[0x00, 0xAA, 0xBB]));
+    let valid_cert_der = der_tlv(0x30, &cert_body);
+    assert!(TlsChannelBinding::from_server_cert_der(&valid_cert_der).is_ok());
+
+    // Valid SPNEGO NegTokenInit and NegTokenResp DER seeds.
+    let krb5_oid = [
+        0x06u8, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02,
+    ];
+    let spnego_oid = [0x06u8, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
+    let valid_spnego_init = {
+        let mech_types = der_tlv(0x30, &krb5_oid);
+        let init_seq = der_tlv(0x30, &der_tlv(0xA0, &mech_types));
+        let mut app = spnego_oid.to_vec();
+        app.extend_from_slice(&der_tlv(0xA0, &init_seq));
+        der_tlv(0x60, &app)
+    };
+    let valid_spnego_resp = der_tlv(0xA1, &der_tlv(0x30, &der_tlv(0xA0, &[0x0A, 0x01, 0x00])));
+    let ntlm_seed = b"NTLMSSP\0\x01\x00\x00\x00".to_vec();
+    assert!(classify_negotiate_token(&valid_spnego_init).is_ok());
+    assert!(classify_negotiate_token(&valid_spnego_resp).is_ok());
+    assert!(matches!(
+        classify_negotiate_token(&ntlm_seed),
+        Err(WinRmError::LegacyMechanismRefused(_))
+    ));
+
+    let seeds: [&[u8]; 5] = [
+        &[],
+        &valid_cert_der,
+        &valid_spnego_init,
+        &valid_spnego_resp,
+        &ntlm_seed,
+    ];
+    let mut rng = SplitMix64::new(0x4445_525F_4655_5A5A);
+    for _ in 0..1_500 {
+        let seed = seeds[rng.next_usize(seeds.len())];
+        let mutated = rng.mutate_bytes(seed);
+        let _ = TlsChannelBinding::from_server_cert_der(&mutated);
+        let res = classify_negotiate_token(&mutated);
+        if mutated.windows(8).any(|w| w == b"NTLMSSP\0") {
+            assert!(matches!(res, Err(WinRmError::LegacyMechanismRefused(_))));
+        }
+    }
+    for _ in 0..500 {
+        let len = rng.next_usize(192);
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            raw.push(rng.next_u8());
+        }
+        let _ = TlsChannelBinding::from_server_cert_der(&raw);
+        let _ = classify_negotiate_token(&raw);
+    }
+    Ok(())
 }

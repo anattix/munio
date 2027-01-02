@@ -572,39 +572,52 @@ pub fn build_command_envelope(
     build_soap_envelope(&header, &body)
 }
 
+/// Parameters for building a WS-Man `Send` envelope delivering `[MS-PSRP]` input fragments
+/// (`stdin`) to an active remote command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsManSendParams<'a> {
+    /// Target WinRM HTTPS URL (`<a:To>`).
+    pub to_url: &'a str,
+    /// Target PowerShell or JEA WS-Man `<w:ResourceURI>`.
+    pub resource_uri: &'a str,
+    /// Unique `uuid:<GUID>` WS-Man `<a:MessageID>`.
+    pub message_id: &'a str,
+    /// Active remote WS-Man `ShellId`.
+    pub shell_id: &'a str,
+    /// Active remote WS-Man `CommandId`.
+    pub command_id: &'a str,
+    /// Raw PSRP fragment stream bytes to Base64-encode into `<rsp:Stream Name="stdin">`.
+    pub stream_bytes: &'a [u8],
+    /// Whether to emit `End="true"` on the `<rsp:Stream>` element.
+    pub end_of_stream: bool,
+    /// Explicit `<w:OperationTimeout>` in seconds (`1..=MAX_WSMAN_OPERATION_TIMEOUT_SECS`).
+    pub operation_timeout_secs: u32,
+}
+
 /// Build a WS-Man `Send` envelope delivering PSRP input fragments (`stdin`) to an active command
 /// with an explicit `<w:OperationTimeout>`.
 ///
 /// # Errors
 ///
 /// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid parameters.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "WS-Man Send envelope carries explicit addressing, selector, stream payload, EOS flag, and OperationTimeout parameters"
-)]
-pub fn build_send_envelope(
-    to_url: &str,
-    resource_uri: &str,
-    message_id: &str,
-    shell_id: &str,
-    command_id: &str,
-    stream_bytes: &[u8],
-    end_of_stream: bool,
-    operation_timeout_secs: u32,
-) -> Result<Vec<u8>, WinRmError> {
-    validate_https_url(to_url)?;
-    validate_psrp_resource_uri(resource_uri)?;
-    validate_wsman_id(message_id, "invalid wsman message_id")?;
-    validate_wsman_id(shell_id, "invalid wsman shell_id")?;
-    validate_wsman_id(command_id, "invalid wsman command_id")?;
-    validate_operation_timeout_secs(operation_timeout_secs)?;
-    let to_esc = escape_xml_text(to_url)?;
-    let uri_esc = escape_xml_text(resource_uri)?;
-    let mid_esc = escape_xml_text(message_id)?;
-    let sid_esc = escape_xml_text(shell_id)?;
-    let cid_esc = escape_xml_attr(command_id)?;
-    let b64 = encode_base64_strict(stream_bytes);
-    let end_attr = if end_of_stream { " End=\"true\"" } else { "" };
+pub fn build_send_envelope(params: &WsManSendParams<'_>) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(params.to_url)?;
+    validate_psrp_resource_uri(params.resource_uri)?;
+    validate_wsman_id(params.message_id, "invalid wsman message_id")?;
+    validate_wsman_id(params.shell_id, "invalid wsman shell_id")?;
+    validate_wsman_id(params.command_id, "invalid wsman command_id")?;
+    validate_operation_timeout_secs(params.operation_timeout_secs)?;
+    let to_esc = escape_xml_text(params.to_url)?;
+    let uri_esc = escape_xml_text(params.resource_uri)?;
+    let mid_esc = escape_xml_text(params.message_id)?;
+    let sid_esc = escape_xml_text(params.shell_id)?;
+    let cid_esc = escape_xml_attr(params.command_id)?;
+    let b64 = encode_base64_strict(params.stream_bytes);
+    let end_attr = if params.end_of_stream {
+        " End=\"true\""
+    } else {
+        ""
+    };
 
     let header = format!(
         "<a:To>{to_esc}</a:To>\
@@ -613,8 +626,9 @@ pub fn build_send_envelope(
 <a:Action s:mustUnderstand=\"true\">{ACTION_SEND}</a:Action>\
 <w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
 <a:MessageID>{mid_esc}</a:MessageID>\
-<w:OperationTimeout>PT{operation_timeout_secs}S</w:OperationTimeout>\
-<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>"
+<w:OperationTimeout>PT{}S</w:OperationTimeout>\
+<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>",
+        params.operation_timeout_secs
     );
     let body = format!(
         "<rsp:Send><rsp:Stream Name=\"stdin\" CommandId=\"{cid_esc}\"{end_attr}>{b64}</rsp:Stream></rsp:Send>"
@@ -1555,29 +1569,29 @@ mod tests {
             )
             .is_err()
         );
-        let send_env = build_send_envelope(
-            to,
-            DEFAULT_PSRP_RESOURCE_URI,
-            &mid,
-            "shell-1",
-            "cmd-1",
-            b"in",
-            true,
-            timeout,
-        )?;
+        let send_env = build_send_envelope(&WsManSendParams {
+            to_url: to,
+            resource_uri: DEFAULT_PSRP_RESOURCE_URI,
+            message_id: &mid,
+            shell_id: "shell-1",
+            command_id: "cmd-1",
+            stream_bytes: b"in",
+            end_of_stream: true,
+            operation_timeout_secs: timeout,
+        })?;
         let send_env_xml = std::str::from_utf8(&send_env)?;
         assert!(send_env_xml.contains("<w:OperationTimeout>PT60S</w:OperationTimeout>"));
         assert!(send_env_xml.contains("CommandId=\"cmd-1\" End=\"true\""));
-        let send_open_env = build_send_envelope(
-            to,
-            DEFAULT_PSRP_RESOURCE_URI,
-            &mid,
-            "shell-1",
-            "cmd-1",
-            b"in",
-            false,
-            timeout,
-        )?;
+        let send_open_env = build_send_envelope(&WsManSendParams {
+            to_url: to,
+            resource_uri: DEFAULT_PSRP_RESOURCE_URI,
+            message_id: &mid,
+            shell_id: "shell-1",
+            command_id: "cmd-1",
+            stream_bytes: b"in",
+            end_of_stream: false,
+            operation_timeout_secs: timeout,
+        })?;
         let send_open_xml = std::str::from_utf8(&send_open_env)?;
         assert!(send_open_xml.contains("CommandId=\"cmd-1\">"));
         assert!(!send_open_xml.contains("End=\"true\""));
@@ -2071,7 +2085,19 @@ mod tests {
         let cid = "CMD-1";
         assert!(build_create_envelope(to, ok_uri, mid, sid, b"abc", 30).is_ok());
         assert!(build_command_envelope(to, ok_uri, mid, sid, cid, b"abc", 30).is_ok());
-        assert!(build_send_envelope(to, ok_uri, mid, sid, cid, b"abc", true, 30).is_ok());
+        assert!(
+            build_send_envelope(&WsManSendParams {
+                to_url: to,
+                resource_uri: ok_uri,
+                message_id: mid,
+                shell_id: sid,
+                command_id: cid,
+                stream_bytes: b"abc",
+                end_of_stream: true,
+                operation_timeout_secs: 30,
+            })
+            .is_ok()
+        );
         assert!(build_receive_envelope(to, ok_uri, mid, sid, Some(cid), 30).is_ok());
         assert!(build_signal_terminate_envelope(to, ok_uri, mid, sid, cid, 30).is_ok());
         assert!(build_delete_envelope(to, ok_uri, mid, sid, 30).is_ok());
@@ -2105,7 +2131,19 @@ mod tests {
                 "expected Create rejection for bad_uri={bad_uri:?}"
             );
             assert!(build_command_envelope(to, bad_uri, mid, sid, cid, b"abc", 30).is_err());
-            assert!(build_send_envelope(to, bad_uri, mid, sid, cid, b"abc", true, 30).is_err());
+            assert!(
+                build_send_envelope(&WsManSendParams {
+                    to_url: to,
+                    resource_uri: bad_uri,
+                    message_id: mid,
+                    shell_id: sid,
+                    command_id: cid,
+                    stream_bytes: b"abc",
+                    end_of_stream: true,
+                    operation_timeout_secs: 30,
+                })
+                .is_err()
+            );
             assert!(build_receive_envelope(to, bad_uri, mid, sid, Some(cid), 30).is_err());
             assert!(build_signal_terminate_envelope(to, bad_uri, mid, sid, cid, 30).is_err());
             assert!(build_delete_envelope(to, bad_uri, mid, sid, 30).is_err());

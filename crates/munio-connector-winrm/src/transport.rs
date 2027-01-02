@@ -26,6 +26,7 @@ use munio_execution::{
 };
 
 use crate::auth::{AuthHeader, ClientCertBinding};
+use crate::der::{DerCursor, DerError};
 use crate::error::WinRmError;
 use crate::wsman::WSMAN_SOAP_CONTENT_TYPE;
 
@@ -257,102 +258,8 @@ pub enum ServerCertBindingMaterial {
     },
 }
 
-/// Minimal strict canonical ASN.1 DER cursor used to inspect X.509 leaf certificate
-/// `signatureAlgorithm` fields without external FFI or unbounded parsing.
-struct DerCursor<'a> {
-    input: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> DerCursor<'a> {
-    const fn new(input: &'a [u8]) -> Self {
-        Self { input, pos: 0 }
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.pos == self.input.len()
-    }
-
-    fn peek_tag(&self) -> Option<u8> {
-        self.input.get(self.pos).copied()
-    }
-
-    /// Read one canonical DER TLV, returning `(tag, full_tlv_bytes, value_bytes)`.
-    fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), WinRmError> {
-        let start = self.pos;
-        let tag = *self
-            .input
-            .get(self.pos)
-            .ok_or(WinRmError::Validation("truncated DER TLV tag"))?;
-        if (tag & 0x1F) == 0x1F {
-            return Err(WinRmError::Validation(
-                "unsupported high-tag-number DER tag in X.509 certificate",
-            ));
-        }
-        self.pos += 1;
-
-        let len_first = *self
-            .input
-            .get(self.pos)
-            .ok_or(WinRmError::Validation("truncated DER TLV length"))?;
-        self.pos += 1;
-
-        let value_len = if len_first < 0x80 {
-            usize::from(len_first)
-        } else if len_first == 0x80 {
-            return Err(WinRmError::Validation(
-                "indefinite BER length is forbidden in X.509 DER",
-            ));
-        } else {
-            let num_octets = usize::from(len_first & 0x7F);
-            if num_octets > 4 {
-                return Err(WinRmError::Validation(
-                    "invalid DER long-form length octet count in X.509 certificate",
-                ));
-            }
-            let len_bytes = self
-                .input
-                .get(self.pos..self.pos + num_octets)
-                .ok_or(WinRmError::Validation("truncated DER long-form length"))?;
-            if len_bytes[0] == 0 {
-                return Err(WinRmError::Validation(
-                    "non-canonical leading zero in DER length",
-                ));
-            }
-            self.pos += num_octets;
-            let mut acc = 0usize;
-            for &b in len_bytes {
-                acc = (acc << 8) + usize::from(b);
-            }
-            if acc < 0x80 {
-                return Err(WinRmError::Validation(
-                    "non-minimal DER long-form length encoding",
-                ));
-            }
-            acc
-        };
-
-        let end = self
-            .pos
-            .checked_add(value_len)
-            .ok_or(WinRmError::Validation("DER TLV length overflow"))?;
-        let value = self
-            .input
-            .get(self.pos..end)
-            .ok_or(WinRmError::Validation("truncated DER TLV value"))?;
-        self.pos = end;
-        Ok((tag, &self.input[start..end], value))
-    }
-
-    fn read_expected(&mut self, expected_tag: u8) -> Result<(&'a [u8], &'a [u8]), WinRmError> {
-        let (tag, tlv, val) = self.read_tlv()?;
-        if tag != expected_tag {
-            return Err(WinRmError::Validation(
-                "unexpected ASN.1 DER tag in X.509 certificate",
-            ));
-        }
-        Ok((tlv, val))
-    }
+const fn map_x509_der_err(err: DerError) -> WinRmError {
+    WinRmError::Validation(err.message())
 }
 
 const DER_TAG_INTEGER: u8 = 0x02;
@@ -392,7 +299,9 @@ fn verify_optional_der_null(cursor: &mut DerCursor<'_>) -> Result<(), WinRmError
     if cursor.is_empty() {
         return Ok(());
     }
-    let (_, val) = cursor.read_expected(DER_TAG_NULL)?;
+    let (_, val) = cursor
+        .read_expected(DER_TAG_NULL)
+        .map_err(map_x509_der_err)?;
     if !val.is_empty() || !cursor.is_empty() {
         return Err(WinRmError::Validation(
             "invalid AlgorithmIdentifier NULL parameters in X.509 certificate",
@@ -417,7 +326,7 @@ fn verify_canonical_non_negative_der_int(val: &[u8]) -> Result<(), WinRmError> {
 
 fn parse_hash_alg_identifier(alg_seq_val: &[u8]) -> Result<ServerCertSignatureHash, WinRmError> {
     let mut c = DerCursor::new(alg_seq_val);
-    let (_, oid) = c.read_expected(DER_TAG_OID)?;
+    let (_, oid) = c.read_expected(DER_TAG_OID).map_err(map_x509_der_err)?;
     verify_optional_der_null(&mut c)?;
     match oid {
         OID_HASH_SHA1 => Ok(ServerCertSignatureHash::Sha1),
@@ -437,9 +346,13 @@ fn parse_rsassa_pss_signature_hash(
     let mut hash_alg = ServerCertSignatureHash::Sha1;
 
     if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_0) {
-        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_0)?;
+        let (_, explicit) = c
+            .read_expected(DER_TAG_CTX_EXPLICIT_0)
+            .map_err(map_x509_der_err)?;
         let mut inner = DerCursor::new(explicit);
-        let (_, alg_val) = inner.read_expected(DER_TAG_SEQUENCE)?;
+        let (_, alg_val) = inner
+            .read_expected(DER_TAG_SEQUENCE)
+            .map_err(map_x509_der_err)?;
         if !inner.is_empty() {
             return Err(WinRmError::Validation(
                 "trailing bytes inside RSASSA-PSS hashAlgorithm",
@@ -454,22 +367,28 @@ fn parse_rsassa_pss_signature_hash(
     }
 
     if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_1) {
-        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_1)?;
+        let (_, explicit) = c
+            .read_expected(DER_TAG_CTX_EXPLICIT_1)
+            .map_err(map_x509_der_err)?;
         let mut inner = DerCursor::new(explicit);
-        let (_, mgf_seq) = inner.read_expected(DER_TAG_SEQUENCE)?;
+        let (_, mgf_seq) = inner
+            .read_expected(DER_TAG_SEQUENCE)
+            .map_err(map_x509_der_err)?;
         if !inner.is_empty() {
             return Err(WinRmError::Validation(
                 "trailing bytes inside RSASSA-PSS maskGenAlgorithm",
             ));
         }
         let mut mgf = DerCursor::new(mgf_seq);
-        let (_, mgf_oid) = mgf.read_expected(DER_TAG_OID)?;
+        let (_, mgf_oid) = mgf.read_expected(DER_TAG_OID).map_err(map_x509_der_err)?;
         if mgf_oid != OID_MGF1 {
             return Err(WinRmError::Validation(
                 "unsupported RSASSA-PSS mask generation function (only MGF1 is admitted)",
             ));
         }
-        let (_, mgf_hash_seq) = mgf.read_expected(DER_TAG_SEQUENCE)?;
+        let (_, mgf_hash_seq) = mgf
+            .read_expected(DER_TAG_SEQUENCE)
+            .map_err(map_x509_der_err)?;
         if !mgf.is_empty() {
             return Err(WinRmError::Validation(
                 "trailing bytes inside RSASSA-PSS MGF1 parameters",
@@ -493,9 +412,13 @@ fn parse_rsassa_pss_signature_hash(
     }
 
     if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_2) {
-        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_2)?;
+        let (_, explicit) = c
+            .read_expected(DER_TAG_CTX_EXPLICIT_2)
+            .map_err(map_x509_der_err)?;
         let mut inner = DerCursor::new(explicit);
-        let (_, salt_val) = inner.read_expected(DER_TAG_INTEGER)?;
+        let (_, salt_val) = inner
+            .read_expected(DER_TAG_INTEGER)
+            .map_err(map_x509_der_err)?;
         if !inner.is_empty() {
             return Err(WinRmError::Validation(
                 "trailing bytes inside RSASSA-PSS saltLength",
@@ -525,7 +448,9 @@ fn parse_rsassa_pss_signature_hash(
 
 fn parse_x509_cert_signature_hash(cert_der: &[u8]) -> Result<ServerCertSignatureHash, WinRmError> {
     let mut root = DerCursor::new(cert_der);
-    let (_, cert_seq) = root.read_expected(DER_TAG_SEQUENCE)?;
+    let (_, cert_seq) = root
+        .read_expected(DER_TAG_SEQUENCE)
+        .map_err(map_x509_der_err)?;
     if !root.is_empty() {
         return Err(WinRmError::Validation(
             "trailing bytes after X.509 Certificate SEQUENCE",
@@ -533,9 +458,15 @@ fn parse_x509_cert_signature_hash(cert_der: &[u8]) -> Result<ServerCertSignature
     }
 
     let mut cert = DerCursor::new(cert_seq);
-    let (_, tbs_val) = cert.read_expected(DER_TAG_SEQUENCE)?;
-    let (outer_sig_alg_tlv, outer_sig_alg_val) = cert.read_expected(DER_TAG_SEQUENCE)?;
-    let (_, sig_bits) = cert.read_expected(DER_TAG_BIT_STRING)?;
+    let (_, tbs_val) = cert
+        .read_expected(DER_TAG_SEQUENCE)
+        .map_err(map_x509_der_err)?;
+    let (outer_sig_alg_tlv, outer_sig_alg_val) = cert
+        .read_expected(DER_TAG_SEQUENCE)
+        .map_err(map_x509_der_err)?;
+    let (_, sig_bits) = cert
+        .read_expected(DER_TAG_BIT_STRING)
+        .map_err(map_x509_der_err)?;
     if sig_bits.is_empty() || sig_bits[0] > 7 || !cert.is_empty() {
         return Err(WinRmError::Validation(
             "malformed X.509 Certificate signatureValue or trailing fields",
@@ -544,22 +475,30 @@ fn parse_x509_cert_signature_hash(cert_der: &[u8]) -> Result<ServerCertSignature
 
     let mut tbs = DerCursor::new(tbs_val);
     if tbs.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_0) {
-        let (_, ver_explicit) = tbs.read_expected(DER_TAG_CTX_EXPLICIT_0)?;
+        let (_, ver_explicit) = tbs
+            .read_expected(DER_TAG_CTX_EXPLICIT_0)
+            .map_err(map_x509_der_err)?;
         let mut ver = DerCursor::new(ver_explicit);
-        let (_, ver_int) = ver.read_expected(DER_TAG_INTEGER)?;
+        let (_, ver_int) = ver
+            .read_expected(DER_TAG_INTEGER)
+            .map_err(map_x509_der_err)?;
         if ver_int.is_empty() || !ver.is_empty() {
             return Err(WinRmError::Validation(
                 "malformed X.509 TBSCertificate version field",
             ));
         }
     }
-    let (_, serial_val) = tbs.read_expected(DER_TAG_INTEGER)?;
+    let (_, serial_val) = tbs
+        .read_expected(DER_TAG_INTEGER)
+        .map_err(map_x509_der_err)?;
     if serial_val.is_empty() {
         return Err(WinRmError::Validation(
             "empty X.509 TBSCertificate serialNumber",
         ));
     }
-    let (tbs_sig_alg_tlv, _) = tbs.read_expected(DER_TAG_SEQUENCE)?;
+    let (tbs_sig_alg_tlv, _) = tbs
+        .read_expected(DER_TAG_SEQUENCE)
+        .map_err(map_x509_der_err)?;
     if tbs_sig_alg_tlv != outer_sig_alg_tlv {
         return Err(WinRmError::Validation(
             "X.509 Certificate.signatureAlgorithm does not match TBSCertificate.signature",
@@ -567,7 +506,7 @@ fn parse_x509_cert_signature_hash(cert_der: &[u8]) -> Result<ServerCertSignature
     }
 
     let mut alg = DerCursor::new(outer_sig_alg_val);
-    let (_, oid) = alg.read_expected(DER_TAG_OID)?;
+    let (_, oid) = alg.read_expected(DER_TAG_OID).map_err(map_x509_der_err)?;
     match oid {
         OID_MD5_WITH_RSA => {
             verify_optional_der_null(&mut alg)?;
@@ -622,7 +561,9 @@ fn parse_x509_cert_signature_hash(cert_der: &[u8]) -> Result<ServerCertSignature
             Ok(ServerCertSignatureHash::Sha512)
         }
         OID_RSASSA_PSS => {
-            let (_, pss_params_val) = alg.read_expected(DER_TAG_SEQUENCE)?;
+            let (_, pss_params_val) = alg
+                .read_expected(DER_TAG_SEQUENCE)
+                .map_err(map_x509_der_err)?;
             if !alg.is_empty() {
                 return Err(WinRmError::Validation(
                     "trailing bytes after RSASSA-PSS parameters",
@@ -1472,22 +1413,30 @@ fn is_valid_http_origin_form_path(path: &str) -> bool {
 ///    admitted named groups, and TLS 1.2 EMS/no-renegotiation invariants) BEFORE transmitting the
 ///    TLS client `Certificate` / `CertificateVerify` handshake messages so an unauthenticated peer
 ///    never receives the client certificate identity.
+/// 6. Enforce the mandatory finite monotonic `deadline` passed to [`Self::connect`] across DNS
+///    resolution, TCP connection establishment, and the entire TLS handshake, aborting the
+///    handshake immediately once `deadline` is reached; when `client_cert` is `Some(...)`, the
+///    adapter MUST re-check `deadline` immediately before emitting TLS client `Certificate` and
+///    `CertificateVerify` messages so a stalled peer can never elicit an expired step-bound mTLS
+///    credential.
 pub trait WinRmTransport {
     /// Active authenticated persistent HTTPS connection handle.
     type Connection;
 
     /// Establish a live HTTPS connection enforcing `policy` (TLS version, admitted named groups,
-    /// and server authentication) and optional mTLS `client_cert`.
+    /// and server authentication), optional mTLS `client_cert`, and the mandatory finite monotonic
+    /// `deadline` (clamped by the caller to `min(now + connect_timeout, credential_deadline)`).
     ///
     /// # Errors
     ///
     /// Returns [`WinRmError::TransportFloorRefused`], [`WinRmError::UnknownHostIdentity`],
-    /// [`WinRmError::HostKeyMismatch`], or [`WinRmError::Transport`].
+    /// [`WinRmError::HostKeyMismatch`], [`WinRmError::AuthFailed`], or [`WinRmError::Transport`].
     fn connect(
         &mut self,
         endpoint: &WinRmEndpoint,
         policy: &WinRmTlsPolicy,
         client_cert: Option<&ClientCertBinding>,
+        deadline: Instant,
     ) -> Result<(Self::Connection, WinRmTransportObservation), WinRmError>;
 
     /// Send a pre-encoded, zeroizing HTTP/1.1 SOAP 1.2 `POST` `request` over `conn`, enforcing
@@ -2280,17 +2229,17 @@ pub(crate) mod tests {
         seq_body.extend_from_slice(&resp_token);
         let der = der_tlv(0xA1, &der_tlv(0x30, &seq_body));
         assert_eq!(der.len(), raw_len);
-        let raw = format!("Negotiate {}", crate::wsman::encode_base64_strict(&der));
-        assert_eq!(raw.len(), total_header_len);
-        AuthHeader::new(raw)
+        let hdr = AuthHeader::negotiate_from_token(&der)?;
+        assert_eq!(hdr.as_str().len(), total_header_len);
+        Ok(hdr)
     }
 
     #[test]
     fn http_soap_framing_roundtrip_and_smuggling_rejections()
     -> Result<(), Box<dyn std::error::Error>> {
         let ep = WinRmEndpoint::parse("win01.example.com:5986")?;
-        let auth = AuthHeader::new(String::from(
-            "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=",
+        let auth = AuthHeader::new(SecretVec::new(
+            b"Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=".to_vec(),
         ))?;
         let req = encode_http_soap_request(&ep, "/wsman", Some(&auth), b"<s/>")?;
         assert!(!req.as_bytes().is_empty());
@@ -3029,23 +2978,23 @@ pub(crate) mod tests {
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x1F, 0x01, 0x00]),
             Err(WinRmError::Validation(
-                "unsupported high-tag-number DER tag in X.509 certificate"
+                "unsupported high-tag-number ASN.1 DER tag"
             ))
         );
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x30, 0x80, 0x00, 0x00]),
             Err(WinRmError::Validation(
-                "indefinite BER length is forbidden in X.509 DER"
+                "indefinite BER length is forbidden in canonical DER"
             ))
         );
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x30, 0x84, 0x01, 0x00, 0x00, 0x00]),
-            Err(WinRmError::Validation("truncated DER TLV value"))
+            Err(WinRmError::Validation("truncated ASN.1 DER value"))
         );
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00]),
             Err(WinRmError::Validation(
-                "invalid DER long-form length octet count in X.509 certificate"
+                "oversized ASN.1 DER long-form length octet count"
             ))
         );
         assert_eq!(
@@ -3053,23 +3002,23 @@ pub(crate) mod tests {
                 0x30, 0x86, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
             ]),
             Err(WinRmError::Validation(
-                "invalid DER long-form length octet count in X.509 certificate"
+                "oversized ASN.1 DER long-form length octet count"
             ))
         );
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x30, 0x81, 0x80]),
-            Err(WinRmError::Validation("truncated DER TLV value"))
+            Err(WinRmError::Validation("truncated ASN.1 DER value"))
         );
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x30, 0x81, 0x7F]),
             Err(WinRmError::Validation(
-                "non-minimal DER long-form length encoding"
+                "non-minimal ASN.1 DER multi-byte length encoding"
             ))
         );
         assert_eq!(
             TlsChannelBinding::from_server_cert_der(&[0x30, 0x81, 0x01, 0x00]),
             Err(WinRmError::Validation(
-                "non-minimal DER long-form length encoding"
+                "non-minimal ASN.1 DER multi-byte length encoding"
             ))
         );
         // 2-octet length with non-zero high and low bytes (0x0105 = 261 bytes) verifies `+`.

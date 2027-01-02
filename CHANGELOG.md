@@ -113,13 +113,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `<w:OperationTimeout>` idle-receive handling and clamped per-`Receive` deadlines, `.NET`
     mixed-endian GUID formatting, strict RFC 4648 Base64, RFC 5929 §4.1 `tls-server-end-point`
     channel binding, strict RFC 9112 HTTP/1.1 framing, allowlisted Kerberos-only SPNEGO
-    header/OID validation with multi-round HTTP 401 `Negotiate` continuation and single-use token
-    zeroization, mTLS client certificate binding, JEA constrained endpoint policies,
-    `LIM-WINRM-LEGACY-MECH` and `LIM-WINRM-PQ` policy enforcement with explicit unpinned
-    chain+hostname verification, authoritative typed-result handling with effect-uncertainty and
-    bounded orphaned-shell tracking, and thirteen bounded Kani proofs registered in `ci/gates.toml`
-    covering XML escaping/DTD rejection, strict Base64, PSRP fragment headers/reassembly/string
-    escaping, and HTTP/1.1 status-line parsing.
+    header/OID validation with zero-copy `AuthHeader::negotiate_from_token` encoding, multi-round
+    HTTP 401 `Negotiate` continuation and single-use token zeroization, mTLS client certificate
+    binding with mandatory deadline-bounded `WinRmTransport::connect`, JEA constrained endpoint
+    policies, `LIM-WINRM-LEGACY-MECH` and `LIM-WINRM-PQ` policy enforcement with explicit unpinned
+    chain+hostname verification, unified canonical ASN.1 DER parsing across X.509 and SPNEGO
+    boundaries, authoritative typed-result handling with effect-uncertainty and bounded
+    orphaned-shell tracking, and fifteen bounded Kani proofs registered in `ci/gates.toml`
+    covering canonical DER framing, XML escaping/DTD rejection, strict Base64, PSRP fragment
+    headers/reassembly/string escaping, and HTTP/1.1 status-line parsing.
 - **Agent and CAS wire protocol crate and protobuf schemas (`munio-agent-proto`, `munio-contracts`, `api/proto/munio/{agent,cas}/v1/*.proto`, `xtask`, `ci/gates.toml`, `.github/workflows/ci.yml`, `governance/ownership.toml`):**
   - Added `no_std + alloc` crate `munio-agent-proto` (`#![forbid(unsafe_code)]`) implementing
     transport-independent gRPC 5-byte length-prefixed framing with strict identity-only compression,

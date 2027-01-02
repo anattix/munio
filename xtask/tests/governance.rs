@@ -869,6 +869,7 @@ const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "crates/munio-connector-ssh/src/wire.rs",
     "crates/munio-connector-winrm/src/auth.rs",
     "crates/munio-connector-winrm/src/connector.rs",
+    "crates/munio-connector-winrm/src/der.rs",
     "crates/munio-connector-winrm/src/error.rs",
     "crates/munio-connector-winrm/src/psrp.rs",
     "crates/munio-connector-winrm/src/transport.rs",

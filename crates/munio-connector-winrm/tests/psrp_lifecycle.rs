@@ -575,6 +575,7 @@ impl WinRmTransport for MockWinRmServer {
         _endpoint: &WinRmEndpoint,
         _policy: &WinRmTlsPolicy,
         _client_cert: Option<&ClientCertBinding>,
+        _deadline: Instant,
     ) -> Result<(Self::Connection, WinRmTransportObservation), WinRmError> {
         self.connect_calls += 1;
         self.next_conn_id += 1;
@@ -1015,8 +1016,8 @@ impl WinRmAuthProvider for MockAuthProvider {
                 if self.return_none_for_krb {
                     Ok(None)
                 } else {
-                    Ok(Some(AuthHeader::new(String::from(
-                        CLIENT_SPNEGO_TOKEN_HDR,
+                    Ok(Some(AuthHeader::new(SecretVec::new(
+                        CLIENT_SPNEGO_TOKEN_HDR.as_bytes().to_vec(),
                     ))?))
                 }
             }
@@ -1039,8 +1040,8 @@ impl WinRmAuthProvider for MockAuthProvider {
         _server_challenge_token: Option<&[u8]>,
     ) -> Result<Option<AuthHeader>, WinRmError> {
         self.challenge_calls += 1;
-        Ok(Some(AuthHeader::new(String::from(
-            CLIENT_SPNEGO_TOKEN_HDR,
+        Ok(Some(AuthHeader::new(SecretVec::new(
+            CLIENT_SPNEGO_TOKEN_HDR.as_bytes().to_vec(),
         ))?))
     }
 
@@ -2039,7 +2040,7 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
 fn http11_soap_framing_roundtrip_with_ipv6_endpoint() -> Result<(), Box<dyn std::error::Error>> {
     let ep = WinRmEndpoint::parse("[fd00::5986]:5986")?;
     let body = b"<?xml version=\"1.0\"?><s:Envelope/>".as_slice();
-    let auth = AuthHeader::new(String::from(CLIENT_SPNEGO_TOKEN_HDR))?;
+    let auth = AuthHeader::new(SecretVec::new(CLIENT_SPNEGO_TOKEN_HDR.as_bytes().to_vec()))?;
     let req = encode_http_soap_request(&ep, "/wsman", Some(&auth), body)?;
     let req_str = std::str::from_utf8(req.as_bytes())?;
     assert!(req_str.starts_with("POST /wsman HTTP/1.1\r\nHost: [fd00::5986]:5986\r\n"));

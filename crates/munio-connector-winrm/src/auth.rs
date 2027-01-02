@@ -23,9 +23,10 @@ use munio_contracts::digest::Sha512Digest;
 use munio_custody::secret::SecretVec;
 use munio_execution::BoundCredential;
 
+use crate::der::{DerCursor, DerError};
 use crate::error::WinRmError;
 use crate::transport::{TlsChannelBinding, WinRmEndpoint};
-use crate::wsman::{DEFAULT_PSRP_RESOURCE_URI, decode_base64_secret};
+use crate::wsman::{DEFAULT_PSRP_RESOURCE_URI, decode_base64_secret, encode_base64_into};
 
 /// Maximum byte length of a JEA constrained endpoint configuration name.
 pub const MAX_JEA_CONFIG_NAME_LEN: usize = 128;
@@ -290,71 +291,33 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+const NEGOTIATE_AUTH_PREFIX: &[u8] = b"Negotiate ";
+
+/// Maximum raw binary Negotiate token length whose `"Negotiate <base64>"` encoding fits within
+/// [`MAX_AUTH_HEADER_BYTES`].
+const MAX_NEGOTIATE_TOKEN_BYTES: usize =
+    ((MAX_AUTH_HEADER_BYTES - NEGOTIATE_AUTH_PREFIX.len()) / 4) * 3;
+
+const _: () = {
+    assert!(
+        NEGOTIATE_AUTH_PREFIX.len() + MAX_NEGOTIATE_TOKEN_BYTES.div_ceil(3) * 4
+            <= MAX_AUTH_HEADER_BYTES
+    );
+    assert!(
+        NEGOTIATE_AUTH_PREFIX.len() + (MAX_NEGOTIATE_TOKEN_BYTES + 1).div_ceil(3) * 4
+            > MAX_AUTH_HEADER_BYTES
+    );
+};
+
 /// Maximum number of mechanism OIDs permitted in a SPNEGO `NegTokenInit.mechTypes` list.
 const MAX_SPNEGO_MECH_TYPES: usize = 16;
 
-/// Parse one canonical DER TLV from the start of `input`, returning `(tag, value, remaining)`.
-fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), WinRmError> {
-    let Some(&tag) = input.first() else {
-        return Err(WinRmError::AuthFailed("empty Negotiate token"));
-    };
-    let Some(&len_byte) = input.get(1) else {
-        return Err(WinRmError::AuthFailed(
-            "truncated DER length in Negotiate token",
-        ));
-    };
-    let (header_len, body_len) = if len_byte & 0x80 == 0 {
-        (2usize, usize::from(len_byte))
-    } else {
-        let len_octets = usize::from(len_byte & 0x7F);
-        if len_octets == 0 || len_octets > 4 {
-            return Err(WinRmError::AuthFailed(
-                "invalid indefinite or oversized DER length in Negotiate token",
-            ));
-        }
-        let Some(octets) = input.get(2..2 + len_octets) else {
-            return Err(WinRmError::AuthFailed(
-                "truncated multi-byte DER length in Negotiate token",
-            ));
-        };
-        if octets[0] == 0 {
-            return Err(WinRmError::AuthFailed(
-                "non-canonical DER length in Negotiate token",
-            ));
-        }
-        let mut parsed = 0usize;
-        for &b in octets {
-            parsed = (parsed << 8) + usize::from(b);
-        }
-        if parsed < 128 {
-            return Err(WinRmError::AuthFailed(
-                "non-minimal multi-byte DER length in Negotiate token",
-            ));
-        }
-        (2 + len_octets, parsed)
-    };
-    let Some(end) = header_len.checked_add(body_len) else {
-        return Err(WinRmError::AuthFailed(
-            "DER length mismatch in Negotiate token",
-        ));
-    };
-    if end > input.len() {
-        return Err(WinRmError::AuthFailed(
-            "DER length mismatch in Negotiate token",
-        ));
-    }
-    Ok((tag, &input[header_len..end], &input[end..]))
+const fn map_negotiate_der_err(err: DerError) -> WinRmError {
+    WinRmError::AuthFailed(err.message())
 }
 
-/// Parse one canonical DER TLV that must consume the entirety of `input`.
 fn parse_der_exact_tlv(input: &[u8]) -> Result<(u8, &[u8]), WinRmError> {
-    let (tag, body, rest) = parse_der_tlv(input)?;
-    if !rest.is_empty() {
-        return Err(WinRmError::AuthFailed(
-            "DER length mismatch in Negotiate token",
-        ));
-    }
-    Ok((tag, body))
+    DerCursor::parse_exact_tlv(input).map_err(map_negotiate_der_err)
 }
 
 fn validate_kerberos_mech_oid(oid_tlv: &[u8]) -> Result<(), WinRmError> {
@@ -378,16 +341,17 @@ fn validate_spnego_neg_token_init(after_oid: &[u8]) -> Result<(), WinRmError> {
             "SPNEGO NegTokenInit must carry [0] wrapper tag",
         ));
     }
-    let (seq_tag, mut seq_rest) = parse_der_exact_tlv(init_body)?;
-    if seq_tag != 0x30 || seq_rest.is_empty() {
+    let (seq_tag, seq_body) = parse_der_exact_tlv(init_body)?;
+    if seq_tag != 0x30 || seq_body.is_empty() {
         return Err(WinRmError::AuthFailed(
             "SPNEGO NegTokenInit must carry a non-empty ASN.1 SEQUENCE",
         ));
     }
+    let mut seq = DerCursor::new(seq_body);
     let mut saw_mech_types = false;
     let mut last_tag: Option<u8> = None;
-    while !seq_rest.is_empty() {
-        let (field_tag, field_val, next) = parse_der_tlv(seq_rest)?;
+    while !seq.is_empty() {
+        let (field_tag, _field_tlv, field_val) = seq.read_tlv().map_err(map_negotiate_der_err)?;
         if let Some(prev) = last_tag
             && field_tag <= prev
         {
@@ -399,30 +363,29 @@ fn validate_spnego_neg_token_init(after_oid: &[u8]) -> Result<(), WinRmError> {
         match field_tag {
             0xA0 => {
                 // mechTypes [0] MechTypeList (SEQUENCE OF OBJECT IDENTIFIER)
-                let (list_tag, mut list_rest) = parse_der_exact_tlv(field_val)?;
-                if list_tag != 0x30 || list_rest.is_empty() {
+                let (list_tag, list_body) = parse_der_exact_tlv(field_val)?;
+                if list_tag != 0x30 || list_body.is_empty() {
                     return Err(WinRmError::AuthFailed(
                         "SPNEGO NegTokenInit mechTypes must be a non-empty SEQUENCE",
                     ));
                 }
+                let mut list = DerCursor::new(list_body);
                 let mut count = 0usize;
-                while !list_rest.is_empty() {
+                while !list.is_empty() {
                     count += 1;
                     if count > MAX_SPNEGO_MECH_TYPES {
                         return Err(WinRmError::AuthFailed(
                             "SPNEGO NegTokenInit mechTypes exceeds maximum mechanism count",
                         ));
                     }
-                    let before_len = list_rest.len();
-                    let (oid_tag, _oid_body, after) = parse_der_tlv(list_rest)?;
+                    let (oid_tag, oid_tlv, _oid_body) =
+                        list.read_tlv().map_err(map_negotiate_der_err)?;
                     if oid_tag != 0x06 {
                         return Err(WinRmError::AuthFailed(
                             "SPNEGO NegTokenInit mechTypes entry must be an OBJECT IDENTIFIER",
                         ));
                     }
-                    let consumed = before_len - after.len();
-                    validate_kerberos_mech_oid(&list_rest[..consumed])?;
-                    list_rest = after;
+                    validate_kerberos_mech_oid(oid_tlv)?;
                 }
                 saw_mech_types = true;
             }
@@ -459,7 +422,6 @@ fn validate_spnego_neg_token_init(after_oid: &[u8]) -> Result<(), WinRmError> {
                 ));
             }
         }
-        seq_rest = next;
     }
     if !saw_mech_types {
         return Err(WinRmError::AuthFailed(
@@ -489,15 +451,15 @@ fn validate_nested_krb5_response_token(os_body: &[u8]) -> Result<NestedKrb5Token
             "SPNEGO NegTokenResp responseToken must carry a DER GSS-API (0x60) Kerberos token",
         ));
     }
-    let (oid_tag, _oid_val, after_oid) = parse_der_tlv(body)?;
+    let mut cursor = DerCursor::new(body);
+    let (oid_tag, oid_tlv, _oid_val) = cursor.read_tlv().map_err(map_negotiate_der_err)?;
     if oid_tag != 0x06 {
         return Err(WinRmError::AuthFailed(
             "SPNEGO NegTokenResp responseToken GSS-API wrapper missing Kerberos OID",
         ));
     }
-    let oid_len = body.len() - after_oid.len();
-    let oid_tlv = &body[..oid_len];
     validate_kerberos_mech_oid(oid_tlv)?;
+    let after_oid = cursor.remaining();
     let Some((&tok_hi, &tok_lo)) = after_oid.first().zip(after_oid.get(1)) else {
         return Err(WinRmError::AuthFailed(
             "SPNEGO NegTokenResp Kerberos responseToken missing RFC 4121 TOK_ID",
@@ -533,18 +495,19 @@ fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<SpnegoNegTokenRespDetai
             "empty SPNEGO NegTokenResp body in Negotiate token",
         ));
     }
-    let (seq_tag, mut seq_rest) = parse_der_exact_tlv(body)?;
-    if seq_tag != 0x30 || seq_rest.is_empty() {
+    let (seq_tag, seq_body) = parse_der_exact_tlv(body)?;
+    if seq_tag != 0x30 || seq_body.is_empty() {
         return Err(WinRmError::AuthFailed(
             "SPNEGO NegTokenResp must carry a non-empty ASN.1 SEQUENCE",
         ));
     }
+    let mut seq = DerCursor::new(seq_body);
     let mut neg_state: Option<SpnegoNegState> = None;
     let mut supported_mech_present = false;
     let mut response_token_kind: Option<NestedKrb5TokenKind> = None;
     let mut last_tag: Option<u8> = None;
-    while !seq_rest.is_empty() {
-        let (field_tag, field_val, next) = parse_der_tlv(seq_rest)?;
+    while !seq.is_empty() {
+        let (field_tag, _field_tlv, field_val) = seq.read_tlv().map_err(map_negotiate_der_err)?;
         if let Some(prev) = last_tag
             && field_tag <= prev
         {
@@ -612,7 +575,6 @@ fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<SpnegoNegTokenRespDetai
                 ));
             }
         }
-        seq_rest = next;
     }
     Ok(SpnegoNegTokenRespDetail {
         neg_state,
@@ -640,14 +602,14 @@ fn classify_negotiate_token_detail(
     let (tag, body) = parse_der_exact_tlv(token)?;
     match tag {
         0x60 => {
-            let (oid_tag, _oid_val, after_oid) = parse_der_tlv(body)?;
+            let mut cursor = DerCursor::new(body);
+            let (oid_tag, oid_tlv, _oid_val) = cursor.read_tlv().map_err(map_negotiate_der_err)?;
             if oid_tag != 0x06 {
                 return Err(WinRmError::AuthFailed(
                     "Negotiate GSS-API token must carry SPNEGO or Kerberos v5 OID",
                 ));
             }
-            let oid_len = body.len() - after_oid.len();
-            let oid_tlv = &body[..oid_len];
+            let after_oid = cursor.remaining();
             if oid_tlv == SPNEGO_OID_DER {
                 validate_spnego_neg_token_init(after_oid)?;
                 Ok((NegotiateTokenKind::SpnegoNegTokenInit, None))
@@ -1024,8 +986,45 @@ pub struct AuthHeader {
 }
 
 impl AuthHeader {
-    /// Construct a validated HTTP `Authorization` header value without creating an unzeroized heap
-    /// copy of the secret token:
+    /// Construct a validated HTTP `Authorization: Negotiate <base64>` header directly from raw
+    /// binary SPNEGO/Kerberos token bytes into a single exact-capacity [`SecretVec`], without
+    /// staging an unzeroized intermediate [`String`] or [`Vec<u8>`] copy on the heap.
+    ///
+    /// Validates `token` against the bounded [`MAX_AUTH_HEADER_BYTES`] ceiling, SPNEGO/Kerberos
+    /// canonical DER framing, NTLM exclusion (`LIM-WINRM-LEGACY-MECH`), and rejects server-only
+    /// Kerberos `AP-REP` tokens before allocating the output [`SecretVec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::LegacyMechanismRefused`] if NTLM bytes or OIDs are present, or
+    /// [`WinRmError::AuthFailed`] if `token` is empty, oversized, malformed, or a server `AP-REP`.
+    pub fn negotiate_from_token(token: &[u8]) -> Result<Self, WinRmError> {
+        if token.is_empty() || token.len() > MAX_NEGOTIATE_TOKEN_BYTES {
+            return Err(WinRmError::AuthFailed(
+                "authentication header value is empty or oversized",
+            ));
+        }
+        if matches!(
+            classify_negotiate_token(token)?,
+            NegotiateTokenKind::KerberosApRep
+        ) {
+            return Err(WinRmError::AuthFailed(
+                "Negotiate Authorization header must not carry a server Kerberos AP-REP token",
+            ));
+        }
+        let b64_len = token.len().div_ceil(3) * 4;
+        let total_len = NEGOTIATE_AUTH_PREFIX.len() + b64_len;
+        let value = SecretVec::try_from_filled(total_len, |dst| {
+            dst[..NEGOTIATE_AUTH_PREFIX.len()].copy_from_slice(NEGOTIATE_AUTH_PREFIX);
+            let _ = encode_base64_into(token, &mut dst[NEGOTIATE_AUTH_PREFIX.len()..])
+                .ok_or(WinRmError::AuthFailed("Negotiate token encoding overflow"))?;
+            Ok(())
+        })?;
+        Ok(Self { value })
+    }
+
+    /// Construct a validated HTTP `Authorization` header value from a caller-owned zeroizing
+    /// [`SecretVec`], without staging an unzeroized [`String`] copy of the secret token:
     /// - rejects empty, oversized, or control-byte headers;
     /// - rejects `NTLM`, `Basic`, `Digest`, and `CredSSP` (with or without arguments) as
     ///   [`WinRmError::LegacyMechanismRefused`];
@@ -1036,9 +1035,8 @@ impl AuthHeader {
     ///
     /// Returns [`WinRmError::LegacyMechanismRefused`] if a legacy scheme or NTLM token payload is
     /// present, or [`WinRmError::AuthFailed`] if malformed or using an unsupported scheme.
-    pub fn new(raw: String) -> Result<Self, WinRmError> {
-        let secret = SecretVec::new(raw.into_bytes());
-        let bytes = secret.as_slice();
+    pub fn new(raw: SecretVec) -> Result<Self, WinRmError> {
+        let bytes = raw.as_slice();
         if bytes.is_empty() || bytes.len() > MAX_AUTH_HEADER_BYTES {
             return Err(WinRmError::AuthFailed(
                 "authentication header value is empty or oversized",
@@ -1081,13 +1079,18 @@ impl AuthHeader {
                 "Negotiate Authorization header must not carry a server Kerberos AP-REP token",
             ));
         }
-        Ok(Self { value: secret })
+        Ok(Self { value: raw })
     }
 
     /// Borrow the raw header value for outbound HTTP framing.
     #[must_use]
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(self.value.as_slice()).unwrap_or("")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backing_capacity(&self) -> usize {
+        self.value.capacity()
     }
 }
 
@@ -1389,7 +1392,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    AuthHeader::new(String::from(legacy)),
+                    AuthHeader::new(SecretVec::new(legacy.as_bytes().to_vec())),
                     Err(WinRmError::LegacyMechanismRefused(_))
                 ),
                 "expected LegacyMechanismRefused for {legacy:?}"
@@ -1409,21 +1412,27 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    AuthHeader::new(String::from(bad)),
+                    AuthHeader::new(SecretVec::new(bad.as_bytes().to_vec())),
                     Err(WinRmError::AuthFailed(_))
                 ),
                 "expected AuthFailed for {bad:?}"
             );
         }
         assert!(matches!(
-            AuthHeader::new("Negotiate ".to_owned() + &"A".repeat(MAX_AUTH_HEADER_BYTES)),
+            AuthHeader::new(SecretVec::new(
+                ("Negotiate ".to_owned() + &"A".repeat(MAX_AUTH_HEADER_BYTES)).into_bytes()
+            )),
             Err(WinRmError::AuthFailed(_))
         ));
 
         // NTLM signature inside Negotiate fails closed with LegacyMechanismRefused.
         let ntlm_raw = encode_base64_strict(b"NTLMSSP\0\x01\x00\x00\x00");
         assert!(matches!(
-            AuthHeader::new(format!("Negotiate {ntlm_raw}")),
+            AuthHeader::new(SecretVec::new(format!("Negotiate {ntlm_raw}").into_bytes())),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            AuthHeader::negotiate_from_token(b"NTLMSSP\0\x01\x00\x00\x00"),
             Err(WinRmError::LegacyMechanismRefused(_))
         ));
 
@@ -1432,13 +1441,20 @@ mod tests {
         ntlm_spnego.extend_from_slice(&SPNEGO_OID_DER);
         ntlm_spnego.extend_from_slice(&NTLMSSP_OID_DER);
         assert!(matches!(
-            AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&ntlm_spnego))),
+            AuthHeader::new(SecretVec::new(
+                format!("Negotiate {}", encode_base64_strict(&ntlm_spnego)).into_bytes()
+            )),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            AuthHeader::negotiate_from_token(&ntlm_spnego),
             Err(WinRmError::LegacyMechanismRefused(_))
         ));
 
         // Malformed DER outer elements and unknown OIDs fail closed with AuthFailed.
         for bad_der in [
             vec![0x60],                                     // truncated length
+            vec![0x7F, 0x00],                               // high-tag-number DER tag
             vec![0x60, 0x80, 0x00, 0x00],                   // indefinite DER length
             vec![0x60, 0x85, 0x01, 0x02, 0x03, 0x04, 0x05], // >4 length octets
             vec![0x60, 0x82, 0x01],                         // truncated multi-byte length
@@ -1454,48 +1470,43 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&bad_der))),
+                    AuthHeader::new(SecretVec::new(
+                        format!("Negotiate {}", encode_base64_strict(&bad_der)).into_bytes()
+                    )),
                     Err(WinRmError::AuthFailed(_))
                 ),
                 "expected AuthFailed for DER {bad_der:?}"
             );
+            assert!(
+                matches!(
+                    AuthHeader::negotiate_from_token(&bad_der),
+                    Err(WinRmError::AuthFailed(_))
+                ),
+                "expected negotiate_from_token AuthFailed for DER {bad_der:?}"
+            );
         }
 
         // DER length-octet count boundaries: 4 octets accepted by length-count check (fails later
-        // on length mismatch), 5 octets rejected immediately, and non-minimal 0x81 0x7F rejected.
+        // on truncated value), 5 octets rejected immediately, and non-minimal 0x81 0x7F rejected.
         let der_four_len_octets = [0x60u8, 0x84, 0x01, 0x00, 0x00, 0x00];
         assert_eq!(
-            AuthHeader::new(format!(
-                "Negotiate {}",
-                encode_base64_strict(&der_four_len_octets)
-            ))
-            .err(),
-            Some(WinRmError::AuthFailed(
-                "DER length mismatch in Negotiate token"
-            ))
+            AuthHeader::negotiate_from_token(&der_four_len_octets).err(),
+            Some(WinRmError::AuthFailed(DerError::TruncatedValue.message()))
         );
         let der_five_len_octets = [0x60u8, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(
-            AuthHeader::new(format!(
-                "Negotiate {}",
-                encode_base64_strict(&der_five_len_octets)
-            ))
-            .err(),
+            AuthHeader::negotiate_from_token(&der_five_len_octets).err(),
             Some(WinRmError::AuthFailed(
-                "invalid indefinite or oversized DER length in Negotiate token"
+                DerError::OversizedLengthOctets.message()
             ))
         );
         let mut der_non_minimal = vec![0x60u8, 0x81, 0x7F];
         der_non_minimal.extend_from_slice(&SPNEGO_OID_DER);
         der_non_minimal.resize(3 + 127, 0x00);
         assert_eq!(
-            AuthHeader::new(format!(
-                "Negotiate {}",
-                encode_base64_strict(&der_non_minimal)
-            ))
-            .err(),
+            AuthHeader::negotiate_from_token(&der_non_minimal).err(),
             Some(WinRmError::AuthFailed(
-                "non-minimal multi-byte DER length in Negotiate token"
+                DerError::NonMinimalLongLength.message()
             ))
         );
 
@@ -1512,13 +1523,13 @@ mod tests {
         let unknown_oid = [0x06u8, 0x03, 0x2A, 0x03, 0x04];
         let bad_init = build_spnego_init_with_token(&[&KRB5_OID_DER, &unknown_oid], None);
         assert!(matches!(
-            AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&bad_init))),
+            AuthHeader::negotiate_from_token(&bad_init),
             Err(WinRmError::AuthFailed(_))
         ));
         let bad_resp_seq = encode_der_tlv(0x30, &encode_der_tlv(0xA1, &unknown_oid));
         let bad_resp = encode_der_tlv(0xA1, &bad_resp_seq);
         assert!(matches!(
-            AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&bad_resp))),
+            AuthHeader::negotiate_from_token(&bad_resp),
             Err(WinRmError::AuthFailed(_))
         ));
         // Inspect SPNEGO negState enumeration values.
@@ -1536,7 +1547,8 @@ mod tests {
         let invalid_ns_tok = encode_der_tlv(0xA1, &encode_der_tlv(0x30, &invalid_ns));
         assert!(inspect_spnego_neg_state(&invalid_ns_tok).is_err());
 
-        // Valid SPNEGO, KRB5, MS-KRB5, NegTokenResp, and long-form DER tokens succeed.
+        // Valid SPNEGO, KRB5, MS-KRB5, NegTokenResp, and long-form DER tokens succeed via both
+        // zero-copy `negotiate_from_token` (with exact backing capacity) and `new(SecretVec)`.
         for good_tok in [
             sample_spnego_init_token(),
             sample_krb5_init_token(),
@@ -1547,16 +1559,52 @@ mod tests {
             der_258,
         ] {
             let encoded = format!("Negotiate {}", encode_base64_strict(&good_tok));
-            let hdr = AuthHeader::new(encoded.clone())?;
+            let hdr_from_raw = AuthHeader::negotiate_from_token(&good_tok)?;
+            assert_eq!(hdr_from_raw.as_str(), encoded);
+            assert_eq!(hdr_from_raw.backing_capacity(), encoded.len());
+            assert_eq!(format!("{hdr_from_raw:?}"), "AuthHeader([REDACTED])");
+            let hdr = AuthHeader::new(SecretVec::new(encoded.as_bytes().to_vec()))?;
             assert_eq!(hdr.as_str(), encoded);
             assert_eq!(format!("{hdr:?}"), "AuthHeader([REDACTED])");
         }
 
-        // Server-only Kerberos AP-REP is rejected in outbound client Authorization headers.
+        // Exact boundary checks for `AuthHeader::negotiate_from_token`: empty fails, exact
+        // `MAX_NEGOTIATE_TOKEN_BYTES` (12,279 bytes -> 16,382-byte header) succeeds with exact
+        // capacity, and `MAX_NEGOTIATE_TOKEN_BYTES + 1` (12,280 bytes -> 16,386-byte header) fails
+        // closed before allocation.
         assert!(matches!(
-            AuthHeader::new(format!(
-                "Negotiate {}",
-                encode_base64_strict(&sample_krb5_ap_rep_token())
+            AuthHeader::negotiate_from_token(&[]),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        let max_overhead =
+            build_spnego_init_with_token(&[&KRB5_OID_DER], Some(&[0x41u8; 300])).len() - 300;
+        let max_valid_tok = build_spnego_init_with_token(
+            &[&KRB5_OID_DER],
+            Some(&vec![0x41u8; MAX_NEGOTIATE_TOKEN_BYTES - max_overhead]),
+        );
+        assert_eq!(max_valid_tok.len(), MAX_NEGOTIATE_TOKEN_BYTES);
+        let max_hdr = AuthHeader::negotiate_from_token(&max_valid_tok)?;
+        assert_eq!(max_hdr.as_str().len(), max_hdr.backing_capacity());
+        assert!(max_hdr.as_str().len() <= MAX_AUTH_HEADER_BYTES);
+        let over_max_tok = build_spnego_init_with_token(
+            &[&KRB5_OID_DER],
+            Some(&vec![0x41u8; MAX_NEGOTIATE_TOKEN_BYTES - max_overhead + 1]),
+        );
+        assert_eq!(over_max_tok.len(), MAX_NEGOTIATE_TOKEN_BYTES + 1);
+        assert!(matches!(
+            AuthHeader::negotiate_from_token(&over_max_tok),
+            Err(WinRmError::AuthFailed(_))
+        ));
+
+        // Server-only Kerberos AP-REP is rejected in outbound client Authorization headers.
+        let ap_rep_tok = sample_krb5_ap_rep_token();
+        assert!(matches!(
+            AuthHeader::negotiate_from_token(&ap_rep_tok),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            AuthHeader::new(SecretVec::new(
+                format!("Negotiate {}", encode_base64_strict(&ap_rep_tok)).into_bytes()
             )),
             Err(WinRmError::AuthFailed(_))
         ));
@@ -1647,7 +1695,7 @@ mod tests {
         }
         // Partially valid base64 followed by invalid quad fails cleanly with zeroized buffer.
         assert!(matches!(
-            AuthHeader::new(String::from("Negotiate Zm9v!!!!")),
+            AuthHeader::new(SecretVec::new(b"Negotiate Zm9v!!!!".to_vec())),
             Err(WinRmError::AuthFailed(_))
         ));
         assert!(matches!(

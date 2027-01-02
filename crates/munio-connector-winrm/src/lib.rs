@@ -52,6 +52,7 @@
 
 pub mod auth;
 pub mod connector;
+pub(crate) mod der;
 pub mod error;
 pub mod psrp;
 pub mod transport;
@@ -66,11 +67,11 @@ pub use auth::{
     validate_server_negotiate_token, validate_www_authenticate_challenge,
 };
 pub use connector::{
-    DEFAULT_CLOCK_UNCERTAINTY_SECS, DEFAULT_MAX_RECEIVE_ROUNDS, DEFAULT_RECEIVE_WALL_BUDGET_SECS,
-    EXCHANGE_RESPONSE_GRACE, MAX_CLOCK_UNCERTAINTY_SECS, MAX_ORPHANED_SHELL_RECORDS,
-    MAX_RECEIVE_ROUNDS_CEILING, MAX_RECEIVE_WALL_BUDGET_SECS, OrphanedShellRecord,
-    SystemWinRmClock, TypedWinRmCommand, WinRmClock, WinRmConnector, WinRmConnectorConfig,
-    WinRmSession,
+    DEFAULT_CLOCK_UNCERTAINTY_SECS, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_RECEIVE_ROUNDS,
+    DEFAULT_RECEIVE_WALL_BUDGET_SECS, EXCHANGE_RESPONSE_GRACE, MAX_CLOCK_UNCERTAINTY_SECS,
+    MAX_CONNECT_TIMEOUT_SECS, MAX_ORPHANED_SHELL_RECORDS, MAX_RECEIVE_ROUNDS_CEILING,
+    MAX_RECEIVE_WALL_BUDGET_SECS, OrphanedShellRecord, SystemWinRmClock, TypedWinRmCommand,
+    WinRmClock, WinRmConnector, WinRmConnectorConfig, WinRmSession,
 };
 pub use error::WinRmError;
 pub use munio_custody::secret::{SecretBytes, SecretVec};
@@ -102,12 +103,13 @@ pub use wsman::{
     Base64Error, CommandState, DEFAULT_PSRP_RESOURCE_URI, DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,
     MAX_WSMAN_ENVELOPE_BYTES, MAX_WSMAN_OPERATION_TIMEOUT_SECS, MAX_WSMAN_SOAP_TEXT_BYTES,
     WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WSMAN_SOAP_CONTENT_TYPE, WsManCommandResponse,
-    WsManCreateResponse, WsManIdentifyResponse, WsManReceiveResponse, WsManStreamChunk,
-    build_command_envelope, build_create_envelope, build_delete_envelope, build_identify_envelope,
-    build_receive_envelope, build_send_envelope, build_signal_terminate_envelope,
-    decode_base64_strict, encode_base64_strict, format_dotnet_guid_lower, format_dotnet_guid_upper,
-    format_message_id, parse_command_response, parse_create_response, parse_delete_response,
-    parse_identify_response, parse_receive_response, parse_send_response, parse_signal_response,
+    WsManCreateResponse, WsManIdentifyResponse, WsManReceiveResponse, WsManSendParams,
+    WsManStreamChunk, build_command_envelope, build_create_envelope, build_delete_envelope,
+    build_identify_envelope, build_receive_envelope, build_send_envelope,
+    build_signal_terminate_envelope, decode_base64_strict, encode_base64_strict,
+    format_dotnet_guid_lower, format_dotnet_guid_upper, format_message_id, parse_command_response,
+    parse_create_response, parse_delete_response, parse_identify_response, parse_receive_response,
+    parse_send_response, parse_signal_response,
 };
 pub use xml::{
     MAX_XML_ATTRS_PER_ELEMENT, MAX_XML_BYTES, MAX_XML_DEPTH, MAX_XML_ELEMENTS, MAX_XML_NAME_BYTES,
