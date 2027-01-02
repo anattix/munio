@@ -43,10 +43,12 @@ use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES,
     SharedDirLock, atomic_write_raw_in_verified_dir, ensure_confined_subdir_durable,
     for_each_dir_entry_name_verified, hash_file_prefix, is_munio_orphan_temp_name,
-    lock_existing_store_exclusive, lock_existing_store_shared, open_and_initialize_store_root,
+    lock_existing_store_exclusive, lock_existing_store_shared, lock_existing_store_shared_readonly,
+    open_and_initialize_store_root, open_existing_store_root_shared,
     open_regular_file_read_in_verified_dir, preflight_append_target_in_verified_dir,
     read_bounded_from_file, read_regular_utf8_in_verified_dir, reclaim_orphan_temp_files_verified,
     split_lf_lines, verify_existing_plain_dir_with_identity,
+    verify_optional_plain_subdir_in_verified_dir,
 };
 
 use compaction::read_floor_generations_meta;
@@ -139,6 +141,12 @@ const PENDING_GENERATIONS_META_FILE: &str = "pending.generations.meta";
 const FLOOR_GENERATIONS_META_VERSION: &str = "gen-meta-v1";
 const MAX_FLOOR_GENERATIONS_META_BYTES: u64 = 128;
 const COMMIT_WAL_FILE: &str = "commit.wal";
+const FLOOR_FORBIDDEN_ENTRIES: &[&str] = &[
+    "receipts.journal",
+    "receipts.sealed.index",
+    "receipts.generations.meta",
+    "rotation.wal",
+];
 
 fn validate_anchored_epoch_ceiling_and_step(
     current_epoch: u64,
@@ -395,6 +403,7 @@ pub struct LocalFloorStore {
     max_tenants: usize,
     max_floor_generation_archives: usize,
     max_pending_generation_archives: usize,
+    read_only: bool,
     pending_durability: Mutex<PendingDurability>,
     floor_cache: Mutex<FloorJournalCache>,
 }
@@ -410,6 +419,7 @@ impl Clone for LocalFloorStore {
             max_tenants: self.max_tenants,
             max_floor_generation_archives: self.max_floor_generation_archives,
             max_pending_generation_archives: self.max_pending_generation_archives,
+            read_only: self.read_only,
             pending_durability: Mutex::new(PendingDurability::default()),
             floor_cache: Mutex::new(FloorJournalCache::default()),
         }
@@ -417,22 +427,49 @@ impl Clone for LocalFloorStore {
 }
 
 impl LocalFloorStore {
+    fn validate_loaded_state_locked(&self) -> Result<(), LocalStoreError> {
+        let _ =
+            read_floor_generations_meta(&self.root, &self.root_id, FLOORS_GENERATIONS_META_FILE)?;
+        let _ =
+            read_floor_generations_meta(&self.root, &self.root_id, PENDING_GENERATIONS_META_FILE)?;
+        let journal = self.read_journal_unlocked()?;
+        let active_floors = self.read_all_active_floors_unlocked()?;
+        verify_floors_and_journal_consistent(&active_floors, &journal)?;
+        self.refresh_floor_cache_from_disk_locked()?;
+        let pending_entries = self.read_pending_unlocked()?;
+        let mut admitted_tenants: BTreeSet<TenantId> = active_floors.keys().cloned().collect();
+        let mut pending_sequences_by_tenant: BTreeMap<TenantId, BTreeSet<u64>> = BTreeMap::new();
+        for item in &pending_entries {
+            let _ = admitted_tenants.insert(item.tenant_id.clone());
+            let _ = pending_sequences_by_tenant
+                .entry(item.tenant_id.clone())
+                .or_default()
+                .insert(item.sequence);
+        }
+        if admitted_tenants.len() > self.max_tenants {
+            return Err(LocalStoreError::CapacityExceeded(
+                "existing admitted tenants exceed configured max_tenants limit",
+            ));
+        }
+        if pending_sequences_by_tenant
+            .values()
+            .any(|seqs| seqs.len() > self.max_pending_intents_per_tenant)
+        {
+            return Err(LocalStoreError::CapacityExceeded(
+                "existing tenant pending intents exceed configured per-tenant limit",
+            ));
+        }
+        Ok(())
+    }
+
     fn open_internal(
         root: PathBuf,
         max_bytes: u64,
         max_pending_intents_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<Self, LocalStoreError> {
-        let (root_id, _lock) = open_and_initialize_store_root(
-            &root,
-            FLOOR_STORE_KIND,
-            &[
-                "receipts.journal",
-                "receipts.sealed.index",
-                "receipts.generations.meta",
-                "rotation.wal",
-            ],
-        )?;
+        let (root_id, _lock) =
+            open_and_initialize_store_root(&root, FLOOR_STORE_KIND, FLOOR_FORBIDDEN_ENTRIES)?;
         let floors_dir = root.join("floors");
         let floors_id = ensure_confined_subdir_durable(&root, &root_id, "floors")?;
         let _ = reclaim_orphan_temp_files_verified(&root, &root_id)?;
@@ -446,44 +483,47 @@ impl LocalFloorStore {
             max_tenants,
             max_floor_generation_archives: DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
             max_pending_generation_archives: DEFAULT_MAX_PENDING_GENERATION_ARCHIVES,
+            read_only: false,
             pending_durability: Mutex::new(PendingDurability::default()),
             floor_cache: Mutex::new(FloorJournalCache::default()),
         };
         store.recover_wal_locked()?;
-        let _ =
-            read_floor_generations_meta(&store.root, &store.root_id, FLOORS_GENERATIONS_META_FILE)?;
-        let _ = read_floor_generations_meta(
-            &store.root,
-            &store.root_id,
-            PENDING_GENERATIONS_META_FILE,
-        )?;
-        let journal = store.read_journal_unlocked()?;
-        let active_floors = store.read_all_active_floors_unlocked()?;
-        verify_floors_and_journal_consistent(&active_floors, &journal)?;
-        store.refresh_floor_cache_from_disk_locked()?;
-        let pending_entries = store.read_pending_unlocked()?;
-        let mut admitted_tenants: BTreeSet<TenantId> = active_floors.keys().cloned().collect();
-        let mut pending_sequences_by_tenant: BTreeMap<TenantId, BTreeSet<u64>> = BTreeMap::new();
-        for item in &pending_entries {
-            let _ = admitted_tenants.insert(item.tenant_id.clone());
-            let _ = pending_sequences_by_tenant
-                .entry(item.tenant_id.clone())
-                .or_default()
-                .insert(item.sequence);
-        }
-        if admitted_tenants.len() > max_tenants {
-            return Err(LocalStoreError::CapacityExceeded(
-                "existing admitted tenants exceed configured max_tenants limit",
+        store.validate_loaded_state_locked()?;
+        Ok(store)
+    }
+
+    fn open_existing_internal(
+        root: PathBuf,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+        max_tenants: usize,
+    ) -> Result<Self, LocalStoreError> {
+        let (root_id, _lock) =
+            open_existing_store_root_shared(&root, FLOOR_STORE_KIND, FLOOR_FORBIDDEN_ENTRIES)?;
+        let Some(floors_id) =
+            verify_optional_plain_subdir_in_verified_dir(&root, &root_id, "floors")?
+        else {
+            return Err(LocalStoreError::StoreNotFound);
+        };
+        let store = Self {
+            root,
+            root_id,
+            floors_id,
+            max_bytes,
+            max_pending_intents_per_tenant,
+            max_tenants,
+            max_floor_generation_archives: DEFAULT_MAX_FLOOR_GENERATION_ARCHIVES,
+            max_pending_generation_archives: DEFAULT_MAX_PENDING_GENERATION_ARCHIVES,
+            read_only: true,
+            pending_durability: Mutex::new(PendingDurability::default()),
+            floor_cache: Mutex::new(FloorJournalCache::default()),
+        };
+        if !store.wal_absent_checked()? {
+            return Err(LocalStoreError::CorruptedRecord(
+                "unrecovered commit.wal present; open with LocalFloorStore::open to replay recovery",
             ));
         }
-        if pending_sequences_by_tenant
-            .values()
-            .any(|seqs| seqs.len() > max_pending_intents_per_tenant)
-        {
-            return Err(LocalStoreError::CapacityExceeded(
-                "existing tenant pending intents exceed configured per-tenant limit",
-            ));
-        }
+        store.validate_loaded_state_locked()?;
         Ok(store)
     }
 
@@ -605,6 +645,91 @@ impl LocalFloorStore {
         )
     }
 
+    /// Open an already-initialized local floor store rooted at `root` for non-initializing
+    /// read-only inspection with explicit file byte, per-tenant pending-intent, and admitted-tenant
+    /// population bounds.
+    ///
+    /// Performs zero filesystem mutations: never creates missing directories, `.munio-store-kind`
+    /// markers, `.munio.lock` files, or `floors/` subdirectories, never reclaims orphan temporary
+    /// files, and never replays `commit.wal`. The returned handle enforces read-only access on
+    /// subsequent operations (mutating calls fail closed with [`LocalStoreError::PermissionDenied`]
+    /// and reads fail closed with [`LocalStoreError::CorruptedRecord`] if an unrecovered
+    /// `commit.wal` appears).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::StoreNotFound`] if `root`, `.munio-store-kind`, or `floors/`
+    /// does not exist, [`LocalStoreError::StoreKindMismatch`] if `.munio-store-kind` identifies a
+    /// different store kind or conflicting layout entries exist, [`LocalStoreError::InvalidInput`]
+    /// on invalid bounds or symlink/traversal paths, [`LocalStoreError::CapacityExceeded`] if
+    /// on-disk entries exceed the configured bounds, [`LocalStoreError::TornJournalTail`] or
+    /// [`LocalStoreError::CorruptedRecord`] on unrecovered `commit.wal`, missing `.munio.lock`, or
+    /// corrupted/inconsistent journals, [`LocalStoreError::LockContended`],
+    /// [`LocalStoreError::PermissionDenied`], or [`LocalStoreError::Io`].
+    pub fn open_existing_with_tenant_limits(
+        root: impl Into<PathBuf>,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+        max_tenants: usize,
+    ) -> Result<Self, LocalStoreError> {
+        validate_floor_tenant_limits(max_bytes, max_pending_intents_per_tenant, max_tenants)?;
+        Self::open_existing_internal(
+            root.into(),
+            max_bytes,
+            max_pending_intents_per_tenant,
+            max_tenants,
+        )
+    }
+
+    /// Open an already-initialized local floor store rooted at `root` for non-initializing
+    /// read-only inspection with explicit file byte and per-tenant pending-intent capacity bounds,
+    /// deriving `max_tenants` with the same formula as [`Self::open_with_limits`].
+    ///
+    /// Performs zero filesystem mutations; see [`Self::open_existing_with_tenant_limits`] for the
+    /// full fail-closed contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same fail-closed errors as [`Self::open_existing_with_tenant_limits`].
+    pub fn open_existing_with_limits(
+        root: impl Into<PathBuf>,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+    ) -> Result<Self, LocalStoreError> {
+        let max_tenants = derive_max_floor_tenants(max_bytes, max_pending_intents_per_tenant)?;
+        Self::open_existing_internal(
+            root.into(),
+            max_bytes,
+            max_pending_intents_per_tenant,
+            max_tenants,
+        )
+    }
+
+    /// Open an already-initialized local floor store rooted at `root` for non-initializing
+    /// read-only inspection with default bounds ([`MAX_STAGED_FILE_BYTES`] and
+    /// [`DEFAULT_MAX_PENDING_INTENTS_PER_TENANT`]).
+    ///
+    /// Performs zero filesystem mutations; see [`Self::open_existing_with_tenant_limits`] for the
+    /// full fail-closed contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same fail-closed errors as [`Self::open_existing_with_tenant_limits`].
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, LocalStoreError> {
+        Self::open_existing_with_limits(
+            root,
+            MAX_STAGED_FILE_BYTES,
+            DEFAULT_MAX_PENDING_INTENTS_PER_TENANT,
+        )
+    }
+
+    /// Return `true` if this handle was opened read-only via [`Self::open_existing`] (or one of
+    /// its bounded variants).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Return the root directory of this floor store.
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -661,14 +786,32 @@ impl LocalFloorStore {
         Ok(())
     }
 
+    pub(super) fn fail_if_read_only_wal_present(&self) -> Result<(), LocalStoreError> {
+        if self.read_only {
+            return Err(LocalStoreError::CorruptedRecord(
+                "unrecovered commit.wal present; open with LocalFloorStore::open to replay recovery",
+            ));
+        }
+        Ok(())
+    }
+
     fn lock_exclusive_verified(&self) -> Result<ExclusiveDirLock, LocalStoreError> {
+        if self.read_only {
+            return Err(LocalStoreError::PermissionDenied(
+                "cannot mutate floor store opened read-only via open_existing",
+            ));
+        }
         let lock = lock_existing_store_exclusive(&self.root, FLOOR_STORE_KIND, &self.root_id)?;
         self.verify_floors_dir_locked()?;
         Ok(lock)
     }
 
     fn lock_shared_verified(&self) -> Result<SharedDirLock, LocalStoreError> {
-        let lock = lock_existing_store_shared(&self.root, FLOOR_STORE_KIND, &self.root_id)?;
+        let lock = if self.read_only {
+            lock_existing_store_shared_readonly(&self.root, FLOOR_STORE_KIND, &self.root_id)?
+        } else {
+            lock_existing_store_shared(&self.root, FLOOR_STORE_KIND, &self.root_id)?
+        };
         self.verify_floors_dir_locked()?;
         Ok(lock)
     }
@@ -1150,6 +1293,7 @@ impl LocalFloorStore {
                 return Ok(journal);
             }
         }
+        self.fail_if_read_only_wal_present()?;
         let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         let journal = self.read_journal_unlocked()?;
@@ -1169,6 +1313,7 @@ impl FloorReader for LocalFloorStore {
                 return self.read_verified_floor_cached_locked(tenant_id);
             }
         }
+        self.fail_if_read_only_wal_present()?;
         let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
         self.read_verified_floor_cached_locked(tenant_id)
