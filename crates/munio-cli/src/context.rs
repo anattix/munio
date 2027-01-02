@@ -11,6 +11,7 @@
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{
@@ -164,8 +165,14 @@ pub struct SelfExecutionContext<'a> {
     pub restore_anchor_read: Option<&'a AssertedRestoreAnchorRead>,
     /// Explicit path to the separately installed `munio-approve` binary for `self trust anchor`.
     pub approver_bin: Option<PathBuf>,
-    /// Optional deterministic current Unix epoch seconds used when `--now-epoch-secs` and policy
-    /// `now_epoch_secs` are omitted.
+    /// Optional end-to-end execution timeout for `self trust anchor` child process execution and
+    /// stream collection. Defaults to 30 seconds when omitted.
+    pub approver_timeout: Option<Duration>,
+    /// Optional deterministic current Unix epoch seconds injected by embedders or tests.
+    ///
+    /// When omitted, `self bundle verify` and `self bundle import` default to the live system
+    /// clock (`SystemTime::now()`), while `self bundle verify` may explicitly opt into
+    /// `--offline-eval-time <u64>` for offline historical or future evaluation.
     pub now_epoch_secs: Option<u64>,
 }
 
@@ -195,6 +202,7 @@ impl fmt::Debug for SelfExecutionContext<'_> {
                 &self.restore_anchor_read.is_some(),
             )
             .field("approver_bin", &self.approver_bin)
+            .field("approver_timeout", &self.approver_timeout)
             .field("now_epoch_secs", &self.now_epoch_secs)
             .finish()
     }

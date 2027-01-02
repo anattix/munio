@@ -556,7 +556,6 @@ fn build_export_request_json(
 fn build_policy_json(
     tenant_id: &str,
     root: &TufRootMetadata,
-    now_epoch_secs: Option<i64>,
     min_crypto_profile_epoch: i64,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (root_val, root_sha) = root_to_json_value(root)?;
@@ -577,9 +576,6 @@ fn build_policy_json(
         JsonValue::String(tenant_id.to_owned()),
     );
     obj.insert("pinned_roots".to_owned(), JsonValue::Object(pinned_roots));
-    if let Some(now) = now_epoch_secs {
-        obj.insert("now_epoch_secs".to_owned(), JsonValue::Int(now));
-    }
     obj.insert(
         "min_crypto_profile_epoch".to_owned(),
         JsonValue::Int(min_crypto_profile_epoch),
@@ -677,10 +673,11 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
 
     let policy_path = tmp.path().join("policy.json");
     let policy_str = policy_path.to_string_lossy().into_owned();
-    let policy_json = build_policy_json(tenant_str, &root_v1, Some(1_750_000_010), 0)?;
+    let policy_json = build_policy_json(tenant_str, &root_v1, 0)?;
     fs::write(&policy_path, &policy_json)?;
 
     // 2. Verify read-only (`storage_mutated: false`, `auto_apply_permitted: false`, 0 approvals)
+    // Defaults to live system wall clock (`verification_time_mode: "live_clock"`).
     let mut verify_ctx = SelfExecutionContext {
         signature_verifier: Some(&sig),
         ..SelfExecutionContext::default()
@@ -705,6 +702,14 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
         vmap.get("status"),
         Some(&JsonValue::String("verified".to_owned()))
     );
+    assert_eq!(
+        vmap.get("verification_time_mode"),
+        Some(&JsonValue::String("live_clock".to_owned()))
+    );
+    assert!(matches!(
+        vmap.get("verification_epoch_secs"),
+        Some(JsonValue::Int(epoch)) if *epoch > 1_700_000_000
+    ));
     assert_eq!(vmap.get("storage_mutated"), Some(&JsonValue::Bool(false)));
     assert_eq!(
         vmap.get("auto_apply_permitted"),
@@ -720,7 +725,81 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
     assert_eq!(vmap.get("snapshot_version"), Some(&JsonValue::Int(5)));
     assert_eq!(vmap.get("targets_version"), Some(&JsonValue::Int(3)));
 
-    // 3. Import WITHOUT freshness anchor MUST fail closed leaving zero committed state
+    // 2b. Verify explicit `--offline-eval-time` mode (past expiry fails closed, valid succeeds).
+    let (code, out, err) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "verify",
+            "--policy",
+            &policy_str,
+            "--offline-eval-time",
+            "1750000010",
+            &bundle1_str,
+        ],
+        b"",
+        &mut verify_ctx,
+    );
+    assert_eq!(code, MunioExitCode::Ok, "offline verify stderr: {err}");
+    assert!(out.contains(r#""verification_time_mode":"offline_fixed_eval""#));
+    assert!(out.contains(r#""verification_epoch_secs":1750000010"#));
+    let (code, _, err) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "verify",
+            "--policy",
+            &policy_str,
+            "--offline-eval-time",
+            "2000005000",
+            &bundle1_str,
+        ],
+        b"",
+        &mut verify_ctx,
+    );
+    assert_eq!(
+        code,
+        MunioExitCode::PolicyRefused,
+        "expired offline verify stderr: {err}"
+    );
+
+    // 3a. Floor-advancing import omitting --trust-root-id / --role-id MUST fail closed with UsageError.
+    let repo_missing_ids = tmp.path().join("repo-missing-ids");
+    let repo_missing_ids_str = repo_missing_ids.to_string_lossy().into_owned();
+    let mut dummy_anchor = MemAnchor::default();
+    {
+        let mut missing_id_ctx = SelfExecutionContext {
+            signature_verifier: Some(&sig),
+            freshness_anchor: Some(&mut dummy_anchor),
+            ..SelfExecutionContext::default()
+        };
+        let (code, _, err) = invoke_ctx(
+            &[
+                "self",
+                "bundle",
+                "import",
+                "--repo-dir",
+                &repo_missing_ids_str,
+                "--policy",
+                &policy_str,
+                &bundle1_str,
+            ],
+            b"",
+            &mut missing_id_ctx,
+        );
+        assert_eq!(code, MunioExitCode::UsageError, "stderr: {err}");
+        assert!(
+            err.contains("trust_root_and_role_id_required"),
+            "stderr: {err}"
+        );
+    }
+    assert_eq!(dummy_anchor.ack_count, 0);
+    assert_eq!(
+        LocalFloorStore::open(repo_missing_ids.join("floors"))?.current_floor(&tenant_id)?,
+        None
+    );
+
+    // 3b. Import WITHOUT freshness anchor MUST fail closed leaving zero committed state
     let repo_no_anchor = tmp.path().join("repo-no-anchor");
     let repo_no_anchor_str = repo_no_anchor.to_string_lossy().into_owned();
     let (code, _out, err) = invoke_ctx(
@@ -732,6 +811,10 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
             &repo_no_anchor_str,
             "--policy",
             &policy_str,
+            "--trust-root-id",
+            "1",
+            "--role-id",
+            "1",
             &bundle1_str,
         ],
         b"",
@@ -766,6 +849,10 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
             &repo_refused_anchor_str,
             "--policy",
             &policy_str,
+            "--trust-root-id",
+            "1",
+            "--role-id",
+            "1",
             &bundle1_str,
         ],
         b"",
@@ -775,7 +862,7 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
     let floor_check2 = LocalFloorStore::open(repo_refused_anchor.join("floors"))?;
     assert_eq!(floor_check2.current_floor(&tenant_id)?, None);
 
-    // 5. Import WITH healthy freshness anchor succeeds and advances local floor to epoch 1
+    // 5. Import WITH healthy freshness anchor succeeds using live clock and advances local floor to epoch 1
     let repo_dir = tmp.path().join("repo");
     let repo_str = repo_dir.to_string_lossy().into_owned();
     let mut anchor = MemAnchor::default();
@@ -794,6 +881,10 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
                 &repo_str,
                 "--policy",
                 &policy_str,
+                "--trust-root-id",
+                "1",
+                "--role-id",
+                "1",
                 &bundle1_str,
             ],
             b"",
@@ -806,6 +897,10 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
         assert_eq!(
             imap.get("status"),
             Some(&JsonValue::String("imported".to_owned()))
+        );
+        assert_eq!(
+            imap.get("verification_time_mode"),
+            Some(&JsonValue::String("live_clock".to_owned()))
         );
         assert_eq!(imap.get("storage_mutated"), Some(&JsonValue::Bool(true)));
         assert_eq!(
@@ -911,11 +1006,12 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
         );
     }
 
-    // 8. Freeze attack (`--now-epoch-secs` past expiry) MUST fail
+    // 8a. Freeze attack (injected clock past expiry) MUST fail
     {
         let mut import_ctx = SelfExecutionContext {
             signature_verifier: Some(&sig),
             freshness_anchor: Some(&mut anchor),
+            now_epoch_secs: Some(2_000_005_000),
             ..SelfExecutionContext::default()
         };
         let (code, _, err) = invoke_ctx(
@@ -927,14 +1023,45 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
                 &repo_str,
                 "--policy",
                 &policy_str,
-                "--now-epoch-secs",
-                "2000005000",
                 &bundle1_str,
             ],
             b"",
             &mut import_ctx,
         );
         assert_eq!(code, MunioExitCode::PolicyRefused, "freeze stderr: {err}");
+    }
+
+    // 8b. Clock rollback behind durable verification-clock lower bound MUST fail closed
+    {
+        let mut import_ctx = SelfExecutionContext {
+            signature_verifier: Some(&sig),
+            freshness_anchor: Some(&mut anchor),
+            now_epoch_secs: Some(1_750_000_001),
+            ..SelfExecutionContext::default()
+        };
+        let (code, _, err) = invoke_ctx(
+            &[
+                "self",
+                "bundle",
+                "import",
+                "--repo-dir",
+                &repo_str,
+                "--policy",
+                &policy_str,
+                &bundle1_str,
+            ],
+            b"",
+            &mut import_ctx,
+        );
+        assert_eq!(
+            code,
+            MunioExitCode::PolicyRefused,
+            "clock regression stderr: {err}"
+        );
+        assert!(
+            err.contains("verification_clock_regressed"),
+            "stderr: {err}"
+        );
     }
 
     // 9. Non-genesis crypto_profile_epoch without verified profile selection witness MUST fail closed
@@ -1044,6 +1171,10 @@ fn self_bundle_full_lifecycle_root_rotation_rollback_and_keyless_reexport()
                 &repo_str,
                 "--policy",
                 &policy_str,
+                "--trust-root-id",
+                "1",
+                "--role-id",
+                "1",
                 &rot_str,
             ],
             b"",
@@ -1393,9 +1524,49 @@ fn self_bundle_envelope_seal_open_round_trip_and_untagged_refusal()
     assert_eq!(code, MunioExitCode::Ok, "open stderr: {err}");
     assert!(out.contains(r#""status":"opened""#));
     assert!(out.contains(&encode_standard(b"custom-hdr")));
+    assert!(
+        !out.contains("plaintext_sha512"),
+        "plaintext_sha512 must be omitted unless --emit-plaintext-digest is requested: {out}"
+    );
     let mut expected_pt = b"munio:app:clear:tenant-id:v1\0".to_vec();
     expected_pt.extend_from_slice(tenant_str.as_bytes());
     assert_eq!(fs::read(&pt_path)?, expected_pt);
+
+    // Explicit --emit-plaintext-digest emits plaintext_sha512; duplicate flag fails with UsageError.
+    let (code, out_with_digest, err) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "envelope-open",
+            "--request",
+            &open_req_str,
+            "--emit-plaintext-digest",
+            &env_str,
+        ],
+        b"",
+        &mut env_ctx,
+    );
+    assert_eq!(code, MunioExitCode::Ok, "open digest stderr: {err}");
+    let expected_pt_sha = try_sha512(&expected_pt)?.to_hex();
+    assert!(
+        out_with_digest.contains(&format!(r#""plaintext_sha512":"{expected_pt_sha}""#)),
+        "stdout: {out_with_digest}"
+    );
+    let (code, _, _) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "envelope-open",
+            "--request",
+            &open_req_str,
+            "--emit-plaintext-digest",
+            "--emit-plaintext-digest",
+            &env_str,
+        ],
+        b"",
+        &mut env_ctx,
+    );
+    assert_eq!(code, MunioExitCode::UsageError);
 
     // Wrong receiver fails closed.
     let bad_open_req = open_req.replace("receiver-1", "wrong-receiver");
@@ -1584,7 +1755,16 @@ fn self_trust_anchor_delegation_and_security_refusals() -> Result<(), Box<dyn st
         assert!(err.contains("approver_binary_symlink_refused"));
 
         let non_exec = tmp.path().join("non-exec-file");
-        fs::write(&non_exec, b"not executable")?;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&non_exec)?;
+            f.write_all(b"not executable")?;
+        }
         let non_exec_str = non_exec.to_string_lossy().into_owned();
         let (code, _, err) = invoke_ctx(
             &["self", "trust", "anchor", "--approver-bin", &non_exec_str],
@@ -1937,11 +2117,15 @@ fn self_bundle_and_trust_usage_validation_and_symlink_output_refusal()
         );
     }
 
-    // Usage output documents `self bundle` and `self trust`.
+    // Usage output documents `self bundle`, `self trust`, SelfExecutionContext, and updated flags.
     let (code, out, err) = invoke_ctx(&["--help"], b"", &mut empty_ctx);
     assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
     assert!(out.contains("self bundle"));
     assert!(out.contains("self trust"));
+    assert!(out.contains("SelfExecutionContext"));
+    assert!(out.contains("--offline-eval-time"));
+    assert!(out.contains("--emit-plaintext-digest"));
+    assert!(!out.contains("--now-epoch-secs"));
 
     // Symlink --out target is refused cleanly without overwriting the symlink destination.
     #[cfg(unix)]
@@ -1992,6 +2176,78 @@ fn self_bundle_and_trust_usage_validation_and_symlink_output_refusal()
         assert!(err.contains("symlink_output_refused"));
         assert_eq!(fs::read(&real_target)?, b"untouched");
     }
+
+    Ok(())
+}
+
+#[test]
+fn secret_bearing_bundle_and_envelope_inputs_are_scrubbed_on_error_and_success()
+-> Result<(), Box<dyn std::error::Error>> {
+    use munio_custody::secret::{reset_scrub_observer, scrub_observer_stats};
+
+    let tmp = TempDir::new("scrub-verify")?;
+    let mut empty_ctx = SelfExecutionContext::default();
+    let out_path = tmp.path().join("out.bin");
+    let out_str = out_path.to_string_lossy().into_owned();
+
+    // 1. Early JSON parse error on `bundle export` still scrubs input buffer.
+    reset_scrub_observer();
+    let (code, _, _) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "export",
+            "--request",
+            "-",
+            "--out",
+            &out_str,
+        ],
+        br#"{"secret_key_b64":"c2VjcmV0LW1hdGVyaWFs""#,
+        &mut empty_ctx,
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    let (calls, bytes) = scrub_observer_stats();
+    assert!(calls >= 1 && bytes >= 32, "calls={calls} bytes={bytes}");
+
+    // 2. Non-object JSON on `envelope-open` scrubs both raw input and parsed AST strings.
+    reset_scrub_observer();
+    let dummy_env = tmp.path().join("dummy.mne2");
+    fs::write(&dummy_env, b"dummy")?;
+    let dummy_env_str = dummy_env.to_string_lossy().into_owned();
+    let (code, _, _) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "envelope-open",
+            "--request",
+            "-",
+            &dummy_env_str,
+        ],
+        br#"["secret-array-value-must-be-scrubbed"]"#,
+        &mut empty_ctx,
+    );
+    assert_eq!(code, MunioExitCode::ValidationError);
+    let (calls, bytes) = scrub_observer_stats();
+    assert!(calls >= 2 && bytes >= 64, "calls={calls} bytes={bytes}");
+
+    // 3. Valid JSON object failing downstream on `envelope-seal` scrubs both raw bytes and AST strings.
+    reset_scrub_observer();
+    let (code, _, _) = invoke_ctx(
+        &[
+            "self",
+            "bundle",
+            "envelope-seal",
+            "--request",
+            "-",
+            "--out",
+            &out_str,
+        ],
+        br#"{"sender_id":"s","receiver_id":"r","chunk_size":1024,"origin":{"kind":"clear-u64","value":1},"recipient_keys":[]}"#,
+        &mut empty_ctx,
+    );
+    assert_eq!(code, MunioExitCode::PolicyRefused);
+    let (calls, bytes) = scrub_observer_stats();
+    assert!(calls >= 2 && bytes >= 100, "calls={calls} bytes={bytes}");
 
     Ok(())
 }

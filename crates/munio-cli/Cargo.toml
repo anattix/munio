@@ -19,8 +19,12 @@ munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
 munio-store-local = { version = "0.1.0", path = "../munio-store-local" }
 munio-support-profiles = { version = "0.1.0", path = "../munio-support-profiles" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std", "use-libc"] }
+
 [dev-dependencies]
 munio-contracts = { version = "0.1.0", path = "../munio-contracts", features = ["anchor-witness-gate"] }
+munio-custody = { version = "0.1.0", path = "../munio-custody", features = ["scrub-observer"] }
 
 [lints]
 workspace = true

@@ -2,10 +2,12 @@
 //! fail-closed epoch-fenced restore admission).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use munio_app::trust::check_restore_admission;
 use munio_contracts::digest::Sha512Digest;
@@ -19,6 +21,13 @@ use crate::{CliIo, read_flag_value, write_json_line};
 
 /// Maximum captured stdout or stderr bytes from a delegated `munio-approve` child process (1 MiB).
 const MAX_APPROVER_OUTPUT_BYTES: u64 = 1_048_576;
+
+/// Default end-to-end execution timeout for delegated `munio-approve` invocations.
+const DEFAULT_APPROVER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum ancestor directory depth traversed while validating approver parent directories.
+#[cfg(unix)]
+const MAX_ANCESTOR_DEPTH: usize = 256;
 
 /// Platform-native filename for the separately installed approver binary.
 #[cfg(windows)]
@@ -157,9 +166,389 @@ fn is_same_executable(candidate_meta: &fs::Metadata, candidate_path: &Path) -> b
     is_same_executable_with_keys(candidate_key, current_key, candidate_path, &current_exe)
 }
 
-fn validate_approver_binary(path: &Path, io: &mut CliIo<'_>) -> Result<(), MunioExitCode> {
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApproverFileSecurityError {
+    UntrustedOwner,
+    WorldWritable,
+    GroupWritable,
+    SetidBitsSet,
+    NotExecutable,
+}
+
+#[cfg(any(unix, test))]
+impl ApproverFileSecurityError {
+    fn code_and_detail(self) -> (&'static str, &'static str) {
+        match self {
+            Self::UntrustedOwner => (
+                "approver_binary_untrusted_owner",
+                "must be owned by root or the effective user",
+            ),
+            Self::WorldWritable => (
+                "approver_binary_world_writable",
+                "must not be world-writable",
+            ),
+            Self::GroupWritable => (
+                "approver_binary_group_writable",
+                "must not be group-writable",
+            ),
+            Self::SetidBitsSet => (
+                "approver_binary_setid_refused",
+                "must not have setuid or setgid bits set",
+            ),
+            Self::NotExecutable => ("approver_binary_not_executable", "is not executable"),
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApproverDirSecurityError {
+    UntrustedOwner,
+    GroupOrWorldWritable,
+}
+
+#[cfg(any(unix, test))]
+impl ApproverDirSecurityError {
+    fn code_and_detail(self) -> (&'static str, &'static str) {
+        match self {
+            Self::UntrustedOwner => (
+                "approver_ancestor_dir_untrusted",
+                "is owned by an untrusted user",
+            ),
+            Self::GroupOrWorldWritable => (
+                "approver_ancestor_dir_writable",
+                "is group- or world-writable",
+            ),
+        }
+    }
+}
+
+fn emit_general_err(
+    io: &mut CliIo<'_>,
+    context: &str,
+    err: impl std::fmt::Display,
+) -> MunioExitCode {
+    let _ = writeln!(io.stderr, "error: {context}: {err}");
+    MunioExitCode::GeneralError
+}
+
+fn fail_io(
+    io: &mut CliIo<'_>,
+    action: &str,
+    safe_path: &str,
+    err: impl std::fmt::Display,
+) -> MunioExitCode {
+    let _ = writeln!(io.stderr, "error: failed to {action} `{safe_path}`: {err}");
+    MunioExitCode::GeneralError
+}
+
+fn kill_and_wait(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(any(unix, test))]
+fn validate_unix_file_security(
+    uid: u32,
+    euid: u32,
+    mode: u32,
+) -> Result<(), ApproverFileSecurityError> {
+    if uid != 0 && uid != euid {
+        return Err(ApproverFileSecurityError::UntrustedOwner);
+    }
+    if (mode & 0o002) != 0 {
+        return Err(ApproverFileSecurityError::WorldWritable);
+    }
+    if (mode & 0o020) != 0 {
+        return Err(ApproverFileSecurityError::GroupWritable);
+    }
+    if (mode & 0o6000) != 0 {
+        return Err(ApproverFileSecurityError::SetidBitsSet);
+    }
+    if (mode & 0o111) == 0 {
+        return Err(ApproverFileSecurityError::NotExecutable);
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn validate_unix_dir_security(
+    uid: u32,
+    euid: u32,
+    mode: u32,
+    allow_root_sticky: bool,
+) -> Result<(), ApproverDirSecurityError> {
+    if uid != 0 && uid != euid {
+        return Err(ApproverDirSecurityError::UntrustedOwner);
+    }
+    if (mode & 0o022) != 0 {
+        let is_root_sticky = allow_root_sticky && uid == 0 && (mode & 0o1000) != 0;
+        if !is_root_sticky {
+            return Err(ApproverDirSecurityError::GroupOrWorldWritable);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_elf_magic(header: &[u8]) -> bool {
+    header.len() >= 4 && header[..4] == *b"\x7fELF"
+}
+
+fn apply_clean_approver_env(cmd: &mut Command) {
+    cmd.env_clear();
+    #[cfg(windows)]
+    const ALLOWED_ENV: &[&str] = &[
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "MUNIO_TEST_TMPDIR",
+        "SystemRoot",
+        "WINDIR",
+        "PATHEXT",
+    ];
+    #[cfg(not(windows))]
+    const ALLOWED_ENV: &[&str] = &["TMPDIR", "TEMP", "TMP", "MUNIO_TEST_TMPDIR"];
+
+    for key in ALLOWED_ENV {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+struct ValidatedApprover {
+    _pinned_file: File,
+    canonical_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    use_proc_fd: bool,
+}
+
+impl ValidatedApprover {
+    fn build_command(&self, forwarded: &[&str]) -> Command {
+        #[cfg(target_os = "linux")]
+        let mut cmd = if self.use_proc_fd {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+
+            let mut c = Command::new(format!("/proc/self/fd/{}", self._pinned_file.as_raw_fd()));
+            c.arg0(&self.canonical_path);
+            c
+        } else {
+            Command::new(&self.canonical_path)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = Command::new(&self.canonical_path);
+
+        apply_clean_approver_env(&mut cmd);
+        cmd.args(forwarded)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+#[cfg(unix)]
+fn validate_approver_binary(
+    path: &Path,
+    io: &mut CliIo<'_>,
+) -> Result<ValidatedApprover, MunioExitCode> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use rustix::io::Errno;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     let safe_path = format_escaped_bounded(&path.to_string_lossy(), 128);
-    let meta = match fs::symlink_metadata(path) {
+    let Some(file_name) = path.file_name() else {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_binary_not_regular_file]: approver binary `{safe_path}` must name a regular file"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    };
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_binary_path_unqualified]: approver binary `{safe_path}` must include an explicit directory path"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    };
+
+    let parent_fd = match open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            let _ = writeln!(
+                io.stderr,
+                "error [approver_binary_not_found]: approver binary not found at `{safe_path}`"
+            );
+            return Err(MunioExitCode::NotFound);
+        }
+        Err(err) => {
+            return Err(fail_io(
+                io,
+                "inspect approver parent directory for",
+                &safe_path,
+                err,
+            ));
+        }
+    };
+
+    let exec_fd = match openat(
+        &parent_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            let _ = writeln!(
+                io.stderr,
+                "error [approver_binary_not_found]: approver binary not found at `{safe_path}`"
+            );
+            return Err(MunioExitCode::NotFound);
+        }
+        Err(Errno::LOOP | Errno::MLINK) => {
+            let _ = writeln!(
+                io.stderr,
+                "error [approver_binary_symlink_refused]: approver binary `{safe_path}` must not be a symlink"
+            );
+            return Err(MunioExitCode::PolicyRefused);
+        }
+        Err(Errno::ISDIR) => {
+            let _ = writeln!(
+                io.stderr,
+                "error [approver_binary_not_regular_file]: approver binary `{safe_path}` must be a regular file"
+            );
+            return Err(MunioExitCode::PolicyRefused);
+        }
+        Err(err) => return Err(fail_io(io, "inspect approver binary", &safe_path, err)),
+    };
+
+    let exec_file = File::from(exec_fd);
+    let meta = exec_file
+        .metadata()
+        .map_err(|e| fail_io(io, "inspect approver binary", &safe_path, e))?;
+    if !meta.is_file() {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_binary_not_regular_file]: approver binary `{safe_path}` must be a regular file"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    }
+
+    if is_same_executable(&meta, path) {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_binary_self_exec_refused]: approver binary `{safe_path}` resolves to the current `munio` executable"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    }
+
+    let euid = rustix::process::geteuid().as_raw();
+    if let Err(err) = validate_unix_file_security(meta.uid(), euid, meta.permissions().mode()) {
+        let (code, detail) = err.code_and_detail();
+        let _ = writeln!(
+            io.stderr,
+            "error [{code}]: approver binary `{safe_path}` {detail}"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    }
+
+    // Walk the pinned directory chain upward to the filesystem root, ensuring every ancestor is
+    // owned by root or the effective user and is not writable by untrusted users.
+    let mut cur_dir = File::from(parent_fd);
+    let mut reached_root = false;
+    for depth in 0..MAX_ANCESTOR_DEPTH {
+        let dir_meta = cur_dir
+            .metadata()
+            .map_err(|e| fail_io(io, "inspect ancestor dir", &safe_path, e))?;
+        if let Err(err) = validate_unix_dir_security(
+            dir_meta.uid(),
+            euid,
+            dir_meta.permissions().mode(),
+            depth > 0,
+        ) {
+            let (code, detail) = err.code_and_detail();
+            let _ = writeln!(
+                io.stderr,
+                "error [{code}]: approver ancestor directory for `{safe_path}` {detail}"
+            );
+            return Err(MunioExitCode::PolicyRefused);
+        }
+
+        let next_fd = openat(
+            &cur_dir,
+            "..",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| fail_io(io, "traverse ancestor dir", &safe_path, e))?;
+        let next_dir = File::from(next_fd);
+        let next_meta = next_dir
+            .metadata()
+            .map_err(|e| fail_io(io, "inspect parent dir", &safe_path, e))?;
+        if next_meta.dev() == dir_meta.dev() && next_meta.ino() == dir_meta.ino() {
+            reached_root = true;
+            break;
+        }
+        cur_dir = next_dir;
+    }
+    if !reached_root {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_ancestor_depth_exceeded]: approver directory depth exceeds limit for `{safe_path}`"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    }
+
+    let canonical_path =
+        fs::canonicalize(path).map_err(|e| fail_io(io, "canonicalize binary", &safe_path, e))?;
+    let canon_meta = fs::symlink_metadata(&canonical_path)
+        .map_err(|e| fail_io(io, "verify canonical binary", &safe_path, e))?;
+    if canon_meta.file_type().is_symlink()
+        || canon_meta.dev() != meta.dev()
+        || canon_meta.ino() != meta.ino()
+    {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_binary_identity_changed]: approver binary `{safe_path}` changed during validation"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    }
+
+    #[cfg(target_os = "linux")]
+    let use_proc_fd = {
+        let mut magic = [0u8; 4];
+        rustix::io::pread(&exec_file, &mut magic, 0).is_ok_and(|n| is_elf_magic(&magic[..n]))
+    };
+
+    Ok(ValidatedApprover {
+        _pinned_file: exec_file,
+        canonical_path,
+        #[cfg(target_os = "linux")]
+        use_proc_fd,
+    })
+}
+
+#[cfg(windows)]
+fn validate_approver_binary(
+    path: &Path,
+    io: &mut CliIo<'_>,
+) -> Result<ValidatedApprover, MunioExitCode> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let safe_path = format_escaped_bounded(&path.to_string_lossy(), 128);
+    let sym_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let _ = writeln!(
@@ -176,15 +565,16 @@ fn validate_approver_binary(path: &Path, io: &mut CliIo<'_>) -> Result<(), Munio
             return Err(MunioExitCode::GeneralError);
         }
     };
-
-    if meta.file_type().is_symlink() {
+    if sym_meta.file_type().is_symlink()
+        || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
         let _ = writeln!(
             io.stderr,
-            "error [approver_binary_symlink_refused]: approver binary `{safe_path}` must not be a symlink"
+            "error [approver_binary_symlink_refused]: approver binary `{safe_path}` must not be a symlink or reparse point"
         );
         return Err(MunioExitCode::PolicyRefused);
     }
-    if !meta.is_file() {
+    if !sym_meta.is_file() {
         let _ = writeln!(
             io.stderr,
             "error [approver_binary_not_regular_file]: approver binary `{safe_path}` must be a regular file"
@@ -192,27 +582,45 @@ fn validate_approver_binary(path: &Path, io: &mut CliIo<'_>) -> Result<(), Munio
         return Err(MunioExitCode::PolicyRefused);
     }
 
-    #[cfg(unix)]
+    let exec_file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
     {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mode = meta.permissions().mode();
-        if (mode & 0o002) != 0 {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
             let _ = writeln!(
                 io.stderr,
-                "error [approver_binary_world_writable]: approver binary `{safe_path}` must not be world-writable"
+                "error [approver_binary_not_found]: approver binary not found at `{safe_path}`"
             );
-            return Err(MunioExitCode::PolicyRefused);
+            return Err(MunioExitCode::NotFound);
         }
-        if (mode & 0o111) == 0 {
+        Err(err) => {
             let _ = writeln!(
                 io.stderr,
-                "error [approver_binary_not_executable]: approver binary `{safe_path}` is not executable"
+                "error: failed to open approver binary `{safe_path}`: {err}"
             );
-            return Err(MunioExitCode::PolicyRefused);
+            return Err(MunioExitCode::GeneralError);
         }
+    };
+    let meta = match exec_file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to inspect opened approver binary `{safe_path}`: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+        let _ = writeln!(
+            io.stderr,
+            "error [approver_binary_symlink_refused]: approver binary `{safe_path}` changed to a reparse point or non-regular file"
+        );
+        return Err(MunioExitCode::PolicyRefused);
     }
-
     if is_same_executable(&meta, path) {
         let _ = writeln!(
             io.stderr,
@@ -220,8 +628,26 @@ fn validate_approver_binary(path: &Path, io: &mut CliIo<'_>) -> Result<(), Munio
         );
         return Err(MunioExitCode::PolicyRefused);
     }
-    Ok(())
+
+    let canonical_path = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to canonicalize approver binary `{safe_path}`: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+
+    Ok(ValidatedApprover {
+        _pinned_file: exec_file,
+        canonical_path,
+    })
 }
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("approver binary validation is only supported on Unix and Windows targets");
 
 fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
@@ -301,76 +727,113 @@ fn handle_trust_anchor(
             Ok(p) => p,
             Err(code) => return code,
         };
-    if let Err(code) = validate_approver_binary(&approver_path, io) {
-        return code;
-    }
+    let validated = match validate_approver_binary(&approver_path, io) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
 
-    let mut child = match Command::new(&approver_path)
-        .args(&forwarded)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+    let mut cmd = validated.build_command(&forwarded);
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             let safe_path = format_escaped_bounded(&approver_path.to_string_lossy(), 128);
-            let _ = writeln!(
-                io.stderr,
-                "error: failed to launch approver binary `{safe_path}`: {err}"
-            );
-            return MunioExitCode::GeneralError;
+            return fail_io(io, "launch approver binary", &safe_path, err);
         }
     };
+    drop(validated);
 
-    let Some(child_stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = writeln!(io.stderr, "error: approver process stdout pipe unavailable");
-        return MunioExitCode::GeneralError;
-    };
-    let Some(child_stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = writeln!(io.stderr, "error: approver process stderr pipe unavailable");
+    let (Some(child_stdout), Some(child_stderr)) = (child.stdout.take(), child.stderr.take())
+    else {
+        kill_and_wait(&mut child);
+        let _ = writeln!(io.stderr, "error: approver process stdio pipes unavailable");
         return MunioExitCode::GeneralError;
     };
 
-    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let out_handle =
-            scope.spawn(move || read_bounded_stream(child_stdout, MAX_APPROVER_OUTPUT_BYTES));
-        let err_res = read_bounded_stream(child_stderr, MAX_APPROVER_OUTPUT_BYTES);
-        let out_res = match out_handle.join() {
-            Ok(res) => res,
-            Err(_) => Err(io::Error::other("approver stdout reader thread panicked")),
-        };
-        (out_res, err_res)
+    let timeout = ctx.approver_timeout.unwrap_or(DEFAULT_APPROVER_TIMEOUT);
+    let deadline = Instant::now() + timeout;
+
+    let (tx, rx) = mpsc::channel::<(bool, io::Result<(Vec<u8>, bool)>)>();
+    let tx_out = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_out.send((
+            false,
+            read_bounded_stream(child_stdout, MAX_APPROVER_OUTPUT_BYTES),
+        ));
+    });
+    std::thread::spawn(move || {
+        let _ = tx.send((
+            true,
+            read_bounded_stream(child_stderr, MAX_APPROVER_OUTPUT_BYTES),
+        ));
     });
 
-    let exit_status = match child.wait() {
-        Ok(s) => s,
-        Err(err) => {
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut stdout_res: Option<io::Result<(Vec<u8>, bool)>> = None;
+    let mut stderr_res: Option<io::Result<(Vec<u8>, bool)>> = None;
+
+    loop {
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => exit_status = Some(st),
+                Ok(None) => {}
+                Err(err) => {
+                    kill_and_wait(&mut child);
+                    return emit_general_err(io, "failed waiting for approver process", err);
+                }
+            }
+        }
+        if exit_status.is_some() && stdout_res.is_some() && stderr_res.is_some() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_and_wait(&mut child);
             let _ = writeln!(
                 io.stderr,
-                "error: failed waiting for approver process: {err}"
+                "error [approver_execution_timed_out]: approver process exceeded {}ms execution deadline",
+                timeout.as_millis()
             );
             return MunioExitCode::GeneralError;
         }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        match rx.recv_timeout(slice) {
+            Ok((false, res)) => stdout_res = Some(res),
+            Ok((true, res)) => stderr_res = Some(res),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stdout_res.get_or_insert_with(|| {
+                    Err(io::Error::other(
+                        "approver stdout reader thread exited unexpectedly",
+                    ))
+                });
+                stderr_res.get_or_insert_with(|| {
+                    Err(io::Error::other(
+                        "approver stderr reader thread exited unexpectedly",
+                    ))
+                });
+                if exit_status.is_none() {
+                    std::thread::sleep(slice.min(Duration::from_millis(5)));
+                }
+            }
+        }
+    }
+
+    let (Some(exit_status), Some(stdout_res), Some(stderr_res)) =
+        (exit_status, stdout_res, stderr_res)
+    else {
+        let _ = writeln!(io.stderr, "error: approver execution outcome unavailable");
+        return MunioExitCode::GeneralError;
     };
 
     let (out_bytes, out_exceeded) = match stdout_res {
         Ok(pair) => pair,
-        Err(err) => {
-            let _ = writeln!(io.stderr, "error: failed reading approver stdout: {err}");
-            return MunioExitCode::GeneralError;
-        }
+        Err(err) => return emit_general_err(io, "failed reading approver stdout", err),
     };
     let (err_bytes, err_exceeded) = match stderr_res {
         Ok(pair) => pair,
-        Err(err) => {
-            let _ = writeln!(io.stderr, "error: failed reading approver stderr: {err}");
-            return MunioExitCode::GeneralError;
-        }
+        Err(err) => return emit_general_err(io, "failed reading approver stderr", err),
     };
 
     if out_exceeded || err_exceeded {
@@ -384,14 +847,12 @@ fn handle_trust_anchor(
     if !out_bytes.is_empty()
         && let Err(err) = io.stdout.write_all(&out_bytes)
     {
-        let _ = writeln!(io.stderr, "error: failed writing approver stdout: {err}");
-        return MunioExitCode::GeneralError;
+        return emit_general_err(io, "failed writing approver stdout", err);
     }
     if !err_bytes.is_empty()
         && let Err(err) = io.stderr.write_all(&err_bytes)
     {
-        let _ = writeln!(io.stderr, "error: failed writing approver stderr: {err}");
-        return MunioExitCode::GeneralError;
+        return emit_general_err(io, "failed writing approver stderr", err);
     }
 
     map_child_exit_code(exit_status.code())
@@ -713,17 +1174,34 @@ mod tests {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let seq = TRUST_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!(
-            "munio-cli-trust-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(&dir)?;
-        Ok(dir)
+        fs::create_dir_all(&base)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for _ in 0..64 {
+            let seq = TRUST_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(
+                "munio-cli-trust-{tag}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            #[cfg(unix)]
+            let builder = {
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            match builder.create(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate unique test temp directory",
+        ))
     }
 
     fn run_trust_args(
@@ -850,30 +1328,30 @@ mod tests {
 
         // validate_approver_binary: missing, directory, symlink, non-executable file, current_exe.
         assert_eq!(
-            validate_approver_binary(&missing, &mut io),
-            Err(MunioExitCode::NotFound)
+            validate_approver_binary(&missing, &mut io).err(),
+            Some(MunioExitCode::NotFound)
         );
         assert_eq!(
-            validate_approver_binary(&dir, &mut io),
-            Err(MunioExitCode::PolicyRefused)
+            validate_approver_binary(&dir, &mut io).err(),
+            Some(MunioExitCode::PolicyRefused)
         );
         #[cfg(unix)]
         {
             let bin_link = dir.join("approver-link");
             std::os::unix::fs::symlink(&file_path, &bin_link)?;
             assert_eq!(
-                validate_approver_binary(&bin_link, &mut io),
-                Err(MunioExitCode::PolicyRefused)
+                validate_approver_binary(&bin_link, &mut io).err(),
+                Some(MunioExitCode::PolicyRefused)
             );
             assert_eq!(
-                validate_approver_binary(&file_path, &mut io),
-                Err(MunioExitCode::PolicyRefused)
+                validate_approver_binary(&file_path, &mut io).err(),
+                Some(MunioExitCode::PolicyRefused)
             );
         }
         let current_exe = std::env::current_exe()?;
         assert_eq!(
-            validate_approver_binary(&current_exe, &mut io),
-            Err(MunioExitCode::PolicyRefused)
+            validate_approver_binary(&current_exe, &mut io).err(),
+            Some(MunioExitCode::PolicyRefused)
         );
 
         // Unknown / missing `self trust` action.
@@ -1182,7 +1660,7 @@ mod tests {
         );
         assert_eq!(code, MunioExitCode::ValidationError);
 
-        // Out-of-process approver output limit enforcement & stdout/stderr forwarding on Unix.
+        // Out-of-process approver output limit enforcement, clean env, timeout, and forwarding on Unix.
         #[cfg(unix)]
         if let Ok(sh_path) = fs::canonicalize("/bin/sh") {
             let sh_s = sh_path.to_string_lossy().into_owned();
@@ -1197,10 +1675,12 @@ mod tests {
                 ],
                 &mut ctx,
             );
-            assert_eq!(code, MunioExitCode::Ok);
+            assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
             assert_eq!(out, "ok-out");
             assert_eq!(err, "ok-err");
 
+            // Pure POSIX shell built-in loop (zero PATH dependency since env is cleared!)
+            // emits > 1 MiB (128 KiB * 9 = 1152 KiB) to verify output limit enforcement.
             let (code, _, err) = run_trust_args(
                 &[
                     "anchor",
@@ -1208,12 +1688,68 @@ mod tests {
                     &sh_s,
                     "--",
                     "-c",
-                    "dd if=/dev/zero bs=1024 count=1025 2>/dev/null",
+                    "b=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; b=$b$b$b$b$b$b$b$b$b$b$b$b$b$b$b$b; b=$b$b$b$b$b$b$b$b; i=0; while [ $i -lt 135 ]; do printf '%s' \"$b\"; i=$((i+1)); done",
                 ],
                 &mut ctx,
             );
-            assert_eq!(code, MunioExitCode::ValidationError);
+            assert_eq!(code, MunioExitCode::ValidationError, "stderr: {err}");
             assert!(err.contains("approver_output_limit_exceeded"));
+
+            // Environment isolation: parent process env vars (e.g. HOME, USER, PATH) are stripped.
+            let (code, out, err) = run_trust_args(
+                &[
+                    "anchor",
+                    "--approver-bin",
+                    &sh_s,
+                    "--",
+                    "-c",
+                    "printf 'HOME=%s|USER=%s|LD_PRELOAD=%s' \"${HOME:-}\" \"${USER:-}\" \"${LD_PRELOAD:-}\"",
+                ],
+                &mut ctx,
+            );
+            assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
+            assert_eq!(out, "HOME=|USER=|LD_PRELOAD=");
+
+            // Bounded end-to-end execution timeout kills stalled child cleanly.
+            let mut short_ctx = SelfExecutionContext {
+                approver_timeout: Some(Duration::from_millis(150)),
+                ..SelfExecutionContext::default()
+            };
+            let (code, _, err) = run_trust_args(
+                &[
+                    "anchor",
+                    "--approver-bin",
+                    &sh_s,
+                    "--",
+                    "-c",
+                    "while :; do :; done",
+                ],
+                &mut short_ctx,
+            );
+            assert_eq!(code, MunioExitCode::GeneralError, "stderr: {err}");
+            assert!(
+                err.contains("approver_execution_timed_out"),
+                "stderr: {err}"
+            );
+
+            // Timeout also bounds a child whose background subshell holds stdout open after exit
+            // (self-terminates within ~2s so zero background processes linger after the test).
+            let sleep_cmd = if Path::new("/bin/sleep").is_file() {
+                "(/bin/sleep 2) & exit 0"
+            } else if Path::new("/usr/bin/sleep").is_file() {
+                "(/usr/bin/sleep 2) & exit 0"
+            } else {
+                "(i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done) & exit 0"
+            };
+            let (code, _, err) = run_trust_args(
+                &["anchor", "--approver-bin", &sh_s, "--", "-c", sleep_cmd],
+                &mut short_ctx,
+            );
+            assert_eq!(code, MunioExitCode::GeneralError, "stderr: {err}");
+            assert!(
+                err.contains("approver_execution_timed_out"),
+                "stderr: {err}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -1319,6 +1855,226 @@ mod tests {
             validate_mcj1_epoch_pair(0, u64::MAX),
             Err("backup epoch exceeds MCJ-1 integer range")
         );
+
+        // Pure Unix file & ancestor directory security predicates + ELF magic check.
+        assert_eq!(validate_unix_file_security(0, 1000, 0o755), Ok(()));
+        assert_eq!(validate_unix_file_security(1000, 1000, 0o700), Ok(()));
+        assert_eq!(validate_unix_file_security(1000, 1000, 0o555), Ok(()));
+        assert_eq!(
+            validate_unix_file_security(1001, 1000, 0o755),
+            Err(ApproverFileSecurityError::UntrustedOwner)
+        );
+        assert_eq!(
+            validate_unix_file_security(1000, 1000, 0o757),
+            Err(ApproverFileSecurityError::WorldWritable)
+        );
+        assert_eq!(
+            validate_unix_file_security(1000, 1000, 0o775),
+            Err(ApproverFileSecurityError::GroupWritable)
+        );
+        assert_eq!(
+            validate_unix_file_security(0, 1000, 0o4755),
+            Err(ApproverFileSecurityError::SetidBitsSet)
+        );
+        assert_eq!(
+            validate_unix_file_security(0, 1000, 0o2755),
+            Err(ApproverFileSecurityError::SetidBitsSet)
+        );
+        assert_eq!(
+            validate_unix_file_security(1000, 1000, 0o644),
+            Err(ApproverFileSecurityError::NotExecutable)
+        );
+
+        assert_eq!(validate_unix_dir_security(0, 1000, 0o755, false), Ok(()));
+        assert_eq!(validate_unix_dir_security(1000, 1000, 0o700, false), Ok(()));
+        assert_eq!(
+            validate_unix_dir_security(1001, 1000, 0o755, true),
+            Err(ApproverDirSecurityError::UntrustedOwner)
+        );
+        assert_eq!(
+            validate_unix_dir_security(1000, 1000, 0o770, true),
+            Err(ApproverDirSecurityError::GroupOrWorldWritable)
+        );
+        assert_eq!(
+            validate_unix_dir_security(0, 1000, 0o1777, false),
+            Err(ApproverDirSecurityError::GroupOrWorldWritable)
+        );
+        assert_eq!(validate_unix_dir_security(0, 1000, 0o1777, true), Ok(()));
+        assert_eq!(
+            validate_unix_dir_security(1000, 1000, 0o1777, true),
+            Err(ApproverDirSecurityError::GroupOrWorldWritable)
+        );
+        assert_eq!(
+            validate_unix_dir_security(0, 1000, 0o0777, true),
+            Err(ApproverDirSecurityError::GroupOrWorldWritable)
+        );
+
+        assert_eq!(
+            ApproverFileSecurityError::UntrustedOwner
+                .code_and_detail()
+                .0,
+            "approver_binary_untrusted_owner"
+        );
+        assert_eq!(
+            ApproverFileSecurityError::WorldWritable.code_and_detail().0,
+            "approver_binary_world_writable"
+        );
+        assert_eq!(
+            ApproverFileSecurityError::GroupWritable.code_and_detail().0,
+            "approver_binary_group_writable"
+        );
+        assert_eq!(
+            ApproverFileSecurityError::SetidBitsSet.code_and_detail().0,
+            "approver_binary_setid_refused"
+        );
+        assert_eq!(
+            ApproverFileSecurityError::NotExecutable.code_and_detail().0,
+            "approver_binary_not_executable"
+        );
+        assert_eq!(
+            ApproverDirSecurityError::UntrustedOwner.code_and_detail().0,
+            "approver_ancestor_dir_untrusted"
+        );
+        assert_eq!(
+            ApproverDirSecurityError::GroupOrWorldWritable
+                .code_and_detail()
+                .0,
+            "approver_ancestor_dir_writable"
+        );
+
+        assert!(is_elf_magic(b"\x7fELF"));
+        assert!(is_elf_magic(b"\x7fELF\x02"));
+        assert!(!is_elf_magic(b"\x7fEL"));
+        assert!(!is_elf_magic(b"#!/bin/sh"));
+
+        #[cfg(unix)]
+        {
+            // Missing parent directory, root path without filename, and stdout/stderr write
+            // failure paths are handled deterministically.
+            let dir = mk_tmp_dir("approver-edge")?;
+            let missing_parent = dir.join("no-such-parent").join("bin");
+            let missing_s = missing_parent.to_string_lossy().into_owned();
+            let (code, _, err) =
+                run_trust_args(&["anchor", "--approver-bin", &missing_s], &mut ctx);
+            assert_eq!(code, MunioExitCode::NotFound, "stderr: {err}");
+            assert!(err.contains("approver_binary_not_found"));
+
+            let (code, _, err) = run_trust_args(&["anchor", "--approver-bin", "/"], &mut ctx);
+            assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+            assert!(err.contains("approver_binary_not_regular_file"));
+
+            let (code, _, err) =
+                run_trust_args(&["anchor", "--approver-bin", "munio-approve"], &mut ctx);
+            assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+            assert!(err.contains("approver_binary_path_unqualified"));
+
+            {
+                let mut stdin: &[u8] = b"";
+                let mut out_buf = Vec::new();
+                let mut err_buf = Vec::new();
+                let mut direct_io = CliIo {
+                    stdin: &mut stdin,
+                    stdout: &mut out_buf,
+                    stderr: &mut err_buf,
+                };
+                let direct_err =
+                    validate_approver_binary(Path::new("munio-approve"), &mut direct_io).err();
+                assert_eq!(direct_err, Some(MunioExitCode::PolicyRefused));
+                assert!(
+                    String::from_utf8_lossy(&err_buf).contains("approver_binary_path_unqualified")
+                );
+            }
+
+            let not_a_dir = dir.join("not-a-dir");
+            fs::write(&not_a_dir, b"file")?;
+            let child_under_file = not_a_dir.join("bin");
+            let child_s = child_under_file.to_string_lossy().into_owned();
+            let (code, _, err) = run_trust_args(&["anchor", "--approver-bin", &child_s], &mut ctx);
+            assert_eq!(code, MunioExitCode::GeneralError, "stderr: {err}");
+            assert!(err.contains("failed to inspect approver parent directory"));
+
+            let subdir = dir.join("dir-target");
+            fs::create_dir(&subdir)?;
+            let subdir_s = subdir.to_string_lossy().into_owned();
+            let (code, _, err) = run_trust_args(&["anchor", "--approver-bin", &subdir_s], &mut ctx);
+            assert_eq!(code, MunioExitCode::PolicyRefused, "stderr: {err}");
+            assert!(err.contains("approver_binary_not_regular_file"));
+
+            {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let bad_exec = dir.join("bad-exec");
+                let mut f = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o700)
+                    .open(&bad_exec)?;
+                f.write_all(b"#!/no-such-munio-interpreter-7c8d9e\n")?;
+                drop(f);
+                let bad_exec_s = bad_exec.to_string_lossy().into_owned();
+                let (code, _, err) =
+                    run_trust_args(&["anchor", "--approver-bin", &bad_exec_s], &mut ctx);
+                assert_eq!(code, MunioExitCode::GeneralError, "stderr: {err}");
+                assert!(
+                    err.contains("failed to launch approver binary"),
+                    "stderr: {err}"
+                );
+            }
+
+            if Path::new("/bin/sh").is_file() {
+                struct AlwaysFailWriter;
+                impl io::Write for AlwaysFailWriter {
+                    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                        Err(io::Error::new(io::ErrorKind::BrokenPipe, "forced failure"))
+                    }
+                    fn flush(&mut self) -> io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let args: Vec<String> = vec![
+                    "anchor".to_owned(),
+                    "--approver-bin".to_owned(),
+                    "/bin/sh".to_owned(),
+                    "--".to_owned(),
+                    "-c".to_owned(),
+                    "printf out".to_owned(),
+                ];
+                let mut fail_out = AlwaysFailWriter;
+                let mut err_buf = Vec::new();
+                let mut stdin: &[u8] = b"";
+                let mut io = CliIo {
+                    stdin: &mut stdin,
+                    stdout: &mut fail_out,
+                    stderr: &mut err_buf,
+                };
+                assert_eq!(
+                    handle_trust(&args, &mut io, &mut ctx),
+                    MunioExitCode::GeneralError
+                );
+
+                let args_err: Vec<String> = vec![
+                    "anchor".to_owned(),
+                    "--approver-bin".to_owned(),
+                    "/bin/sh".to_owned(),
+                    "--".to_owned(),
+                    "-c".to_owned(),
+                    "printf err >&2".to_owned(),
+                ];
+                let mut out_buf = Vec::new();
+                let mut fail_err = AlwaysFailWriter;
+                let mut stdin2: &[u8] = b"";
+                let mut io2 = CliIo {
+                    stdin: &mut stdin2,
+                    stdout: &mut out_buf,
+                    stderr: &mut fail_err,
+                };
+                assert_eq!(
+                    handle_trust(&args_err, &mut io2, &mut ctx),
+                    MunioExitCode::GeneralError
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
 
         Ok(())
     }

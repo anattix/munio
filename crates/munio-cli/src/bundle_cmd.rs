@@ -3,10 +3,11 @@
 //! `munio-store-local`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use munio_app::bundle::{
     BundleStoragePosture, ImportedBundleReport, UNPROTECTED_ENVELOPE_HEADER_PREFIX,
@@ -39,7 +40,10 @@ use munio_evidence::base64::{decode_standard, encode_standard};
 use munio_store_local::{LocalFloorStore, LocalStagingStore};
 
 use crate::context::{AnchorBridge, DynFreshnessAnchor, SelfExecutionContext};
-use crate::{CliIo, MAX_PLAN_INPUT_BYTES, read_flag_value, read_input_bytes, write_json_line};
+use crate::{
+    CliIo, MAX_PLAN_INPUT_BYTES, read_flag_value, read_input_bytes, read_secret_input_bytes,
+    scrub_vec, write_json_line,
+};
 
 /// Magic prefix for canonical committed bundle storage frames (`MNCB1\0`).
 const COMMITTED_RECORD_MAGIC: &[u8; 6] = b"MNCB1\0";
@@ -50,7 +54,59 @@ const MAX_COMMITTED_MAP_ENTRIES: usize = 4_096;
 /// Maximum atomic temporary-file creation retries when writing `--out`.
 const MAX_OUT_TMP_ATTEMPTS: u32 = 64;
 
+/// Fixed repository-wide exclusive lock file serializing bundle imports and store reads.
+const IMPORT_REPO_LOCK_FILE: &str = ".munio-import.lock";
+
+/// Fixed two-phase import transaction metadata file persisted inside `LocalStagingStore`.
+const IMPORT_TX_RECORD_FILE: &str = "import-tx.json";
+
+/// Fixed staged bundle payload file persisted inside `LocalStagingStore` prior to commit.
+const IMPORT_TX_BUNDLE_STAGED_FILE: &str = "import-tx-bundle.staged";
+
+/// Fixed staged TUF state payload file persisted inside `LocalStagingStore` prior to commit.
+const IMPORT_TX_TUF_STAGED_FILE: &str = "import-tx-tuf.staged";
+
+/// Fixed staged verification-clock payload file persisted inside `LocalStagingStore` prior to commit.
+const IMPORT_TX_CLOCK_STAGED_FILE: &str = "import-tx-clock.staged";
+
 static OUT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static IMPORT_TX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportFaultPoint {
+    Stage,
+    Fsync,
+    AfterFloorAdvance(usize),
+    BeforeCommitRecord,
+    AfterCommitRecordBeforeTuf,
+    AfterTufBeforeBundle,
+    AfterBundleBeforeClock,
+    AfterClockBeforeIdle,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_IMPORT_FAULT: std::cell::Cell<Option<ImportFaultPoint>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_import_fault(point: Option<ImportFaultPoint>) {
+    TEST_IMPORT_FAULT.with(|cell| cell.set(point));
+}
+
+#[cfg(test)]
+fn take_test_import_fault(expected: ImportFaultPoint) -> bool {
+    TEST_IMPORT_FAULT.with(|cell| {
+        if cell.get() == Some(expected) {
+            cell.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
 
 pub(crate) fn handle_bundle(
     args: &[String],
@@ -224,7 +280,300 @@ fn write_output_file_atomic(
         );
         return Err(MunioExitCode::GeneralError);
     }
+
+    #[cfg(unix)]
+    {
+        if let Err(err) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to fsync output parent directory for `{safe_target}`: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    }
     Ok(())
+}
+
+fn scrub_json_value(value: &mut JsonValue) {
+    match value {
+        JsonValue::String(s) => {
+            let mut bytes = std::mem::take(s).into_bytes();
+            scrub_vec(&mut bytes);
+        }
+        JsonValue::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_json_value(item);
+            }
+            items.clear();
+        }
+        JsonValue::Object(map) => {
+            let owned = std::mem::take(map);
+            for (mut k, mut v) in owned {
+                scrub_json_value(&mut v);
+                let mut key_bytes = std::mem::take(&mut k).into_bytes();
+                scrub_vec(&mut key_bytes);
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => {}
+    }
+}
+
+struct ScrubbedJsonObject {
+    map: BTreeMap<String, JsonValue>,
+}
+
+impl ScrubbedJsonObject {
+    fn map(&self) -> &BTreeMap<String, JsonValue> {
+        &self.map
+    }
+}
+
+impl Drop for ScrubbedJsonObject {
+    fn drop(&mut self) {
+        let owned = std::mem::take(&mut self.map);
+        for (mut k, mut v) in owned {
+            scrub_json_value(&mut v);
+            let mut key_bytes = std::mem::take(&mut k).into_bytes();
+            scrub_vec(&mut key_bytes);
+        }
+    }
+}
+
+fn parse_secret_json_object(
+    raw: &SecretVec,
+    label: &str,
+    io: &mut CliIo<'_>,
+) -> Result<ScrubbedJsonObject, MunioExitCode> {
+    let Ok(text) = std::str::from_utf8(raw.as_slice()) else {
+        let _ = writeln!(io.stderr, "error: {label} is not valid UTF-8");
+        return Err(MunioExitCode::ValidationError);
+    };
+    let mut parsed = match mcj1::parse(text) {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error: invalid {label} JSON: {err}");
+            return Err(MunioExitCode::ValidationError);
+        }
+    };
+    match parsed {
+        JsonValue::Object(map) => Ok(ScrubbedJsonObject { map }),
+        _ => {
+            scrub_json_value(&mut parsed);
+            let _ = writeln!(io.stderr, "error: {label} must be a JSON object");
+            Err(MunioExitCode::ValidationError)
+        }
+    }
+}
+
+fn decode_secret_b64_field(
+    raw: &str,
+    key: &str,
+    context: &str,
+    io: &mut CliIo<'_>,
+) -> Result<SecretVec, MunioExitCode> {
+    match decode_standard(raw) {
+        Ok(bytes) => Ok(SecretVec::new(bytes)),
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: invalid base64 `{key}` in {context}: {err}"
+            );
+            Err(MunioExitCode::ValidationError)
+        }
+    }
+}
+
+struct RepoTxLock {
+    _file: File,
+}
+
+impl RepoTxLock {
+    fn acquire(
+        repo_root: &Path,
+        create_if_missing: bool,
+        io: &mut CliIo<'_>,
+    ) -> Result<Self, MunioExitCode> {
+        match fs::symlink_metadata(repo_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error [symlink_directory_refused]: --repo-dir must not be a symlink"
+                    );
+                    return Err(MunioExitCode::PolicyRefused);
+                }
+                if !meta.is_dir() {
+                    let _ = writeln!(io.stderr, "error: --repo-dir must be a directory");
+                    return Err(MunioExitCode::ValidationError);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if !create_if_missing {
+                    let safe = format_escaped_bounded(&repo_root.to_string_lossy(), 128);
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: local staging repository not found under `{safe}`"
+                    );
+                    return Err(MunioExitCode::NotFound);
+                }
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                if let Err(create_err) = builder.create(repo_root) {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: failed to create repository directory: {create_err}"
+                    );
+                    return Err(MunioExitCode::GeneralError);
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: failed to inspect repository directory: {err}"
+                );
+                return Err(MunioExitCode::GeneralError);
+            }
+        }
+
+        #[cfg(unix)]
+        let lock_file = {
+            use rustix::fs::{Mode, OFlags, open, openat};
+            use rustix::io::Errno;
+
+            let dir_fd = open(
+                repo_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                if err == Errno::LOOP || err == Errno::MLINK {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error [symlink_directory_refused]: --repo-dir must not be a symlink"
+                    );
+                    MunioExitCode::PolicyRefused
+                } else {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: failed to open repository directory for locking: {err}"
+                    );
+                    MunioExitCode::GeneralError
+                }
+            })?;
+            let lock_fd = openat(
+                &dir_fd,
+                IMPORT_REPO_LOCK_FILE,
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|err| {
+                if err == Errno::LOOP || err == Errno::MLINK {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error [symlink_lock_refused]: repository lock file must not be a symlink"
+                    );
+                    MunioExitCode::PolicyRefused
+                } else {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: failed to open repository lock file: {err}"
+                    );
+                    MunioExitCode::GeneralError
+                }
+            })?;
+            let file = File::from(lock_fd);
+            let meta = file.metadata().map_err(|err| {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: failed to inspect repository lock file: {err}"
+                );
+                MunioExitCode::GeneralError
+            })?;
+            if !meta.is_file() {
+                let _ = writeln!(
+                    io.stderr,
+                    "error [lock_not_regular_file]: repository lock path must be a regular file"
+                );
+                return Err(MunioExitCode::PolicyRefused);
+            }
+            file
+        };
+
+        #[cfg(windows)]
+        let lock_file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+            let lock_path = repo_root.join(IMPORT_REPO_LOCK_FILE);
+            if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                && (meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                let _ = writeln!(
+                    io.stderr,
+                    "error [symlink_lock_refused]: repository lock file must not be a symlink"
+                );
+                return Err(MunioExitCode::PolicyRefused);
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&lock_path)
+                .map_err(|err| {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: failed to open repository lock file: {err}"
+                    );
+                    MunioExitCode::GeneralError
+                })?;
+            let meta = file.metadata().map_err(|err| {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: failed to inspect repository lock file: {err}"
+                );
+                MunioExitCode::GeneralError
+            })?;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+                let _ = writeln!(
+                    io.stderr,
+                    "error [lock_not_regular_file]: repository lock path must be a regular file"
+                );
+                return Err(MunioExitCode::PolicyRefused);
+            }
+            file
+        };
+
+        #[cfg(not(any(unix, windows)))]
+        compile_error!("repository transaction locking is only supported on Unix and Windows");
+
+        lock_file.lock().map_err(|err| {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to acquire exclusive repository lock: {err}"
+            );
+            MunioExitCode::GeneralError
+        })?;
+        Ok(Self { _file: lock_file })
+    }
+}
+
+fn live_unix_epoch_secs(io: &mut CliIo<'_>) -> Result<u64, MunioExitCode> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|err| {
+            let _ = writeln!(io.stderr, "error: system clock precedes UNIX_EPOCH: {err}");
+            MunioExitCode::GeneralError
+        })
 }
 
 fn parse_json_object(
@@ -674,38 +1023,44 @@ fn admit_origin_json(
         },
         "plan-bytes" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::PlanBytes(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::PlanBytes(bytes.as_slice()))
         }
         "escrow-secret" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::EscrowSecret(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::EscrowSecret(bytes.as_slice()))
         }
         "sealed-resource-value" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::SealedResourceValue(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::SealedResourceValue(
+                bytes.as_slice(),
+            ))
         }
         "bundle-at-rest" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::BundleAtRest(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::BundleAtRest(bytes.as_slice()))
         }
         "backup" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::Backup(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::Backup(bytes.as_slice()))
         }
         "evidence-with-PII" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::EvidenceWithPii(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::EvidenceWithPii(
+                bytes.as_slice(),
+            ))
         }
         "plan-with-sealed-refs" => {
             let b64 = req_str(map, "bytes_b64", context, io)?;
-            let bytes = decode_b64_field(b64, "bytes_b64", context, io)?;
-            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::PlanWithSealedRefs(&bytes))
+            let bytes = decode_secret_b64_field(b64, "bytes_b64", context, io)?;
+            AdmittedUnprotectedPayload::admit_origin(&OriginPayload::PlanWithSealedRefs(
+                bytes.as_slice(),
+            ))
         }
         other => {
             let safe = format_escaped_bounded(other, 64);
@@ -808,11 +1163,11 @@ fn parse_role_signers(
             let algorithm = req_str(k_map, "algorithm", &k_ctx, io)?.to_owned();
             let comp_key_id = req_str(k_map, "key_id", &k_ctx, io)?.to_owned();
             let secret_b64 = req_str(k_map, "secret_key_b64", &k_ctx, io)?;
-            let secret_bytes = decode_b64_field(secret_b64, "secret_key_b64", &k_ctx, io)?;
+            let secret_key = decode_secret_b64_field(secret_b64, "secret_key_b64", &k_ctx, io)?;
             signing_keys.push(SigningComponentKey {
                 algorithm,
                 key_id: comp_key_id,
-                secret_key: SecretVec::new(secret_bytes),
+                secret_key,
             });
         }
         out.push(RoleSigningKey {
@@ -843,6 +1198,406 @@ fn tuf_state_filename(
         return Err(MunioExitCode::GeneralError);
     };
     Ok(format!("tuf-state-{}.json", digest.to_hex()))
+}
+
+fn verify_clock_filename(tenant_id: &TenantId) -> Result<String, MunioExitCode> {
+    let Ok(digest) = try_sha256(tenant_id.as_str().as_bytes()) else {
+        return Err(MunioExitCode::GeneralError);
+    };
+    Ok(format!("verify-clock-{}.json", digest.to_hex()))
+}
+
+fn encode_verify_clock_record(min_epoch_secs: u64) -> Result<Vec<u8>, &'static str> {
+    let mut obj = BTreeMap::new();
+    obj.insert("schema_version".to_owned(), JsonValue::Int(1));
+    obj.insert(
+        "min_epoch_secs".to_owned(),
+        u64_to_mcj1_int(min_epoch_secs)?,
+    );
+    JsonValue::Object(obj)
+        .to_canonical_string()
+        .map(String::into_bytes)
+        .map_err(|_| "failed to encode verification clock lower bound")
+}
+
+fn decode_verify_clock_record(raw: &[u8], io: &mut CliIo<'_>) -> Result<u64, MunioExitCode> {
+    let map = parse_json_object(raw, "persisted verification clock", io)?;
+    reject_unknown_keys(
+        &map,
+        &["schema_version", "min_epoch_secs"],
+        "persisted verification clock",
+        io,
+    )?;
+    let schema = req_u64(&map, "schema_version", "persisted verification clock", io)?;
+    if schema != 1 {
+        let _ = writeln!(
+            io.stderr,
+            "error: unsupported persisted verification clock schema_version `{schema}`"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+    req_u64(&map, "min_epoch_secs", "persisted verification clock", io)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImportTxRecord {
+    Idle,
+    Active(Box<ActiveImportTx>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveImportTxState {
+    Prepared,
+    Committed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveImportTx {
+    state: ActiveImportTxState,
+    tx_id: String,
+    tenant_id: TenantId,
+    bundle_file: String,
+    bundle_sha512: Sha512Digest,
+    tuf_state_file: String,
+    tuf_state_sha512: Sha512Digest,
+    verify_clock_file: String,
+    verify_clock_sha512: Sha512Digest,
+    final_floor_epoch: u64,
+    final_floor_digest: Sha512Digest,
+    required_floor_advance: bool,
+}
+
+fn encode_import_tx_idle() -> Vec<u8> {
+    b"{\"schema_version\":1,\"state\":\"idle\"}".to_vec()
+}
+
+fn encode_active_import_tx(tx: &ActiveImportTx) -> Result<Vec<u8>, &'static str> {
+    let state_str = match tx.state {
+        ActiveImportTxState::Prepared => "prepared",
+        ActiveImportTxState::Committed => "committed",
+    };
+    let mut obj = BTreeMap::new();
+    obj.insert("schema_version".to_owned(), JsonValue::Int(1));
+    obj.insert("state".to_owned(), JsonValue::String(state_str.to_owned()));
+    obj.insert("tx_id".to_owned(), JsonValue::String(tx.tx_id.clone()));
+    obj.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(tx.tenant_id.as_str().to_owned()),
+    );
+    obj.insert(
+        "bundle_file".to_owned(),
+        JsonValue::String(tx.bundle_file.clone()),
+    );
+    obj.insert(
+        "bundle_sha512".to_owned(),
+        JsonValue::String(tx.bundle_sha512.to_hex()),
+    );
+    obj.insert(
+        "tuf_state_file".to_owned(),
+        JsonValue::String(tx.tuf_state_file.clone()),
+    );
+    obj.insert(
+        "tuf_state_sha512".to_owned(),
+        JsonValue::String(tx.tuf_state_sha512.to_hex()),
+    );
+    obj.insert(
+        "verify_clock_file".to_owned(),
+        JsonValue::String(tx.verify_clock_file.clone()),
+    );
+    obj.insert(
+        "verify_clock_sha512".to_owned(),
+        JsonValue::String(tx.verify_clock_sha512.to_hex()),
+    );
+    obj.insert(
+        "final_floor_epoch".to_owned(),
+        u64_to_mcj1_int(tx.final_floor_epoch)?,
+    );
+    obj.insert(
+        "final_floor_digest".to_owned(),
+        JsonValue::String(tx.final_floor_digest.to_hex()),
+    );
+    obj.insert(
+        "required_floor_advance".to_owned(),
+        JsonValue::Bool(tx.required_floor_advance),
+    );
+    JsonValue::Object(obj)
+        .to_canonical_string()
+        .map(String::into_bytes)
+        .map_err(|_| "failed to encode import transaction record")
+}
+
+fn decode_import_tx_record(
+    raw: &[u8],
+    io: &mut CliIo<'_>,
+) -> Result<ImportTxRecord, MunioExitCode> {
+    let map = parse_json_object(raw, "import transaction record", io)?;
+    let schema = req_u64(&map, "schema_version", "import transaction record", io)?;
+    if schema != 1 {
+        let _ = writeln!(
+            io.stderr,
+            "error: unsupported import transaction schema_version `{schema}`"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+    let state_str = req_str(&map, "state", "import transaction record", io)?;
+    if state_str == "idle" {
+        reject_unknown_keys(
+            &map,
+            &["schema_version", "state"],
+            "import transaction record",
+            io,
+        )?;
+        return Ok(ImportTxRecord::Idle);
+    }
+    reject_unknown_keys(
+        &map,
+        &[
+            "schema_version",
+            "state",
+            "tx_id",
+            "tenant_id",
+            "bundle_file",
+            "bundle_sha512",
+            "tuf_state_file",
+            "tuf_state_sha512",
+            "verify_clock_file",
+            "verify_clock_sha512",
+            "final_floor_epoch",
+            "final_floor_digest",
+            "required_floor_advance",
+        ],
+        "import transaction record",
+        io,
+    )?;
+    let state = match state_str {
+        "prepared" => ActiveImportTxState::Prepared,
+        "committed" => ActiveImportTxState::Committed,
+        other => {
+            let safe = format_escaped_bounded(other, 64);
+            let _ = writeln!(
+                io.stderr,
+                "error: invalid import transaction state `{safe}`"
+            );
+            return Err(MunioExitCode::ValidationError);
+        }
+    };
+    let tx_id = req_str(&map, "tx_id", "import transaction record", io)?.to_owned();
+    let tenant_raw = req_str(&map, "tenant_id", "import transaction record", io)?;
+    let tenant_id = TenantId::parse(tenant_raw).map_err(|err| {
+        let _ = writeln!(
+            io.stderr,
+            "error: invalid tenant_id in import transaction record: {err}"
+        );
+        MunioExitCode::ValidationError
+    })?;
+    let bundle_file = req_str(&map, "bundle_file", "import transaction record", io)?.to_owned();
+    let bundle_sha512 = req_sha512(&map, "bundle_sha512", "import transaction record", io)?;
+    let tuf_state_file =
+        req_str(&map, "tuf_state_file", "import transaction record", io)?.to_owned();
+    let tuf_state_sha512 = req_sha512(&map, "tuf_state_sha512", "import transaction record", io)?;
+    let verify_clock_file =
+        req_str(&map, "verify_clock_file", "import transaction record", io)?.to_owned();
+    let verify_clock_sha512 =
+        req_sha512(&map, "verify_clock_sha512", "import transaction record", io)?;
+    let final_floor_epoch = req_u64(&map, "final_floor_epoch", "import transaction record", io)?;
+    let final_floor_digest =
+        req_sha512(&map, "final_floor_digest", "import transaction record", io)?;
+    let required_floor_advance = match map.get("required_floor_advance") {
+        Some(JsonValue::Bool(b)) => *b,
+        _ => {
+            let _ = writeln!(
+                io.stderr,
+                "error: field `required_floor_advance` in import transaction record must be a boolean"
+            );
+            return Err(MunioExitCode::ValidationError);
+        }
+    };
+    Ok(ImportTxRecord::Active(Box::new(ActiveImportTx {
+        state,
+        tx_id,
+        tenant_id,
+        bundle_file,
+        bundle_sha512,
+        tuf_state_file,
+        tuf_state_sha512,
+        verify_clock_file,
+        verify_clock_sha512,
+        final_floor_epoch,
+        final_floor_digest,
+        required_floor_advance,
+    })))
+}
+
+fn read_and_verify_staged_file(
+    staging: &LocalStagingStore,
+    staged_file: &str,
+    expected_sha512: &Sha512Digest,
+) -> Result<Vec<u8>, &'static str> {
+    let bytes = staging
+        .read(staged_file)
+        .map_err(|_| "failed reading staged import payload")?
+        .ok_or("missing staged import payload")?;
+    let actual = try_sha512(&bytes).map_err(|_| "failed hashing staged import payload")?;
+    if &actual != expected_sha512 {
+        return Err("staged import payload digest mismatch");
+    }
+    Ok(bytes)
+}
+
+fn clear_import_tx_staging(staging: &LocalStagingStore) -> Result<(), &'static str> {
+    staging
+        .write_atomic(IMPORT_TX_RECORD_FILE, &encode_import_tx_idle())
+        .map_err(|_| "failed to reset import transaction record to idle")?;
+    for staged_file in [
+        IMPORT_TX_BUNDLE_STAGED_FILE,
+        IMPORT_TX_TUF_STAGED_FILE,
+        IMPORT_TX_CLOCK_STAGED_FILE,
+    ] {
+        let _ = staging.write_atomic(staged_file, b"");
+    }
+    Ok(())
+}
+
+fn materialize_committed_import_tx(
+    staging: &LocalStagingStore,
+    tx: &ActiveImportTx,
+) -> Result<(), &'static str> {
+    let tuf_bytes =
+        read_and_verify_staged_file(staging, IMPORT_TX_TUF_STAGED_FILE, &tx.tuf_state_sha512)?;
+    let bundle_bytes =
+        read_and_verify_staged_file(staging, IMPORT_TX_BUNDLE_STAGED_FILE, &tx.bundle_sha512)?;
+    let clock_bytes = read_and_verify_staged_file(
+        staging,
+        IMPORT_TX_CLOCK_STAGED_FILE,
+        &tx.verify_clock_sha512,
+    )?;
+
+    #[cfg(test)]
+    if take_test_import_fault(ImportFaultPoint::AfterCommitRecordBeforeTuf) {
+        return Err("injected_fault_after_commit_record_before_tuf");
+    }
+    staging
+        .write_atomic(&tx.tuf_state_file, &tuf_bytes)
+        .map_err(|_| "staging_tuf_state_write_failed")?;
+
+    #[cfg(test)]
+    if take_test_import_fault(ImportFaultPoint::AfterTufBeforeBundle) {
+        return Err("injected_fault_after_tuf_before_bundle");
+    }
+    staging
+        .write_atomic(&tx.bundle_file, &bundle_bytes)
+        .map_err(|_| "staging_bundle_write_failed")?;
+
+    #[cfg(test)]
+    if take_test_import_fault(ImportFaultPoint::AfterBundleBeforeClock) {
+        return Err("injected_fault_after_bundle_before_clock");
+    }
+    staging
+        .write_atomic(&tx.verify_clock_file, &clock_bytes)
+        .map_err(|_| "staging_verify_clock_write_failed")?;
+
+    #[cfg(test)]
+    if take_test_import_fault(ImportFaultPoint::AfterClockBeforeIdle) {
+        return Err("injected_fault_after_clock_before_idle");
+    }
+    clear_import_tx_staging(staging)
+}
+
+fn recover_incomplete_import_tx(
+    staging: &LocalStagingStore,
+    floor_store: &LocalFloorStore,
+    io: &mut CliIo<'_>,
+) -> Result<(), MunioExitCode> {
+    let raw = match staging.read(IMPORT_TX_RECORD_FILE) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to read import transaction record: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+    let tx = match decode_import_tx_record(&raw, io)? {
+        ImportTxRecord::Idle => return Ok(()),
+        ImportTxRecord::Active(active) => active,
+    };
+
+    let current_floor = floor_store.current_floor(&tx.tenant_id).map_err(|err| {
+        let _ = writeln!(
+            io.stderr,
+            "error: failed to read local floor during import transaction recovery: {err}"
+        );
+        MunioExitCode::GeneralError
+    })?;
+
+    match tx.state {
+        ActiveImportTxState::Committed => {
+            let floor_satisfies_commit = match current_floor.as_ref() {
+                Some(cp) if cp.epoch > tx.final_floor_epoch => true,
+                Some(cp) if cp.epoch == tx.final_floor_epoch => {
+                    cp.state_digest == tx.final_floor_digest
+                }
+                _ => false,
+            };
+            if !floor_satisfies_commit {
+                let _ = writeln!(
+                    io.stderr,
+                    "error [import_tx_recovery_floor_mismatch]: committed import transaction conflicts with durable trust floor"
+                );
+                return Err(MunioExitCode::PolicyRefused);
+            }
+            materialize_committed_import_tx(staging, &tx).map_err(|detail| {
+                let _ = writeln!(
+                    io.stderr,
+                    "error [import_tx_recovery_failed]: failed rolling forward committed import transaction: {detail}"
+                );
+                MunioExitCode::GeneralError
+            })
+        }
+        ActiveImportTxState::Prepared => {
+            let reached_final_floor = tx.required_floor_advance
+                && current_floor.as_ref().is_some_and(|cp| {
+                    cp.epoch == tx.final_floor_epoch && cp.state_digest == tx.final_floor_digest
+                });
+            if reached_final_floor {
+                let mut committed_tx = tx.clone();
+                committed_tx.state = ActiveImportTxState::Committed;
+                let committed_bytes = encode_active_import_tx(&committed_tx).map_err(|detail| {
+                    let _ = writeln!(io.stderr, "error: {detail}");
+                    MunioExitCode::GeneralError
+                })?;
+                staging
+                    .write_atomic(IMPORT_TX_RECORD_FILE, &committed_bytes)
+                    .map_err(|err| {
+                        let _ = writeln!(
+                            io.stderr,
+                            "error: failed promoting recovered import transaction to committed: {err}"
+                        );
+                        MunioExitCode::GeneralError
+                    })?;
+                materialize_committed_import_tx(staging, &committed_tx).map_err(|detail| {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error [import_tx_recovery_failed]: failed materializing recovered import transaction: {detail}"
+                    );
+                    MunioExitCode::GeneralError
+                })
+            } else {
+                // Uncommitted prepared transaction (or partial intermediate floor advance that did
+                // not reach `final_floor`): discard staged artifacts without ever rolling back
+                // already-acknowledged trust-floor checkpoints.
+                clear_import_tx_staging(staging).map_err(|detail| {
+                    let _ = writeln!(
+                        io.stderr,
+                        "error: failed cleaning up interrupted prepared import transaction: {detail}"
+                    );
+                    MunioExitCode::GeneralError
+                })
+            }
+        }
+    }
 }
 
 fn push_len_prefixed_bytes(out: &mut Vec<u8>, data: &[u8]) -> Result<(), &'static str> {
@@ -1212,9 +1967,67 @@ fn merge_role_high_water(
     }
 }
 
+fn validate_tuf_state_monotonicity(
+    existing: &PersistedTufState,
+    candidate: &PersistedTufState,
+) -> Result<(), &'static str> {
+    if candidate.active_root.artifact_class != existing.active_root.artifact_class {
+        return Err("tuf_state_artifact_class_mismatch");
+    }
+    if candidate.active_root.version < existing.active_root.version {
+        return Err("tuf_root_version_regressed");
+    }
+    if candidate.active_root.version == existing.active_root.version
+        && candidate.active_root_sha512 != existing.active_root_sha512
+    {
+        return Err("tuf_root_digest_diverged");
+    }
+    if candidate.active_root.trust_floor_epoch < existing.active_root.trust_floor_epoch {
+        return Err("tuf_root_floor_epoch_regressed");
+    }
+    if candidate.last_timestamp_version < existing.last_timestamp_version {
+        return Err("tuf_timestamp_version_regressed");
+    }
+    if candidate.last_timestamp_version == existing.last_timestamp_version
+        && let (Some(e), Some(c)) = (
+            existing.last_timestamp_sha512,
+            candidate.last_timestamp_sha512,
+        )
+        && e != c
+    {
+        return Err("tuf_timestamp_digest_diverged");
+    }
+    if candidate.last_snapshot_version < existing.last_snapshot_version {
+        return Err("tuf_snapshot_version_regressed");
+    }
+    if candidate.last_snapshot_version == existing.last_snapshot_version
+        && let (Some(e), Some(c)) = (
+            existing.last_snapshot_sha512,
+            candidate.last_snapshot_sha512,
+        )
+        && e != c
+    {
+        return Err("tuf_snapshot_digest_diverged");
+    }
+    if candidate.last_targets_version < existing.last_targets_version {
+        return Err("tuf_targets_version_regressed");
+    }
+    if candidate.last_targets_version == existing.last_targets_version
+        && let (Some(e), Some(c)) = (existing.last_targets_sha512, candidate.last_targets_sha512)
+        && e != c
+    {
+        return Err("tuf_targets_digest_diverged");
+    }
+    if candidate.last_crypto_profile_epoch < existing.last_crypto_profile_epoch {
+        return Err("tuf_crypto_profile_epoch_regressed");
+    }
+    Ok(())
+}
+
 fn merge_persisted_tuf_state(
     pinned: &mut PinnedTrustRoot,
     persisted: &PersistedTufState,
+    trusted_floor: Option<&FloorCheckpoint>,
     io: &mut CliIo<'_>,
 ) -> Result<(), MunioExitCode> {
     if pinned.root.artifact_class != persisted.active_root.artifact_class {
@@ -1224,9 +2037,41 @@ fn merge_persisted_tuf_state(
         );
         return Err(MunioExitCode::PolicyRefused);
     }
+
+    if let Some(floor) = trusted_floor {
+        if persisted.active_root.trust_floor_epoch > floor.epoch {
+            let _ = writeln!(
+                io.stderr,
+                "error [persisted_root_exceeds_trust_floor]: persisted TUF root trust_floor_epoch ({}) exceeds durable trust floor ({})",
+                persisted.active_root.trust_floor_epoch, floor.epoch
+            );
+            return Err(MunioExitCode::PolicyRefused);
+        }
+        if persisted.active_root.trust_floor_epoch == floor.epoch
+            && persisted.active_root_sha512 != floor.state_digest
+        {
+            let _ = writeln!(
+                io.stderr,
+                "error [persisted_root_floor_digest_mismatch]: persisted TUF root digest disagrees with durable trust floor at epoch {}",
+                floor.epoch
+            );
+            return Err(MunioExitCode::PolicyRefused);
+        }
+    }
+
     if persisted.active_root.version > pinned.root.version {
-        pinned.root = persisted.active_root.clone();
-        pinned.root_sha512 = persisted.active_root_sha512;
+        let Some(floor) = trusted_floor else {
+            let _ = writeln!(
+                io.stderr,
+                "error [persisted_root_uncommitted]: persisted TUF root version {} cannot replace pinned root without an authenticated durable trust floor",
+                persisted.active_root.version
+            );
+            return Err(MunioExitCode::PolicyRefused);
+        };
+        if persisted.active_root.trust_floor_epoch == floor.epoch {
+            pinned.root = persisted.active_root.clone();
+            pinned.root_sha512 = persisted.active_root_sha512;
+        }
     } else if persisted.active_root.version == pinned.root.version
         && pinned.root_sha512 != persisted.active_root_sha512
     {
@@ -1367,15 +2212,16 @@ fn handle_bundle_export_inner(
         return Err(MunioExitCode::UsageError);
     };
 
-    let raw = read_input_bytes(
+    let raw = read_secret_input_bytes(
         request_path,
         "bundle export request",
         MAX_PLAN_INPUT_BYTES,
         io,
     )?;
-    let map = parse_json_object(&raw, "bundle export request", io)?;
+    let scrubbed_doc = parse_secret_json_object(&raw, "bundle export request", io)?;
+    let map = scrubbed_doc.map();
     reject_unknown_keys(
-        &map,
+        map,
         &[
             "bundle_id",
             "artifact_class",
@@ -1399,14 +2245,14 @@ fn handle_bundle_export_inner(
         io,
     )?;
 
-    let bundle_id = req_str(&map, "bundle_id", "bundle export request", io)?.to_owned();
-    let artifact_class_str = req_str(&map, "artifact_class", "bundle export request", io)?;
+    let bundle_id = req_str(map, "bundle_id", "bundle export request", io)?.to_owned();
+    let artifact_class_str = req_str(map, "artifact_class", "bundle export request", io)?;
     let Some(artifact_class) = ArtifactClass::parse(artifact_class_str) else {
         let safe = format_escaped_bounded(artifact_class_str, 64);
         let _ = writeln!(io.stderr, "error: unknown artifact_class `{safe}`");
         return Err(MunioExitCode::ValidationError);
     };
-    let posture_str = req_str(&map, "storage_posture", "bundle export request", io)?;
+    let posture_str = req_str(map, "storage_posture", "bundle export request", io)?;
     let storage_posture = match posture_str {
         "ephemeral-transit" => BundleStoragePosture::EphemeralTransit,
         "at-rest" => BundleStoragePosture::AtRest,
@@ -1436,23 +2282,22 @@ fn handle_bundle_export_inner(
         return Err(emit_app_err(&err, io));
     }
 
-    let tenant_str = req_str(&map, "tenant_id", "bundle export request", io)?;
+    let tenant_str = req_str(map, "tenant_id", "bundle export request", io)?;
     let tenant_id = TenantId::parse(tenant_str).map_err(|err| {
         let _ = writeln!(io.stderr, "error: invalid tenant_id: {err}");
         MunioExitCode::ValidationError
     })?;
-    let created_at_epoch_secs =
-        req_u64(&map, "created_at_epoch_secs", "bundle export request", io)?;
-    let crypto_profile_str = req_str(&map, "crypto_profile", "bundle export request", io)?;
+    let created_at_epoch_secs = req_u64(map, "created_at_epoch_secs", "bundle export request", io)?;
+    let crypto_profile_str = req_str(map, "crypto_profile", "bundle export request", io)?;
     let Some(crypto_profile) = CryptoProfile::parse(crypto_profile_str) else {
         let safe = format_escaped_bounded(crypto_profile_str, 64);
         let _ = writeln!(io.stderr, "error: unknown crypto_profile `{safe}`");
         return Err(MunioExitCode::ValidationError);
     };
     let crypto_profile_epoch =
-        opt_u64(&map, "crypto_profile_epoch", "bundle export request", io)?.unwrap_or(0);
+        opt_u64(map, "crypto_profile_epoch", "bundle export request", io)?.unwrap_or(0);
     let crypto_selection_ref =
-        opt_sha512(&map, "crypto_selection_ref", "bundle export request", io)?;
+        opt_sha512(map, "crypto_selection_ref", "bundle export request", io)?;
     let Some(JsonValue::Array(root_chain_vals)) = map.get("root_chain") else {
         let _ = writeln!(
             io.stderr,
@@ -1473,23 +2318,23 @@ fn handle_bundle_export_inner(
         root_chain.push(root);
     }
 
-    let timestamp_version = req_u64(&map, "timestamp_version", "bundle export request", io)?;
+    let timestamp_version = req_u64(map, "timestamp_version", "bundle export request", io)?;
     let timestamp_expires_at_epoch_secs = req_u64(
-        &map,
+        map,
         "timestamp_expires_at_epoch_secs",
         "bundle export request",
         io,
     )?;
-    let snapshot_version = req_u64(&map, "snapshot_version", "bundle export request", io)?;
+    let snapshot_version = req_u64(map, "snapshot_version", "bundle export request", io)?;
     let snapshot_expires_at_epoch_secs = req_u64(
-        &map,
+        map,
         "snapshot_expires_at_epoch_secs",
         "bundle export request",
         io,
     )?;
-    let targets_version = req_u64(&map, "targets_version", "bundle export request", io)?;
+    let targets_version = req_u64(map, "targets_version", "bundle export request", io)?;
     let targets_expires_at_epoch_secs = req_u64(
-        &map,
+        map,
         "targets_expires_at_epoch_secs",
         "bundle export request",
         io,
@@ -1524,7 +2369,7 @@ fn handle_bundle_export_inner(
         objects.push(UnprotectedExportObject::new(algorithm, admitted));
     }
 
-    let role_signers_val = req_field(&map, "role_signers", "bundle export request", io)?;
+    let role_signers_val = req_field(map, "role_signers", "bundle export request", io)?;
     let role_signers = parse_role_signers(role_signers_val, io)?;
 
     let (Some(signer), Some(verifier)) = (ctx.signature_signer, ctx.signature_verifier) else {
@@ -1604,7 +2449,10 @@ fn handle_bundle_reexport_from_store(
         let _ = writeln!(io.stderr, "error: invalid --bundle-id `{safe}`");
         return Err(MunioExitCode::ValidationError);
     }
-    let staging_dir = Path::new(repo_dir).join("staging");
+    let repo_root = Path::new(repo_dir);
+    let _repo_lock = RepoTxLock::acquire(repo_root, false, io)?;
+
+    let staging_dir = repo_root.join("staging");
     match fs::symlink_metadata(&staging_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let _ = writeln!(
@@ -1639,6 +2487,17 @@ fn handle_bundle_reexport_from_store(
         );
         MunioExitCode::GeneralError
     })?;
+    let floors_dir = repo_root.join("floors");
+    if let Ok(meta) = fs::symlink_metadata(&floors_dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        let floor_store = LocalFloorStore::open(&floors_dir).map_err(|err| {
+            let _ = writeln!(io.stderr, "error: failed to open local floor store: {err}");
+            MunioExitCode::GeneralError
+        })?;
+        recover_incomplete_import_tx(&staging, &floor_store, io)?;
+    }
     let file_name = bundle_storage_filename(bundle_id)?;
     let stored_bytes = match staging.read(&file_name) {
         Ok(Some(b)) => b,
@@ -1737,7 +2596,6 @@ fn handle_bundle_reexport_from_store(
 struct ParsedPolicyDoc {
     destination_tenant_id: TenantId,
     pinned_roots: BTreeMap<ArtifactClass, PinnedTrustRoot>,
-    now_epoch_secs: Option<u64>,
     max_clock_skew_secs: u64,
     expected_crypto_profile: Option<CryptoProfile>,
     min_crypto_profile_epoch: u64,
@@ -1780,7 +2638,6 @@ fn parse_import_policy_doc(
         &[
             "destination_tenant_id",
             "pinned_roots",
-            "now_epoch_secs",
             "max_clock_skew_secs",
             "expected_crypto_profile",
             "min_crypto_profile_epoch",
@@ -1799,7 +2656,6 @@ fn parse_import_policy_doc(
             return Err(MunioExitCode::ValidationError);
         }
     };
-    let now_epoch_secs = opt_u64(&map, "now_epoch_secs", "bundle policy", io)?;
     let max_clock_skew_secs = opt_u64(&map, "max_clock_skew_secs", "bundle policy", io)?
         .unwrap_or(DEFAULT_CLOCK_SKEW_SECS);
     let expected_crypto_profile =
@@ -1935,7 +2791,6 @@ fn parse_import_policy_doc(
     Ok(ParsedPolicyDoc {
         destination_tenant_id,
         pinned_roots,
-        now_epoch_secs,
         max_clock_skew_secs,
         expected_crypto_profile,
         min_crypto_profile_epoch,
@@ -1963,7 +2818,7 @@ fn handle_bundle_verify_inner(
     ctx: &SelfExecutionContext<'_>,
 ) -> Result<MunioExitCode, MunioExitCode> {
     let mut policy_path: Option<&str> = None;
-    let mut now_flag: Option<u64> = None;
+    let mut offline_eval_time: Option<u64> = None;
     let mut bundle_path: Option<&str> = None;
     let mut end_of_options = false;
     let mut idx = 0usize;
@@ -1983,11 +2838,11 @@ fn handle_bundle_verify_inner(
             continue;
         }
         if !end_of_options
-            && (raw_arg == "--now-epoch-secs" || raw_arg.starts_with("--now-epoch-secs="))
+            && (raw_arg == "--offline-eval-time" || raw_arg.starts_with("--offline-eval-time="))
         {
-            let inline_val = raw_arg.strip_prefix("--now-epoch-secs=");
-            let (val, step) = read_flag_value(args, idx, "--now-epoch-secs", inline_val, io)?;
-            set_unique_u64_flag(&mut now_flag, "--now-epoch-secs", val, 0, io)?;
+            let inline_val = raw_arg.strip_prefix("--offline-eval-time=");
+            let (val, step) = read_flag_value(args, idx, "--offline-eval-time", inline_val, io)?;
+            set_unique_u64_flag(&mut offline_eval_time, "--offline-eval-time", val, 0, io)?;
             idx += step;
             continue;
         }
@@ -2008,7 +2863,7 @@ fn handle_bundle_verify_inner(
     let (Some(policy_path), Some(bundle_path)) = (policy_path, bundle_path) else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self bundle verify --policy <path|-> [--now-epoch-secs <u64>] [--] <bundle-path|->"
+            "error: usage: munio self bundle verify --policy <path|-> [--offline-eval-time <u64>] [--] <bundle-path|->"
         );
         return Err(MunioExitCode::UsageError);
     };
@@ -2030,15 +2885,12 @@ fn handle_bundle_verify_inner(
 
     let policy_raw = read_input_bytes(policy_path, "bundle policy", MAX_PLAN_INPUT_BYTES, io)?;
     let policy_doc = parse_import_policy_doc(&policy_raw, io)?;
-    let Some(now_epoch_secs) = now_flag
-        .or(policy_doc.now_epoch_secs)
-        .or(ctx.now_epoch_secs)
-    else {
-        let _ = writeln!(
-            io.stderr,
-            "error: --now-epoch-secs (or policy now_epoch_secs) is required for deterministic expiry verification"
-        );
-        return Err(MunioExitCode::UsageError);
+    let (now_epoch_secs, verification_time_mode) = if let Some(eval_time) = offline_eval_time {
+        (eval_time, "offline_fixed_eval")
+    } else if let Some(injected) = ctx.now_epoch_secs {
+        (injected, "injected_clock")
+    } else {
+        (live_unix_epoch_secs(io)?, "live_clock")
     };
 
     let archive_bytes = read_input_bytes(bundle_path, "bundle archive", MAX_PLAN_INPUT_BYTES, io)?;
@@ -2070,6 +2922,8 @@ fn handle_bundle_verify_inner(
     let ts_ver = u64_mcj1_field(report.timestamp_version(), "timestamp version", io)?;
     let sn_ver = u64_mcj1_field(report.snapshot_version(), "snapshot version", io)?;
     let tg_ver = u64_mcj1_field(report.targets_version(), "targets version", io)?;
+    let verification_epoch_field =
+        u64_mcj1_field(now_epoch_secs, "verification epoch seconds", io)?;
     let obj_count = usize_i64_field(report.verified_object_digests().len(), "object count", io)?;
     let ev_count = usize_i64_field(report.verified_evidence_count(), "evidence count", io)?;
 
@@ -2091,6 +2945,14 @@ fn handle_bundle_verify_inner(
         JsonValue::Int(
             i64::try_from(VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT).unwrap_or(0),
         ),
+    );
+    obj.insert(
+        "verification_time_mode".to_owned(),
+        JsonValue::String(verification_time_mode.to_owned()),
+    );
+    obj.insert(
+        "verification_epoch_secs".to_owned(),
+        verification_epoch_field,
     );
     obj.insert(
         "bundle_id".to_owned(),
@@ -2137,25 +2999,37 @@ fn handle_bundle_verify_inner(
 }
 
 struct StagedLocalImportToken {
+    artifact_class: ArtifactClass,
+    tx_id: String,
     bundle_file: String,
-    bundle_frame_bytes: Vec<u8>,
+    bundle_sha512: Sha512Digest,
     tuf_state_file: String,
-    tuf_state_bytes: Vec<u8>,
+    tuf_state: PersistedTufState,
+    tuf_state_sha512: Sha512Digest,
+    verify_clock_file: String,
+    verify_clock_sha512: Sha512Digest,
     floor_steps: Vec<FloorCheckpoint>,
     final_floor: FloorCheckpoint,
+    required_floor_advance: bool,
+    final_floor_committed: bool,
+    committed_record_persisted: bool,
 }
 
 struct LocalBundleImportSink<'a, 'b> {
     destination_tenant_id: TenantId,
-    trust_root_id: u64,
-    role_id: u64,
+    trust_root_id: Option<u64>,
+    role_id: Option<u64>,
     staging_store: LocalStagingStore,
     floor_store: LocalFloorStore,
     freshness_anchor: Option<&'a mut (dyn DynFreshnessAnchor + 'b)>,
     persisted_crypto_profile_epochs: BTreeMap<ArtifactClass, u64>,
+    expected_persisted_tuf_raw: BTreeMap<ArtifactClass, Option<Vec<u8>>>,
+    verify_clock_file: String,
+    next_verify_clock_epoch: u64,
     floor_advanced: bool,
     committed_floor_epoch: u64,
     detailed_error: Option<AppError>,
+    detailed_exit_error: Option<(MunioExitCode, &'static str, String)>,
 }
 
 impl BundleImportSink for LocalBundleImportSink<'_, '_> {
@@ -2165,6 +3039,11 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
         &mut self,
         payload: &StagedBundlePayload<'_>,
     ) -> Result<Self::StagedToken, &'static str> {
+        #[cfg(test)]
+        if take_test_import_fault(ImportFaultPoint::Stage) {
+            return Err("injected_fault_stage");
+        }
+
         if let Some(&min_epoch) = self
             .persisted_crypto_profile_epochs
             .get(&payload.manifest.artifact_class)
@@ -2181,6 +3060,8 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
             .map_err(|_| "failed to compute bundle storage filename")?;
         let bundle_frame_bytes =
             encode_committed_bundle_frame(&payload.manifest.bundle_id, &record)?;
+        let bundle_sha512 =
+            try_sha512(&bundle_frame_bytes).map_err(|_| "staged bundle digest failed")?;
 
         let ts_meta = TufTimestampMetadata::from_mcj1_bytes(payload.timestamp_bytes)
             .map_err(|_| "verified timestamp metadata decode failed")?;
@@ -2208,6 +3089,12 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
             tuf_state_filename(&self.destination_tenant_id, payload.manifest.artifact_class)
                 .map_err(|_| "failed to compute TUF state filename")?;
         let tuf_state_bytes = encode_persisted_tuf_state(&tuf_state)?;
+        let tuf_state_sha512 =
+            try_sha512(&tuf_state_bytes).map_err(|_| "staged TUF state digest failed")?;
+
+        let verify_clock_bytes = encode_verify_clock_record(self.next_verify_clock_epoch)?;
+        let verify_clock_sha512 =
+            try_sha512(&verify_clock_bytes).map_err(|_| "staged verify clock digest failed")?;
 
         let mut floor_steps: Vec<FloorCheckpoint> = Vec::new();
         for &root_bytes in payload.trust_roots.values() {
@@ -2228,26 +3115,145 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
         };
         push_or_replace_floor_step(&mut floor_steps, final_floor.clone());
 
+        // Persist staged payloads durably to staging storage before fsync/prepare.
+        self.staging_store
+            .write_atomic(IMPORT_TX_BUNDLE_STAGED_FILE, &bundle_frame_bytes)
+            .map_err(|_| "staging_bundle_prepare_write_failed")?;
+        self.staging_store
+            .write_atomic(IMPORT_TX_TUF_STAGED_FILE, &tuf_state_bytes)
+            .map_err(|_| "staging_tuf_prepare_write_failed")?;
+        self.staging_store
+            .write_atomic(IMPORT_TX_CLOCK_STAGED_FILE, &verify_clock_bytes)
+            .map_err(|_| "staging_clock_prepare_write_failed")?;
+
+        let current_floor = self
+            .floor_store
+            .current_floor(&self.destination_tenant_id)
+            .map_err(|_| "floor_store_read_failed")?;
+        let current_epoch = current_floor.as_ref().map_or(0, |cp| cp.epoch);
+        let required_floor_advance = floor_steps.iter().any(|cp| cp.epoch > current_epoch);
+
+        let seq = IMPORT_TX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tx_id = format!("tx-{}-{seq}", std::process::id());
+
         Ok(StagedLocalImportToken {
+            artifact_class: payload.manifest.artifact_class,
+            tx_id,
             bundle_file,
-            bundle_frame_bytes,
+            bundle_sha512,
             tuf_state_file,
-            tuf_state_bytes,
+            tuf_state,
+            tuf_state_sha512,
+            verify_clock_file: self.verify_clock_file.clone(),
+            verify_clock_sha512,
             floor_steps,
             final_floor,
+            required_floor_advance,
+            final_floor_committed: false,
+            committed_record_persisted: false,
         })
     }
 
-    fn fsync_staged(&mut self, _token: &Self::StagedToken) -> Result<(), &'static str> {
-        // Payloads are staged in memory until anchor-first floor commitment succeeds inside
-        // `commit_staged`, where `LocalStagingStore::write_atomic` fsyncs each file and directory.
-        Ok(())
+    fn fsync_staged(&mut self, token: &Self::StagedToken) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if take_test_import_fault(ImportFaultPoint::Fsync) {
+            return Err("injected_fault_fsync");
+        }
+        // Re-read and verify integrity of every durably staged artifact before recording
+        // the `prepared` transaction intent prior to any anchor or floor mutation.
+        let _ = read_and_verify_staged_file(
+            &self.staging_store,
+            IMPORT_TX_BUNDLE_STAGED_FILE,
+            &token.bundle_sha512,
+        )?;
+        let _ = read_and_verify_staged_file(
+            &self.staging_store,
+            IMPORT_TX_TUF_STAGED_FILE,
+            &token.tuf_state_sha512,
+        )?;
+        let _ = read_and_verify_staged_file(
+            &self.staging_store,
+            IMPORT_TX_CLOCK_STAGED_FILE,
+            &token.verify_clock_sha512,
+        )?;
+
+        let prepared = ActiveImportTx {
+            state: ActiveImportTxState::Prepared,
+            tx_id: token.tx_id.clone(),
+            tenant_id: self.destination_tenant_id.clone(),
+            bundle_file: token.bundle_file.clone(),
+            bundle_sha512: token.bundle_sha512,
+            tuf_state_file: token.tuf_state_file.clone(),
+            tuf_state_sha512: token.tuf_state_sha512,
+            verify_clock_file: token.verify_clock_file.clone(),
+            verify_clock_sha512: token.verify_clock_sha512,
+            final_floor_epoch: token.final_floor.epoch,
+            final_floor_digest: token.final_floor.state_digest,
+            required_floor_advance: token.required_floor_advance,
+        };
+        let prepared_bytes = encode_active_import_tx(&prepared)?;
+        self.staging_store
+            .write_atomic(IMPORT_TX_RECORD_FILE, &prepared_bytes)
+            .map(|_| ())
+            .map_err(|_| "staging_tx_prepare_write_failed")
     }
 
     fn commit_staged(
         &mut self,
-        token: Self::StagedToken,
+        mut token: Self::StagedToken,
     ) -> Result<(), (&'static str, Self::StagedToken)> {
+        // Re-read persisted TUF state right before committing so any concurrent/external
+        // modification or monotonicity violation fails closed instead of silently overwriting.
+        let live_tuf_raw = match self.staging_store.read(&token.tuf_state_file) {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.detailed_error = Some(AppError::storage(
+                    "staging_tuf_state_read_failed",
+                    err.to_string(),
+                ));
+                return Err(("staging_tuf_state_read_failed", token));
+            }
+        };
+        let expected_raw = self
+            .expected_persisted_tuf_raw
+            .get(&token.artifact_class)
+            .cloned()
+            .flatten();
+        if live_tuf_raw != expected_raw {
+            self.detailed_error = Some(AppError::conflict(
+                "tuf_state_concurrent_modification",
+                "persisted TUF state changed between verification and commit",
+            ));
+            return Err(("tuf_state_concurrent_modification", token));
+        }
+        if let Some(raw_bytes) = live_tuf_raw.as_deref() {
+            let mut sink_in = std::io::empty();
+            let mut sink_out = std::io::sink();
+            let mut sink_err = std::io::sink();
+            let mut discard_io = CliIo {
+                stdin: &mut sink_in,
+                stdout: &mut sink_out,
+                stderr: &mut sink_err,
+            };
+            let existing = match decode_persisted_tuf_state(raw_bytes, &mut discard_io) {
+                Ok(state) => state,
+                Err(_) => {
+                    self.detailed_error = Some(AppError::conflict(
+                        "tuf_state_corrupted_before_commit",
+                        "persisted TUF state failed integrity validation before commit",
+                    ));
+                    return Err(("tuf_state_corrupted_before_commit", token));
+                }
+            };
+            if let Err(code) = validate_tuf_state_monotonicity(&existing, &token.tuf_state) {
+                self.detailed_error = Some(AppError::policy_refused(
+                    code,
+                    "candidate TUF state regressed or diverged from persisted local state",
+                ));
+                return Err((code, token));
+            }
+        }
+
         let current_floor = match self.floor_store.current_floor(&self.destination_tenant_id) {
             Ok(cp) => cp,
             Err(err) => {
@@ -2260,7 +3266,7 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
         };
 
         let mut current_epoch = current_floor.as_ref().map_or(0, |cp| cp.epoch);
-        let mut current_digest = current_floor.as_ref().map(|cp| cp.state_digest);
+        let current_digest = current_floor.as_ref().map(|cp| cp.state_digest);
 
         if token.final_floor.epoch < current_epoch {
             self.detailed_error = Some(AppError::policy_refused(
@@ -2287,6 +3293,14 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
             .collect();
 
         if !pending_steps.is_empty() {
+            let (Some(trust_root_id), Some(role_id)) = (self.trust_root_id, self.role_id) else {
+                self.detailed_exit_error = Some((
+                    MunioExitCode::UsageError,
+                    "trust_root_and_role_id_required",
+                    "--trust-root-id and --role-id must be explicitly provided when advancing the local trust floor".to_owned(),
+                ));
+                return Err(("trust_root_and_role_id_required", token));
+            };
             let Some(anchor) = self.freshness_anchor.as_deref_mut() else {
                 self.detailed_error = Some(AppError::policy_refused(
                     "anchor_required_for_floor_advance",
@@ -2295,11 +3309,11 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
                 return Err(("anchor_required_for_floor_advance", token));
             };
             let mut bridge = AnchorBridge(anchor);
-            for step in pending_steps {
+            for (step_idx, step) in pending_steps.into_iter().enumerate() {
                 let pending = PendingAdvance {
                     tenant_id: step.tenant_id.clone(),
-                    trust_root_id: self.trust_root_id,
-                    role_id: self.role_id,
+                    trust_root_id,
+                    role_id,
                     sequence: step.epoch,
                     checkpoint_digest: step.state_digest,
                 };
@@ -2312,7 +3326,19 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
                     Ok(report) => {
                         self.floor_advanced = true;
                         current_epoch = report.committed_epoch;
-                        current_digest = Some(report.state_digest);
+                        if current_epoch == token.final_floor.epoch {
+                            token.final_floor_committed = true;
+                        }
+                        #[cfg(test)]
+                        if take_test_import_fault(ImportFaultPoint::AfterFloorAdvance(step_idx)) {
+                            self.detailed_error = Some(AppError::storage(
+                                "injected_fault_after_floor_step",
+                                "simulated interruption after intermediate floor step",
+                            ));
+                            return Err(("injected_fault_after_floor_step", token));
+                        }
+                        #[cfg(not(test))]
+                        let _ = step_idx;
                     }
                     Err(err) => {
                         self.detailed_error = Some(err);
@@ -2322,34 +3348,69 @@ impl BundleImportSink for LocalBundleImportSink<'_, '_> {
             }
         }
 
-        if let Err(err) = self
-            .staging_store
-            .write_atomic(&token.tuf_state_file, &token.tuf_state_bytes)
-        {
+        #[cfg(test)]
+        if take_test_import_fault(ImportFaultPoint::BeforeCommitRecord) {
             self.detailed_error = Some(AppError::storage(
-                "staging_tuf_state_write_failed",
-                err.to_string(),
+                "injected_fault_before_commit_record",
+                "simulated interruption before durable commit record write",
             ));
-            return Err(("staging_tuf_state_write_failed", token));
+            return Err(("injected_fault_before_commit_record", token));
         }
 
+        let committed_tx = ActiveImportTx {
+            state: ActiveImportTxState::Committed,
+            tx_id: token.tx_id.clone(),
+            tenant_id: self.destination_tenant_id.clone(),
+            bundle_file: token.bundle_file.clone(),
+            bundle_sha512: token.bundle_sha512,
+            tuf_state_file: token.tuf_state_file.clone(),
+            tuf_state_sha512: token.tuf_state_sha512,
+            verify_clock_file: token.verify_clock_file.clone(),
+            verify_clock_sha512: token.verify_clock_sha512,
+            final_floor_epoch: token.final_floor.epoch,
+            final_floor_digest: token.final_floor.state_digest,
+            required_floor_advance: token.required_floor_advance,
+        };
+        let committed_bytes = match encode_active_import_tx(&committed_tx) {
+            Ok(bytes) => bytes,
+            Err(detail) => {
+                self.detailed_error = Some(AppError::storage("commit_tx_encode_failed", detail));
+                return Err((detail, token));
+            }
+        };
         if let Err(err) = self
             .staging_store
-            .write_atomic(&token.bundle_file, &token.bundle_frame_bytes)
+            .write_atomic(IMPORT_TX_RECORD_FILE, &committed_bytes)
         {
             self.detailed_error = Some(AppError::storage(
-                "staging_bundle_write_failed",
+                "staging_tx_commit_write_failed",
                 err.to_string(),
             ));
-            return Err(("staging_bundle_write_failed", token));
+            return Err(("staging_tx_commit_write_failed", token));
+        }
+        token.committed_record_persisted = true;
+
+        if let Err(code) = materialize_committed_import_tx(&self.staging_store, &committed_tx) {
+            self.detailed_error = Some(AppError::storage(
+                code,
+                "failed materializing committed import transaction targets",
+            ));
+            return Err((code, token));
         }
 
         self.committed_floor_epoch = current_epoch;
-        let _ = current_digest;
         Ok(())
     }
 
-    fn abort_staged(&mut self, _token: Self::StagedToken) {}
+    fn abort_staged(&mut self, token: Self::StagedToken) {
+        if token.committed_record_persisted || token.final_floor_committed {
+            // Preserve the durable transaction record and staged payloads so startup recovery
+            // deterministically rolls forward once the final trust floor or commit record has
+            // been durably persisted.
+            return;
+        }
+        let _ = clear_import_tx_staging(&self.staging_store);
+    }
 }
 
 fn handle_bundle_import(
@@ -2367,7 +3428,6 @@ fn handle_bundle_import_inner(
 ) -> Result<MunioExitCode, MunioExitCode> {
     let mut repo_dir: Option<&str> = None;
     let mut policy_path: Option<&str> = None;
-    let mut now_flag: Option<u64> = None;
     let mut trust_root_id: Option<u64> = None;
     let mut role_id: Option<u64> = None;
     let mut bundle_path: Option<&str> = None;
@@ -2388,7 +3448,7 @@ fn handle_bundle_import_inner(
             };
             if !matches!(
                 flag,
-                "--repo-dir" | "--policy" | "--now-epoch-secs" | "--trust-root-id" | "--role-id"
+                "--repo-dir" | "--policy" | "--trust-root-id" | "--role-id"
             ) {
                 let safe = format_escaped_bounded(raw_arg, 64);
                 let _ = writeln!(io.stderr, "error: unexpected option `{safe}`");
@@ -2398,9 +3458,6 @@ fn handle_bundle_import_inner(
             match flag {
                 "--repo-dir" => set_unique_flag(&mut repo_dir, "--repo-dir", val, io)?,
                 "--policy" => set_unique_flag(&mut policy_path, "--policy", val, io)?,
-                "--now-epoch-secs" => {
-                    set_unique_u64_flag(&mut now_flag, "--now-epoch-secs", val, 0, io)?;
-                }
                 "--trust-root-id" => {
                     set_unique_u64_flag(&mut trust_root_id, "--trust-root-id", val, 1, io)?;
                 }
@@ -2424,7 +3481,7 @@ fn handle_bundle_import_inner(
     else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self bundle import --repo-dir <dir> --policy <path|-> [--now-epoch-secs <u64>] [--trust-root-id <u64>] [--role-id <u64>] [--] <bundle-path|->"
+            "error: usage: munio self bundle import --repo-dir <dir> --policy <path|-> [--trust-root-id <u64>] [--role-id <u64>] [--] <bundle-path|->"
         );
         return Err(MunioExitCode::UsageError);
     };
@@ -2444,35 +3501,18 @@ fn handle_bundle_import_inner(
         return Err(MunioExitCode::PolicyRefused);
     };
 
-    let repo_root = Path::new(repo_dir);
-    if let Ok(meta) = fs::symlink_metadata(repo_root) {
-        if meta.file_type().is_symlink() {
-            let _ = writeln!(
-                io.stderr,
-                "error [symlink_directory_refused]: --repo-dir must not be a symlink"
-            );
-            return Err(MunioExitCode::PolicyRefused);
-        }
-        if !meta.is_dir() {
-            let _ = writeln!(io.stderr, "error: --repo-dir must be a directory");
-            return Err(MunioExitCode::ValidationError);
-        }
-    }
-
     let policy_raw = read_input_bytes(policy_path, "bundle policy", MAX_PLAN_INPUT_BYTES, io)?;
     let mut policy_doc = parse_import_policy_doc(&policy_raw, io)?;
-    let Some(now_epoch_secs) = now_flag
-        .or(policy_doc.now_epoch_secs)
-        .or(ctx.now_epoch_secs)
-    else {
-        let _ = writeln!(
-            io.stderr,
-            "error: --now-epoch-secs (or policy now_epoch_secs) is required for deterministic expiry verification"
-        );
-        return Err(MunioExitCode::UsageError);
+    let (now_epoch_secs, verification_time_mode) = if let Some(injected) = ctx.now_epoch_secs {
+        (injected, "injected_clock")
+    } else {
+        (live_unix_epoch_secs(io)?, "live_clock")
     };
 
     let archive_bytes = read_input_bytes(bundle_path, "bundle archive", MAX_PLAN_INPUT_BYTES, io)?;
+
+    let repo_root = Path::new(repo_dir);
+    let _repo_lock = RepoTxLock::acquire(repo_root, true, io)?;
 
     let staging_store = LocalStagingStore::open(repo_root.join("staging")).map_err(|err| {
         let _ = writeln!(
@@ -2485,6 +3525,32 @@ fn handle_bundle_import_inner(
         let _ = writeln!(io.stderr, "error: failed to open local floor store: {err}");
         MunioExitCode::GeneralError
     })?;
+
+    recover_incomplete_import_tx(&staging_store, &floor_store, io)?;
+
+    let verify_clock_file = verify_clock_filename(&policy_doc.destination_tenant_id)?;
+    let persisted_min_clock = match staging_store.read(&verify_clock_file) {
+        Ok(Some(raw_clock)) => Some(decode_verify_clock_record(&raw_clock, io)?),
+        Ok(None) => None,
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to read durable verification clock lower bound: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+    if let Some(min_epoch) = persisted_min_clock
+        && now_epoch_secs < min_epoch
+    {
+        let _ = writeln!(
+            io.stderr,
+            "error [verification_clock_regressed]: verification clock ({now_epoch_secs}) precedes durable lower bound ({min_epoch})"
+        );
+        return Err(MunioExitCode::PolicyRefused);
+    }
+    let next_verify_clock_epoch =
+        persisted_min_clock.map_or(now_epoch_secs, |m| m.max(now_epoch_secs));
 
     let current_local_floor = floor_store
         .current_floor(&policy_doc.destination_tenant_id)
@@ -2507,16 +3573,20 @@ fn handle_bundle_import_inner(
     };
 
     let mut persisted_crypto_profile_epochs: BTreeMap<ArtifactClass, u64> = BTreeMap::new();
+    let mut expected_persisted_tuf_raw: BTreeMap<ArtifactClass, Option<Vec<u8>>> = BTreeMap::new();
     for (&artifact_class, pinned) in &mut policy_doc.pinned_roots {
         let state_file = tuf_state_filename(&policy_doc.destination_tenant_id, artifact_class)?;
         match staging_store.read(&state_file) {
             Ok(Some(raw_state)) => {
                 let persisted = decode_persisted_tuf_state(&raw_state, io)?;
-                merge_persisted_tuf_state(pinned, &persisted, io)?;
+                merge_persisted_tuf_state(pinned, &persisted, current_local_floor.as_ref(), io)?;
                 persisted_crypto_profile_epochs
                     .insert(artifact_class, persisted.last_crypto_profile_epoch);
+                expected_persisted_tuf_raw.insert(artifact_class, Some(raw_state));
             }
-            Ok(None) => {}
+            Ok(None) => {
+                expected_persisted_tuf_raw.insert(artifact_class, None);
+            }
             Err(err) => {
                 let _ = writeln!(
                     io.stderr,
@@ -2576,20 +3646,28 @@ fn handle_bundle_import_inner(
 
     let mut sink = LocalBundleImportSink {
         destination_tenant_id,
-        trust_root_id: trust_root_id.unwrap_or(1),
-        role_id: role_id.unwrap_or(1),
+        trust_root_id,
+        role_id,
         staging_store,
         floor_store,
         freshness_anchor: ctx.freshness_anchor.as_deref_mut(),
         persisted_crypto_profile_epochs,
+        expected_persisted_tuf_raw,
+        verify_clock_file,
+        next_verify_clock_epoch,
         floor_advanced: false,
         committed_floor_epoch: current_local_floor.as_ref().map_or(0, |cp| cp.epoch),
         detailed_error: None,
+        detailed_exit_error: None,
     };
 
     let report = match import_mnb1_bundle(&archive_bytes, &policy, &mut sink) {
         Ok(r) => r,
         Err(err) => {
+            if let Some((exit_code, code, detail)) = sink.detailed_exit_error.take() {
+                let _ = writeln!(io.stderr, "error [{code}]: {detail}");
+                return Err(exit_code);
+            }
             if let Some(detailed) = sink.detailed_error.take() {
                 return Err(emit_app_err(&detailed, io));
             }
@@ -2603,6 +3681,8 @@ fn handle_bundle_import_inner(
         u64_mcj1_field(verified.active_root().version, "active root version", io)?;
     let committed_floor_epoch =
         u64_mcj1_field(sink.committed_floor_epoch, "committed floor epoch", io)?;
+    let verification_epoch_field =
+        u64_mcj1_field(now_epoch_secs, "verification epoch seconds", io)?;
     let ts_ver = u64_mcj1_field(verified.timestamp_version(), "timestamp version", io)?;
     let sn_ver = u64_mcj1_field(verified.snapshot_version(), "snapshot version", io)?;
     let tg_ver = u64_mcj1_field(verified.targets_version(), "targets version", io)?;
@@ -2627,6 +3707,14 @@ fn handle_bundle_import_inner(
         JsonValue::Int(
             i64::try_from(VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT).unwrap_or(0),
         ),
+    );
+    obj.insert(
+        "verification_time_mode".to_owned(),
+        JsonValue::String(verification_time_mode.to_owned()),
+    );
+    obj.insert(
+        "verification_epoch_secs".to_owned(),
+        verification_epoch_field,
     );
     obj.insert(
         "floor_advanced".to_owned(),
@@ -2719,10 +3807,10 @@ fn parse_recipient_secret_keys(
         reject_unknown_keys(map, &["algorithm", "secret_key_b64"], &item_ctx, io)?;
         let algorithm = req_str(map, "algorithm", &item_ctx, io)?.to_owned();
         let sk_b64 = req_str(map, "secret_key_b64", &item_ctx, io)?;
-        let secret_bytes = decode_b64_field(sk_b64, "secret_key_b64", &item_ctx, io)?;
+        let secret_key = decode_secret_b64_field(sk_b64, "secret_key_b64", &item_ctx, io)?;
         out.push(RecipientSecretComponent {
             algorithm,
-            secret_key: SecretVec::new(secret_bytes),
+            secret_key,
         });
     }
     Ok(out)
@@ -2773,15 +3861,16 @@ fn handle_bundle_envelope_seal_inner(
         return Err(MunioExitCode::UsageError);
     };
 
-    let raw = read_input_bytes(
+    let raw = read_secret_input_bytes(
         request_path,
         "envelope seal request",
         MAX_PLAN_INPUT_BYTES,
         io,
     )?;
-    let map = parse_json_object(&raw, "envelope seal request", io)?;
+    let scrubbed_doc = parse_secret_json_object(&raw, "envelope seal request", io)?;
+    let map = scrubbed_doc.map();
     reject_unknown_keys(
-        &map,
+        map,
         &[
             "sender_id",
             "receiver_id",
@@ -2794,23 +3883,23 @@ fn handle_bundle_envelope_seal_inner(
         io,
     )?;
 
-    let origin_val = req_field(&map, "origin", "envelope seal request", io)?;
+    let origin_val = req_field(map, "origin", "envelope seal request", io)?;
     // Admit payload BEFORE checking KEM/AEAD providers so protected classes fail closed with
     // exit code 8 (`LIM-PROTECTED-CLASS-HQC`) even in standalone CLI invocations.
     let admitted = admit_origin_json(origin_val, "envelope seal request.origin", io)?;
 
-    let sender_id = req_str(&map, "sender_id", "envelope seal request", io)?;
-    let receiver_id = req_str(&map, "receiver_id", "envelope seal request", io)?;
-    let public_header = match opt_str(&map, "public_header_b64", "envelope seal request", io)? {
+    let sender_id = req_str(map, "sender_id", "envelope seal request", io)?;
+    let receiver_id = req_str(map, "receiver_id", "envelope seal request", io)?;
+    let public_header = match opt_str(map, "public_header_b64", "envelope seal request", io)? {
         Some(b64) => decode_b64_field(b64, "public_header_b64", "envelope seal request", io)?,
         None => Vec::new(),
     };
-    let chunk_size_u64 = req_u64(&map, "chunk_size", "envelope seal request", io)?;
+    let chunk_size_u64 = req_u64(map, "chunk_size", "envelope seal request", io)?;
     let Ok(chunk_size) = usize::try_from(chunk_size_u64) else {
         let _ = writeln!(io.stderr, "error: chunk_size exceeds platform usize range");
         return Err(MunioExitCode::ValidationError);
     };
-    let keys_val = req_field(&map, "recipient_keys", "envelope seal request", io)?;
+    let keys_val = req_field(map, "recipient_keys", "envelope seal request", io)?;
     let recipient_keys = parse_recipient_public_keys(keys_val, "recipient_keys", io)?;
 
     let Some(aead) = ctx.aead_cipher else {
@@ -2892,6 +3981,7 @@ fn handle_bundle_envelope_open_inner(
 ) -> Result<MunioExitCode, MunioExitCode> {
     let mut request_path: Option<&str> = None;
     let mut out_path: Option<&str> = None;
+    let mut emit_plaintext_digest = false;
     let mut envelope_path: Option<&str> = None;
     let mut end_of_options = false;
     let mut idx = 0usize;
@@ -2900,6 +3990,15 @@ fn handle_bundle_envelope_open_inner(
         let raw_arg = args[idx].as_str();
         if !end_of_options && raw_arg == "--" {
             end_of_options = true;
+            idx += 1;
+            continue;
+        }
+        if !end_of_options && raw_arg == "--emit-plaintext-digest" {
+            if emit_plaintext_digest {
+                let _ = writeln!(io.stderr, "error: duplicate --emit-plaintext-digest option");
+                return Err(MunioExitCode::UsageError);
+            }
+            emit_plaintext_digest = true;
             idx += 1;
             continue;
         }
@@ -2934,7 +4033,7 @@ fn handle_bundle_envelope_open_inner(
     let (Some(request_path), Some(envelope_path)) = (request_path, envelope_path) else {
         let _ = writeln!(
             io.stderr,
-            "error: usage: munio self bundle envelope-open --request <path|-> [--out <path>] [--] <envelope-path|->"
+            "error: usage: munio self bundle envelope-open --request <path|-> [--out <path>] [--emit-plaintext-digest] [--] <envelope-path|->"
         );
         return Err(MunioExitCode::UsageError);
     };
@@ -2946,15 +4045,16 @@ fn handle_bundle_envelope_open_inner(
         return Err(MunioExitCode::UsageError);
     }
 
-    let req_raw = read_input_bytes(
+    let req_raw = read_secret_input_bytes(
         request_path,
         "envelope open request",
         MAX_PLAN_INPUT_BYTES,
         io,
     )?;
-    let map = parse_json_object(&req_raw, "envelope open request", io)?;
+    let scrubbed_doc = parse_secret_json_object(&req_raw, "envelope open request", io)?;
+    let map = scrubbed_doc.map();
     reject_unknown_keys(
-        &map,
+        map,
         &[
             "expected_sender_id",
             "expected_receiver_id",
@@ -2964,11 +4064,11 @@ fn handle_bundle_envelope_open_inner(
         "envelope open request",
         io,
     )?;
-    let expected_sender_id = req_str(&map, "expected_sender_id", "envelope open request", io)?;
-    let expected_receiver_id = req_str(&map, "expected_receiver_id", "envelope open request", io)?;
-    let pub_val = req_field(&map, "recipient_public_keys", "envelope open request", io)?;
+    let expected_sender_id = req_str(map, "expected_sender_id", "envelope open request", io)?;
+    let expected_receiver_id = req_str(map, "expected_receiver_id", "envelope open request", io)?;
+    let pub_val = req_field(map, "recipient_public_keys", "envelope open request", io)?;
     let recipient_public_keys = parse_recipient_public_keys(pub_val, "recipient_public_keys", io)?;
-    let sec_val = req_field(&map, "recipient_secret_keys", "envelope open request", io)?;
+    let sec_val = req_field(map, "recipient_secret_keys", "envelope open request", io)?;
     let recipient_secret_keys = parse_recipient_secret_keys(sec_val, "recipient_secret_keys", io)?;
 
     let env_raw = read_input_bytes(envelope_path, "sealed envelope", MAX_PLAN_INPUT_BYTES, io)?;
@@ -3020,13 +4120,6 @@ fn handle_bundle_envelope_open_inner(
         let _ = writeln!(io.stderr, "error: failed to compute envelope digest: {err}");
         MunioExitCode::GeneralError
     })?;
-    let plaintext_sha512 = try_sha512(opened.plaintext.as_slice()).map_err(|err| {
-        let _ = writeln!(
-            io.stderr,
-            "error: failed to compute plaintext digest: {err}"
-        );
-        MunioExitCode::GeneralError
-    })?;
 
     if let Some(out) = out_path {
         write_output_file_atomic(Path::new(out), opened.plaintext.as_slice(), io)?;
@@ -3048,10 +4141,19 @@ fn handle_bundle_envelope_open_inner(
         "plaintext_len".to_owned(),
         JsonValue::Int(plaintext_len_i64),
     );
-    obj.insert(
-        "plaintext_sha512".to_owned(),
-        JsonValue::String(plaintext_sha512.to_hex()),
-    );
+    if emit_plaintext_digest {
+        let plaintext_sha512 = try_sha512(opened.plaintext.as_slice()).map_err(|err| {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to compute plaintext digest: {err}"
+            );
+            MunioExitCode::GeneralError
+        })?;
+        obj.insert(
+            "plaintext_sha512".to_owned(),
+            JsonValue::String(plaintext_sha512.to_hex()),
+        );
+    }
     Ok(write_json_line(io, &JsonValue::Object(obj)))
 }
 
@@ -3072,17 +4174,34 @@ mod tests {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let seq = BUNDLE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!(
-            "munio-cli-bundle-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(&dir)?;
-        Ok(dir)
+        fs::create_dir_all(&base)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for _ in 0..64 {
+            let seq = BUNDLE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!(
+                "munio-cli-bundle-{tag}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            #[cfg(unix)]
+            let builder = {
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
+            match builder.create(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate unique test temp directory",
+        ))
     }
 
     fn make_test_root(version: u64, artifact_class: ArtifactClass) -> TufRootMetadata {
@@ -3587,7 +4706,7 @@ mod tests {
             Err(MunioExitCode::PolicyRefused)
         );
 
-        // merge_persisted_tuf_state: class mismatch, root divergence, root advance + epoch advance.
+        // merge_persisted_tuf_state: class mismatch, root divergence, floor binding, root advance + epoch advance.
         let mut pinned = PinnedTrustRoot {
             root: make_test_root(1, ArtifactClass::CompliancePack),
             root_sha512: sha_a,
@@ -3602,13 +4721,13 @@ mod tests {
             last_crypto_profile_epoch: 0,
         };
         assert_eq!(
-            merge_persisted_tuf_state(&mut pinned, &state, &mut io),
+            merge_persisted_tuf_state(&mut pinned, &state, None, &mut io),
             Err(MunioExitCode::PolicyRefused)
         );
         pinned.root = root1.clone();
         pinned.root_sha512 = sha_b; // diverges from root1_sha at version 1
         assert_eq!(
-            merge_persisted_tuf_state(&mut pinned, &state, &mut io),
+            merge_persisted_tuf_state(&mut pinned, &state, None, &mut io),
             Err(MunioExitCode::PolicyRefused)
         );
         let root2 = make_test_root(2, ArtifactClass::PolicyBundle);
@@ -3617,15 +4736,129 @@ mod tests {
         let state2 = PersistedTufState {
             active_root: root2,
             active_root_sha512: root2_sha,
-            ..state
+            ..state.clone()
         };
+        let tenant =
+            TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab").map_err(|e| e.to_string())?;
         pinned.root_sha512 = root1_sha;
+        // Refuses root replacement when no durable trust floor is present.
         assert_eq!(
-            merge_persisted_tuf_state(&mut pinned, &state2, &mut io),
+            merge_persisted_tuf_state(&mut pinned, &state2, None, &mut io),
+            Err(MunioExitCode::PolicyRefused)
+        );
+        // Refuses persisted root whose trust_floor_epoch exceeds durable floor.
+        let floor_ep1 = FloorCheckpoint {
+            tenant_id: tenant.clone(),
+            epoch: 1,
+            state_digest: root1_sha,
+        };
+        assert_eq!(
+            merge_persisted_tuf_state(&mut pinned, &state2, Some(&floor_ep1), &mut io),
+            Err(MunioExitCode::PolicyRefused)
+        );
+        // Refuses persisted root with mismatched digest at floor epoch.
+        let floor_ep2_bad = FloorCheckpoint {
+            tenant_id: tenant.clone(),
+            epoch: 2,
+            state_digest: sha_b,
+        };
+        assert_eq!(
+            merge_persisted_tuf_state(&mut pinned, &state2, Some(&floor_ep2_bad), &mut io),
+            Err(MunioExitCode::PolicyRefused)
+        );
+        // Retains pinned root when persisted root epoch is strictly behind durable floor.
+        let floor_ep3 = FloorCheckpoint {
+            tenant_id: tenant.clone(),
+            epoch: 3,
+            state_digest: sha_b,
+        };
+        assert_eq!(
+            merge_persisted_tuf_state(&mut pinned, &state2, Some(&floor_ep3), &mut io),
+            Ok(())
+        );
+        assert_eq!(pinned.root.version, 1);
+        // Replaces pinned root ONLY when persisted root matches durable floor epoch and digest.
+        let floor_ep2_ok = FloorCheckpoint {
+            tenant_id: tenant,
+            epoch: 2,
+            state_digest: root2_sha,
+        };
+        assert_eq!(
+            merge_persisted_tuf_state(&mut pinned, &state2, Some(&floor_ep2_ok), &mut io),
             Ok(())
         );
         assert_eq!(pinned.root.version, 2);
         assert_eq!(pinned.last_crypto_profile_epoch, 3);
+
+        // validate_tuf_state_monotonicity covers every field regression and digest divergence.
+        assert_eq!(validate_tuf_state_monotonicity(&state, &state2), Ok(()));
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state2, &state),
+            Err("tuf_root_version_regressed")
+        );
+        let mut bad_class = state.clone();
+        bad_class.active_root.artifact_class = ArtifactClass::CompliancePack;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_class),
+            Err("tuf_state_artifact_class_mismatch")
+        );
+        let mut bad_root_sha = state.clone();
+        bad_root_sha.active_root_sha512 = sha_b;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_root_sha),
+            Err("tuf_root_digest_diverged")
+        );
+        let mut regressed_floor = state2.clone();
+        regressed_floor.active_root.version = 3;
+        regressed_floor.active_root.trust_floor_epoch = 1;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state2, &regressed_floor),
+            Err("tuf_root_floor_epoch_regressed")
+        );
+        let mut bad_ts_ver = state.clone();
+        bad_ts_ver.last_timestamp_version = 1;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_ts_ver),
+            Err("tuf_timestamp_version_regressed")
+        );
+        let mut bad_ts_sha = state.clone();
+        bad_ts_sha.last_timestamp_sha512 = Some(sha_b);
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_ts_sha),
+            Err("tuf_timestamp_digest_diverged")
+        );
+        let mut bad_sn_ver = state.clone();
+        bad_sn_ver.last_snapshot_version = 1;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_sn_ver),
+            Err("tuf_snapshot_version_regressed")
+        );
+        let mut state_with_sn_sha = state.clone();
+        state_with_sn_sha.last_snapshot_sha512 = Some(sha_a);
+        let mut bad_sn_sha = state_with_sn_sha.clone();
+        bad_sn_sha.last_snapshot_sha512 = Some(sha_b);
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state_with_sn_sha, &bad_sn_sha),
+            Err("tuf_snapshot_digest_diverged")
+        );
+        let mut bad_tg_ver = state.clone();
+        bad_tg_ver.last_targets_version = 0;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_tg_ver),
+            Err("tuf_targets_version_regressed")
+        );
+        let mut bad_tg_sha = state.clone();
+        bad_tg_sha.last_targets_sha512 = Some(sha_b);
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_tg_sha),
+            Err("tuf_targets_digest_diverged")
+        );
+        let mut bad_prof = state.clone();
+        bad_prof.last_crypto_profile_epoch = 2;
+        assert_eq!(
+            validate_tuf_state_monotonicity(&state, &bad_prof),
+            Err("tuf_crypto_profile_epoch_regressed")
+        );
 
         // parse_role_signers, parse_recipient_public_keys, parse_recipient_secret_keys error & valid cases.
         let suite_str = SignatureSuite::Mns2Ed25519MlDsa65.as_str();
@@ -3993,7 +5226,8 @@ mod tests {
             &["verify", "--policy", &req_s],
             &["verify", "--policy", "-", "-"],
             &["verify", "--policy", &req_s, "a", "b"],
-            &["verify", "--policy", &req_s, "--now-epoch-secs=abc", "a"],
+            &["verify", "--policy", &req_s, "--now-epoch-secs=123", "a"],
+            &["verify", "--policy", &req_s, "--offline-eval-time=abc", "a"],
         ];
         for argv in verify_usage {
             assert_eq!(
@@ -4028,6 +5262,15 @@ mod tests {
                 "--policy",
                 &req_s,
                 "--trust-root-id=0",
+                "a",
+            ],
+            &[
+                "import",
+                "--repo-dir",
+                &repo_s,
+                "--policy",
+                &req_s,
+                "--now-epoch-secs=123",
                 "a",
             ],
             &[
@@ -4368,6 +5611,17 @@ mod tests {
         let verifier = DummyVerifier;
         ctx.signature_verifier = Some(&verifier);
 
+        let tenant_str = "0193a8b2-7c4d-7e01-8a9b-0123456789ab";
+        let tenant = TenantId::parse(tenant_str).map_err(|e| e.to_string())?;
+        let sha_a = Sha512Digest::from_bytes([0xAA; 64]);
+        let sha_b = Sha512Digest::from_bytes([0xBB; 64]);
+        let root1_json = std::str::from_utf8(&root1_bytes)?;
+        let valid_policy_for_repo_checks = format!(
+            r#"{{"destination_tenant_id":"{tenant_str}","pinned_roots":{{"policy-bundle":{{"root":{root1_json},"root_sha512":"{}"}}}}}}"#,
+            root1_sha.to_hex()
+        );
+        fs::write(&policy_file, valid_policy_for_repo_checks.as_bytes())?;
+
         // Regular file as --repo-dir -> ValidationError.
         assert_eq!(
             run_bundle_args(
@@ -4408,17 +5662,11 @@ mod tests {
             );
         }
 
-        let tenant_str = "0193a8b2-7c4d-7e01-8a9b-0123456789ab";
-        let tenant = TenantId::parse(tenant_str).map_err(|e| e.to_string())?;
-        let sha_a = Sha512Digest::from_bytes([0xAA; 64]);
-        let sha_b = Sha512Digest::from_bytes([0xBB; 64]);
-        let root1_json = std::str::from_utf8(&root1_bytes)?;
-
-        // Missing now_epoch_secs -> UsageError.
-        let policy_no_now = format!(
-            r#"{{"destination_tenant_id":"{tenant_str}","pinned_roots":{{"policy-bundle":{{"root":{root1_json}}}}}}}"#
+        // Policy document carrying forbidden `now_epoch_secs` -> ValidationError.
+        let policy_with_now = format!(
+            r#"{{"destination_tenant_id":"{tenant_str}","now_epoch_secs":1800000000,"pinned_roots":{{"policy-bundle":{{"root":{root1_json}}}}}}}"#
         );
-        fs::write(&policy_file, policy_no_now.as_bytes())?;
+        fs::write(&policy_file, policy_with_now.as_bytes())?;
         assert_eq!(
             run_bundle_args(
                 &[
@@ -4433,8 +5681,13 @@ mod tests {
                 &mut ctx,
             )
             .0,
-            MunioExitCode::UsageError
+            MunioExitCode::ValidationError
         );
+
+        let policy_clean = format!(
+            r#"{{"destination_tenant_id":"{tenant_str}","pinned_roots":{{"policy-bundle":{{"root":{root1_json}}}}}}}"#
+        );
+        fs::write(&policy_file, policy_clean.as_bytes())?;
 
         // Failing freshness_anchor read -> GeneralError.
         let mut failing_anchor = TestAnchor {
@@ -4445,6 +5698,7 @@ mod tests {
             ack_err: true,
         };
         ctx.freshness_anchor = Some(&mut failing_anchor);
+        ctx.now_epoch_secs = Some(1_800_000_000);
         assert_eq!(
             run_bundle_args(
                 &[
@@ -4453,8 +5707,6 @@ mod tests {
                     &repo_s,
                     "--policy",
                     &policy_s,
-                    "--now-epoch-secs",
-                    "1800000000",
                     "--",
                     &bundle_s,
                 ],
@@ -4495,7 +5747,7 @@ mod tests {
         };
 
         let policy_local_mismatch = format!(
-            r#"{{"destination_tenant_id":"{tenant_str}","now_epoch_secs":1800000000,"pinned_roots":{{"policy-bundle":{{"root":{root1_json},"local_floor_checkpoint":{{"tenant_id":"{tenant_str}","epoch":1,"state_digest":"{}"}}}}}}}}"#,
+            r#"{{"destination_tenant_id":"{tenant_str}","pinned_roots":{{"policy-bundle":{{"root":{root1_json},"local_floor_checkpoint":{{"tenant_id":"{tenant_str}","epoch":1,"state_digest":"{}"}}}}}}}}"#,
             sha_b.to_hex()
         );
         fs::write(&policy_file, policy_local_mismatch.as_bytes())?;
@@ -4525,7 +5777,7 @@ mod tests {
         };
         ctx.freshness_anchor = Some(&mut live_anchor);
         let policy_anchor_mismatch = format!(
-            r#"{{"destination_tenant_id":"{tenant_str}","now_epoch_secs":1800000000,"pinned_roots":{{"policy-bundle":{{"root":{root1_json},"anchor_floor_checkpoint":{{"tenant_id":"{tenant_str}","epoch":1,"state_digest":"{}"}}}}}}}}"#,
+            r#"{{"destination_tenant_id":"{tenant_str}","pinned_roots":{{"policy-bundle":{{"root":{root1_json},"anchor_floor_checkpoint":{{"tenant_id":"{tenant_str}","epoch":1,"state_digest":"{}"}}}}}}}}"#,
             sha_b.to_hex()
         );
         fs::write(&policy_file, policy_anchor_mismatch.as_bytes())?;
@@ -4546,19 +5798,25 @@ mod tests {
             MunioExitCode::PolicyRefused
         );
         ctx.freshness_anchor = None;
+        ctx.now_epoch_secs = None;
 
         // 3. Direct LocalBundleImportSink unit coverage (stage rollback + commit_staged guards).
+        let clock_file = verify_clock_filename(&tenant).map_err(|_| "clock filename")?;
         let mut sink = LocalBundleImportSink {
             destination_tenant_id: tenant.clone(),
-            trust_root_id: 1,
-            role_id: 1,
+            trust_root_id: None,
+            role_id: None,
             staging_store: LocalStagingStore::open(repo_dir.join("staging"))?,
             floor_store: LocalFloorStore::open(repo_dir.join("floors"))?,
             freshness_anchor: None,
             persisted_crypto_profile_epochs: BTreeMap::from([(ArtifactClass::PolicyBundle, 5)]),
+            expected_persisted_tuf_raw: BTreeMap::from([(ArtifactClass::PolicyBundle, None)]),
+            verify_clock_file: clock_file.clone(),
+            next_verify_clock_epoch: 1_800_000_000,
             floor_advanced: false,
             committed_floor_epoch: 2,
             detailed_error: None,
+            detailed_exit_error: None,
         };
         let manifest = BundleManifest {
             schema_version: MNB1_SCHEMA_VERSION.to_owned(),
@@ -4603,11 +5861,27 @@ mod tests {
             Some("crypto_profile_epoch_rollback")
         );
 
+        let tuf_sample = PersistedTufState {
+            active_root: root1.clone(),
+            active_root_sha512: root1_sha,
+            last_timestamp_version: 1,
+            last_timestamp_sha512: Some(sha_a),
+            last_snapshot_version: 1,
+            last_snapshot_sha512: Some(sha_a),
+            last_targets_version: 1,
+            last_targets_sha512: Some(sha_a),
+            last_crypto_profile_epoch: 0,
+        };
         let mk_token = |epoch: u64, digest: Sha512Digest| StagedLocalImportToken {
+            artifact_class: ArtifactClass::PolicyBundle,
+            tx_id: "tx-unit-1".to_owned(),
             bundle_file: "b.bin".to_owned(),
-            bundle_frame_bytes: vec![1],
+            bundle_sha512: sha_a,
             tuf_state_file: "t.json".to_owned(),
-            tuf_state_bytes: vec![2],
+            tuf_state: tuf_sample.clone(),
+            tuf_state_sha512: sha_a,
+            verify_clock_file: clock_file.clone(),
+            verify_clock_sha512: sha_a,
             floor_steps: vec![FloorCheckpoint {
                 tenant_id: tenant.clone(),
                 epoch,
@@ -4618,6 +5892,9 @@ mod tests {
                 epoch,
                 state_digest: digest,
             },
+            required_floor_advance: epoch > 2,
+            final_floor_committed: false,
+            committed_record_persisted: false,
         };
         assert_eq!(
             sink.commit_staged(mk_token(1, sha_a)).map_err(|(e, _)| e),
@@ -4627,6 +5904,19 @@ mod tests {
             sink.commit_staged(mk_token(2, sha_b)).map_err(|(e, _)| e),
             Err("floor_digest_conflict")
         );
+        // Advancing floor without explicit --trust-root-id/--role-id fails closed with UsageError.
+        assert_eq!(
+            sink.commit_staged(mk_token(3, sha_b)).map_err(|(e, _)| e),
+            Err("trust_root_and_role_id_required")
+        );
+        assert_eq!(
+            sink.detailed_exit_error
+                .take()
+                .map(|(c, code, _)| (c, code)),
+            Some((MunioExitCode::UsageError, "trust_root_and_role_id_required"))
+        );
+        sink.trust_root_id = Some(1);
+        sink.role_id = Some(1);
         assert_eq!(
             sink.commit_staged(mk_token(3, sha_b)).map_err(|(e, _)| e),
             Err("anchor_required_for_floor_advance")
@@ -4644,6 +5934,16 @@ mod tests {
         if let Err((_, tok)) = failed {
             sink.abort_staged(tok);
         }
+        // Concurrent modification of tuf_state_file before commit fails closed with Conflict.
+        sink.staging_store.write_atomic("t.json", b"concurrent")?;
+        assert_eq!(
+            sink.commit_staged(mk_token(2, sha_a)).map_err(|(e, _)| e),
+            Err("tuf_state_concurrent_modification")
+        );
+        assert_eq!(
+            sink.detailed_error.as_ref().map(AppError::exit_code),
+            Some(MunioExitCode::Conflict)
+        );
 
         // 4. envelope-seal & envelope-open provider guard branches + --out output file write.
         let aead = DummyAead;
@@ -5202,19 +6502,30 @@ mod tests {
             assert!(err.contains("require --from-store"));
         }
 
-        // Verify option parsing: --now-epoch-secs (separate & inline), -- end-of-options,
-        // single '-' stdin allowed, both '-' refused.
+        // Verify option parsing: --offline-eval-time (separate & inline), -- end-of-options,
+        // single '-' stdin allowed, both '-' refused, legacy --now-epoch-secs rejected.
         for valid_verify in [
             &[
                 "verify",
                 "--policy",
                 "p.json",
-                "--now-epoch-secs",
+                "--offline-eval-time",
                 "123",
                 "b.mnb",
             ][..],
-            &["verify", "--policy=p.json", "--now-epoch-secs=123", "b.mnb"][..],
-            &["verify", "--policy", "p.json", "--", "--now-epoch-secs=123"][..],
+            &[
+                "verify",
+                "--policy=p.json",
+                "--offline-eval-time=123",
+                "b.mnb",
+            ][..],
+            &[
+                "verify",
+                "--policy",
+                "p.json",
+                "--",
+                "--offline-eval-time=123",
+            ][..],
             &["verify", "--policy", "p.json", "-"][..],
             &["verify", "--policy", "-", "b.mnb"][..],
         ] {
@@ -5262,6 +6573,741 @@ mod tests {
         assert_eq!(code, MunioExitCode::UsageError);
         assert!(err.contains("cannot both read from stdin"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn import_tx_record_verify_clock_and_crash_recovery_matrix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use munio_contracts::ports::AssertedAnchorCheckpoint;
+        use munio_crypto::digest::try_sha512_parts;
+        use munio_custody::sign::{CustodySignError, SignatureSigner};
+
+        struct LocalDetSig;
+        impl LocalDetSig {
+            fn pk(alg: &str, sk: &[u8]) -> Vec<u8> {
+                try_sha512_parts(&[b"unit-pk\0", alg.as_bytes(), b"\0", sk])
+                    .map_or_else(|_| Vec::new(), |d| d.as_bytes().to_vec())
+            }
+            fn sig(alg: &str, pk: &[u8], msg: &[u8], ctx: Option<&[u8]>) -> Vec<u8> {
+                try_sha512_parts(&[
+                    b"unit-sig\0",
+                    alg.as_bytes(),
+                    b"\0",
+                    pk,
+                    b"\0",
+                    ctx.unwrap_or(b""),
+                    b"\0",
+                    msg,
+                ])
+                .map_or_else(|_| Vec::new(), |d| d.as_bytes().to_vec())
+            }
+        }
+        impl SignatureSigner for LocalDetSig {
+            fn sign_component(
+                &self,
+                alg: &str,
+                sk: &[u8],
+                msg: &[u8],
+                ctx: Option<&[u8]>,
+            ) -> Result<Vec<u8>, CustodySignError> {
+                let pk = Self::pk(alg, sk);
+                Ok(Self::sig(alg, &pk, msg, ctx))
+            }
+        }
+        impl munio_crypto::roles::SignatureVerifier for LocalDetSig {
+            fn verify_component(
+                &self,
+                alg: &str,
+                pk: &[u8],
+                msg: &[u8],
+                ctx: Option<&[u8]>,
+                sig: &[u8],
+            ) -> bool {
+                Self::sig(alg, pk, msg, ctx) == sig
+            }
+        }
+
+        #[derive(Default)]
+        struct LocalAnchor {
+            floors: BTreeMap<TenantId, FloorCheckpoint>,
+        }
+        impl crate::DynFreshnessAnchor for LocalAnchor {
+            fn latest_anchor(
+                &self,
+                tenant_id: &TenantId,
+            ) -> Result<Option<AssertedAnchorCheckpoint>, crate::DynFreshnessAnchorError>
+            {
+                self.floors
+                    .get(tenant_id)
+                    .cloned()
+                    .map(|cp| {
+                        AssertedAnchorCheckpoint::asserted_verified(cp).map_err(|_| {
+                            crate::DynFreshnessAnchorError::new(
+                                munio_contracts::ports::FreshnessAnchorErrorKind::ConfirmedRefusal,
+                                "bad cp",
+                            )
+                        })
+                    })
+                    .transpose()
+            }
+            fn acknowledge_pending(
+                &mut self,
+                pending: &PendingAdvance,
+            ) -> Result<munio_contracts::ports::AnchorAckState, crate::DynFreshnessAnchorError>
+            {
+                let cp = FloorCheckpoint {
+                    tenant_id: pending.tenant_id.clone(),
+                    epoch: pending.sequence,
+                    state_digest: pending.checkpoint_digest,
+                };
+                self.floors.insert(pending.tenant_id.clone(), cp);
+                Ok(munio_contracts::ports::AnchorAckState::asserted_verified(
+                    munio_contracts::ports::AnchorAckRecord::asserted_verified(
+                        pending.tenant_id.clone(),
+                        pending.trust_root_id,
+                        pending.role_id,
+                        pending.sequence,
+                        pending.checkpoint_digest,
+                    ),
+                ))
+            }
+        }
+
+        let dir = mk_tmp_dir("tx-recovery")?;
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut io = CliIo {
+            stdin: &mut stdin,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+
+        // verify-clock encode/decode round-trip and validation errors.
+        let clk_bytes = encode_verify_clock_record(1_800_000_000)?;
+        assert_eq!(
+            decode_verify_clock_record(&clk_bytes, &mut io),
+            Ok(1_800_000_000)
+        );
+        assert_eq!(
+            decode_verify_clock_record(br#"{"schema_version":2,"min_epoch_secs":1}"#, &mut io),
+            Err(MunioExitCode::ValidationError)
+        );
+
+        // import-tx record encode/decode round-trip and error cases.
+        let tenant_str = "0193a8b2-7c4d-7e01-8a9b-0123456789ab";
+        let tenant = TenantId::parse(tenant_str)?;
+        let sha_a = Sha512Digest::from_bytes([0xAA; 64]);
+        assert_eq!(
+            decode_import_tx_record(&encode_import_tx_idle(), &mut io),
+            Ok(ImportTxRecord::Idle)
+        );
+        let sample_tx = ActiveImportTx {
+            state: ActiveImportTxState::Prepared,
+            tx_id: "tx-1".to_owned(),
+            tenant_id: tenant.clone(),
+            bundle_file: "b.mncb".to_owned(),
+            bundle_sha512: sha_a,
+            tuf_state_file: "t.json".to_owned(),
+            tuf_state_sha512: sha_a,
+            verify_clock_file: "c.json".to_owned(),
+            verify_clock_sha512: sha_a,
+            final_floor_epoch: 1,
+            final_floor_digest: sha_a,
+            required_floor_advance: true,
+        };
+        let encoded_tx = encode_active_import_tx(&sample_tx)?;
+        assert_eq!(
+            decode_import_tx_record(&encoded_tx, &mut io),
+            Ok(ImportTxRecord::Active(Box::new(sample_tx.clone())))
+        );
+        assert_eq!(
+            decode_import_tx_record(br#"{"schema_version":9,"state":"idle"}"#, &mut io),
+            Err(MunioExitCode::ValidationError)
+        );
+        let bad_state = format!(
+            r#"{{"schema_version":1,"state":"bogus","tx_id":"t","tenant_id":"{tenant_str}","bundle_file":"b","bundle_sha512":"{h}","tuf_state_file":"t","tuf_state_sha512":"{h}","verify_clock_file":"c","verify_clock_sha512":"{h}","final_floor_epoch":1,"final_floor_digest":"{h}","required_floor_advance":true}}"#,
+            h = sha_a.to_hex()
+        );
+        assert_eq!(
+            decode_import_tx_record(bad_state.as_bytes(), &mut io),
+            Err(MunioExitCode::ValidationError)
+        );
+
+        // Build real signed root v1 -> v2 -> v3 bundles for deterministic fault-point tests.
+        let mk_signed_root = |ver: u64, suffix: &str| -> (TufRootMetadata, Vec<RoleSigningKey>) {
+            let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+            let mut keys = BTreeMap::new();
+            let mut roles = BTreeMap::new();
+            let mut signers = Vec::new();
+            for role in BundleRole::ALL {
+                let key_id = format!("k-{}-{suffix}", role.as_str());
+                let mut trusted = Vec::new();
+                let mut signing = Vec::new();
+                for (i, &alg) in suite.component_algorithms().iter().enumerate() {
+                    let cid = format!("{key_id}-c{i}");
+                    let sk = format!("{}-{}-{}-{suffix}", role.as_str(), alg, i).into_bytes();
+                    let pk = LocalDetSig::pk(alg, &sk);
+                    trusted.push(TrustedComponentKey {
+                        algorithm: alg.to_owned(),
+                        key_id: cid.clone(),
+                        public_key: pk,
+                    });
+                    signing.push(SigningComponentKey {
+                        algorithm: alg.to_owned(),
+                        key_id: cid,
+                        secret_key: SecretVec::new(sk),
+                    });
+                }
+                keys.insert(
+                    key_id.clone(),
+                    TufKeySpec {
+                        suite,
+                        components: trusted,
+                    },
+                );
+                roles.insert(
+                    role,
+                    TufRoleSpec {
+                        key_ids: vec![key_id.clone()],
+                        threshold: 1,
+                    },
+                );
+                signers.push(RoleSigningKey {
+                    role,
+                    key_id,
+                    suite,
+                    signing_keys: signing,
+                    exception_ref: None,
+                    assurance_label: None,
+                });
+            }
+            let root = TufRootMetadata {
+                schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+                version: ver,
+                artifact_class: ArtifactClass::PolicyBundle,
+                expires_at_epoch_secs: 2_000_000_000,
+                trust_floor_epoch: ver,
+                revocation_epoch: 0,
+                keys,
+                roles,
+                critical_extensions: Vec::new(),
+            };
+            (root, signers)
+        };
+
+        let (r1, s1) = mk_signed_root(1, "r1");
+        let (r2, s2) = mk_signed_root(2, "r2");
+        let r1_bytes = r1.to_mcj1_bytes()?;
+        let r1_sha = try_sha512(&r1_bytes)?;
+        let r2_bytes = r2.to_mcj1_bytes()?;
+        let r2_sha = try_sha512(&r2_bytes)?;
+
+        let sig = LocalDetSig;
+        let bundle_12_archive = {
+            let mut combined = s2;
+            combined.extend(s1.into_iter().filter(|k| k.role == BundleRole::Root));
+            let req = UnprotectedExportRequest {
+                bundle_id: "bundle-tx-rot".to_owned(),
+                artifact_class: ArtifactClass::PolicyBundle,
+                storage_posture: BundleStoragePosture::EphemeralTransit,
+                tenant_id: tenant.clone(),
+                created_at_epoch_secs: 1_750_000_000,
+                crypto_profile: CryptoProfile::HybridDefenseInDepth,
+                crypto_profile_epoch: 0,
+                crypto_selection_ref: None,
+                root_chain: vec![r1.clone(), r2.clone()],
+                timestamp_version: 2,
+                timestamp_expires_at_epoch_secs: 2_000_000_000,
+                snapshot_version: 2,
+                snapshot_expires_at_epoch_secs: 2_000_000_000,
+                targets_version: 2,
+                targets_expires_at_epoch_secs: 2_000_000_000,
+                objects: Vec::new(),
+                limits: BundleLimits::default(),
+                role_signers: &combined,
+                signer: &sig,
+                verifier: &sig,
+            };
+            export_mnb1_bundle(&req)
+                .map_err(|e| e.to_string())?
+                .archive_bytes
+        };
+        let bundle_path = dir.join("rot12.mnb1");
+        fs::write(&bundle_path, &bundle_12_archive)?;
+        let bundle_s = bundle_path.to_string_lossy().into_owned();
+
+        let policy_path = dir.join("policy.json");
+        let policy_json = format!(
+            r#"{{"destination_tenant_id":"{tenant_str}","pinned_roots":{{"policy-bundle":{{"root":{},"root_sha512":"{}"}}}}}}"#,
+            std::str::from_utf8(&r1_bytes)?,
+            r1_sha.to_hex()
+        );
+        fs::write(&policy_path, policy_json.as_bytes())?;
+        let policy_s = policy_path.to_string_lossy().into_owned();
+
+        // 1. Fault at Stage & Fsync: leaves zero floor advance and zero committed artifacts.
+        for (tag, fault) in [
+            ("fault-stage", ImportFaultPoint::Stage),
+            ("fault-fsync", ImportFaultPoint::Fsync),
+        ] {
+            let repo = dir.join(tag);
+            let repo_s = repo.to_string_lossy().into_owned();
+            let mut anchor = LocalAnchor::default();
+            let mut ctx = SelfExecutionContext {
+                signature_verifier: Some(&sig),
+                freshness_anchor: Some(&mut anchor),
+                now_epoch_secs: Some(1_800_000_000),
+                ..SelfExecutionContext::default()
+            };
+            set_test_import_fault(Some(fault));
+            let (code, _, _) = run_bundle_args(
+                &[
+                    "import",
+                    "--repo-dir",
+                    &repo_s,
+                    "--policy",
+                    &policy_s,
+                    "--trust-root-id",
+                    "1",
+                    "--role-id",
+                    "1",
+                    &bundle_s,
+                ],
+                &mut ctx,
+            );
+            set_test_import_fault(None);
+            assert_ne!(code, MunioExitCode::Ok, "tag={tag}");
+            let floor = LocalFloorStore::open(repo.join("floors"))?.current_floor(&tenant)?;
+            assert_eq!(floor, None, "tag={tag}");
+            // Clean retry succeeds!
+            let (code, _, err) = run_bundle_args(
+                &[
+                    "import",
+                    "--repo-dir",
+                    &repo_s,
+                    "--policy",
+                    &policy_s,
+                    "--trust-root-id",
+                    "1",
+                    "--role-id",
+                    "1",
+                    &bundle_s,
+                ],
+                &mut ctx,
+            );
+            assert_eq!(code, MunioExitCode::Ok, "retry {tag}: {err}");
+        }
+
+        // 2. Fault after the first intermediate floor advance (epoch 1 committed, epoch 2 not yet):
+        // floor stays at epoch 1 (no rollback), staging cleaned up, retry finishes epoch 2.
+        {
+            let repo = dir.join("fault-mid-floor");
+            let repo_s = repo.to_string_lossy().into_owned();
+            let mut anchor = LocalAnchor::default();
+            let mut ctx = SelfExecutionContext {
+                signature_verifier: Some(&sig),
+                freshness_anchor: Some(&mut anchor),
+                now_epoch_secs: Some(1_800_000_000),
+                ..SelfExecutionContext::default()
+            };
+            set_test_import_fault(Some(ImportFaultPoint::AfterFloorAdvance(0)));
+            let (code, _, _) = run_bundle_args(
+                &[
+                    "import",
+                    "--repo-dir",
+                    &repo_s,
+                    "--policy",
+                    &policy_s,
+                    "--trust-root-id",
+                    "1",
+                    "--role-id",
+                    "1",
+                    &bundle_s,
+                ],
+                &mut ctx,
+            );
+            set_test_import_fault(None);
+            assert_ne!(code, MunioExitCode::Ok);
+            let floor = LocalFloorStore::open(repo.join("floors"))?.current_floor(&tenant)?;
+            assert_eq!(floor.as_ref().map(|c| c.epoch), Some(1));
+            assert_eq!(floor.as_ref().map(|c| c.state_digest), Some(r1_sha));
+            let (code, _, err) = run_bundle_args(
+                &[
+                    "import",
+                    "--repo-dir",
+                    &repo_s,
+                    "--policy",
+                    &policy_s,
+                    "--trust-root-id",
+                    "1",
+                    "--role-id",
+                    "1",
+                    &bundle_s,
+                ],
+                &mut ctx,
+            );
+            assert_eq!(code, MunioExitCode::Ok, "mid-floor retry: {err}");
+            let floor2 = LocalFloorStore::open(repo.join("floors"))?.current_floor(&tenant)?;
+            assert_eq!(floor2.as_ref().map(|c| c.epoch), Some(2));
+            assert_eq!(floor2.as_ref().map(|c| c.state_digest), Some(r2_sha));
+        }
+
+        // 3. Crash after final floor advance / commit record at every post-floor fault boundary:
+        // startup recovery during `export --from-store` deterministically rolls forward all targets!
+        for (tag, fault) in [
+            ("fault-before-commit", ImportFaultPoint::BeforeCommitRecord),
+            (
+                "fault-before-tuf",
+                ImportFaultPoint::AfterCommitRecordBeforeTuf,
+            ),
+            (
+                "fault-before-bundle",
+                ImportFaultPoint::AfterTufBeforeBundle,
+            ),
+            (
+                "fault-before-clock",
+                ImportFaultPoint::AfterBundleBeforeClock,
+            ),
+            ("fault-before-idle", ImportFaultPoint::AfterClockBeforeIdle),
+        ] {
+            let repo = dir.join(tag);
+            let repo_s = repo.to_string_lossy().into_owned();
+            let mut anchor = LocalAnchor::default();
+            let mut ctx = SelfExecutionContext {
+                signature_verifier: Some(&sig),
+                freshness_anchor: Some(&mut anchor),
+                now_epoch_secs: Some(1_800_000_000),
+                ..SelfExecutionContext::default()
+            };
+            set_test_import_fault(Some(fault));
+            let (code, _, _) = run_bundle_args(
+                &[
+                    "import",
+                    "--repo-dir",
+                    &repo_s,
+                    "--policy",
+                    &policy_s,
+                    "--trust-root-id",
+                    "1",
+                    "--role-id",
+                    "1",
+                    &bundle_s,
+                ],
+                &mut ctx,
+            );
+            set_test_import_fault(None);
+            assert_ne!(code, MunioExitCode::Ok, "tag={tag}");
+
+            // Trigger startup recovery via `export --from-store` (zero signing keys needed).
+            let reexp_out = dir.join(format!("{tag}-reexp.mnb1"));
+            let reexp_s = reexp_out.to_string_lossy().into_owned();
+            let mut empty_ctx = SelfExecutionContext::default();
+            let (code, out, err) = run_bundle_args(
+                &[
+                    "export",
+                    "--from-store",
+                    &repo_s,
+                    "--bundle-id",
+                    "bundle-tx-rot",
+                    "--out",
+                    &reexp_s,
+                ],
+                &mut empty_ctx,
+            );
+            assert_eq!(code, MunioExitCode::Ok, "recovery reexport {tag}: {err}");
+            assert!(out.contains(r#""status":"reexported""#));
+            assert_eq!(fs::read(&reexp_out)?, bundle_12_archive);
+
+            // Verify TUF state, clock lower bound, and idle tx record are all consistent.
+            let staging = LocalStagingStore::open(repo.join("staging"))?;
+            let tx_raw = staging
+                .read(IMPORT_TX_RECORD_FILE)?
+                .ok_or("missing tx record")?;
+            assert_eq!(
+                decode_import_tx_record(&tx_raw, &mut io),
+                Ok(ImportTxRecord::Idle),
+                "tag={tag}"
+            );
+            let tuf_file = tuf_state_filename(&tenant, ArtifactClass::PolicyBundle)
+                .map_err(|_| "tuf filename")?;
+            assert!(staging.read(&tuf_file)?.is_some(), "tag={tag}");
+            let clk_file = verify_clock_filename(&tenant).map_err(|_| "clk filename")?;
+            let clk_raw = staging.read(&clk_file)?.ok_or("missing clock")?;
+            assert_eq!(
+                decode_verify_clock_record(&clk_raw, &mut io),
+                Ok(1_800_000_000),
+                "tag={tag}"
+            );
+        }
+
+        // 4. Committed and Prepared tx floor boundary checks (conflict, higher-epoch roll-forward,
+        // and non-advancing/mismatched Prepared rollback).
+        {
+            let repo = dir.join("tx-floor-conflict");
+            let staging = LocalStagingStore::open(repo.join("staging"))?;
+            let mut floors = LocalFloorStore::open(repo.join("floors"))?;
+            let mut committed = sample_tx.clone();
+            committed.state = ActiveImportTxState::Committed;
+            committed.final_floor_epoch = 99;
+            staging.write_atomic(IMPORT_TX_RECORD_FILE, &encode_active_import_tx(&committed)?)?;
+            assert_eq!(
+                recover_incomplete_import_tx(&staging, &floors, &mut io),
+                Err(MunioExitCode::PolicyRefused)
+            );
+
+            // Equal floor epoch with mismatched digest also fails closed.
+            let mut tx_anchor = LocalAnchor::default();
+            let mut tx_bridge = AnchorBridge(&mut tx_anchor);
+            let bad_digest = Sha512Digest::from_bytes([0xEE; 64]);
+            let cp_mismatch = FloorCheckpoint {
+                tenant_id: sample_tx.tenant_id.clone(),
+                epoch: sample_tx.final_floor_epoch,
+                state_digest: bad_digest,
+            };
+            let pending_mismatch = PendingAdvance {
+                tenant_id: sample_tx.tenant_id.clone(),
+                trust_root_id: 1,
+                role_id: 1,
+                sequence: sample_tx.final_floor_epoch,
+                checkpoint_digest: bad_digest,
+            };
+            advance_trust_floor_anchor_first(
+                &mut floors,
+                &mut tx_bridge,
+                &pending_mismatch,
+                cp_mismatch,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut committed_eq = sample_tx.clone();
+            committed_eq.state = ActiveImportTxState::Committed;
+            staging.write_atomic(
+                IMPORT_TX_RECORD_FILE,
+                &encode_active_import_tx(&committed_eq)?,
+            )?;
+            assert_eq!(
+                recover_incomplete_import_tx(&staging, &floors, &mut io),
+                Err(MunioExitCode::PolicyRefused)
+            );
+
+            // Prepared tx with equal epoch + mismatched digest rolls back cleanly to Idle.
+            let mut prepared_bad_digest = sample_tx.clone();
+            prepared_bad_digest.state = ActiveImportTxState::Prepared;
+            prepared_bad_digest.required_floor_advance = true;
+            staging.write_atomic(
+                IMPORT_TX_RECORD_FILE,
+                &encode_active_import_tx(&prepared_bad_digest)?,
+            )?;
+            assert_eq!(
+                recover_incomplete_import_tx(&staging, &floors, &mut io),
+                Ok(())
+            );
+            assert!(staging.read(&sample_tx.bundle_file)?.is_none());
+
+            // Prepared tx with required_floor_advance=false rolls back even when floor matches!
+            let next_epoch = sample_tx.final_floor_epoch + 1;
+            let cp_exact = FloorCheckpoint {
+                tenant_id: sample_tx.tenant_id.clone(),
+                epoch: next_epoch,
+                state_digest: sample_tx.final_floor_digest,
+            };
+            let pending_exact = PendingAdvance {
+                tenant_id: sample_tx.tenant_id.clone(),
+                trust_root_id: 1,
+                role_id: 1,
+                sequence: next_epoch,
+                checkpoint_digest: sample_tx.final_floor_digest,
+            };
+            advance_trust_floor_anchor_first(&mut floors, &mut tx_bridge, &pending_exact, cp_exact)
+                .map_err(|e| e.to_string())?;
+            let mut prepared_no_adv = sample_tx.clone();
+            prepared_no_adv.state = ActiveImportTxState::Prepared;
+            prepared_no_adv.required_floor_advance = false;
+            prepared_no_adv.final_floor_epoch = next_epoch;
+            staging.write_atomic(
+                IMPORT_TX_RECORD_FILE,
+                &encode_active_import_tx(&prepared_no_adv)?,
+            )?;
+            assert_eq!(
+                recover_incomplete_import_tx(&staging, &floors, &mut io),
+                Ok(())
+            );
+            assert!(staging.read(&sample_tx.bundle_file)?.is_none());
+
+            // Committed tx when durable floor is strictly past final_floor_epoch rolls forward!
+            let b_bytes = b"rolled-forward-bundle".to_vec();
+            let t_bytes = b"rolled-forward-tuf".to_vec();
+            let c_bytes = b"rolled-forward-clock".to_vec();
+            staging.write_atomic(IMPORT_TX_BUNDLE_STAGED_FILE, &b_bytes)?;
+            staging.write_atomic(IMPORT_TX_TUF_STAGED_FILE, &t_bytes)?;
+            staging.write_atomic(IMPORT_TX_CLOCK_STAGED_FILE, &c_bytes)?;
+            let mut committed_past = sample_tx;
+            committed_past.state = ActiveImportTxState::Committed;
+            committed_past.bundle_sha512 = try_sha512(&b_bytes)?;
+            committed_past.tuf_state_sha512 = try_sha512(&t_bytes)?;
+            committed_past.verify_clock_sha512 = try_sha512(&c_bytes)?;
+            staging.write_atomic(
+                IMPORT_TX_RECORD_FILE,
+                &encode_active_import_tx(&committed_past)?,
+            )?;
+            assert_eq!(
+                recover_incomplete_import_tx(&staging, &floors, &mut io),
+                Ok(())
+            );
+            assert_eq!(staging.read(&committed_past.bundle_file)?, Some(b_bytes));
+        }
+
+        // 5. Same-version persisted TUF root with matching digest merges cleanly without a floor.
+        {
+            let root_same = make_test_root(1, ArtifactClass::CompliancePack);
+            let same_sha = Sha512Digest::from_bytes([0x55; 64]);
+            let mut pinned = PinnedTrustRoot {
+                root: root_same.clone(),
+                root_sha512: same_sha,
+                local_floor_checkpoint: None,
+                anchor_floor_checkpoint: None,
+                last_timestamp_version: 0,
+                last_timestamp_sha512: None,
+                last_snapshot_version: 0,
+                last_snapshot_sha512: None,
+                last_targets_version: 0,
+                last_targets_sha512: None,
+                last_crypto_profile_epoch: 0,
+            };
+            let persisted = PersistedTufState {
+                active_root: root_same,
+                active_root_sha512: same_sha,
+                last_timestamp_version: 1,
+                last_timestamp_sha512: None,
+                last_snapshot_version: 1,
+                last_snapshot_sha512: None,
+                last_targets_version: 1,
+                last_targets_sha512: None,
+                last_crypto_profile_epoch: 0,
+            };
+            assert_eq!(
+                merge_persisted_tuf_state(&mut pinned, &persisted, None, &mut io),
+                Ok(())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn repo_tx_lock_serializes_concurrent_acquirers_and_rejects_symlink_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        let dir = mk_tmp_dir("repo-lock")?;
+        #[cfg(unix)]
+        {
+            let target = dir.join("victim");
+            fs::write(&target, b"x")?;
+            let sym_repo = dir.join("sym-lock-repo");
+            fs::create_dir_all(&sym_repo)?;
+            std::os::unix::fs::symlink(&target, sym_repo.join(IMPORT_REPO_LOCK_FILE))?;
+            let mut stdin = Cursor::new(Vec::<u8>::new());
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut io = CliIo {
+                stdin: &mut stdin,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+            };
+            assert_eq!(
+                RepoTxLock::acquire(&sym_repo, true, &mut io).err(),
+                Some(MunioExitCode::PolicyRefused)
+            );
+        }
+
+        // Bounded Condvar + RAII drop guard guarantees zero deadlock under cargo-mutants.
+        struct NotifyOnDrop {
+            state: Arc<(Mutex<u8>, Condvar)>,
+            target: u8,
+        }
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.state.0.lock() {
+                    if *guard < self.target {
+                        *guard = self.target;
+                    }
+                    self.state.1.notify_all();
+                }
+            }
+        }
+
+        let repo = dir.join("concurrent-repo");
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let sync_state = Arc::new((Mutex::new(0u8), Condvar::new()));
+
+        let mut stdin1 = Cursor::new(Vec::<u8>::new());
+        let mut stdout1 = Vec::new();
+        let mut stderr1 = Vec::new();
+        let mut io1 = CliIo {
+            stdin: &mut stdin1,
+            stdout: &mut stdout1,
+            stderr: &mut stderr1,
+        };
+        let lock1 = RepoTxLock::acquire(&repo, true, &mut io1)
+            .map_err(|c| format!("acquire lock1 failed: {c:?}"))?;
+
+        std::thread::scope(|scope| {
+            let repo_ref = &repo;
+            let events_t = Arc::clone(&events);
+            let sync_t = Arc::clone(&sync_state);
+            let handle = scope.spawn(move || -> Result<(), MunioExitCode> {
+                let _wake = NotifyOnDrop {
+                    state: Arc::clone(&sync_t),
+                    target: 2,
+                };
+                if let Ok(mut g) = sync_t.0.lock() {
+                    *g = 1;
+                    sync_t.1.notify_all();
+                }
+                let mut stdin2 = Cursor::new(Vec::<u8>::new());
+                let mut stdout2 = Vec::new();
+                let mut stderr2 = Vec::new();
+                let mut io2 = CliIo {
+                    stdin: &mut stdin2,
+                    stdout: &mut stdout2,
+                    stderr: &mut stderr2,
+                };
+                let _lock2 = RepoTxLock::acquire(repo_ref, false, &mut io2)?;
+                if let Ok(mut ev) = events_t.lock() {
+                    ev.push("second_acquired");
+                }
+                Ok(())
+            });
+
+            if let Ok(guard) = sync_state.0.lock() {
+                let _ = sync_state
+                    .1
+                    .wait_timeout_while(guard, Duration::from_secs(2), |s| *s < 1);
+            }
+            // Brief deterministic yield so thread 2 enters flock before lock1 is released.
+            std::thread::sleep(Duration::from_millis(25));
+            if let Ok(mut ev) = events.lock() {
+                ev.push("first_releasing");
+            }
+            drop(lock1);
+
+            if let Ok(guard) = sync_state.0.lock() {
+                let _ = sync_state
+                    .1
+                    .wait_timeout_while(guard, Duration::from_secs(5), |s| *s < 2);
+            }
+            let res = handle.join();
+            assert!(matches!(res, Ok(Ok(()))));
+        });
+
+        let recorded = events.lock().map_err(|_| "events lock poisoned")?.clone();
+        assert_eq!(recorded, vec!["first_releasing", "second_acquired"]);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

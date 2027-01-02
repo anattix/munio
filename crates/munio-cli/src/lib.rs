@@ -209,7 +209,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self evidence verify [--schema-only] [--ocsf] [--] <path|->  Verify evidence (fail-closed; --schema-only for unauthenticated validation)"
+        "  self evidence verify [--schema-only] [--ocsf] [--] <path|->  Verify evidence (standalone with --schema-only; full verification requires an embedded SelfExecutionContext evidence verifier)"
     )?;
     writeln!(
         out,
@@ -233,23 +233,23 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self bundle export (--request <path|-> | --from-store <repo-dir> --bundle-id <id> [--compare-original <path>]) --out <path>  Export or deterministically re-export an MNB-1 bundle"
+        "  self bundle export (--request <path|-> | --from-store <repo-dir> --bundle-id <id> [--compare-original <path>]) --out <path>  Export an MNB-1 bundle (--from-store works standalone; --request requires embedded SelfExecutionContext signing providers)"
     )?;
     writeln!(
         out,
-        "  self bundle verify --policy <path|-> [--now-epoch-secs <u64>] [--] <bundle-path|->  Verify an MNB-1 bundle offline with zero storage mutation"
+        "  self bundle verify --policy <path|-> [--offline-eval-time <u64>] [--] <bundle-path|->  Verify an MNB-1 bundle offline with zero storage mutation (defaults to live system clock; requires embedded SelfExecutionContext signature verifier)"
     )?;
     writeln!(
         out,
-        "  self bundle import --repo-dir <dir> --policy <path|-> [--now-epoch-secs <u64>] [--trust-root-id <u64>] [--role-id <u64>] [--] <bundle-path|->  Verify and commit an MNB-1 bundle into local storage"
+        "  self bundle import --repo-dir <dir> --policy <path|-> [--trust-root-id <u64>] [--role-id <u64>] [--] <bundle-path|->  Verify and commit an MNB-1 bundle into local storage (live system clock with durable monotonic lower bound; requires embedded SelfExecutionContext providers)"
     )?;
     writeln!(
         out,
-        "  self bundle envelope-seal --request <path|-> --out <path>  Seal an unprotected mne2 recipient envelope"
+        "  self bundle envelope-seal --request <path|-> --out <path>  Seal an unprotected mne2 recipient envelope (requires embedded SelfExecutionContext KEM/AEAD providers)"
     )?;
     writeln!(
         out,
-        "  self bundle envelope-open --request <path|-> [--out <path>] [--] <envelope-path|->  Authenticate and open an unprotected mne2 recipient envelope"
+        "  self bundle envelope-open --request <path|-> [--out <path>] [--emit-plaintext-digest] [--] <envelope-path|->  Authenticate and open an unprotected mne2 recipient envelope (requires embedded SelfExecutionContext KEM/AEAD providers)"
     )?;
     writeln!(
         out,
@@ -257,7 +257,7 @@ fn write_usage(out: &mut dyn Write, modules: &[&dyn GatedCommandModule]) -> io::
     )?;
     writeln!(
         out,
-        "  self trust restore-check --floor-dir <path> --tenant <uuid> [--backup-tenant <uuid>] --backup-epoch <u64> --backup-digest <sha512-hex> [--anchor-state missing|stale|unverifiable]  Evaluate fail-closed epoch-fenced restore admission"
+        "  self trust restore-check --floor-dir <path> --tenant <uuid> [--backup-tenant <uuid>] --backup-epoch <u64> --backup-digest <sha512-hex> [--anchor-state missing|stale|unverifiable]  Evaluate fail-closed epoch-fenced restore admission (--anchor-state works standalone; fresh anchor witness requires embedded SelfExecutionContext)"
     )?;
     for module in modules {
         writeln!(out, "  {:<44} {}", module.name(), module.summary())?;
@@ -612,6 +612,102 @@ pub(crate) fn read_input_bytes(
         return Err(MunioExitCode::ValidationError);
     }
     Ok(buf)
+}
+
+pub(crate) fn scrub_vec(buf: &mut Vec<u8>) {
+    munio_custody::secret::scrub_bytes(buf.as_mut_slice());
+    buf.clear();
+}
+
+pub(crate) fn read_secret_input_bytes(
+    path_arg: &str,
+    input_kind: &str,
+    max_bytes: u64,
+    io: &mut CliIo<'_>,
+) -> Result<munio_custody::secret::SecretVec, MunioExitCode> {
+    if path_arg == "-" {
+        let mut buf = Vec::new();
+        let mut limited = (&mut io.stdin).take(max_bytes.saturating_add(1));
+        if let Err(err) = limited.read_to_end(&mut buf) {
+            scrub_vec(&mut buf);
+            let _ = writeln!(io.stderr, "error: failed to read stdin: {err}");
+            return Err(MunioExitCode::GeneralError);
+        }
+        if (buf.len() as u64) > max_bytes {
+            scrub_vec(&mut buf);
+            let _ = writeln!(
+                io.stderr,
+                "error: {input_kind} input from stdin exceeds maximum size of {max_bytes} bytes"
+            );
+            return Err(MunioExitCode::ValidationError);
+        }
+        return Ok(munio_custody::secret::SecretVec::new(buf));
+    }
+
+    let safe_path = format_escaped_bounded(path_arg, 128);
+    let file = match open_nonblocking_readonly(Path::new(path_arg)) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let _ = writeln!(
+                io.stderr,
+                "error: {input_kind} file not found: `{safe_path}`"
+            );
+            return Err(MunioExitCode::NotFound);
+        }
+        Err(err) if err.kind() == ErrorKind::InvalidInput => {
+            let _ = writeln!(
+                io.stderr,
+                "error: {input_kind} input `{safe_path}` must be a regular file"
+            );
+            return Err(MunioExitCode::ValidationError);
+        }
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error: failed to open `{safe_path}`: {err}");
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+
+    let metadata = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = writeln!(
+                io.stderr,
+                "error: failed to inspect `{safe_path}` metadata: {err}"
+            );
+            return Err(MunioExitCode::GeneralError);
+        }
+    };
+    if !metadata.is_file() {
+        let _ = writeln!(
+            io.stderr,
+            "error: {input_kind} input `{safe_path}` must be a regular file"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+    if metadata.len() > max_bytes {
+        let _ = writeln!(
+            io.stderr,
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {max_bytes} bytes"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        scrub_vec(&mut buf);
+        let _ = writeln!(io.stderr, "error: failed to read `{safe_path}`: {err}");
+        return Err(MunioExitCode::GeneralError);
+    }
+    if (buf.len() as u64) > max_bytes {
+        scrub_vec(&mut buf);
+        let _ = writeln!(
+            io.stderr,
+            "error: {input_kind} file `{safe_path}` exceeds maximum size of {max_bytes} bytes"
+        );
+        return Err(MunioExitCode::ValidationError);
+    }
+    Ok(munio_custody::secret::SecretVec::new(buf))
 }
 
 fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
@@ -2264,10 +2360,57 @@ mod tests {
         };
         let exact_res = read_input_bytes(exact_str, "authz", 4, &mut io_file);
         let over_res = read_input_bytes(over_str, "authz", 4, &mut io_file);
-        let _ = std::fs::remove_file(&exact_path);
-        let _ = std::fs::remove_file(&over_path);
         assert_eq!(exact_res, Ok(b"1234".to_vec()));
         assert_eq!(over_res, Err(MunioExitCode::ValidationError));
+
+        // Exact boundary + error taxonomy for secret-bearing inputs (stdin, file, missing, dir).
+        let mut s_exact: &[u8] = b"1234";
+        let mut s_out = Vec::new();
+        let mut s_err = Vec::new();
+        let mut s_io = CliIo {
+            stdin: &mut s_exact,
+            stdout: &mut s_out,
+            stderr: &mut s_err,
+        };
+        assert_eq!(
+            read_secret_input_bytes("-", "secret", 4, &mut s_io).map(|s| s.as_slice().to_vec()),
+            Ok(b"1234".to_vec())
+        );
+        let mut s_over: &[u8] = b"12345";
+        let mut s_io2 = CliIo {
+            stdin: &mut s_over,
+            stdout: &mut s_out,
+            stderr: &mut s_err,
+        };
+        assert_eq!(
+            read_secret_input_bytes("-", "secret", 4, &mut s_io2).err(),
+            Some(MunioExitCode::ValidationError)
+        );
+        assert_eq!(
+            read_secret_input_bytes(exact_str, "secret", 4, &mut io_file)
+                .map(|s| s.as_slice().to_vec()),
+            Ok(b"1234".to_vec())
+        );
+        assert_eq!(
+            read_secret_input_bytes(over_str, "secret", 4, &mut io_file).err(),
+            Some(MunioExitCode::ValidationError)
+        );
+        let missing_path = tmp_root.join(format!("{base_name}-missing.json"));
+        let missing_str = missing_path
+            .to_str()
+            .ok_or("non-utf8 temp path for missing file")?;
+        assert_eq!(
+            read_secret_input_bytes(missing_str, "secret", 4, &mut io_file).err(),
+            Some(MunioExitCode::NotFound)
+        );
+        let dir_str = tmp_root.to_str().ok_or("non-utf8 temp dir path")?;
+        assert_eq!(
+            read_secret_input_bytes(dir_str, "secret", 4, &mut io_file).err(),
+            Some(MunioExitCode::ValidationError)
+        );
+
+        let _ = std::fs::remove_file(&exact_path);
+        let _ = std::fs::remove_file(&over_path);
         Ok(())
     }
 

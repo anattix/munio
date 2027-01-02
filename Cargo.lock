@@ -142,6 +142,7 @@ dependencies = [
  "munio-evidence",
  "munio-store-local",
  "munio-support-profiles",
+ "rustix",
 ]
 
 [[package]]
