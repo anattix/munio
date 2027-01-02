@@ -15,6 +15,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Self-mode offline bundle, envelope, and trust-anchor CLI (`munio-cli`, `ci/gates.toml`):**
+  - Added `SelfExecutionContext`, `DynFreshnessAnchor`, and `run_with_args_and_context` in
+    `munio-cli` so offline `munio self` workflows run deterministically with injected signature,
+    KEM/AEAD, freshness-anchor, and out-of-process approver adapters while remaining fail-closed by
+    default.
+  - Added `munio self bundle` subcommands (`export`, `import`, `verify`, `envelope-seal`,
+    `envelope-open`) supporting canonical MNB-1 bundle export and byte-identical store re-export,
+    fail-closed import with monotonic local trust-floor and crypto-profile epoch enforcement and
+    anchor-first floor advancement, signature/TUF verification, and recipient-encrypted envelope
+    sealing/opening with atomic `0o600` symlink-refusing output writes.
+  - Added `munio self trust` subcommands (`anchor` out-of-process `munio-approve` launcher refusing
+    `PATH` lookup, symlinks, world-writable files, self-execution, and unbounded child output;
+    `restore-check` fail-closed epoch-fenced restore admission backed by `munio-store-local` and
+    `munio-app::trust`), and registered `munio-cli` source files under `[coverage.cli_surface]` in
+    `ci/gates.toml`.
 - **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
   and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
   - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,

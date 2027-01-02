@@ -312,7 +312,12 @@ maximum_surviving_viable_non_equivalent_mutants_per_file = 0
 [coverage.cli_surface]
 owner = "lead"
 decision = "ADR-0006"
-paths = ["crates/munio-cli/src/lib.rs"]
+paths = [
+    "crates/munio-cli/src/bundle_cmd.rs",
+    "crates/munio-cli/src/context.rs",
+    "crates/munio-cli/src/lib.rs",
+    "crates/munio-cli/src/trust_cmd.rs",
+]
 minimum_line_percent_per_file = 90
 mutation_requirement = "none"
 
