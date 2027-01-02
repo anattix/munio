@@ -1462,6 +1462,16 @@ impl BoundedDnsResolverPool {
         now < deadline
     }
 
+    fn classify_dns_disconnect(now: Instant, deadline: Instant, addr: &str) -> PgStoreError {
+        if !Self::dns_task_within_deadline(now, deadline) {
+            PgStoreError::TransportIo(
+                "PostgreSQL startup DNS resolution exceeded total timeout budget".to_owned(),
+            )
+        } else {
+            PgStoreError::TransportIo(format!("resolve `{addr}` worker terminated unexpectedly"))
+        }
+    }
+
     fn resolve<F>(
         &self,
         addr: &str,
@@ -1521,9 +1531,11 @@ impl BoundedDnsResolverPool {
             Err(RecvTimeoutError::Timeout) => Err(PgStoreError::TransportIo(
                 "PostgreSQL startup DNS resolution exceeded total timeout budget".to_owned(),
             )),
-            Err(RecvTimeoutError::Disconnected) => Err(PgStoreError::TransportIo(format!(
-                "resolve `{addr}` worker terminated unexpectedly"
-            ))),
+            Err(RecvTimeoutError::Disconnected) => Err(Self::classify_dns_disconnect(
+                Instant::now(),
+                deadline,
+                addr,
+            )),
         }
     }
 }
@@ -5680,10 +5692,10 @@ mod tests {
         ));
 
         // Slow DNS resolver exceeding deadline fails closed with TransportIo.
-        let short_deadline = checked_deadline(Duration::from_millis(25), "dns")?;
+        let short_deadline = checked_deadline(Duration::from_millis(60), "dns")?;
         let slow_dns =
             resolve_addrs_with_deadline("slow.munio.example:5432", short_deadline, |_| {
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(250));
                 Ok(vec![SocketAddr::from(([127, 0, 0, 1], 5432))])
             });
         assert!(matches!(
@@ -6368,6 +6380,29 @@ mod tests {
             assert!(!BoundedDnsResolverPool::dns_task_within_deadline(
                 t0 + Duration::from_nanos(1),
                 t0
+            ));
+            assert!(matches!(
+                BoundedDnsResolverPool::classify_dns_disconnect(t0, t0, "pg.munio.example:5432"),
+                PgStoreError::TransportIo(ref m)
+                    if m.contains("startup DNS resolution exceeded total timeout budget")
+            ));
+            assert!(matches!(
+                BoundedDnsResolverPool::classify_dns_disconnect(
+                    t0 + Duration::from_nanos(1),
+                    t0,
+                    "pg.munio.example:5432",
+                ),
+                PgStoreError::TransportIo(ref m)
+                    if m.contains("startup DNS resolution exceeded total timeout budget")
+            ));
+            assert!(matches!(
+                BoundedDnsResolverPool::classify_dns_disconnect(
+                    t0,
+                    t0 + Duration::from_nanos(1),
+                    "pg.munio.example:5432",
+                ),
+                PgStoreError::TransportIo(ref m)
+                    if m.contains("resolve `pg.munio.example:5432` worker terminated unexpectedly")
             ));
         }
 
