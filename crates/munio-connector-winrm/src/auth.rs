@@ -469,9 +469,65 @@ fn validate_spnego_neg_token_init(after_oid: &[u8]) -> Result<(), WinRmError> {
     Ok(())
 }
 
-fn validate_spnego_neg_token_resp(
-    body: &[u8],
-) -> Result<(Option<SpnegoNegState>, bool), WinRmError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NestedKrb5TokenKind {
+    ApRep,
+    KrbError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpnegoNegTokenRespDetail {
+    neg_state: Option<SpnegoNegState>,
+    supported_mech_present: bool,
+    response_token_kind: Option<NestedKrb5TokenKind>,
+}
+
+fn validate_nested_krb5_response_token(os_body: &[u8]) -> Result<NestedKrb5TokenKind, WinRmError> {
+    let (tag, body) = parse_der_exact_tlv(os_body)?;
+    if tag != 0x60 {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenResp responseToken must carry a DER GSS-API (0x60) Kerberos token",
+        ));
+    }
+    let (oid_tag, _oid_val, after_oid) = parse_der_tlv(body)?;
+    if oid_tag != 0x06 {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenResp responseToken GSS-API wrapper missing Kerberos OID",
+        ));
+    }
+    let oid_len = body.len() - after_oid.len();
+    let oid_tlv = &body[..oid_len];
+    validate_kerberos_mech_oid(oid_tlv)?;
+    let Some((&tok_hi, &tok_lo)) = after_oid.first().zip(after_oid.get(1)) else {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenResp Kerberos responseToken missing RFC 4121 TOK_ID",
+        ));
+    };
+    let (expected_app_tag, kind) = match [tok_hi, tok_lo] {
+        [0x02, 0x00] => (0x6F, NestedKrb5TokenKind::ApRep),
+        [0x03, 0x00] => (0x7E, NestedKrb5TokenKind::KrbError),
+        _ => {
+            return Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp Kerberos responseToken carries unsupported RFC 4121 TOK_ID",
+            ));
+        }
+    };
+    let inner_slice = &after_oid[2..];
+    if inner_slice.is_empty() {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenResp Kerberos responseToken has empty inner payload",
+        ));
+    }
+    let (inner_tag, inner_body) = parse_der_exact_tlv(inner_slice)?;
+    if inner_tag != expected_app_tag || inner_body.is_empty() {
+        return Err(WinRmError::AuthFailed(
+            "SPNEGO NegTokenResp Kerberos responseToken inner ASN.1 element does not match TOK_ID",
+        ));
+    }
+    Ok(kind)
+}
+
+fn validate_spnego_neg_token_resp(body: &[u8]) -> Result<SpnegoNegTokenRespDetail, WinRmError> {
     if body.is_empty() {
         return Err(WinRmError::AuthFailed(
             "empty SPNEGO NegTokenResp body in Negotiate token",
@@ -484,7 +540,8 @@ fn validate_spnego_neg_token_resp(
         ));
     }
     let mut neg_state: Option<SpnegoNegState> = None;
-    let mut has_response_token = false;
+    let mut supported_mech_present = false;
+    let mut response_token_kind: Option<NestedKrb5TokenKind> = None;
     let mut last_tag: Option<u8> = None;
     while !seq_rest.is_empty() {
         let (field_tag, field_val, next) = parse_der_tlv(seq_rest)?;
@@ -527,16 +584,18 @@ fn validate_spnego_neg_token_resp(
                     ));
                 }
                 validate_kerberos_mech_oid(field_val)?;
+                supported_mech_present = true;
             }
             0xA2 => {
-                // responseToken [2] OCTET STRING
+                // responseToken [2] OCTET STRING carrying a canonical GSS-API Kerberos v5
+                // AP-REP (0x02 0x00 -> 0x6F) or KRB-ERROR (0x03 0x00 -> 0x7E) token.
                 let (os_tag, os_body) = parse_der_exact_tlv(field_val)?;
                 if os_tag != 0x04 || os_body.is_empty() {
                     return Err(WinRmError::AuthFailed(
                         "SPNEGO NegTokenResp responseToken must be a non-empty OCTET STRING",
                     ));
                 }
-                has_response_token = true;
+                response_token_kind = Some(validate_nested_krb5_response_token(os_body)?);
             }
             0xA3 => {
                 // mechListMIC [3] OCTET STRING
@@ -555,10 +614,16 @@ fn validate_spnego_neg_token_resp(
         }
         seq_rest = next;
     }
-    Ok((neg_state, has_response_token))
+    Ok(SpnegoNegTokenRespDetail {
+        neg_state,
+        supported_mech_present,
+        response_token_kind,
+    })
 }
 
-fn classify_negotiate_token_detail(token: &[u8]) -> Result<(NegotiateTokenKind, bool), WinRmError> {
+fn classify_negotiate_token_detail(
+    token: &[u8],
+) -> Result<(NegotiateTokenKind, Option<SpnegoNegTokenRespDetail>), WinRmError> {
     if token.is_empty() {
         return Err(WinRmError::AuthFailed("empty Negotiate token"));
     }
@@ -585,7 +650,7 @@ fn classify_negotiate_token_detail(token: &[u8]) -> Result<(NegotiateTokenKind, 
             let oid_tlv = &body[..oid_len];
             if oid_tlv == SPNEGO_OID_DER {
                 validate_spnego_neg_token_init(after_oid)?;
-                Ok((NegotiateTokenKind::SpnegoNegTokenInit, false))
+                Ok((NegotiateTokenKind::SpnegoNegTokenInit, None))
             } else if oid_tlv == KRB5_OID_DER || oid_tlv == MS_KRB5_OID_DER {
                 let Some((&tok_hi, &tok_lo)) = after_oid.first().zip(after_oid.get(1)) else {
                     return Err(WinRmError::AuthFailed(
@@ -614,9 +679,9 @@ fn classify_negotiate_token_detail(token: &[u8]) -> Result<(NegotiateTokenKind, 
                     ));
                 }
                 if expected_app_tag == 0x6E {
-                    Ok((NegotiateTokenKind::KerberosApReq, false))
+                    Ok((NegotiateTokenKind::KerberosApReq, None))
                 } else {
-                    Ok((NegotiateTokenKind::KerberosApRep, true))
+                    Ok((NegotiateTokenKind::KerberosApRep, None))
                 }
             } else {
                 Err(WinRmError::AuthFailed(
@@ -625,10 +690,10 @@ fn classify_negotiate_token_detail(token: &[u8]) -> Result<(NegotiateTokenKind, 
             }
         }
         0xA1 => {
-            let (state, has_response_token) = validate_spnego_neg_token_resp(body)?;
+            let detail = validate_spnego_neg_token_resp(body)?;
             Ok((
-                NegotiateTokenKind::SpnegoNegTokenResp(state),
-                has_response_token,
+                NegotiateTokenKind::SpnegoNegTokenResp(detail.neg_state),
+                Some(detail),
             ))
         }
         _ => Err(WinRmError::AuthFailed(
@@ -694,14 +759,28 @@ pub fn validate_server_negotiate_response_token(
     is_first_server_reply: bool,
     is_completion: bool,
 ) -> Result<NegotiateTokenKind, WinRmError> {
-    let (kind, has_response_token) = classify_negotiate_token_detail(token)?;
+    let (kind, resp_detail) = classify_negotiate_token_detail(token)?;
+    if let Some(detail) = resp_detail {
+        if !is_first_server_reply && detail.supported_mech_present {
+            return Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp supportedMech is only permitted in the first server reply",
+            ));
+        }
+        if is_completion && detail.response_token_kind == Some(NestedKrb5TokenKind::KrbError) {
+            return Err(WinRmError::AuthFailed(
+                "winrm peer returned Kerberos KRB-ERROR inside HTTP 200 mutual auth responseToken",
+            ));
+        }
+    }
     if is_completion {
+        let has_ap_rep = resp_detail
+            .is_some_and(|detail| detail.response_token_kind == Some(NestedKrb5TokenKind::ApRep));
         match kind {
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
-                if is_first_server_reply && !has_response_token =>
+                if is_first_server_reply && !has_ap_rep =>
             {
                 Err(WinRmError::AuthFailed(
-                    "first server SPNEGO NegTokenResp in HTTP 200 missing required responseToken for mutual authentication",
+                    "first server SPNEGO NegTokenResp in HTTP 200 missing required Kerberos AP-REP responseToken for mutual authentication",
                 ))
             }
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
@@ -1942,7 +2021,11 @@ mod tests {
             ));
         }
 
-        // 5. NegTokenResp valid cases (all 4 negState values + supportedMech + responseToken + mechListMIC).
+        // 5. NegTokenResp valid cases (all 4 negState values + supportedMech + Kerberos responseToken + mechListMIC).
+        let nested_ap_rep = sample_krb5_ap_rep_token();
+        let mut nested_krb_err_body = KRB5_OID_DER.to_vec();
+        nested_krb_err_body.extend_from_slice(&[0x03, 0x00, 0x7E, 0x01, 0x00]);
+        let nested_krb_err = tlv(0x60, &nested_krb_err_body);
         for (code, expected) in [
             (0u8, SpnegoNegState::AcceptCompleted),
             (1u8, SpnegoNegState::AcceptIncomplete),
@@ -1952,20 +2035,35 @@ mod tests {
             let mut fields = Vec::new();
             fields.extend_from_slice(&tlv(0xA0, &tlv(0x0A, &[code])));
             fields.extend_from_slice(&tlv(0xA1, &KRB5_OID_DER));
-            fields.extend_from_slice(&tlv(0xA2, &tlv(0x04, &[0xDE, 0xAD])));
+            fields.extend_from_slice(&tlv(0xA2, &tlv(0x04, &nested_ap_rep)));
             fields.extend_from_slice(&tlv(0xA3, &tlv(0x04, &[0xBE, 0xEF])));
             assert_eq!(
                 inspect_spnego_neg_state(&spnego_resp(&fields))?,
                 Some(expected)
             );
         }
+        // NegTokenResp with MS_KRB5 OID and nested KRB-ERROR token is structurally valid.
+        let mut ms_krb_err_body = MS_KRB5_OID_DER.to_vec();
+        ms_krb_err_body.extend_from_slice(&[0x03, 0x00, 0x7E, 0x01, 0x00]);
+        let ms_krb_err_resp = spnego_resp(
+            &[
+                tlv(0xA0, &tlv(0x0A, &[0x01])),
+                tlv(0xA1, &MS_KRB5_OID_DER),
+                tlv(0xA2, &tlv(0x04, &tlv(0x60, &ms_krb_err_body))),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            inspect_spnego_neg_state(&ms_krb_err_resp)?,
+            Some(SpnegoNegState::AcceptIncomplete)
+        );
         // NegTokenResp without negState (only supportedMech = MS_KRB5) returns Ok(None).
         assert_eq!(
             inspect_spnego_neg_state(&spnego_resp(&tlv(0xA1, &MS_KRB5_OID_DER)))?,
             None
         );
 
-        // 6. NegTokenResp malformed cases.
+        // 6. NegTokenResp malformed cases (including raw/junk/AP-REQ/non-Kerberos nested responseToken).
         assert!(matches!(
             inspect_spnego_neg_state(&tlv(0xA1, &[])),
             Err(WinRmError::AuthFailed(_))
@@ -1978,12 +2076,24 @@ mod tests {
             inspect_spnego_neg_state(&tlv(0xA1, &tlv(0x04, &[0x01]))),
             Err(WinRmError::AuthFailed(_))
         ));
-        let mut resp_ooo = tlv(0xA2, &tlv(0x04, &[0x01]));
+        let mut resp_ooo = tlv(0xA2, &tlv(0x04, &nested_ap_rep));
         resp_ooo.extend_from_slice(&tlv(0xA0, &tlv(0x0A, &[0x00])));
         assert!(matches!(
             inspect_spnego_neg_state(&spnego_resp(&resp_ooo)),
             Err(WinRmError::AuthFailed(_))
         ));
+        let mut nested_bad_oid_body = tlv(0x06, &[0x2B, 0x06, 0x01, 0x7F]);
+        nested_bad_oid_body.extend_from_slice(&[0x02, 0x00, 0x6F, 0x01, 0x00]);
+        let mut nested_non_oid_body = tlv(0x04, &[0x01]);
+        nested_non_oid_body.extend_from_slice(&[0x02, 0x00, 0x6F, 0x01, 0x00]);
+        let mut nested_trunc_tokid = KRB5_OID_DER.to_vec();
+        nested_trunc_tokid.push(0x02);
+        let mut nested_empty_inner = KRB5_OID_DER.to_vec();
+        nested_empty_inner.extend_from_slice(&[0x02, 0x00]);
+        let mut nested_wrong_app_tag = KRB5_OID_DER.to_vec();
+        nested_wrong_app_tag.extend_from_slice(&[0x02, 0x00, 0x7E, 0x01, 0x00]);
+        let mut nested_empty_app_body = KRB5_OID_DER.to_vec();
+        nested_empty_app_body.extend_from_slice(&[0x02, 0x00, 0x6F, 0x00]);
         for bad_resp_fields in [
             tlv(0xA0, &tlv(0x02, &[0x00])),
             tlv(0xA0, &tlv(0x0A, &[0x00, 0x01])),
@@ -1992,6 +2102,15 @@ mod tests {
             tlv(0xA1, &tlv(0x06, &[0x2B, 0x06, 0x01, 0x7F])),
             tlv(0xA2, &tlv(0x03, &[0x00])),
             tlv(0xA2, &tlv(0x04, &[])),
+            tlv(0xA2, &tlv(0x04, &[0xDE, 0xAD])),
+            tlv(0xA2, &tlv(0x04, &[0x6F, 0x01, 0x00])),
+            tlv(0xA2, &tlv(0x04, &sample_krb5_init_token())),
+            tlv(0xA2, &tlv(0x04, &tlv(0x60, &nested_bad_oid_body))),
+            tlv(0xA2, &tlv(0x04, &tlv(0x60, &nested_non_oid_body))),
+            tlv(0xA2, &tlv(0x04, &tlv(0x60, &nested_trunc_tokid))),
+            tlv(0xA2, &tlv(0x04, &tlv(0x60, &nested_empty_inner))),
+            tlv(0xA2, &tlv(0x04, &tlv(0x60, &nested_wrong_app_tag))),
+            tlv(0xA2, &tlv(0x04, &tlv(0x60, &nested_empty_app_body))),
             tlv(0xA3, &tlv(0x03, &[0x00])),
             tlv(0xA3, &tlv(0x04, &[])),
             tlv(0xA4, &tlv(0x04, &[0x01])),
@@ -2018,13 +2137,37 @@ mod tests {
         let ap_rep_tok = sample_krb5_ap_rep_token();
         let resp_complete_no_token = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x00])));
         let mut resp_complete_with_token_fields = tlv(0xA0, &tlv(0x0A, &[0x00]));
-        resp_complete_with_token_fields
-            .extend_from_slice(&tlv(0xA2, &tlv(0x04, &[0x6F, 0x01, 0x00])));
+        resp_complete_with_token_fields.extend_from_slice(&tlv(0xA2, &tlv(0x04, &nested_ap_rep)));
         let resp_complete = spnego_resp(&resp_complete_with_token_fields);
+        let resp_complete_with_mech = spnego_resp(
+            &[
+                tlv(0xA0, &tlv(0x0A, &[0x00])),
+                tlv(0xA1, &KRB5_OID_DER),
+                tlv(0xA2, &tlv(0x04, &nested_ap_rep)),
+            ]
+            .concat(),
+        );
+        let resp_complete_with_krb_err = spnego_resp(
+            &[
+                tlv(0xA0, &tlv(0x0A, &[0x00])),
+                tlv(0xA2, &tlv(0x04, &nested_krb_err)),
+            ]
+            .concat(),
+        );
         let resp_incomplete = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x01])));
+        let resp_incomplete_with_mech =
+            spnego_resp(&[tlv(0xA0, &tlv(0x0A, &[0x01])), tlv(0xA1, &KRB5_OID_DER)].concat());
+        let resp_incomplete_with_krb_err = spnego_resp(
+            &[
+                tlv(0xA0, &tlv(0x0A, &[0x01])),
+                tlv(0xA2, &tlv(0x04, &nested_krb_err)),
+            ]
+            .concat(),
+        );
         let resp_reject = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x02])));
         let resp_mic = spnego_resp(&tlv(0xA0, &tlv(0x0A, &[0x03])));
-        let resp_no_state = spnego_resp(&tlv(0xA2, &tlv(0x04, &[0xDE, 0xAD])));
+        let resp_no_state = spnego_resp(&tlv(0xA2, &tlv(0x04, &nested_ap_rep)));
+        let resp_no_state_krb_err = spnego_resp(&tlv(0xA2, &tlv(0x04, &nested_krb_err)));
 
         assert_eq!(
             classify_negotiate_token(&init_tok)?,
@@ -2060,12 +2203,30 @@ mod tests {
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptIncomplete))
         );
         assert_eq!(
+            validate_server_negotiate_response_token(&resp_incomplete_with_mech, true, false)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptIncomplete))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_incomplete_with_mech, false, false),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp supportedMech is only permitted in the first server reply"
+            ))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_incomplete_with_krb_err, true, false)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptIncomplete))
+        );
+        assert_eq!(
             validate_server_negotiate_response_token(&resp_mic, true, false)?,
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::RequestMic))
         );
         assert!(validate_server_negotiate_response_token(&resp_no_state, true, false).is_err());
         assert_eq!(
             validate_server_negotiate_response_token(&resp_no_state, false, false)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(None)
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_no_state_krb_err, false, false)?,
             NegotiateTokenKind::SpnegoNegTokenResp(None)
         );
         for bad_401 in [
@@ -2084,12 +2245,34 @@ mod tests {
             validate_server_negotiate_response_token(&resp_complete, true, true)?,
             NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
         );
-        // First-reply HTTP 200 AcceptCompleted without responseToken fails closed; subsequent
-        // completion round (after an earlier 401 server token) may omit responseToken.
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_complete_with_mech, true, true)?,
+            NegotiateTokenKind::SpnegoNegTokenResp(Some(SpnegoNegState::AcceptCompleted))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_complete_with_mech, false, true),
+            Err(WinRmError::AuthFailed(
+                "SPNEGO NegTokenResp supportedMech is only permitted in the first server reply"
+            ))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_complete_with_krb_err, true, true),
+            Err(WinRmError::AuthFailed(
+                "winrm peer returned Kerberos KRB-ERROR inside HTTP 200 mutual auth responseToken"
+            ))
+        );
+        assert_eq!(
+            validate_server_negotiate_response_token(&resp_no_state_krb_err, false, true),
+            Err(WinRmError::AuthFailed(
+                "winrm peer returned Kerberos KRB-ERROR inside HTTP 200 mutual auth responseToken"
+            ))
+        );
+        // First-reply HTTP 200 AcceptCompleted without Kerberos AP-REP responseToken fails closed;
+        // subsequent completion round (after an earlier 401 server token) may omit responseToken.
         assert_eq!(
             validate_server_negotiate_response_token(&resp_complete_no_token, true, true),
             Err(WinRmError::AuthFailed(
-                "first server SPNEGO NegTokenResp in HTTP 200 missing required responseToken for mutual authentication"
+                "first server SPNEGO NegTokenResp in HTTP 200 missing required Kerberos AP-REP responseToken for mutual authentication"
             ))
         );
         assert_eq!(

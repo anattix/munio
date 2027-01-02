@@ -452,6 +452,7 @@ pub struct WinRmSession<C> {
     observation: WinRmTransportObservation,
     channel_binding: TlsChannelBinding,
     credential: BoundCredential,
+    credential_deadline: Instant,
     clock_uncertainty_secs: u64,
     shell_id: String,
     pool: RunspacePoolFsm,
@@ -550,6 +551,31 @@ fn verify_bound_credential_window(
         ));
     }
     Ok(())
+}
+
+fn compute_credential_deadline(
+    now: Instant,
+    now_unix: u64,
+    credential: &BoundCredential,
+    clock_uncertainty_secs: u64,
+) -> Result<Instant, WinRmError> {
+    verify_bound_credential_window(credential, now_unix, clock_uncertainty_secs)?;
+    let latest = now_unix
+        .checked_add(clock_uncertainty_secs)
+        .ok_or(WinRmError::AuthFailed(
+            "step-bound credential is outside its valid time window",
+        ))?;
+    let remaining_secs = credential
+        .expires_at_unix()
+        .checked_sub(latest)
+        .filter(|&secs| secs >= 1)
+        .ok_or(WinRmError::AuthFailed(
+            "step-bound credential is outside its valid time window",
+        ))?;
+    now.checked_add(Duration::from_secs(remaining_secs))
+        .ok_or(WinRmError::AuthFailed(
+            "step-bound credential deadline overflow",
+        ))
 }
 
 /// First-party pure-Rust WinRM / WS-Man / `[MS-PSRP]` connector implementing
@@ -782,6 +808,21 @@ where
     A: WinRmAuthProvider,
     C: WinRmClock,
 {
+    fn ensure_credential_valid(
+        &self,
+        credential: &BoundCredential,
+        credential_deadline: Instant,
+        clock_uncertainty_secs: u64,
+    ) -> Result<(), WinRmError> {
+        if self.clock.now() >= credential_deadline {
+            return Err(WinRmError::AuthFailed(
+                "step-bound credential is outside its valid time window",
+            ));
+        }
+        let now_unix = self.clock.now_unix()?;
+        verify_bound_credential_window(credential, now_unix, clock_uncertainty_secs)
+    }
+
     fn exchange_deadline(&self) -> Result<Instant, WinRmError> {
         let total = Duration::from_secs(u64::from(self.config.operation_timeout_secs))
             .checked_add(EXCHANGE_RESPONSE_GRACE)
@@ -790,6 +831,18 @@ where
             .now()
             .checked_add(total)
             .ok_or(WinRmError::Psrp("winrm exchange deadline overflow"))
+    }
+
+    fn capped_exchange_deadline(
+        &self,
+        credential_deadline: Instant,
+    ) -> Result<Instant, WinRmError> {
+        if self.clock.now() >= credential_deadline {
+            return Err(WinRmError::AuthFailed(
+                "step-bound credential is outside its valid time window",
+            ));
+        }
+        Ok(self.exchange_deadline()?.min(credential_deadline))
     }
 
     fn receive_call_deadline(
@@ -860,27 +913,33 @@ where
     /// Execute the initial WS-Man `Create` exchange, supporting bounded HTTP `401 Unauthorized`
     /// `Negotiate` multi-round continuation up to [`MAX_NEGOTIATE_ROUNDS`]. Every outbound
     /// [`AuthHeader`] is dropped and zeroized immediately after transmission, raw HTTP response
-    /// bytes are scrubbed after decoding into a zeroizing [`SecretVec`], and the entire exchange
-    /// is bounded by a finite monotonic deadline derived from `operation_timeout_secs` plus
-    /// [`EXCHANGE_RESPONSE_GRACE`].
+    /// bytes arrive in a zeroizing [`SecretVec`], and the entire exchange is bounded by both the
+    /// exchange timeout deadline and the step-bound credential lifetime.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Initial Create exchange carries connection, credential, channel binding, auth header, payload, correlation id, and orphan-tracking flag explicitly"
+        reason = "Initial Create exchange carries connection, credential, credential deadline, channel binding, auth header, payload, correlation id, and orphan-tracking outputs explicitly"
     )]
     fn send_soap_with_negotiate(
         &mut self,
         conn: &mut T::Connection,
         credential: &BoundCredential,
+        credential_deadline: Instant,
         channel_binding: &TlsChannelBinding,
         mut current_header: Option<AuthHeader>,
         soap_xml: &[u8],
         expected_relates_to: &str,
         create_transmitted: &mut bool,
+        recovered_shell_id: &mut Option<String>,
     ) -> Result<SecretVec, WinRmError> {
-        let deadline = self.exchange_deadline()?;
+        let deadline = self.capped_exchange_deadline(credential_deadline)?;
         let mut auth_started = current_header.is_some();
         let mut saw_server_token_reply = false;
         for round in 0..=MAX_NEGOTIATE_ROUNDS {
+            self.ensure_credential_valid(
+                credential,
+                credential_deadline,
+                self.config.clock_uncertainty_secs,
+            )?;
             ensure_within_exchange_deadline(self.clock.now(), deadline)?;
             let request: HttpSoapRequest = encode_http_soap_request(
                 &self.config.endpoint,
@@ -896,14 +955,56 @@ where
             {
                 *create_transmitted = true;
             }
-            let mut raw_resp = self.transport.post_soap(conn, &request, deadline)?;
-            // Zeroize and drop the framed HTTP request and auth token immediately after
-            // `post_soap`, and scrub the raw response buffer right after decoding.
+            let raw_resp = self.transport.post_soap(conn, &request, deadline)?;
+            // Zeroize and drop the framed HTTP request, auth token, and raw response buffer
+            // immediately after decoding.
             drop(request);
             drop(current_header);
-            let decode_res = decode_http_soap_response(&raw_resp);
-            scrub_bytes(&mut raw_resp);
-            ensure_within_exchange_deadline(self.clock.now(), deadline)?;
+            let decode_res = decode_http_soap_response(raw_resp.as_slice());
+            drop(raw_resp);
+            let post_call_check = self
+                .ensure_credential_valid(
+                    credential,
+                    credential_deadline,
+                    self.config.clock_uncertainty_secs,
+                )
+                .and_then(|()| ensure_within_exchange_deadline(self.clock.now(), deadline));
+            if let Err(err) = post_call_check {
+                if let Ok(resp) = decode_res
+                    && resp.status_code() == 200
+                {
+                    let mutual_auth_ok = match &self.config.auth_mechanism {
+                        WinRmAuthMechanism::KerberosSpnego(_) => resp
+                            .www_authenticate()
+                            .and_then(|www_auth| validate_server_negotiate_token(www_auth).ok())
+                            .is_some_and(|decoded_token| {
+                                validate_server_negotiate_response_token(
+                                    decoded_token.as_slice(),
+                                    !saw_server_token_reply,
+                                    true,
+                                )
+                                .is_ok()
+                                    && self
+                                        .auth_provider
+                                        .verify_server_mutual_auth(
+                                            &self.config.auth_mechanism,
+                                            Some(decoded_token.as_slice()),
+                                        )
+                                        .is_ok()
+                            }),
+                        _ => self
+                            .auth_provider
+                            .verify_server_mutual_auth(&self.config.auth_mechanism, None)
+                            .is_ok(),
+                    };
+                    if mutual_auth_ok
+                        && let Ok(parsed) = parse_create_response(resp.body(), expected_relates_to)
+                    {
+                        *recovered_shell_id = Some(parsed.shell_id);
+                    }
+                }
+                return Err(err);
+            }
             let resp = decode_res?;
 
             if resp.status_code() == 401 {
@@ -1023,7 +1124,7 @@ where
             auth_header.as_ref(),
             soap_xml,
         )?;
-        let mut raw_resp = match self.transport.post_soap(conn, &request, deadline) {
+        let raw_resp = match self.transport.post_soap(conn, &request, deadline) {
             Ok(raw) => raw,
             Err(err) => {
                 *conn_unusable = true;
@@ -1032,8 +1133,8 @@ where
         };
         drop(request);
         drop(auth_header);
-        let decode_res = decode_http_soap_response(&raw_resp);
-        scrub_bytes(&mut raw_resp);
+        let decode_res = decode_http_soap_response(raw_resp.as_slice());
+        drop(raw_resp);
         let resp = match decode_res {
             Ok(r) => r,
             Err(err) => {
@@ -1103,6 +1204,8 @@ where
                     &to_url,
                     &session.resource_uri,
                     &session.credential,
+                    session.credential_deadline,
+                    session.clock_uncertainty_secs,
                     &session.channel_binding,
                     &session.shell_id,
                     seq,
@@ -1152,13 +1255,9 @@ where
                 "agentless step input does not match session BoundCredential scope",
             )));
         }
-        let now_unix = self
-            .clock
-            .now_unix()
-            .map_err(PipelineRunError::PreDispatch)?;
-        verify_bound_credential_window(
+        self.ensure_credential_valid(
             &session.credential,
-            now_unix,
+            session.credential_deadline,
             session.clock_uncertainty_secs,
         )
         .map_err(PipelineRunError::PreDispatch)?;
@@ -1246,7 +1345,7 @@ where
             )
             .map_err(PipelineRunError::PreDispatch)?;
         let cmd_deadline = self
-            .exchange_deadline()
+            .capped_exchange_deadline(session.credential_deadline)
             .map_err(PipelineRunError::PreDispatch)?;
 
         // Arm fail-closed poisoning BEFORE attempting Command dispatch: once transmission is
@@ -1268,8 +1367,16 @@ where
                 return Err(PipelineRunError::PostDispatch);
             }
         };
-        if ensure_within_exchange_deadline(self.clock.now(), cmd_deadline).is_err() {
-            session.conn_unusable = true;
+        if ensure_within_exchange_deadline(self.clock.now(), cmd_deadline).is_err()
+            || self
+                .ensure_credential_valid(
+                    &session.credential,
+                    session.credential_deadline,
+                    session.clock_uncertainty_secs,
+                )
+                .is_err()
+        {
+            self.best_effort_signal_terminate(session, &to_url, &cmd_id);
             self.retire_untrusted_session(session);
             return Err(PipelineRunError::PostDispatch);
         }
@@ -1341,6 +1448,11 @@ where
         // Per [MS-PSRP] §3.1.5.2.2, fragments 1..N of a multi-fragment CREATE_PIPELINE are sent
         // sequentially via WS-Man `Send` (`Name="stdin"`) with `End="true"` on the final fragment.
         for (idx, frag) in remaining_frags.iter().enumerate() {
+            self.ensure_credential_valid(
+                &session.credential,
+                session.credential_deadline,
+                session.clock_uncertainty_secs,
+            )?;
             let frag_wire = frag.encode()?;
             let end_of_stream = idx + 1 == remaining_frags.len();
             let send_mid = self.next_message_id(session)?;
@@ -1359,7 +1471,7 @@ where
                 &session.credential,
                 &session.channel_binding,
             )?;
-            let send_deadline = self.exchange_deadline()?;
+            let send_deadline = self.capped_exchange_deadline(session.credential_deadline)?;
             let send_body = self.send_session_soap_checked(
                 session,
                 send_hdr,
@@ -1367,10 +1479,12 @@ where
                 &send_mid,
                 send_deadline,
             )?;
-            if let Err(err) = ensure_within_exchange_deadline(self.clock.now(), send_deadline) {
-                session.conn_unusable = true;
-                return Err(err);
-            }
+            self.ensure_credential_valid(
+                &session.credential,
+                session.credential_deadline,
+                session.clock_uncertainty_secs,
+            )?;
+            ensure_within_exchange_deadline(self.clock.now(), send_deadline)?;
             parse_send_response(send_body.as_slice(), &send_mid)?;
         }
 
@@ -1383,22 +1497,22 @@ where
             .checked_add(self.config.receive_wall_budget)
             .ok_or(WinRmError::Psrp(
                 "winrm receive wall-clock deadline overflow",
-            ))?;
+            ))?
+            .min(session.credential_deadline);
         for _ in 0..self.config.max_receive_rounds {
             if pipeline.state().is_terminal() {
                 break;
             }
-            let op_timeout_secs = match remaining_receive_timeout_secs(
+            self.ensure_credential_valid(
+                &session.credential,
+                session.credential_deadline,
+                session.clock_uncertainty_secs,
+            )?;
+            let op_timeout_secs = remaining_receive_timeout_secs(
                 self.clock.now(),
                 deadline,
                 self.config.operation_timeout_secs,
-            ) {
-                Ok(secs) => secs,
-                Err(err) => {
-                    session.conn_unusable = true;
-                    return Err(err);
-                }
-            };
+            )?;
             let recv_mid = self.next_message_id(session)?;
             let recv_env = build_receive_envelope(
                 to_url,
@@ -1422,19 +1536,24 @@ where
                 recv_call_deadline,
             ) {
                 Ok(body) => {
-                    if let Err(err) = ensure_within_deadline(self.clock.now(), deadline) {
-                        session.conn_unusable = true;
-                        return Err(err);
-                    }
+                    ensure_within_deadline(self.clock.now(), deadline)?;
+                    self.ensure_credential_valid(
+                        &session.credential,
+                        session.credential_deadline,
+                        session.clock_uncertainty_secs,
+                    )?;
                     body
                 }
                 Err(err) if err.is_wsman_operation_timeout() => {
                     // Normal idle Receive OperationTimeout (0x80338029) correlated to `recv_mid`:
-                    // verify wall-clock budget before continuing to poll without re-issuing Command.
-                    if let Err(timeout_err) = ensure_within_deadline(self.clock.now(), deadline) {
-                        session.conn_unusable = true;
-                        return Err(timeout_err);
-                    }
+                    // verify wall-clock budget and credential lifetime before continuing to poll
+                    // without re-issuing Command.
+                    ensure_within_deadline(self.clock.now(), deadline)?;
+                    self.ensure_credential_valid(
+                        &session.credential,
+                        session.credential_deadline,
+                        session.clock_uncertainty_secs,
+                    )?;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1499,7 +1618,15 @@ where
         to_url: &str,
         command_id: &str,
     ) {
-        if session.conn_unusable {
+        if session.conn_unusable
+            || self
+                .ensure_credential_valid(
+                    &session.credential,
+                    session.credential_deadline,
+                    session.clock_uncertainty_secs,
+                )
+                .is_err()
+        {
             return;
         }
         if let Ok(sig_mid) = self.next_message_id(session)
@@ -1516,7 +1643,7 @@ where
                 &session.credential,
                 &session.channel_binding,
             )
-            && let Ok(sig_deadline) = self.exchange_deadline()
+            && let Ok(sig_deadline) = self.capped_exchange_deadline(session.credential_deadline)
             && let Ok(sig_body) =
                 self.send_session_soap_checked(session, sig_hdr, &sig_env, &sig_mid, sig_deadline)
         {
@@ -1538,7 +1665,7 @@ where
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Best-effort shell deletion passes connection, usability state, session_id, addressing, credential, channel binding, and shell selector explicitly"
+        reason = "Best-effort shell deletion passes connection, usability state, session_id, addressing, credential lifetime, channel binding, and shell selector explicitly"
     )]
     fn best_effort_delete_shell(
         &mut self,
@@ -1549,11 +1676,17 @@ where
         to_url: &str,
         resource_uri: &str,
         credential: &BoundCredential,
+        credential_deadline: Instant,
+        clock_uncertainty_secs: u64,
         channel_binding: &TlsChannelBinding,
         shell_id: &str,
         seq: u64,
     ) -> bool {
-        if *conn_unusable {
+        if *conn_unusable
+            || self
+                .ensure_credential_valid(credential, credential_deadline, clock_uncertainty_secs)
+                .is_err()
+        {
             return false;
         }
         if let Ok(mid_bytes) = self.derive_guid(b"munio-wsman-del", session_id, seq) {
@@ -1565,7 +1698,7 @@ where
                 shell_id,
                 self.config.operation_timeout_secs,
             ) && let Ok(hdr) = self.subsequent_header(endpoint, credential, channel_binding)
-                && let Ok(del_deadline) = self.exchange_deadline()
+                && let Ok(del_deadline) = self.capped_exchange_deadline(credential_deadline)
                 && let Ok(body) =
                     self.send_soap_checked(conn, conn_unusable, hdr, &env, &mid, del_deadline)
             {
@@ -1588,6 +1721,7 @@ where
         to_url: &str,
         resource_uri: &str,
         credential: &BoundCredential,
+        credential_deadline: Instant,
         channel_binding: &TlsChannelBinding,
         rpid: [u8; 16],
         shell_id: &str,
@@ -1606,22 +1740,22 @@ where
             .checked_add(self.config.receive_wall_budget)
             .ok_or(WinRmError::Psrp(
                 "winrm receive wall-clock deadline overflow",
-            ))?;
+            ))?
+            .min(credential_deadline);
         for _ in 0..self.config.max_receive_rounds {
             if pool.state() == RunspacePoolState::Opened {
                 break;
             }
-            let op_timeout_secs = match remaining_receive_timeout_secs(
+            self.ensure_credential_valid(
+                credential,
+                credential_deadline,
+                self.config.clock_uncertainty_secs,
+            )?;
+            let op_timeout_secs = remaining_receive_timeout_secs(
                 self.clock.now(),
                 deadline,
                 self.config.operation_timeout_secs,
-            ) {
-                Ok(secs) => secs,
-                Err(err) => {
-                    *conn_unusable = true;
-                    return Err(err);
-                }
-            };
+            )?;
             *seq = seq
                 .checked_add(1)
                 .ok_or(WinRmError::WsMan("wsman message sequence counter overflow"))?;
@@ -1646,17 +1780,21 @@ where
                 recv_call_deadline,
             ) {
                 Ok(body) => {
-                    if let Err(err) = ensure_within_deadline(self.clock.now(), deadline) {
-                        *conn_unusable = true;
-                        return Err(err);
-                    }
+                    ensure_within_deadline(self.clock.now(), deadline)?;
+                    self.ensure_credential_valid(
+                        credential,
+                        credential_deadline,
+                        self.config.clock_uncertainty_secs,
+                    )?;
                     body
                 }
                 Err(err) if err.is_wsman_operation_timeout() => {
-                    if let Err(timeout_err) = ensure_within_deadline(self.clock.now(), deadline) {
-                        *conn_unusable = true;
-                        return Err(timeout_err);
-                    }
+                    ensure_within_deadline(self.clock.now(), deadline)?;
+                    self.ensure_credential_valid(
+                        credential,
+                        credential_deadline,
+                        self.config.clock_uncertainty_secs,
+                    )?;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1711,9 +1849,16 @@ where
         validate_auth_mechanism(&self.config.auth_mechanism, &self.config.endpoint)?;
 
         // 1b. Enforce step-bound credential validity window (with conservative clock uncertainty)
-        //     BEFORE touching transport so expired or not-yet-valid credentials never dial a peer.
+        //     BEFORE touching transport so expired or not-yet-valid credentials never dial a peer,
+        //     and compute a monotonic upper bound for continuous lifetime enforcement.
+        let now = self.clock.now();
         let now_unix = self.clock.now_unix()?;
-        verify_bound_credential_window(credential, now_unix, self.config.clock_uncertainty_secs)?;
+        let credential_deadline = compute_credential_deadline(
+            now,
+            now_unix,
+            credential,
+            self.config.clock_uncertainty_secs,
+        )?;
 
         // 2. Derive concrete TLS policy from VerifiedTransportAppraisal.
         let policy = WinRmTlsPolicy::from_appraisal(appraisal, &self.config.endpoint)?;
@@ -1758,8 +1903,16 @@ where
             }
         };
 
-        // 6. Acquire initial step-bound auth header (for Kerberos SPNEGO) bound to live channel
-        //    binding.
+        // 6. Re-verify credential lifetime after TLS connect, then acquire initial step-bound auth
+        //    header (for Kerberos SPNEGO) bound to live channel binding.
+        if let Err(err) = self.ensure_credential_valid(
+            credential,
+            credential_deadline,
+            self.config.clock_uncertainty_secs,
+        ) {
+            self.transport.close(conn);
+            return Err(err.into());
+        }
         let auth_header = match self.auth_provider.initial_header(
             &self.config.auth_mechanism,
             &self.config.endpoint,
@@ -1842,21 +1995,24 @@ where
         };
 
         let mut create_transmitted = false;
+        let mut recovered_shell_id = None;
         let create_body = match self.send_soap_with_negotiate(
             &mut conn,
             credential,
+            credential_deadline,
             &channel_binding,
             auth_header,
             &create_env,
             &create_mid,
             &mut create_transmitted,
+            &mut recovered_shell_id,
         ) {
             Ok(b) => b,
             Err(err) => {
                 if create_transmitted {
                     self.record_orphaned_shell(
                         session_id,
-                        None,
+                        recovered_shell_id,
                         "create_exchange_failed_after_transmission",
                     );
                 }
@@ -1883,6 +2039,7 @@ where
             &to_url,
             &resource_uri,
             credential,
+            credential_deadline,
             &channel_binding,
             rpid,
             &create_resp.shell_id,
@@ -1905,6 +2062,8 @@ where
                     &to_url,
                     &resource_uri,
                     credential,
+                    credential_deadline,
+                    self.config.clock_uncertainty_secs,
                     &channel_binding,
                     &create_resp.shell_id,
                     seq.saturating_add(1),
@@ -1929,6 +2088,7 @@ where
             observation: live_obs,
             channel_binding,
             credential: credential.clone(),
+            credential_deadline,
             clock_uncertainty_secs: self.config.clock_uncertainty_secs,
             shell_id: create_resp.shell_id,
             pool,
@@ -2082,6 +2242,8 @@ where
                     &to_url,
                     &session.resource_uri,
                     &session.credential,
+                    session.credential_deadline,
+                    session.clock_uncertainty_secs,
                     &session.channel_binding,
                     &session.shell_id,
                     seq,
@@ -2315,9 +2477,11 @@ mod tests {
 
     // Valid DER GSS-API SPNEGO client NegTokenInit (mechTypes=[KRB5_OID]).
     const VALID_CLIENT_SPNEGO_HDR: &str = "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=";
-    // Valid DER SPNEGO NegTokenResp accept-completed carrying a non-empty responseToken [2]:
-    // 0xA1 0x0E 0x30 0x0C 0xA0 0x03 0x0A 0x01 0x00 0xA2 0x05 0x04 0x03 0x6F 0x01 0x00.
-    const VALID_SERVER_SPNEGO_COMPLETE: &str = "Negotiate oQ4wDKADCgEAogUEA28BAA==";
+    // Valid DER SPNEGO NegTokenResp accept-completed carrying a GSS-API Kerberos 5 AP-REP token:
+    // 0xA1 0x1D 0x30 0x1B 0xA0 0x03 0x0A 0x01 0x00 0xA2 0x14 0x04 0x12
+    //   0x60 0x10 0x06 0x09 <KRB5 OID> 0x02 0x00 0x6F 0x01 0x00.
+    const VALID_SERVER_SPNEGO_COMPLETE: &str =
+        "Negotiate oR0wG6ADCgEAohQEEmAQBgkqhkiG9xIBAgICAG8BAA==";
     // Valid DER SPNEGO NegTokenResp accept-completed without responseToken (valid only on
     // subsequent completion rounds after an earlier server reply, rejected on first HTTP 200):
     // 0xA1 0x07 0x30 0x05 0xA0 0x03 0x0A 0x01 0x00.
@@ -2453,7 +2617,7 @@ mod tests {
     fn wrap_soap(body_inner: &str) -> String {
         format!(
             "<s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:f=\"{FAULT_NS}\">\
-<s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
+<s:Header><a:Action>__RESPONSE_ACTION__</a:Action><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
 <s:Body>{body_inner}</s:Body></s:Envelope>"
         )
     }
@@ -3182,7 +3346,7 @@ mod tests {
             _conn: &mut Self::Connection,
             request: &HttpSoapRequest,
             deadline: Instant,
-        ) -> Result<Vec<u8>, WinRmError> {
+        ) -> Result<SecretVec, WinRmError> {
             self.seen_deadlines.push(deadline);
             let raw = request.as_bytes();
             let sep = raw
@@ -3205,11 +3369,14 @@ mod tests {
                 self.seen_envelopes.push(s.to_owned());
             }
             let doc = parse_document(soap_xml)?;
-            let mid = doc
-                .root
-                .child_by_local("Header")
+            let header = doc.root.child_by_local("Header");
+            let mid = header
                 .and_then(|h| h.child_by_local("MessageID"))
                 .map(|m| m.text.clone())
+                .unwrap_or_default();
+            let req_action = header
+                .and_then(|h| h.child_by_local("Action"))
+                .map(|a| a.text.clone())
                 .unwrap_or_default();
             self.seen_message_ids.push(mid.clone());
             if let Some((clock, steps)) = &mut self.advance_clock_on_post
@@ -3228,9 +3395,18 @@ mod tests {
             if let Some(rsep) = resp.windows(4).position(|w| w == b"\r\n\r\n")
                 && let Ok(rhead) = std::str::from_utf8(&resp[..rsep])
                 && let Ok(rbody) = std::str::from_utf8(&resp[rsep + 4..])
-                && rbody.contains("__RELATES_TO__")
+                && (rbody.contains("__RELATES_TO__") || rbody.contains("__RESPONSE_ACTION__"))
             {
-                let replaced_body = rbody.replace("__RELATES_TO__", &mid);
+                let resp_action = if rbody.contains("<s:Fault>") {
+                    String::from("http://schemas.dmtf.org/wbem/wsman/1/wsman/fault")
+                } else if !req_action.is_empty() {
+                    format!("{req_action}Response")
+                } else {
+                    String::from("http://schemas.xmlsoap.org/ws/2004/09/transfer/DeleteResponse")
+                };
+                let replaced_body = rbody
+                    .replace("__RELATES_TO__", &mid)
+                    .replace("__RESPONSE_ACTION__", &resp_action);
                 let mut rebuilt_head = String::new();
                 for (i, line) in rhead.split("\r\n").enumerate() {
                     if i > 0 {
@@ -3245,9 +3421,9 @@ mod tests {
                 let mut out = rebuilt_head.into_bytes();
                 out.extend_from_slice(b"\r\n\r\n");
                 out.extend_from_slice(replaced_body.as_bytes());
-                return Ok(out);
+                return Ok(SecretVec::new(out));
             }
-            Ok(resp)
+            Ok(SecretVec::new(resp))
         }
 
         fn close(&mut self, _conn: Self::Connection) {
@@ -3259,6 +3435,7 @@ mod tests {
         challenge_rounds: usize,
         subsequent_calls: usize,
         return_none_on_step: bool,
+        fail_mutual_auth: bool,
         mutual_auth_tokens: Vec<Option<Vec<u8>>>,
     }
 
@@ -3268,6 +3445,7 @@ mod tests {
                 challenge_rounds: 0,
                 subsequent_calls: 0,
                 return_none_on_step: false,
+                fail_mutual_auth: false,
                 mutual_auth_tokens: Vec::new(),
             }
         }
@@ -3326,6 +3504,9 @@ mod tests {
         ) -> Result<(), WinRmError> {
             self.mutual_auth_tokens
                 .push(server_negotiate_token.map(<[u8]>::to_vec));
+            if self.fail_mutual_auth {
+                return Err(WinRmError::AuthFailed("stub mutual auth rejected"));
+            }
             Ok(())
         }
     }
@@ -4400,21 +4581,33 @@ mod tests {
             soap_ok_resp(wrap_soap(&format!(
                 "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_o}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_o}</rsp:Stream></rsp:ReceiveResponse>"
             ))),
+            soap_ok_resp(wrap_soap("")),
         ];
         engine_overrun_open.transport.advance_clock_on_post = Some((
             Rc::clone(&clock_overrun_open),
-            vec![Duration::ZERO, Duration::from_secs(10)],
+            vec![Duration::ZERO, Duration::from_secs(10), Duration::ZERO],
         ));
         assert!(matches!(
             engine_overrun_open.acquire(&appraisal, &cred),
             Err(ExecutionError::Connector(_))
         ));
-        assert_eq!(engine_overrun_open.transport.seen_deadlines.len(), 2);
+        // Because the HTTP 200 Receive completed cleanly on the wire, the connection remains
+        // usable for best-effort Delete cleanup, leaving zero orphaned shells.
+        assert_eq!(engine_overrun_open.transport.seen_deadlines.len(), 3);
+        assert!(
+            engine_overrun_open
+                .transport
+                .seen_envelopes
+                .iter()
+                .any(|e| e.contains("transfer/Delete"))
+        );
+        assert!(engine_overrun_open.orphaned_shells().is_empty());
         assert_eq!(engine_overrun_open.transport_adapter().close_calls, 1);
 
         // Case 3: Post-call overrun during Command or pipeline Receive returns ConnectionLost
-        // (uncertain post-dispatch execution outcome), skips Signal/Delete on the timed-out
-        // connection, closes once, and poisons the session against further pipeline execution.
+        // (uncertain post-dispatch execution outcome), sends best-effort Signal(Terminate) +
+        // Delete on the still-synchronized HTTP connection, closes once, leaves zero orphaned
+        // shells when cleanup succeeds, and poisons the session against further pipeline execution.
         let run_overrun_case = |advance_after_cmd: Duration,
                                 recv_resp: Vec<u8>,
                                 advance_after_recv: Duration,
@@ -4468,6 +4661,11 @@ mod tests {
                 responses.push(recv_resp);
                 advances.push(advance_after_recv);
             }
+            // Supply clean SignalResponse and DeleteResponse for post-overrun teardown.
+            responses.push(soap_ok_resp(wrap_soap("<rsp:SignalResponse/>")));
+            responses.push(soap_ok_resp(wrap_soap("")));
+            advances.push(Duration::ZERO);
+            advances.push(Duration::ZERO);
             eng.transport.responses = responses;
             eng.transport.advance_clock_on_post = Some((Rc::clone(&clk), advances));
 
@@ -4479,11 +4677,18 @@ mod tests {
             assert!(sess_c.is_poisoned());
             assert_eq!(sess_c.pool_state(), RunspacePoolState::Closed);
             assert!(
-                !eng.transport
+                eng.transport
                     .seen_envelopes
                     .iter()
-                    .any(|e| e.contains("windows/shell/Signal") || e.contains("transfer/Delete"))
+                    .any(|e| e.contains("windows/shell/Signal"))
             );
+            assert!(
+                eng.transport
+                    .seen_envelopes
+                    .iter()
+                    .any(|e| e.contains("transfer/Delete"))
+            );
+            assert!(eng.orphaned_shells().is_empty());
             assert_eq!(eng.transport_adapter().close_calls, 1);
             let before_retry = eng.transport.seen_envelopes.len();
             assert!(eng.execute_step(&mut sess_c, &step_input).is_err());
@@ -4519,7 +4724,8 @@ mod tests {
             false,
         )?;
 
-        // Case 4: Stalled Create exchange exceeding operation_timeout_secs + grace fails closed.
+        // Case 4: Stalled Create exchange exceeding operation_timeout_secs + grace fails closed,
+        // and recovers the mutually-authenticated ShellId into the orphan ledger when present.
         let clock_overrun_create = Rc::new(Cell::new(Instant::now()));
         let mut engine_overrun_create = WinRmConnector::with_clock(
             make_cfg()?,
@@ -4541,9 +4747,47 @@ mod tests {
             Err(ExecutionError::Connector(_))
         ));
         assert_eq!(engine_overrun_create.orphaned_shells().len(), 1);
-        assert_eq!(engine_overrun_create.orphaned_shells()[0].shell_id, None);
+        assert_eq!(
+            engine_overrun_create.orphaned_shells()[0].shell_id,
+            Some(String::from("shell-overrun-create"))
+        );
         assert_eq!(
             engine_overrun_create.orphaned_shells()[0].reason,
+            "create_exchange_failed_after_transmission"
+        );
+
+        // Case 4b: Stalled Create HTTP 200 WITHOUT valid server mutual auth must NOT trust or
+        // record the unauthenticated ShellId in the orphan ledger.
+        let clock_overrun_unauth = Rc::new(Cell::new(Instant::now()));
+        let mut engine_overrun_unauth = WinRmConnector::with_clock(
+            make_cfg()?,
+            StubTransport::new(
+                vec![http_raw_resp(
+                    200,
+                    None,
+                    Some("application/soap+xml;charset=UTF-8"),
+                    wrap_soap(
+                        "<rsp:Shell><rsp:ShellId>shell-unauthenticated</rsp:ShellId></rsp:Shell>",
+                    )
+                    .as_bytes(),
+                )],
+                pin,
+            ),
+            StubAuth::new(),
+            FakeClock::new(Rc::clone(&clock_overrun_unauth)),
+        )?;
+        engine_overrun_unauth.transport.advance_clock_on_post = Some((
+            Rc::clone(&clock_overrun_unauth),
+            vec![Duration::from_secs(45) + EXCHANGE_RESPONSE_GRACE],
+        ));
+        assert!(matches!(
+            engine_overrun_unauth.acquire(&appraisal, &cred),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert_eq!(engine_overrun_unauth.orphaned_shells().len(), 1);
+        assert_eq!(engine_overrun_unauth.orphaned_shells()[0].shell_id, None);
+        assert_eq!(
+            engine_overrun_unauth.orphaned_shells()[0].reason,
             "create_exchange_failed_after_transmission"
         );
         Ok(())
@@ -5717,7 +5961,8 @@ mod tests {
         let resp_no_state_hdr = format!(
             "Negotiate {}",
             crate::wsman::encode_base64_strict(&[
-                0xA1, 0x08, 0x30, 0x06, 0xA2, 0x04, 0x04, 0x02, 0xDE, 0xAD,
+                0xA1, 24, 0x30, 22, 0xA2, 20, 0x04, 18, 0x60, 16, 0x06, 0x09, 0x2A, 0x86, 0x48,
+                0x86, 0xF7, 0x12, 0x01, 0x02, 0x02, 0x02, 0x00, 0x6F, 0x01, 0x00,
             ])
         );
         for bad_first_401 in [
@@ -6692,7 +6937,8 @@ mod tests {
         assert_eq!(eng.transport.seen_envelopes.len(), envelopes_after_acquire);
 
         // Mid-session credential expiry (including uncertainty boundary) fails closed pre-dispatch
-        // with AuthDenied without dispatching a WS-Man Command.
+        // with AuthDenied without dispatching a WS-Man Command, and release skips Delete with the
+        // expired credential and records the orphaned shell instead.
         unix_ok.set(1_700_000_290);
         let matching_input = AgentlessStepInput {
             target_id: String::from("target-win-01"),
@@ -6708,7 +6954,247 @@ mod tests {
         assert!(!sess.is_poisoned());
         assert_eq!(eng.transport.seen_envelopes.len(), envelopes_after_acquire);
         eng.release(sess);
+        assert_eq!(eng.transport.seen_envelopes.len(), envelopes_after_acquire);
+        assert_eq!(eng.orphaned_shells().len(), 1);
+        assert_eq!(
+            eng.orphaned_shells()[0].shell_id,
+            Some(String::from("sh-scope-1"))
+        );
 
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_credential_lifetime_caps_deadlines_and_blocks_post_expiry_rounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let (appraisal, base_cred, plan_digest) =
+            make_appraisal_and_cred_for_step(pin, "step-cred-life")?;
+        let cred = BoundCredential::new(
+            base_cred.tenant_id().clone(),
+            base_cred.operation_id().to_owned(),
+            base_cred.lease_id().to_owned(),
+            plan_digest,
+            base_cred.step_id().to_owned(),
+            base_cred.target_id().to_owned(),
+            1_700_000_000,
+            1_700_000_030,
+            base_cred.material_digest(),
+        )?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let make_cfg = || -> Result<WinRmConnectorConfig, WinRmError> {
+            WinRmConnectorConfig::new(
+                ep.clone(),
+                krb.clone(),
+                JeaEndpointPolicy::default_powershell(),
+                MAX_PSRP_FRAGMENT_BYTES,
+                4,
+                SecretBytes::from_array([0x7B; 32]),
+            )?
+            .with_operation_timeout_secs(60)?
+            .with_receive_wall_budget_secs(120)?
+            .with_clock_uncertainty_secs(10)
+        };
+
+        // 1. Credential deadline caps Create exchange deadline to remaining 10s (expires 30 -
+        //    (now 10 + uncertainty 10) = 10s), and expiry during 401 Negotiate continuation aborts
+        //    before sending a second round.
+        let t0 = Instant::now();
+        let clk_401 = Rc::new(Cell::new(t0));
+        let unix_401 = Rc::new(Cell::new(1_700_000_010));
+        let mut eng_401 = WinRmConnector::with_clock(
+            make_cfg()?,
+            StubTransport::new(
+                vec![http_raw_resp(
+                    401,
+                    Some(VALID_SERVER_SPNEGO_CONTINUE),
+                    None,
+                    &[],
+                )],
+                pin,
+            ),
+            StubAuth::new(),
+            FakeClock::with_unix(Rc::clone(&clk_401), Rc::clone(&unix_401)),
+        )?;
+        eng_401.transport.advance_clock_on_post =
+            Some((Rc::clone(&clk_401), vec![Duration::from_secs(10)]));
+        assert!(matches!(
+            eng_401.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(
+            eng_401.transport.seen_deadlines,
+            vec![t0 + Duration::from_secs(10)]
+        );
+        assert_eq!(eng_401.transport.seen_envelopes.len(), 1);
+        assert_eq!(eng_401.auth_provider().challenge_rounds, 0);
+
+        // 2. Credential expiring during RunspacePool Receive open aborts open, skips Delete with
+        //    the expired credential, and records the opened ShellId in the orphan ledger.
+        let t1 = Instant::now();
+        let clk_open = Rc::new(Cell::new(t1));
+        let unix_open = Rc::new(Cell::new(1_700_000_010));
+        let mut eng_open = WinRmConnector::with_clock(
+            make_cfg()?,
+            StubTransport::new(
+                vec![
+                    soap_ok_resp(wrap_soap(
+                        "<rsp:Shell><rsp:ShellId>shell-cred-exp-open</rsp:ShellId></rsp:Shell>",
+                    )),
+                    operation_timeout_resp(),
+                ],
+                pin,
+            ),
+            StubAuth::new(),
+            FakeClock::with_unix(Rc::clone(&clk_open), Rc::clone(&unix_open)),
+        )?;
+        eng_open.transport.advance_clock_on_post = Some((
+            Rc::clone(&clk_open),
+            vec![Duration::from_secs(2), Duration::from_secs(8)],
+        ));
+        assert!(matches!(
+            eng_open.acquire(&appraisal, &cred),
+            Err(ExecutionError::Connector(_)) | Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(eng_open.transport.seen_envelopes.len(), 2);
+        assert!(
+            !eng_open
+                .transport
+                .seen_envelopes
+                .iter()
+                .any(|e| e.contains("transfer/Delete"))
+        );
+        assert_eq!(eng_open.orphaned_shells().len(), 1);
+        assert_eq!(
+            eng_open.orphaned_shells()[0].shell_id,
+            Some(String::from("shell-cred-exp-open"))
+        );
+
+        // 3. Credential expiring after Command dispatch returns ConnectionLost, skips Signal and
+        //    Delete with the expired credential, poisons the session, and records orphan.
+        let t2 = Instant::now();
+        let clk_pipe = Rc::new(Cell::new(t2));
+        let unix_pipe = Rc::new(Cell::new(1_700_000_010));
+        let mut eng_pipe = WinRmConnector::with_clock(
+            make_cfg()?,
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+            FakeClock::with_unix(Rc::clone(&clk_pipe), Rc::clone(&unix_pipe)),
+        )?;
+        let rpid_p = eng_pipe.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid_p = eng_pipe.derive_guid(b"munio-psrp-pid", 1, 3)?;
+        let cmd_id_p = format_dotnet_guid_upper(&pid_p);
+        let cap_p = encode_server_psrp_b64(
+            1,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                [0u8; 16],
+                [0u8; 16],
+                String::from("<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>"),
+            )?,
+        )?;
+        let open_p = encode_server_psrp_b64(
+            2,
+            &PsrpMessage::new(
+                crate::psrp::PSRP_DESTINATION_CLIENT,
+                crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid_p,
+                [0u8; 16],
+                String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            )?,
+        )?;
+        eng_pipe.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>shell-cred-exp-pipe</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_p}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_p}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cmd_id_p}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
+        ];
+        eng_pipe.transport.advance_clock_on_post = Some((
+            Rc::clone(&clk_pipe),
+            vec![Duration::ZERO, Duration::ZERO, Duration::from_secs(10)],
+        ));
+        let mut sess_p = eng_pipe.acquire(&appraisal, &cred)?;
+        let step_input = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-cred-life"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+        assert_eq!(
+            eng_pipe.execute_step(&mut sess_p, &step_input)?,
+            ConnectorStepResult::ConnectionLost
+        );
+        assert!(sess_p.is_poisoned());
+        assert_eq!(eng_pipe.transport.seen_envelopes.len(), 3);
+        assert_eq!(eng_pipe.auth_provider().subsequent_calls, 2);
+        assert!(
+            !eng_pipe
+                .transport
+                .seen_envelopes
+                .iter()
+                .any(|e| e.contains("windows/shell/Signal") || e.contains("transfer/Delete"))
+        );
+        assert_eq!(eng_pipe.orphaned_shells().len(), 1);
+        assert_eq!(
+            eng_pipe.orphaned_shells()[0].shell_id,
+            Some(String::from("shell-cred-exp-pipe"))
+        );
+
+        // 4. Post-expiry HTTP 200 Create response recovers ShellId into the orphan ledger ONLY
+        //    when both the first-reply SPNEGO token rules and provider mutual-auth verification
+        //    succeed.
+        let ok_body_rec =
+            wrap_soap("<rsp:Shell><rsp:ShellId>shell-post-exp-rec</rsp:ShellId></rsp:Shell>");
+        for (hdr, fail_ma, expected_shell) in [
+            (
+                VALID_SERVER_SPNEGO_COMPLETE,
+                false,
+                Some(String::from("shell-post-exp-rec")),
+            ),
+            (VALID_SERVER_SPNEGO_COMPLETE_NO_TOKEN, false, None),
+            (VALID_SERVER_SPNEGO_COMPLETE, true, None),
+        ] {
+            let t3 = Instant::now();
+            let clk_rec = Rc::new(Cell::new(t3));
+            let unix_rec = Rc::new(Cell::new(1_700_000_010));
+            let mut auth_rec = StubAuth::new();
+            auth_rec.fail_mutual_auth = fail_ma;
+            let mut eng_rec = WinRmConnector::with_clock(
+                make_cfg()?,
+                StubTransport::new(
+                    vec![http_raw_resp(
+                        200,
+                        Some(hdr),
+                        Some("application/soap+xml;charset=UTF-8"),
+                        ok_body_rec.as_bytes(),
+                    )],
+                    pin,
+                ),
+                auth_rec,
+                FakeClock::with_unix(Rc::clone(&clk_rec), Rc::clone(&unix_rec)),
+            )?;
+            eng_rec.transport.advance_clock_on_post =
+                Some((Rc::clone(&clk_rec), vec![Duration::from_secs(10)]));
+            assert!(matches!(
+                eng_rec.acquire(&appraisal, &cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+            assert_eq!(eng_rec.orphaned_shells().len(), 1);
+            assert_eq!(eng_rec.orphaned_shells()[0].shell_id, expected_shell);
+        }
         Ok(())
     }
 }

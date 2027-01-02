@@ -16,12 +16,12 @@ use munio_connector_winrm::{
     PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_ERROR_RECORD, PSRP_MSG_INFORMATION_RECORD,
     PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_RUNSPACEPOOL_STATE,
     PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_WARNING_RECORD, PsrpFragmenter, PsrpMessage,
-    PsrpReassembler, RunspacePoolState, SecretBytes, ServerCertBindingMaterial, TlsChannelBinding,
-    WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WinRmAuthMechanism, WinRmAuthProvider, WinRmConnector,
-    WinRmConnectorConfig, WinRmEndpoint, WinRmError, WinRmTlsPolicy, WinRmTransport,
-    WinRmTransportObservation, XmlElement, decode_base64_strict, decode_fragment_stream,
-    decode_http_soap_response, encode_base64_strict, encode_http_soap_request, encode_psrp_string,
-    parse_document,
+    PsrpReassembler, RunspacePoolState, SecretBytes, SecretVec, ServerCertBindingMaterial,
+    TlsChannelBinding, WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WinRmAuthMechanism, WinRmAuthProvider,
+    WinRmConnector, WinRmConnectorConfig, WinRmEndpoint, WinRmError, WinRmTlsPolicy,
+    WinRmTransport, WinRmTransportObservation, XmlElement, decode_base64_strict,
+    decode_fragment_stream, decode_http_soap_response, encode_base64_strict,
+    encode_http_soap_request, encode_psrp_string, parse_document,
 };
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
@@ -48,9 +48,20 @@ const ACTION_COMMAND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/
 const ACTION_SEND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Send";
 const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive";
 const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
+const ACTION_CREATE_RESP: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/CreateResponse";
+const ACTION_DELETE_RESP: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/DeleteResponse";
+const ACTION_COMMAND_RESP: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandResponse";
+const ACTION_SEND_RESP: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/SendResponse";
+const ACTION_RECEIVE_RESP: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/ReceiveResponse";
+const ACTION_SIGNAL_RESP: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/SignalResponse";
+const ACTION_FAULT: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault";
 
 const CLIENT_SPNEGO_TOKEN_HDR: &str = "Negotiate YBsGBisGAQUFAqARMA+gDTALBgkqhkiG9xIBAgI=";
-const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oQ4wDKADCgEAogUEA28BAA==";
+const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oR0wG6ADCgEAohQEEmAQBgkqhkiG9xIBAgICAG8BAA==";
 const SERVER_SPNEGO_CONTINUE_HDR: &str = "Negotiate oQcwBaADCgEB";
 
 fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
@@ -544,11 +555,11 @@ impl MockWinRmServer {
         Ok(())
     }
 
-    fn make_response_envelope(relates_to: &str, body_inner: &str) -> Vec<u8> {
+    fn make_response_envelope(relates_to: &str, action_uri: &str, body_inner: &str) -> Vec<u8> {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{ADDRESSING_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{SHELL_NS}\" xmlns:p=\"{PSRP_NS}\" xmlns:f=\"{FAULT_NS}\">\
-<s:Header><a:RelatesTo>{relates_to}</a:RelatesTo></s:Header>\
+<s:Header><a:Action>{action_uri}</a:Action><a:RelatesTo>{relates_to}</a:RelatesTo></s:Header>\
 <s:Body>{body_inner}</s:Body>\
 </s:Envelope>"
         )
@@ -581,7 +592,7 @@ impl WinRmTransport for MockWinRmServer {
         conn: &mut Self::Connection,
         request: &HttpSoapRequest,
         _deadline: Instant,
-    ) -> Result<Vec<u8>, WinRmError> {
+    ) -> Result<SecretVec, WinRmError> {
         if conn.closed || conn.id == 0 {
             return Err(WinRmError::ConnectionLost("connection already closed"));
         }
@@ -632,12 +643,12 @@ impl WinRmTransport for MockWinRmServer {
 
         if action == ACTION_CREATE && self.inject_401_negotiate_once {
             self.inject_401_negotiate_once = false;
-            return Ok(http_raw_resp(
+            return Ok(SecretVec::new(http_raw_resp(
                 401,
                 Some(SERVER_SPNEGO_CONTINUE_HDR),
                 None,
                 &[],
-            ));
+            )));
         }
 
         if action == ACTION_RECEIVE && self.inject_receive_timeout_once {
@@ -649,12 +660,12 @@ impl WinRmTransport for MockWinRmServer {
 <s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\" Machine=\"win01.corp.example\"/></s:Detail>\
 </s:Fault>"
             );
-            return Ok(http_raw_resp(
+            return Ok(SecretVec::new(http_raw_resp(
                 500,
                 None,
                 Some("application/soap+xml;charset=UTF-8"),
-                &Self::make_response_envelope(&message_id, &fault_body),
-            ));
+                &Self::make_response_envelope(&message_id, ACTION_FAULT, &fault_body),
+            )));
         }
 
         let applies = self.fail_on_action.is_none_or(|target| target == action);
@@ -669,20 +680,20 @@ impl WinRmTransport for MockWinRmServer {
                     } else {
                         Some(SERVER_SPNEGO_COMPLETE_HDR)
                     };
-                    return Ok(http_raw_resp(
+                    return Ok(SecretVec::new(http_raw_resp(
                         *code,
                         wa,
                         Some("application/soap+xml;charset=UTF-8"),
                         raw,
-                    ));
+                    )));
                 }
                 ScriptedReply::RawXml(raw) => {
-                    return Ok(http_raw_resp(
+                    return Ok(SecretVec::new(http_raw_resp(
                         200,
                         Some(SERVER_SPNEGO_COMPLETE_HDR),
                         Some("application/soap+xml;charset=UTF-8"),
                         raw,
-                    ));
+                    )));
                 }
                 _ => {}
             }
@@ -755,12 +766,12 @@ impl WinRmTransport for MockWinRmServer {
                         self.active_shell_id
                     )
                 };
-                Ok(http_raw_resp(
+                Ok(SecretVec::new(http_raw_resp(
                     200,
                     www_auth,
                     Some("application/soap+xml;charset=UTF-8"),
-                    &Self::make_response_envelope(&relates, &body_inner),
-                ))
+                    &Self::make_response_envelope(&relates, ACTION_CREATE_RESP, &body_inner),
+                )))
             }
             ACTION_COMMAND => {
                 self.command_calls += 1;
@@ -803,12 +814,12 @@ impl WinRmTransport for MockWinRmServer {
                     "<rsp:CommandResponse><rsp:CommandId>{}</rsp:CommandId></rsp:CommandResponse>",
                     self.active_command_id
                 );
-                Ok(http_raw_resp(
+                Ok(SecretVec::new(http_raw_resp(
                     200,
                     www_auth,
                     Some("application/soap+xml;charset=UTF-8"),
-                    &Self::make_response_envelope(&relates, &body_inner),
-                ))
+                    &Self::make_response_envelope(&relates, ACTION_COMMAND_RESP, &body_inner),
+                )))
             }
             ACTION_SEND => {
                 self.send_calls += 1;
@@ -864,12 +875,16 @@ impl WinRmTransport for MockWinRmServer {
                     }
                     self.pending_command_reasm = Some((expected_cid, reasm));
                 }
-                Ok(http_raw_resp(
+                Ok(SecretVec::new(http_raw_resp(
                     200,
                     www_auth,
                     Some("application/soap+xml;charset=UTF-8"),
-                    &Self::make_response_envelope(&relates, "<rsp:SendResponse/>"),
-                ))
+                    &Self::make_response_envelope(
+                        &relates,
+                        ACTION_SEND_RESP,
+                        "<rsp:SendResponse/>",
+                    ),
+                )))
             }
             ACTION_RECEIVE => {
                 if self.pending_command_reasm.is_some() {
@@ -923,30 +938,34 @@ impl WinRmTransport for MockWinRmServer {
                 };
                 let body_inner =
                     format!("<rsp:ReceiveResponse>{stream_xml}{state_xml}</rsp:ReceiveResponse>");
-                Ok(http_raw_resp(
+                Ok(SecretVec::new(http_raw_resp(
                     200,
                     www_auth,
                     Some("application/soap+xml;charset=UTF-8"),
-                    &Self::make_response_envelope(&relates, &body_inner),
-                ))
+                    &Self::make_response_envelope(&relates, ACTION_RECEIVE_RESP, &body_inner),
+                )))
             }
             ACTION_SIGNAL => {
                 self.signal_calls += 1;
-                Ok(http_raw_resp(
+                Ok(SecretVec::new(http_raw_resp(
                     200,
                     www_auth,
                     Some("application/soap+xml;charset=UTF-8"),
-                    &Self::make_response_envelope(&relates, "<rsp:SignalResponse/>"),
-                ))
+                    &Self::make_response_envelope(
+                        &relates,
+                        ACTION_SIGNAL_RESP,
+                        "<rsp:SignalResponse/>",
+                    ),
+                )))
             }
             ACTION_DELETE => {
                 self.delete_calls += 1;
-                Ok(http_raw_resp(
+                Ok(SecretVec::new(http_raw_resp(
                     200,
                     www_auth,
                     Some("application/soap+xml;charset=UTF-8"),
-                    &Self::make_response_envelope(&relates, ""),
-                ))
+                    &Self::make_response_envelope(&relates, ACTION_DELETE_RESP, ""),
+                )))
             }
             _ => Err(WinRmError::WsMan("unexpected WS-Man action in mock server")),
         }

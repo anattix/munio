@@ -21,8 +21,8 @@ use munio_contracts::digest::Sha512Digest;
 use munio_crypto::digest::{try_sha256, try_sha384, try_sha512};
 use munio_custody::secret::SecretVec;
 use munio_execution::{
-    ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS, ConnectorTransport, NegotiatedTransportProperties,
-    TlsVersion, TransportAppraisalInput, VerifiedTransportAppraisal,
+    ADMITTED_CNSA2_TLS13_GROUP, ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS, ConnectorTransport,
+    NegotiatedTransportProperties, TlsVersion, TransportAppraisalInput, VerifiedTransportAppraisal,
 };
 
 use crate::auth::{AuthHeader, ClientCertBinding};
@@ -446,6 +446,11 @@ fn parse_rsassa_pss_signature_hash(
             ));
         }
         hash_alg = parse_hash_alg_identifier(alg_val)?;
+        if hash_alg == ServerCertSignatureHash::Sha1 {
+            return Err(WinRmError::Validation(
+                "non-canonical explicit DEFAULT SHA-1 hashAlgorithm in RSASSA-PSS-params",
+            ));
+        }
     }
 
     if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_1) {
@@ -471,6 +476,11 @@ fn parse_rsassa_pss_signature_hash(
             ));
         }
         let mgf_hash = parse_hash_alg_identifier(mgf_hash_seq)?;
+        if mgf_hash == ServerCertSignatureHash::Sha1 {
+            return Err(WinRmError::Validation(
+                "non-canonical explicit DEFAULT MGF1-SHA1 maskGenAlgorithm in RSASSA-PSS-params",
+            ));
+        }
         if mgf_hash != hash_alg {
             return Err(WinRmError::Validation(
                 "RSASSA-PSS MGF1 hash algorithm does not match hashAlgorithm",
@@ -492,17 +502,17 @@ fn parse_rsassa_pss_signature_hash(
             ));
         }
         verify_canonical_non_negative_der_int(salt_val)?;
+        if salt_val == [0x14] {
+            return Err(WinRmError::Validation(
+                "non-canonical explicit DEFAULT saltLength (20) in RSASSA-PSS-params",
+            ));
+        }
     }
 
     if c.peek_tag() == Some(DER_TAG_CTX_EXPLICIT_3) {
-        let (_, explicit) = c.read_expected(DER_TAG_CTX_EXPLICIT_3)?;
-        let mut inner = DerCursor::new(explicit);
-        let (_, trailer_val) = inner.read_expected(DER_TAG_INTEGER)?;
-        if !inner.is_empty() || trailer_val != [0x01] {
-            return Err(WinRmError::Validation(
-                "unsupported RSASSA-PSS trailerField (must be 1)",
-            ));
-        }
+        return Err(WinRmError::Validation(
+            "RSASSA-PSS trailerField must be omitted (DEFAULT 1 is the only supported value)",
+        ));
     }
 
     if !c.is_empty() {
@@ -710,7 +720,8 @@ impl TlsChannelBinding {
     }
 }
 
-/// Admitted TLS 1.2 cipher suites when a quorum-verified transport exception authorizes TLS 1.2.
+/// Admitted TLS 1.2 cipher suites when a quorum-verified transport exception authorizes TLS 1.2
+/// under the hybrid defense-in-depth crypto profile.
 ///
 /// Restricts legacy TLS 1.2 fallback strictly to forward-secret ECDHE key exchange paired with
 /// authenticated encryption (AES-GCM or ChaCha20-Poly1305).
@@ -722,6 +733,15 @@ pub const ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES: &[&str] = &[
     "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
     "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
 ];
+
+/// Admitted TLS 1.2 ECDHE cipher suites when a quorum-verified transport exception authorizes
+/// TLS 1.2 under a CNSA-aligned crypto profile (RFC 9151 §6 ECDHE AES-256-GCM-SHA384 suites).
+pub const ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES: &[&str] = &[
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+];
+
+const CNSA2_ADMITTED_TLS_GROUPS: &[&str] = &[ADMITTED_CNSA2_TLS13_GROUP, "secp384r1"];
 
 fn strip_ip_brackets(host: &str) -> &str {
     host.strip_prefix('[')
@@ -814,7 +834,25 @@ pub struct WinRmTlsPolicy {
     endpoint: WinRmEndpoint,
     admitted_tls_groups: Vec<&'static str>,
     allow_tls12_exception: bool,
+    admitted_tls12_cipher_suites: &'static [&'static str],
     pinned_server_cert_sha512: Option<Sha512Digest>,
+}
+
+fn select_tls12_exception_cipher_suites(
+    allow_tls12_exception: bool,
+    admitted_tls_groups: &[&str],
+) -> &'static [&'static str] {
+    if !allow_tls12_exception {
+        return &[];
+    }
+    if admitted_tls_groups
+        .iter()
+        .all(|group| CNSA2_ADMITTED_TLS_GROUPS.contains(group))
+    {
+        ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES
+    } else {
+        ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES
+    }
 }
 
 impl WinRmTlsPolicy {
@@ -845,10 +883,16 @@ impl WinRmTlsPolicy {
                 "verified transport appraisal carries no admitted TLS groups",
             ));
         }
+        let allow_tls12_exception = appraisal.exception_applied();
+        let admitted_tls12_cipher_suites = select_tls12_exception_cipher_suites(
+            allow_tls12_exception,
+            appraisal.admitted_tls_groups(),
+        );
         Ok(Self {
             endpoint: endpoint.clone(),
             admitted_tls_groups: appraisal.admitted_tls_groups().to_vec(),
-            allow_tls12_exception: appraisal.exception_applied(),
+            allow_tls12_exception,
+            admitted_tls12_cipher_suites,
             pinned_server_cert_sha512: appraisal.pinned_host_identity(),
         })
     }
@@ -869,6 +913,17 @@ impl WinRmTlsPolicy {
     #[must_use]
     pub const fn allow_tls12_exception(&self) -> bool {
         self.allow_tls12_exception
+    }
+
+    /// Concrete TLS 1.2 cipher suites admitted for the handshake under the active crypto profile.
+    ///
+    /// Empty when [`Self::allow_tls12_exception`] is `false`. Under a CNSA-aligned exception
+    /// profile, restricted to [`ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES`] (AES-256-GCM-SHA384
+    /// ECDHE suites); under hybrid defense-in-depth, equals
+    /// [`ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES`].
+    #[must_use]
+    pub const fn admitted_tls12_cipher_suites(&self) -> &'static [&'static str] {
+        self.admitted_tls12_cipher_suites
     }
 
     /// Optional pinned server certificate SHA-512 digest.
@@ -935,10 +990,10 @@ impl WinRmTlsPolicy {
                 let cipher_admitted = obs
                     .tls12_cipher_suite
                     .as_deref()
-                    .is_some_and(|s| ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES.contains(&s));
+                    .is_some_and(|s| self.admitted_tls12_cipher_suites.contains(&s));
                 if !cipher_admitted {
                     return Err(WinRmError::TransportFloorRefused(
-                        "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite",
+                        "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite for the active crypto profile",
                     ));
                 }
             }
@@ -1437,7 +1492,14 @@ pub trait WinRmTransport {
 
     /// Send a pre-encoded, zeroizing HTTP/1.1 SOAP 1.2 `POST` `request` over `conn`, enforcing
     /// the mandatory finite wall-clock `deadline`, and return the raw bounded HTTP/1.1 response
-    /// bytes (which the core always decodes and validates via [`decode_http_soap_response`]).
+    /// bytes in a bounded, preallocated [`SecretVec`] (which the core always decodes and validates
+    /// via [`decode_http_soap_response`] and drops immediately so the backing buffer and spare
+    /// capacity are scrubbed).
+    ///
+    /// Adapters must collect inbound response bytes directly into a bounded preallocated
+    /// [`SecretVec`] (for example via [`SecretVec::with_exact_capacity`] and
+    /// [`SecretVec::try_append_with`]) so growing buffers never strand unzeroized copies of
+    /// `WWW-Authenticate` tokens or sensitive SOAP output on the heap.
     ///
     /// # Errors
     ///
@@ -1448,7 +1510,7 @@ pub trait WinRmTransport {
         conn: &mut Self::Connection,
         request: &HttpSoapRequest,
         deadline: Instant,
-    ) -> Result<Vec<u8>, WinRmError>;
+    ) -> Result<SecretVec, WinRmError>;
 
     /// Close the active HTTPS connection cleanly.
     fn close(&mut self, conn: Self::Connection);
@@ -1618,20 +1680,14 @@ pub(crate) mod tests {
                 ServerCertSignatureHash::Sha512,
                 64,
             ),
-            // RSASSA-PSS default empty params -> SHA-1 (RFC 4055) -> SHA-256 RFC 5929 binding.
+            // RSASSA-PSS default empty params -> SHA-1 (RFC 8017 Appendix A.2.3) -> SHA-256 RFC 5929 binding.
             (
                 alg_rsassa_pss(None, None, None, None, None),
                 ServerCertSignatureHash::Sha1,
                 32,
             ),
             (
-                alg_rsassa_pss(
-                    Some(OID_HASH_SHA1),
-                    Some(OID_MGF1),
-                    Some(OID_HASH_SHA1),
-                    Some(&[20]),
-                    Some(&[0x01]),
-                ),
+                alg_rsassa_pss(None, None, None, Some(&[32]), None),
                 ServerCertSignatureHash::Sha1,
                 32,
             ),
@@ -1641,7 +1697,7 @@ pub(crate) mod tests {
                     Some(OID_MGF1),
                     Some(OID_HASH_SHA256),
                     Some(&[0x00, 0x80]),
-                    Some(&[0x01]),
+                    None,
                 ),
                 ServerCertSignatureHash::Sha256,
                 32,
@@ -1663,7 +1719,7 @@ pub(crate) mod tests {
                     Some(OID_MGF1),
                     Some(OID_HASH_SHA512),
                     Some(&[64]),
-                    Some(&[0x01]),
+                    None,
                 ),
                 ServerCertSignatureHash::Sha512,
                 64,
@@ -1776,6 +1832,7 @@ pub(crate) mod tests {
         );
 
         // RSASSA-PSS rejections: non-MGF1, MGF1 hash mismatch, negative/empty/non-canonical salt,
+        // explicit ASN.1 DEFAULT components (SHA-1, MGF1-SHA1, saltLength=20, trailerField=1),
         // wrong trailerField, unsupported hash OID, trailing bytes in RSASSA-PSS-params.
         for bad_pss in [
             alg_rsassa_pss(
@@ -1792,6 +1849,24 @@ pub(crate) mod tests {
                 None,
                 None,
             ),
+            alg_rsassa_pss(Some(OID_HASH_SHA1), None, None, None, None), // explicit DEFAULT SHA-1 hash
+            alg_rsassa_pss(None, Some(OID_MGF1), Some(OID_HASH_SHA1), None, None), // explicit DEFAULT MGF1-SHA1
+            alg_rsassa_pss(None, None, None, Some(&[20]), None), // explicit DEFAULT saltLength=20
+            alg_rsassa_pss(
+                Some(OID_HASH_SHA256),
+                Some(OID_MGF1),
+                Some(OID_HASH_SHA256),
+                Some(&[20]),
+                None,
+            ), // explicit DEFAULT saltLength=20 with SHA-256
+            alg_rsassa_pss(None, None, None, None, Some(&[0x01])), // explicit DEFAULT trailerField=1
+            alg_rsassa_pss(
+                Some(OID_HASH_SHA256),
+                Some(OID_MGF1),
+                Some(OID_HASH_SHA256),
+                Some(&[32]),
+                Some(&[0x01]),
+            ), // explicit DEFAULT trailerField=1 with SHA-256
             alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, Some(&[]), None), // empty salt
             alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, Some(&[0x80]), None), // negative salt
             alg_rsassa_pss(Some(OID_HASH_SHA256), None, None, Some(&[0x00, 0x01]), None), // non-canonical salt
@@ -2011,6 +2086,7 @@ pub(crate) mod tests {
         let policy = WinRmTlsPolicy::from_appraisal(&appraisal, &ep)?;
         assert_eq!(policy.endpoint(), &ep);
         assert!(!policy.allow_tls12_exception());
+        assert!(policy.admitted_tls12_cipher_suites().is_empty());
         assert_eq!(policy.pinned_server_cert_sha512(), Some(pin));
         assert!(policy.admitted_tls_groups().contains(&"X25519MLKEM768"));
 
@@ -2177,7 +2253,7 @@ pub(crate) mod tests {
     fn make_spnego_auth_header_of_exact_len(
         total_header_len: usize,
     ) -> Result<AuthHeader, WinRmError> {
-        // "Negotiate " (10 bytes) + base64(canonical RFC 4178 NegTokenResp with responseToken)
+        // "Negotiate " (10 bytes) + base64(canonical RFC 4178 NegTokenResp with GSS-KRB5 AP-REP)
         let b64_len = total_header_len - "Negotiate ".len();
         assert_eq!(b64_len % 4, 0);
         let raw_len = (b64_len / 4) * 3;
@@ -2186,10 +2262,19 @@ pub(crate) mod tests {
         //     0x30 0x82 hi lo (4)
         //       0xA0 0x03 0x0A 0x01 0x00 (5: negState = accept-completed)
         //       0xA2 0x82 hi lo (4)
-        //         0x04 0x82 hi lo (4) + payload (raw_len - 21)
-        let payload_len = raw_len - 21;
+        //         0x04 0x82 hi lo (4)
+        //           0x60 0x82 hi lo (4: GSS InitialContextToken)
+        //             0x06 0x09 0x2A 0x86 0x48 0x86 0xF7 0x12 0x01 0x02 0x02 (11: KRB5 OID)
+        //             0x02 0x00 (2: TOK_ID_KRB_AP_REP)
+        //             0x6F 0x82 hi lo (4: KRB-AP-REP APPLICATION 15) + payload (raw_len - 42)
+        let payload_len = raw_len - 42;
         let payload = vec![0x41u8; payload_len];
-        let octets = der_tlv(0x04, &payload);
+        let mut gss_inner = vec![
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02, 0x02, 0x00,
+        ];
+        gss_inner.extend_from_slice(&der_tlv(0x6F, &payload));
+        let gss_token = der_tlv(0x60, &gss_inner);
+        let octets = der_tlv(0x04, &gss_token);
         let resp_token = der_tlv(0xA2, &octets);
         let mut seq_body = vec![0xA0, 0x03, 0x0A, 0x01, 0x00];
         seq_body.extend_from_slice(&resp_token);
@@ -2388,9 +2473,14 @@ pub(crate) mod tests {
             endpoint: ep.clone(),
             admitted_tls_groups: vec!["X25519MLKEM768", "x25519"],
             allow_tls12_exception: true,
+            admitted_tls12_cipher_suites: ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES,
             pinned_server_cert_sha512: Some(exc_pin),
         };
         assert!(exc_policy.allow_tls12_exception());
+        assert_eq!(
+            exc_policy.admitted_tls12_cipher_suites(),
+            ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES
+        );
         let tls12_obs = WinRmTransportObservation {
             tls_version: TlsVersion::Tls12,
             tls_named_group: String::from("x25519"),
@@ -2436,7 +2526,62 @@ pub(crate) mod tests {
             assert_eq!(
                 exc_policy.verify_observation(&bad_tls12, None),
                 Err(WinRmError::TransportFloorRefused(
-                    "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite"
+                    "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite for the active crypto profile"
+                ))
+            );
+        }
+        // Under hybrid defense-in-depth exception, AES-128-GCM and ChaCha20 ECDHE suites remain
+        // admitted, whereas under a CNSA-aligned exception policy only ECDHE AES-256-GCM-SHA384
+        // suites are admitted (RFC 9151 §6).
+        for hybrid_suite in [
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        ] {
+            let mut ok_hybrid = tls12_obs.clone();
+            ok_hybrid.tls12_cipher_suite = Some(String::from(hybrid_suite));
+            let _ = exc_policy.verify_observation(&ok_hybrid, None)?;
+        }
+        // Direct helper coverage for TLS 1.2 exception cipher-suite narrowing across all profiles.
+        assert_eq!(
+            select_tls12_exception_cipher_suites(false, &[ADMITTED_CNSA2_TLS13_GROUP, "secp384r1"]),
+            &[] as &[&str]
+        );
+        assert_eq!(
+            select_tls12_exception_cipher_suites(true, &[ADMITTED_CNSA2_TLS13_GROUP, "secp384r1"]),
+            ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES
+        );
+        assert_eq!(
+            select_tls12_exception_cipher_suites(true, &[ADMITTED_CNSA2_TLS13_GROUP, "x25519"]),
+            ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES
+        );
+        let cnsa_exc_policy = WinRmTlsPolicy {
+            endpoint: ep.clone(),
+            admitted_tls_groups: vec![ADMITTED_CNSA2_TLS13_GROUP, "secp384r1"],
+            allow_tls12_exception: true,
+            admitted_tls12_cipher_suites: ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES,
+            pinned_server_cert_sha512: Some(exc_pin),
+        };
+        assert_eq!(
+            cnsa_exc_policy.admitted_tls12_cipher_suites(),
+            ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES
+        );
+        let mut cnsa_obs = tls12_obs.clone();
+        cnsa_obs.tls_named_group = String::from("secp384r1");
+        for ok_cnsa_suite in ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES {
+            cnsa_obs.tls12_cipher_suite = Some(String::from(*ok_cnsa_suite));
+            let _ = cnsa_exc_policy.verify_observation(&cnsa_obs, None)?;
+        }
+        for rejected_cnsa_suite in [
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        ] {
+            cnsa_obs.tls12_cipher_suite = Some(String::from(rejected_cnsa_suite));
+            assert_eq!(
+                cnsa_exc_policy.verify_observation(&cnsa_obs, None),
+                Err(WinRmError::TransportFloorRefused(
+                    "TLS 1.2 exception requires an admitted ECDHE AEAD cipher suite for the active crypto profile"
                 ))
             );
         }
@@ -2731,7 +2876,8 @@ pub(crate) mod tests {
             der_tlv(DER_TAG_SEQUENCE, &alg_inner)
         };
 
-        // Valid PSS with non-zero canonical salt (0x00, 0x80 = 128) and trailerField = 1.
+        // Valid PSS with non-zero canonical salt (0x00, 0x80 = 128) and omitted trailerField
+        // (ASN.1 DER forbids explicitly encoding DEFAULT trailerField = 1).
         let valid_pss_canonical_salt = wrap_pss(
             &[
                 der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
@@ -2743,7 +2889,6 @@ pub(crate) mod tests {
                     DER_TAG_CTX_EXPLICIT_2,
                     &der_tlv(DER_TAG_INTEGER, &[0x00, 0x80]),
                 ),
-                der_tlv(DER_TAG_CTX_EXPLICIT_3, &der_tlv(DER_TAG_INTEGER, &[0x01])),
             ]
             .concat(),
         );
@@ -2755,6 +2900,52 @@ pub(crate) mod tests {
             .signature_hash(),
             ServerCertSignatureHash::Sha256
         );
+
+        // ASN.1 DER X.690 §11.5: explicit encoding of any DEFAULT field in RSASSA-PSS-params
+        // ([0] SHA-1, [1] MGF1-SHA1, [2] saltLength = 20, [3] trailerField = 1) MUST fail closed.
+        let sha1_alg_seq = der_tlv(DER_TAG_SEQUENCE, &der_tlv(DER_TAG_OID, OID_HASH_SHA1));
+        let mgf1_sha1_inner = [der_tlv(DER_TAG_OID, OID_MGF1), sha1_alg_seq.clone()].concat();
+        let explicit_default_hash = wrap_pss(&der_tlv(DER_TAG_CTX_EXPLICIT_0, &sha1_alg_seq));
+        let explicit_default_mgf1 = wrap_pss(&der_tlv(
+            DER_TAG_CTX_EXPLICIT_1,
+            &der_tlv(DER_TAG_SEQUENCE, &mgf1_sha1_inner),
+        ));
+        let explicit_default_salt = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                der_tlv(
+                    DER_TAG_CTX_EXPLICIT_1,
+                    &der_tlv(DER_TAG_SEQUENCE, &mgf1_inner_valid),
+                ),
+                der_tlv(DER_TAG_CTX_EXPLICIT_2, &der_tlv(DER_TAG_INTEGER, &[20])),
+            ]
+            .concat(),
+        );
+        let explicit_default_trailer = wrap_pss(
+            &[
+                der_tlv(DER_TAG_CTX_EXPLICIT_0, &hash_alg_seq),
+                der_tlv(
+                    DER_TAG_CTX_EXPLICIT_1,
+                    &der_tlv(DER_TAG_SEQUENCE, &mgf1_inner_valid),
+                ),
+                der_tlv(DER_TAG_CTX_EXPLICIT_3, &der_tlv(DER_TAG_INTEGER, &[0x01])),
+            ]
+            .concat(),
+        );
+        for non_canonical_default in [
+            explicit_default_hash,
+            explicit_default_mgf1,
+            explicit_default_salt,
+            explicit_default_trailer,
+        ] {
+            assert!(
+                TlsChannelBinding::from_server_cert_der(&build_test_x509_der(
+                    &non_canonical_default,
+                    b"non-der-default"
+                ))
+                .is_err()
+            );
+        }
 
         let trailing_in_ctx0 = wrap_pss(&der_tlv(
             DER_TAG_CTX_EXPLICIT_0,
@@ -2991,13 +3182,20 @@ pub(crate) mod tests {
         let req = encode_http_soap_request(&ep, "/wsman", None, b"<s:Envelope/>")?;
         assert_eq!(req.bytes.capacity(), req.as_bytes().len());
 
-        // RSASSA-PSS with omitted maskGenAlgorithm ([1]) defaults to MGF1-SHA1 per RFC 4055:
-        // SHA-1 hashAlgorithm with omitted MGF1 is valid; SHA-384 with omitted MGF1 fails closed.
-        let pss_sha1_default_mgf =
+        // RSASSA-PSS with all DEFAULT fields omitted (empty SEQUENCE) resolves to SHA-1 + MGF1-SHA1
+        // per RFC 4055, whereas explicitly encoding DEFAULT SHA-1 hashAlgorithm fails DER
+        // canonicality and SHA-384 with omitted MGF1 fails closed on hash/MGF mismatch.
+        assert_eq!(
+            parse_rsassa_pss_signature_hash(&[])?,
+            ServerCertSignatureHash::Sha1
+        );
+        let pss_sha1_explicit_default =
             der_tlv(DER_TAG_CTX_EXPLICIT_0, &alg_rsa_with_null(OID_HASH_SHA1));
         assert_eq!(
-            parse_rsassa_pss_signature_hash(&pss_sha1_default_mgf)?,
-            ServerCertSignatureHash::Sha1
+            parse_rsassa_pss_signature_hash(&pss_sha1_explicit_default),
+            Err(WinRmError::Validation(
+                "non-canonical explicit DEFAULT SHA-1 hashAlgorithm in RSASSA-PSS-params"
+            ))
         );
         let pss_sha384_omitted_mgf =
             der_tlv(DER_TAG_CTX_EXPLICIT_0, &alg_oid_only(OID_HASH_SHA384));

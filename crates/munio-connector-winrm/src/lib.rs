@@ -89,14 +89,14 @@ pub use psrp::{
     PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_VERBOSE_RECORD, PSRP_MSG_WARNING_RECORD, PipelineFsm,
     PipelineInfoRecord, PipelineInfoStream, PipelineState, PsrpFragment, PsrpFragmenter,
     PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState, decode_fragment_stream,
-    decode_psrp_string, decode_psrp_string_lossy, encode_psrp_string,
+    decode_psrp_string, encode_psrp_string,
 };
 pub use transport::{
-    ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES, DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest,
-    MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_COUNT, MAX_SERVER_CERT_DER_BYTES,
-    ServerCertBindingMaterial, ServerCertSignatureHash, TlsChannelBinding, WinRmEndpoint,
-    WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation,
-    decode_http_soap_response, encode_http_soap_request,
+    ADMITTED_TLS12_CNSA_EXCEPTION_CIPHER_SUITES, ADMITTED_TLS12_EXCEPTION_CIPHER_SUITES,
+    DEFAULT_WINRM_HTTPS_PORT, HttpSoapRequest, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
+    MAX_HTTP_HEADER_COUNT, MAX_SERVER_CERT_DER_BYTES, ServerCertBindingMaterial,
+    ServerCertSignatureHash, TlsChannelBinding, WinRmEndpoint, WinRmHttpResponse, WinRmTlsPolicy,
+    WinRmTransport, WinRmTransportObservation, decode_http_soap_response, encode_http_soap_request,
 };
 pub use wsman::{
     Base64Error, CommandState, DEFAULT_PSRP_RESOURCE_URI, DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,

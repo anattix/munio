@@ -52,11 +52,30 @@ const WSMAN_FAULT_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfau
 const WST_NS: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer";
 
 const ACTION_CREATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create";
+const ACTION_CREATE_RESPONSE: &str =
+    "http://schemas.xmlsoap.org/ws/2004/09/transfer/CreateResponse";
 const ACTION_DELETE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete";
+const ACTION_DELETE_RESPONSE: &str =
+    "http://schemas.xmlsoap.org/ws/2004/09/transfer/DeleteResponse";
 const ACTION_COMMAND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Command";
+const ACTION_COMMAND_RESPONSE: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandResponse";
 const ACTION_SEND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Send";
+const ACTION_SEND_RESPONSE: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/SendResponse";
 const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive";
+const ACTION_RECEIVE_RESPONSE: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/ReceiveResponse";
 const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
+const ACTION_SIGNAL_RESPONSE: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/SignalResponse";
+const ACTION_IDENTIFY_RESPONSE: &str =
+    "http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity/IdentifyResponse";
+const ADMITTED_FAULT_ACTIONS: &[&str] = &[
+    "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault",
+    "http://schemas.xmlsoap.org/ws/2004/08/addressing/fault",
+    "http://www.w3.org/2005/08/addressing/soap/fault",
+];
 const SIGNAL_TERMINATE: &str =
     "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate";
 const COMMAND_STATE_DONE: &str =
@@ -760,9 +779,20 @@ const fn is_disallowed_fault_char(ch: char) -> bool {
     )
 }
 
+fn trim_xml_ws(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedSoapAction {
+    FaultOnly,
+    OptionalIdentify,
+    Response(&'static str),
+}
+
 fn truncate_fault_text(raw: &str) -> String {
     let mut out = String::new();
-    for ch in raw.trim().chars() {
+    for ch in trim_xml_ws(raw).chars() {
         if is_disallowed_fault_char(ch) {
             continue;
         }
@@ -775,21 +805,27 @@ fn truncate_fault_text(raw: &str) -> String {
 }
 
 /// Probe a non-200 HTTP SOAP response body for a structured SOAP 1.2 `<s:Fault>` whose
-/// `<a:RelatesTo>` matches `expected_relates_to`.
+/// `<a:RelatesTo>` matches `expected_relates_to` and whose `<a:Action>` matches an admitted
+/// WS-Man / WS-Addressing fault URI.
 ///
-/// Missing or mismatched `RelatesTo` headers fail closed with [`WinRmError::WsMan`] so an
-/// uncorrelated peer fault cannot spoof an idle `OperationTimeout` response.
+/// Missing or mismatched `RelatesTo` or `Action` headers fail closed with [`WinRmError::WsMan`]
+/// so an uncorrelated peer fault cannot spoof an idle `OperationTimeout` response.
 pub(crate) fn parse_soap_fault(
     xml_bytes: &[u8],
     expected_relates_to: &str,
 ) -> Result<(), WinRmError> {
-    let _ = parse_soap_body_and_check_fault(xml_bytes, Some(expected_relates_to))?;
+    let _ = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_relates_to),
+        ExpectedSoapAction::FaultOnly,
+    )?;
     Ok(())
 }
 
 fn parse_soap_body_and_check_fault(
     xml_bytes: &[u8],
     expected_relates_to: Option<&str>,
+    expected_action: ExpectedSoapAction,
 ) -> Result<XmlDocument, WinRmError> {
     if xml_bytes.len() > MAX_WSMAN_ENVELOPE_BYTES {
         return Err(WinRmError::WsMan(
@@ -806,20 +842,16 @@ fn parse_soap_body_and_check_fault(
             "SOAP response root is not SOAP 1.2 Envelope",
         ));
     }
-    for child in &doc.root.children {
-        if !child.has_ns(SOAP_ENV_NS, "Header") && !child.has_ns(SOAP_ENV_NS, "Body") {
-            return Err(WinRmError::WsMan(
-                "SOAP Envelope contains unexpected direct child element",
-            ));
-        }
-    }
-    let headers = doc.root.children_by_ns(SOAP_ENV_NS, "Header");
-    if headers.len() != 1 {
+    if doc.root.children.len() != 2
+        || !doc.root.children[0].has_ns(SOAP_ENV_NS, "Header")
+        || !doc.root.children[1].has_ns(SOAP_ENV_NS, "Body")
+    {
         return Err(WinRmError::WsMan(
-            "SOAP response must contain exactly one Header",
+            "SOAP Envelope must contain exactly one Header followed by one Body",
         ));
     }
-    let header = headers[0];
+    let header = &doc.root.children[0];
+    let body = &doc.root.children[1];
     let relates_list = header.children_by_ns(WSA_NS, "RelatesTo");
     if let Some(expected) = expected_relates_to {
         if relates_list.len() != 1 {
@@ -827,7 +859,7 @@ fn parse_soap_body_and_check_fault(
                 "SOAP response must contain exactly one RelatesTo",
             ));
         }
-        if relates_list[0].strict_simple_text()?.trim() != expected {
+        if trim_xml_ws(relates_list[0].strict_simple_text()?) != expected {
             return Err(WinRmError::WsMan(
                 "SOAP response RelatesTo does not match request MessageID",
             ));
@@ -837,18 +869,27 @@ fn parse_soap_body_and_check_fault(
             "SOAP response contains duplicate RelatesTo headers",
         ));
     }
-    let bodies = doc.root.children_by_ns(SOAP_ENV_NS, "Body");
-    if bodies.len() != 1 {
+    let action_list = header.children_by_ns(WSA_NS, "Action");
+    if action_list.len() > 1 {
         return Err(WinRmError::WsMan(
-            "SOAP response must contain exactly one Body",
+            "SOAP response contains duplicate Action headers",
         ));
     }
-    let body = bodies[0];
+    let action_uri = match action_list.first() {
+        Some(elem) => Some(trim_xml_ws(elem.strict_simple_text()?)),
+        None => None,
+    };
+
     let faults = body.children_by_ns(SOAP_ENV_NS, "Fault");
     if !faults.is_empty() {
         if body.children.len() != 1 {
             return Err(WinRmError::WsMan(
                 "SOAP Body with Fault must contain only a single Fault element",
+            ));
+        }
+        if !action_uri.is_some_and(|uri| ADMITTED_FAULT_ACTIONS.contains(&uri)) {
+            return Err(WinRmError::WsMan(
+                "SOAP Fault response missing or invalid WS-Addressing Action header",
             ));
         }
         let fault = faults[0];
@@ -872,12 +913,31 @@ fn parse_soap_body_and_check_fault(
             .child_by_ns(SOAP_ENV_NS, "Detail")
             .and_then(|d| find_descendant_by_ns(d, WSMAN_FAULT_NS, "WSManFault"))
             .and_then(|wf| wf.attr("Code"))
-            .and_then(|raw| raw.trim().parse::<u32>().ok());
+            .and_then(|raw| trim_xml_ws(raw).parse::<u32>().ok());
         return Err(WinRmError::SoapFault {
             code,
             reason,
             wsman_fault_code,
         });
+    }
+    match expected_action {
+        ExpectedSoapAction::FaultOnly => {}
+        ExpectedSoapAction::OptionalIdentify => {
+            if let Some(uri) = action_uri
+                && uri != ACTION_IDENTIFY_RESPONSE
+            {
+                return Err(WinRmError::WsMan(
+                    "SOAP IdentifyResponse Action header does not match expected URI",
+                ));
+            }
+        }
+        ExpectedSoapAction::Response(expected_uri) => {
+            if action_uri != Some(expected_uri) {
+                return Err(WinRmError::WsMan(
+                    "SOAP response Action header missing or does not match expected operation",
+                ));
+            }
+        }
     }
     Ok(doc)
 }
@@ -925,7 +985,8 @@ fn sole_body_child<'a>(
 ///
 /// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
 pub fn parse_identify_response(xml_bytes: &[u8]) -> Result<WsManIdentifyResponse, WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, None)?;
+    let doc =
+        parse_soap_body_and_check_fault(xml_bytes, None, ExpectedSoapAction::OptionalIdentify)?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -941,18 +1002,18 @@ pub fn parse_identify_response(xml_bytes: &[u8]) -> Result<WsManIdentifyResponse
             .ok_or(WinRmError::WsMan(
                 "IdentifyResponse missing ProtocolVersion",
             ))?;
-    let protocol_version = protocol_version_elem.simple_text()?.trim().to_owned();
+    let protocol_version = trim_xml_ws(protocol_version_elem.simple_text()?).to_owned();
     if protocol_version.is_empty() {
         return Err(WinRmError::WsMan(
             "IdentifyResponse missing ProtocolVersion",
         ));
     }
     let product_vendor = match resp.child_by_ns(WSMAN_ID_NS, "ProductVendor") {
-        Some(e) => e.simple_text()?.trim().to_owned(),
+        Some(e) => trim_xml_ws(e.simple_text()?).to_owned(),
         None => String::new(),
     };
     let product_version = match resp.child_by_ns(WSMAN_ID_NS, "ProductVersion") {
-        Some(e) => e.simple_text()?.trim().to_owned(),
+        Some(e) => trim_xml_ws(e.simple_text()?).to_owned(),
         None => String::new(),
     };
     Ok(WsManIdentifyResponse {
@@ -972,7 +1033,11 @@ pub fn parse_create_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<WsManCreateResponse, WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_message_id),
+        ExpectedSoapAction::Response(ACTION_CREATE_RESPONSE),
+    )?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -1021,7 +1086,7 @@ pub fn parse_create_response(
             ));
         }
         if let Some(sel) = selectors.first() {
-            let sid = sel.strict_simple_text()?.trim().to_owned();
+            let sid = trim_xml_ws(sel.strict_simple_text()?).to_owned();
             validate_wsman_id(&sid, "invalid ShellId in Create response")?;
             shell_ids.push(sid);
         }
@@ -1029,7 +1094,7 @@ pub fn parse_create_response(
 
     if let Some(shell) = shell_elem {
         if let Some(attr_sid) = shell.attr("ShellId") {
-            let sid = attr_sid.trim().to_owned();
+            let sid = trim_xml_ws(attr_sid).to_owned();
             validate_wsman_id(&sid, "invalid ShellId in Create response")?;
             shell_ids.push(sid);
         }
@@ -1040,7 +1105,7 @@ pub fn parse_create_response(
             ));
         }
         if let Some(sid_elem) = sid_children.first() {
-            let sid = sid_elem.strict_simple_text()?.trim().to_owned();
+            let sid = trim_xml_ws(sid_elem.strict_simple_text()?).to_owned();
             validate_wsman_id(&sid, "invalid ShellId in Create response")?;
             shell_ids.push(sid);
         }
@@ -1070,7 +1135,7 @@ pub fn parse_create_response(
     }
 
     let creation_bytes = if let Some(elem) = creation_xml_elem {
-        let trimmed = elem.strict_simple_text()?.trim();
+        let trimmed = trim_xml_ws(elem.strict_simple_text()?);
         if trimmed.is_empty() {
             None
         } else {
@@ -1099,7 +1164,11 @@ pub fn parse_command_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<WsManCommandResponse, WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_message_id),
+        ExpectedSoapAction::Response(ACTION_COMMAND_RESPONSE),
+    )?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -1113,7 +1182,7 @@ pub fn parse_command_response(
     let command_id_elem = resp
         .child_by_ns(RSP_NS, "CommandId")
         .ok_or(WinRmError::WsMan("CommandResponse missing CommandId"))?;
-    let command_id = command_id_elem.strict_simple_text()?.trim().to_owned();
+    let command_id = trim_xml_ws(command_id_elem.strict_simple_text()?).to_owned();
     validate_wsman_id(&command_id, "invalid CommandId in CommandResponse")?;
     Ok(WsManCommandResponse { command_id })
 }
@@ -1125,7 +1194,11 @@ pub fn parse_command_response(
 ///
 /// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
 pub fn parse_send_response(xml_bytes: &[u8], expected_message_id: &str) -> Result<(), WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_message_id),
+        ExpectedSoapAction::Response(ACTION_SEND_RESPONSE),
+    )?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -1149,7 +1222,11 @@ pub fn parse_receive_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<WsManReceiveResponse, WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_message_id),
+        ExpectedSoapAction::Response(ACTION_RECEIVE_RESPONSE),
+    )?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -1180,7 +1257,7 @@ pub fn parse_receive_response(
                 }
                 None => None,
             };
-            let trimmed = child.strict_simple_text()?.trim();
+            let trimmed = trim_xml_ws(child.strict_simple_text()?);
             if trimmed.is_empty() {
                 continue;
             }
@@ -1242,7 +1319,11 @@ pub fn parse_signal_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<(), WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_message_id),
+        ExpectedSoapAction::Response(ACTION_SIGNAL_RESPONSE),
+    )?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -1266,7 +1347,11 @@ pub fn parse_delete_response(
     xml_bytes: &[u8],
     expected_message_id: &str,
 ) -> Result<(), WinRmError> {
-    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let doc = parse_soap_body_and_check_fault(
+        xml_bytes,
+        Some(expected_message_id),
+        ExpectedSoapAction::Response(ACTION_DELETE_RESPONSE),
+    )?;
     let body = doc
         .root
         .child_by_ns(SOAP_ENV_NS, "Body")
@@ -1560,7 +1645,7 @@ mod tests {
         let b64_creation = encode_base64_strict(b"init-frag");
         let create_resp = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:x=\"{WST_NS}\" xmlns:p=\"{PSRP_NS}\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <x:ResourceCreated><w:ReferenceParameters><w:SelectorSet>\
             <w:Selector Name=\"Other\">ignored</w:Selector>\
             <w:Selector Name=\"ShellId\">shell-42</w:Selector></w:SelectorSet></w:ReferenceParameters></x:ResourceCreated>\
@@ -1576,10 +1661,10 @@ mod tests {
             }
         );
 
-        // Alternate valid namespace prefixes (env:Envelope, addr:RelatesTo, sh:CommandResponse)
+        // Alternate valid namespace prefixes (env:Envelope, addr:RelatesTo, addr:Action, sh:CommandResponse)
         let alt_cmd_resp = format!(
             "<env:Envelope xmlns:env=\"{SOAP_ENV_NS}\" xmlns:addr=\"{WSA_NS}\" xmlns:sh=\"{RSP_NS}\">\
-            <env:Header><addr:RelatesTo>{mid}</addr:RelatesTo></env:Header><env:Body>\
+            <env:Header><addr:RelatesTo>{mid}</addr:RelatesTo><addr:Action>{ACTION_COMMAND_RESPONSE}</addr:Action></env:Header><env:Body>\
             <sh:CommandResponse><sh:CommandId>cmd-99</sh:CommandId></sh:CommandResponse>\
             </env:Body></env:Envelope>"
         );
@@ -1593,7 +1678,7 @@ mod tests {
         // Spoofed namespace URIs with matching local names MUST be rejected.
         let spoofed_soap = format!(
             "<s:Envelope xmlns:s=\"http://spoof.example/soap\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_COMMAND_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:CommandResponse><rsp:CommandId>cmd-99</rsp:CommandId></rsp:CommandResponse>\
             </s:Body></s:Envelope>"
         );
@@ -1601,7 +1686,7 @@ mod tests {
 
         let spoofed_wsa = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"http://spoof.example/wsa\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_COMMAND_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:CommandResponse><rsp:CommandId>cmd-99</rsp:CommandId></rsp:CommandResponse>\
             </s:Body></s:Envelope>"
         );
@@ -1609,7 +1694,7 @@ mod tests {
 
         let spoofed_rsp = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"http://spoof.example/shell\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_COMMAND_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:CommandResponse><rsp:CommandId>cmd-99</rsp:CommandId></rsp:CommandResponse>\
             </s:Body></s:Envelope>"
         );
@@ -1619,7 +1704,7 @@ mod tests {
         let chunk_b64 = encode_base64_strict(b"frag-bytes");
         let recv_resp = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse>\
             <rsp:Stream Name=\"stdout\" CommandId=\"cmd-99\">{chunk_b64}</rsp:Stream>\
             <rsp:Stream Name=\"stdout\" CommandId=\"cmd-99\"></rsp:Stream>\
@@ -1642,16 +1727,16 @@ mod tests {
 
         // Signal & Delete responses
         let signal_ok = format!(
-            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body><rsp:SignalResponse/></s:Body></s:Envelope>"
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_SIGNAL_RESPONSE}</a:Action></s:Header><s:Body><rsp:SignalResponse/></s:Body></s:Envelope>"
         );
         let empty_ok = format!(
-            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body/></s:Envelope>"
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header><s:Body/></s:Envelope>"
         );
         let delete_resp_ok = format!(
-            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body><x:DeleteResponse/></s:Body></s:Envelope>"
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header><s:Body><x:DeleteResponse/></s:Body></s:Envelope>"
         );
         let arbitrary_body = format!(
-            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"urn:other\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body><x:Unexpected/></s:Body></s:Envelope>"
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"urn:other\"><s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header><s:Body><x:Unexpected/></s:Body></s:Envelope>"
         );
         parse_signal_response(signal_ok.as_bytes(), &mid)?;
         assert!(parse_signal_response(empty_ok.as_bytes(), &mid).is_err());
@@ -1664,7 +1749,7 @@ mod tests {
         // duplicate RelatesTo, and Fault mixed with sibling Body elements MUST fail closed.
         let dup_body_hidden_fault = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header>\
              <s:Body/><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>hidden</s:Text></s:Reason></s:Fault></s:Body>\
              </s:Envelope>"
         );
@@ -1672,25 +1757,25 @@ mod tests {
         assert!(parse_signal_response(dup_body_hidden_fault.as_bytes(), &mid).is_err());
         let dup_header = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header>\
              <s:Header><a:RelatesTo>uuid:other</a:RelatesTo></s:Header>\
              <s:Body/></s:Envelope>"
         );
         assert!(parse_delete_response(dup_header.as_bytes(), &mid).is_err());
         let extra_env_child = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"urn:extra\">\
-             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><x:Smuggled/><s:Body/></s:Envelope>"
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header><x:Smuggled/><s:Body/></s:Envelope>"
         );
         assert!(parse_delete_response(extra_env_child.as_bytes(), &mid).is_err());
         let dup_relates = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:RelatesTo>uuid:wrong</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:RelatesTo>uuid:wrong</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header>\
              <s:Body/></s:Envelope>"
         );
         assert!(parse_delete_response(dup_relates.as_bytes(), &mid).is_err());
         let fault_with_sibling = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-             <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{ACTION_SIGNAL_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:SignalResponse/><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>x</s:Text></s:Reason></s:Fault></s:Body>\
              </s:Envelope>"
         );
@@ -1714,9 +1799,10 @@ mod tests {
         );
 
         // SOAP Fault with numeric f:WSManFault/@Code for OperationTimeout (2150858793)
+        let fault_action = ADMITTED_FAULT_ACTIONS[0];
         let timeout_fault_xml = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:f=\"{WSMAN_FAULT_NS}\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{fault_action}</a:Action></s:Header><s:Body>\
             <s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code>\
             <s:Reason><s:Text>The WS-Management service cannot complete the operation within the time specified in OperationTimeout.</s:Text></s:Reason>\
             <s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\" Machine=\"win01.example.com\"/></s:Detail>\
@@ -1741,7 +1827,7 @@ mod tests {
         // misclassified as a correlated OperationTimeout fault).
         let timeout_fault_missing_rel = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:f=\"{WSMAN_FAULT_NS}\">\
-            <s:Header/><s:Body>\
+            <s:Header><a:Action>{fault_action}</a:Action></s:Header><s:Body>\
             <s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code>\
             <s:Reason><s:Text>Timed out.</s:Text></s:Reason>\
             <s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\"/></s:Detail>\
@@ -1766,7 +1852,7 @@ mod tests {
         // SOAP Fault without WSManFault Detail
         let fault_xml = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-            <s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>{mid}</a:RelatesTo><a:Action>{fault_action}</a:Action></s:Header><s:Body>\
             <s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:AccessDenied</s:Value></s:Subcode></s:Code>\
             <s:Reason><s:Text>Access is denied.</s:Text></s:Reason></s:Fault>\
             </s:Body></s:Envelope>"
@@ -1823,10 +1909,17 @@ mod tests {
         let pad_len = MAX_WSMAN_ENVELOPE_BYTES - base_in.len();
         let exact_in = format!("{base_in}{}", " ".repeat(pad_len));
         assert_eq!(exact_in.len(), MAX_WSMAN_ENVELOPE_BYTES);
-        let _ = parse_soap_body_and_check_fault(exact_in.as_bytes(), None)?;
+        let _ = parse_soap_body_and_check_fault(
+            exact_in.as_bytes(),
+            None,
+            ExpectedSoapAction::OptionalIdentify,
+        )?;
         let mut over_in = exact_in.into_bytes();
         over_in.push(b' ');
-        assert!(parse_soap_body_and_check_fault(&over_in, None).is_err());
+        assert!(
+            parse_soap_body_and_check_fault(&over_in, None, ExpectedSoapAction::OptionalIdentify)
+                .is_err()
+        );
 
         let identify = build_identify_envelope()?;
         let identify_str = std::str::from_utf8(&identify)?;
@@ -1839,7 +1932,7 @@ mod tests {
         // Reject namespace-prefixed spoofed attributes on WSManFault, Selector, Stream, CommandState.
         let prefixed_fault = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:f=\"{WSMAN_FAULT_NS}\" xmlns:x=\"urn:spoof\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{fault_action}</a:Action></s:Header>\
              <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>t</s:Text></s:Reason>\
              <s:Detail><f:WSManFault x:Code=\"2150858793\"/></s:Detail></s:Fault></s:Body></s:Envelope>"
         );
@@ -1851,21 +1944,21 @@ mod tests {
         }
         let prefixed_selector = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:x=\"urn:spoof\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header>\
              <s:Body><w:SelectorSet><w:Selector x:Name=\"ShellId\">SH-1</w:Selector></w:SelectorSet></s:Body></s:Envelope>"
         );
         assert!(parse_create_response(prefixed_selector.as_bytes(), "uuid:1").is_err());
 
         let prefixed_stream_name = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:x=\"urn:spoof\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:ReceiveResponse><rsp:Stream x:Name=\"stdout\">AQID</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
         );
         assert!(parse_receive_response(prefixed_stream_name.as_bytes(), "uuid:1").is_err());
 
         let prefixed_stream_cmd = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:x=\"urn:spoof\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\" x:CommandId=\"CMD-1\">AQID</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
         );
         let parsed_stream_cmd = parse_receive_response(prefixed_stream_cmd.as_bytes(), "uuid:1")?;
@@ -1874,7 +1967,7 @@ mod tests {
 
         let prefixed_cmd_state = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:x=\"urn:spoof\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:ReceiveResponse><rsp:CommandState x:State=\"{COMMAND_STATE_DONE}\"/></rsp:ReceiveResponse></s:Body></s:Envelope>"
         );
         assert!(parse_receive_response(prefixed_cmd_state.as_bytes(), "uuid:1").is_err());
@@ -1883,26 +1976,26 @@ mod tests {
         // wrong namespace, and SOAP fault.
         let ok_send = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
         );
         parse_send_response(ok_send.as_bytes(), "uuid:send-1")?;
         assert!(parse_send_response(ok_send.as_bytes(), "uuid:wrong").is_err());
         let empty_send = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
              <s:Body/></s:Envelope>"
         );
         assert!(parse_send_response(empty_send.as_bytes(), "uuid:send-1").is_err());
         let wrong_ns_send = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"urn:spoof\">\
-             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
         );
         assert!(parse_send_response(wrong_ns_send.as_bytes(), "uuid:send-1").is_err());
         let fault_send = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:send-1</a:RelatesTo><a:Action>{fault_action}</a:Action></s:Header>\
              <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>send failed</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
         );
         assert!(matches!(
@@ -1913,25 +2006,25 @@ mod tests {
         // Mixed-content elements MUST be rejected across all simple-text SOAP fields.
         let mixed_relates = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-             <s:Header><a:RelatesTo>uuid:<x/>1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:<x/>1</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
         );
         assert!(parse_send_response(mixed_relates.as_bytes(), "uuid:1").is_err());
         let mixed_shell_id = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:Shell><rsp:ShellId>SH<x/>-1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>"
         );
         assert!(parse_create_response(mixed_shell_id.as_bytes(), "uuid:1").is_err());
         let mixed_cmd_id = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_COMMAND_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:CommandResponse><rsp:CommandId>CMD<x/>-1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>"
         );
         assert!(parse_command_response(mixed_cmd_id.as_bytes(), "uuid:1").is_err());
         let mixed_stream = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:1</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header>\
              <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">AQ<x/>ID</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
         );
         assert!(parse_receive_response(mixed_stream.as_bytes(), "uuid:1").is_err());
@@ -1957,7 +2050,7 @@ mod tests {
         assert_eq!(truncate_fault_text(&hostile_reason), "okend");
         let fault_bidi = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
-             <s:Header><a:RelatesTo>uuid:bidi-1</a:RelatesTo></s:Header>\
+             <s:Header><a:RelatesTo>uuid:bidi-1</a:RelatesTo><a:Action>{fault_action}</a:Action></s:Header>\
              <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code>\
              <s:Reason><s:Text>{hostile_reason}</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
         );
@@ -2031,13 +2124,24 @@ mod tests {
         let one_relates_to = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>uuid:one</a:RelatesTo></s:Header><s:Body><Ok/></s:Body></s:Envelope>"
         );
-        assert!(parse_soap_body_and_check_fault(one_relates_to.as_bytes(), None).is_ok());
+        assert!(
+            parse_soap_body_and_check_fault(
+                one_relates_to.as_bytes(),
+                None,
+                ExpectedSoapAction::OptionalIdentify
+            )
+            .is_ok()
+        );
 
         let two_relates_to = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:RelatesTo>uuid:one</a:RelatesTo><a:RelatesTo>uuid:two</a:RelatesTo></s:Header><s:Body><Ok/></s:Body></s:Envelope>"
         );
         assert_eq!(
-            parse_soap_body_and_check_fault(two_relates_to.as_bytes(), None),
+            parse_soap_body_and_check_fault(
+                two_relates_to.as_bytes(),
+                None,
+                ExpectedSoapAction::OptionalIdentify
+            ),
             Err(WinRmError::WsMan(
                 "SOAP response contains duplicate RelatesTo headers"
             ))
@@ -2049,7 +2153,7 @@ mod tests {
         assert!(big_b64.len() > 256 * 1024);
         let big_recv = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:big</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:big</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse>\
             <rsp:Stream Name=\"stdout\" CommandId=\"cmd-big\">{big_b64}</rsp:Stream>\
             <rsp:CommandState CommandId=\"cmd-big\" State=\"{COMMAND_STATE_RUNNING}\"/>\
@@ -2068,7 +2172,7 @@ mod tests {
         // Strict CreateResponse grammar: dual matching ShellId accepted; conflicting/duplicate/unexpected rejected.
         let dual_match = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c1</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c1</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-1</w:Selector></w:SelectorSet></x:ResourceCreated>\
             <rsp:Shell ShellId=\"sh-1\"><rsp:ShellId>sh-1</rsp:ShellId><rsp:Owner>CONTOSO\\svc</rsp:Owner></rsp:Shell>\
             </s:Body></s:Envelope>"
@@ -2080,7 +2184,7 @@ mod tests {
 
         let conflicting_sid = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c2</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c2</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-a</w:Selector></w:SelectorSet></x:ResourceCreated>\
             <rsp:Shell><rsp:ShellId>sh-b</rsp:ShellId></rsp:Shell>\
             </s:Body></s:Envelope>"
@@ -2094,7 +2198,7 @@ mod tests {
 
         let dup_rc = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c3</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c3</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-1</w:Selector></w:SelectorSet></x:ResourceCreated>\
             <x:ResourceCreated><w:SelectorSet><w:Selector Name=\"ShellId\">sh-1</w:Selector></w:SelectorSet></x:ResourceCreated>\
             </s:Body></s:Envelope>"
@@ -2108,7 +2212,7 @@ mod tests {
 
         let dup_shell = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c4</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c4</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
             </s:Body></s:Envelope>"
@@ -2122,7 +2226,7 @@ mod tests {
 
         let dup_creation_xml = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c5</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c5</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId><p:creationXml>AA==</p:creationXml></rsp:Shell>\
             <p:creationXml>AA==</p:creationXml>\
             </s:Body></s:Envelope>"
@@ -2136,7 +2240,7 @@ mod tests {
 
         let unexpected_create_child = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c6</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c6</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
             <rsp:Smuggled/>\
             </s:Body></s:Envelope>"
@@ -2150,7 +2254,7 @@ mod tests {
 
         let dup_selector = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c7</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c7</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <x:ResourceCreated><w:SelectorSet>\
             <w:Selector Name=\"ShellId\">sh-1</w:Selector>\
             <w:Selector Name=\"ShellId\">sh-1</w:Selector>\
@@ -2166,7 +2270,7 @@ mod tests {
 
         let dup_shell_id_elem = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c8</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c8</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
             </s:Body></s:Envelope>"
         );
@@ -2179,7 +2283,7 @@ mod tests {
 
         let dup_body_creation = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c9</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c9</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId></rsp:Shell>\
             <p:creationXml>AA==</p:creationXml><p:creationXml>AA==</p:creationXml>\
             </s:Body></s:Envelope>"
@@ -2193,7 +2297,7 @@ mod tests {
 
         let dup_shell_creation = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c10</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c10</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh-1</rsp:ShellId><p:creationXml>AA==</p:creationXml><p:creationXml>AA==</p:creationXml></rsp:Shell>\
             </s:Body></s:Envelope>"
         );
@@ -2207,7 +2311,7 @@ mod tests {
         // Strict ReceiveResponse grammar: unexpected child, duplicate CommandState, invalid CommandId.
         let unexpected_recv_child = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:r1</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:r1</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse><rsp:Unexpected/></rsp:ReceiveResponse>\
             </s:Body></s:Envelope>"
         );
@@ -2220,7 +2324,7 @@ mod tests {
 
         let dup_cmd_state = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:r2</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:r2</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse>\
             <rsp:CommandState CommandId=\"cmd-1\" State=\"{COMMAND_STATE_RUNNING}\"/>\
             <rsp:CommandState CommandId=\"cmd-1\" State=\"{COMMAND_STATE_DONE}\"/>\
@@ -2235,7 +2339,7 @@ mod tests {
 
         let bad_cs_cid = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:r3</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:r3</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse>\
             <rsp:CommandState CommandId=\"bad cmd!\" State=\"{COMMAND_STATE_DONE}\"/>\
             </rsp:ReceiveResponse></s:Body></s:Envelope>"
@@ -2249,7 +2353,7 @@ mod tests {
 
         let bad_stream_cid = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:r4</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:r4</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse>\
             <rsp:Stream Name=\"stdout\" CommandId=\"bad cmd!\">AA==</rsp:Stream>\
             </rsp:ReceiveResponse></s:Body></s:Envelope>"
@@ -2265,7 +2369,7 @@ mod tests {
         // Base64 Stream payloads must be rejected so distinct wire forms cannot alias.
         let comment_relates = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:<!--x-->r5</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:<!--x-->r5</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:SendResponse/></s:Body></s:Envelope>"
         );
         assert!(matches!(
@@ -2274,7 +2378,7 @@ mod tests {
         ));
         let ref_relates = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:&#x72;5</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:&#x72;5</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:SendResponse/></s:Body></s:Envelope>"
         );
         assert!(matches!(
@@ -2283,7 +2387,7 @@ mod tests {
         ));
         let comment_shell_sel = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:x=\"{WST_NS}\" xmlns:w=\"{WSMAN_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c1</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c1</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <x:ResourceCreated><w:Selector Name=\"ShellId\">sh<!--c-->1</w:Selector></x:ResourceCreated>\
             </s:Body></s:Envelope>"
         );
@@ -2293,7 +2397,7 @@ mod tests {
         ));
         let comment_shell_elem = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c2</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c2</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh&#x32;</rsp:ShellId></rsp:Shell>\
             </s:Body></s:Envelope>"
         );
@@ -2303,7 +2407,7 @@ mod tests {
         ));
         let comment_creation_xml = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:c3</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:c3</a:RelatesTo><a:Action>{ACTION_CREATE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:Shell><rsp:ShellId>sh3</rsp:ShellId><p:creationXml>A<!--x-->A==</p:creationXml></rsp:Shell>\
             </s:Body></s:Envelope>"
         );
@@ -2313,7 +2417,7 @@ mod tests {
         ));
         let comment_cmd_id = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:cmd1</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:cmd1</a:RelatesTo><a:Action>{ACTION_COMMAND_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:CommandResponse><rsp:CommandId>cmd<!--x-->1</rsp:CommandId></rsp:CommandResponse>\
             </s:Body></s:Envelope>"
         );
@@ -2323,7 +2427,7 @@ mod tests {
         ));
         let comment_stream_b64 = format!(
             "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
-            <s:Header><a:RelatesTo>uuid:r6</a:RelatesTo></s:Header><s:Body>\
+            <s:Header><a:RelatesTo>uuid:r6</a:RelatesTo><a:Action>{ACTION_RECEIVE_RESPONSE}</a:Action></s:Header><s:Body>\
             <rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">A<!--x-->A==</rsp:Stream></rsp:ReceiveResponse>\
             </s:Body></s:Envelope>"
         );
@@ -2331,6 +2435,172 @@ mod tests {
             parse_receive_response(comment_stream_b64.as_bytes(), "uuid:r6"),
             Err(WinRmError::Xml(_))
         ));
+
+        // SOAP 1.2 child ordering (Header MUST precede Body), WS-Addressing Action validation,
+        // IdentifyResponse optional Action, admitted fault actions, and XML 1.0 S whitespace-only
+        // trimming (rejecting non-XML Unicode whitespace like NBSP U+00A0).
+        let body_before_header = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Body><rsp:SendResponse/></s:Body>\
+            <s:Header><a:RelatesTo>uuid:ord1</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
+            </s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(body_before_header.as_bytes(), "uuid:ord1"),
+            Err(WinRmError::WsMan(
+                "SOAP Envelope must contain exactly one Header followed by one Body"
+            ))
+        );
+
+        let two_headers_no_body = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:ord2</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
+            <s:Header/></s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(two_headers_no_body.as_bytes(), "uuid:ord2"),
+            Err(WinRmError::WsMan(
+                "SOAP Envelope must contain exactly one Header followed by one Body"
+            ))
+        );
+
+        let missing_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:act1</a:RelatesTo></s:Header>\
+            <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(missing_action.as_bytes(), "uuid:act1"),
+            Err(WinRmError::WsMan(
+                "SOAP response Action header missing or does not match expected operation"
+            ))
+        );
+
+        let mismatched_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:act2</a:RelatesTo><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header>\
+            <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(mismatched_action.as_bytes(), "uuid:act2"),
+            Err(WinRmError::WsMan(
+                "SOAP response Action header missing or does not match expected operation"
+            ))
+        );
+
+        let dup_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:act3</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
+            <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(dup_action.as_bytes(), "uuid:act3"),
+            Err(WinRmError::WsMan(
+                "SOAP response contains duplicate Action headers"
+            ))
+        );
+
+        let mixed_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:act4</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}<x/></a:Action></s:Header>\
+            <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert!(matches!(
+            parse_send_response(mixed_action.as_bytes(), "uuid:act4"),
+            Err(WinRmError::Xml(_))
+        ));
+
+        // Fault with every admitted fault Action succeeds as SoapFault; missing or mismatched
+        // Action on Fault fails closed as WsMan.
+        for admitted_fault in ADMITTED_FAULT_ACTIONS {
+            let fault_ok = format!(
+                "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+                <s:Header><a:RelatesTo>uuid:flt1</a:RelatesTo><a:Action>{admitted_fault}</a:Action></s:Header>\
+                <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>fail</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
+            );
+            assert!(matches!(
+                parse_soap_fault(fault_ok.as_bytes(), "uuid:flt1"),
+                Err(WinRmError::SoapFault { .. })
+            ));
+        }
+        let fault_wrong_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+            <s:Header><a:RelatesTo>uuid:flt2</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
+            <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>fail</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_soap_fault(fault_wrong_action.as_bytes(), "uuid:flt2"),
+            Err(WinRmError::WsMan(
+                "SOAP Fault response missing or invalid WS-Addressing Action header"
+            ))
+        );
+        let fault_missing_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+            <s:Header><a:RelatesTo>uuid:flt3</a:RelatesTo></s:Header>\
+            <s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>fail</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_soap_fault(fault_missing_action.as_bytes(), "uuid:flt3"),
+            Err(WinRmError::WsMan(
+                "SOAP Fault response missing or invalid WS-Addressing Action header"
+            ))
+        );
+
+        // IdentifyResponse accepts omitted Action or ACTION_IDENTIFY_RESPONSE, and rejects other Actions.
+        let id_with_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+            <s:Header><a:Action>{ACTION_IDENTIFY_RESPONSE}</a:Action></s:Header>\
+            <s:Body><wsmid:IdentifyResponse xmlns:wsmid=\"{WSMAN_ID_NS}\">\
+            <wsmid:ProtocolVersion>{WSMAN_NS}</wsmid:ProtocolVersion>\
+            </wsmid:IdentifyResponse></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_identify_response(id_with_action.as_bytes())?.protocol_version,
+            WSMAN_NS
+        );
+        let id_wrong_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\">\
+            <s:Header><a:Action>{ACTION_DELETE_RESPONSE}</a:Action></s:Header>\
+            <s:Body><wsmid:IdentifyResponse xmlns:wsmid=\"{WSMAN_ID_NS}\">\
+            <wsmid:ProtocolVersion>{WSMAN_NS}</wsmid:ProtocolVersion>\
+            </wsmid:IdentifyResponse></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_identify_response(id_wrong_action.as_bytes()),
+            Err(WinRmError::WsMan(
+                "SOAP IdentifyResponse Action header does not match expected URI"
+            ))
+        );
+
+        // XML 1.0 S whitespace (space/tab/CR/LF) is trimmed; non-XML Unicode whitespace (NBSP U+00A0)
+        // MUST NOT be silently stripped from RelatesTo, Action, or ShellId.
+        assert_eq!(trim_xml_ws(" \t\r\nhello\n\r\t "), "hello");
+        assert_eq!(
+            trim_xml_ws("\u{00A0}hello\u{00A0}"),
+            "\u{00A0}hello\u{00A0}"
+        );
+        let nbsp_relates = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>\u{00A0}uuid:ws1</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}</a:Action></s:Header>\
+            <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(nbsp_relates.as_bytes(), "uuid:ws1"),
+            Err(WinRmError::WsMan(
+                "SOAP response RelatesTo does not match request MessageID"
+            ))
+        );
+        let nbsp_action = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:rsp=\"{RSP_NS}\">\
+            <s:Header><a:RelatesTo>uuid:ws2</a:RelatesTo><a:Action>{ACTION_SEND_RESPONSE}\u{00A0}</a:Action></s:Header>\
+            <s:Body><rsp:SendResponse/></s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_send_response(nbsp_action.as_bytes(), "uuid:ws2"),
+            Err(WinRmError::WsMan(
+                "SOAP response Action header missing or does not match expected operation"
+            ))
+        );
         Ok(())
     }
 }

@@ -377,7 +377,7 @@ pub fn decode_psrp_string(encoded: &str) -> Result<String, WinRmError> {
 /// # Errors
 ///
 /// Returns [`WinRmError::Psrp`] if `encoded` exceeds [`crate::xml::MAX_XML_TEXT_BYTES`].
-pub fn decode_psrp_string_lossy(encoded: &str) -> Result<String, WinRmError> {
+pub(crate) fn decode_psrp_string_lossy(encoded: &str) -> Result<String, WinRmError> {
     if encoded.len() > crate::xml::MAX_XML_TEXT_BYTES {
         return Err(WinRmError::Psrp(
             "PSRP encoded string exceeds MAX_XML_TEXT_BYTES",
