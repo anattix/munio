@@ -3997,13 +3997,26 @@ required_at = [\"every-change\"]
             Err("ruleset-integration-id-mismatch".to_owned())
         );
 
-        // Quote-aware `#` handling in extract_toml_string and distinct invalid vs missing errors.
+        // Quote-aware `#` handling in extract_toml_string, non-section array lines ending
+        // with `]`, and distinct invalid vs missing errors.
         let hash_val = extract_toml_string(
-            "[gates.sample]\nkey = \"prefix#suffix\" # trailing comment\n",
+            "[gates.sample]\nitems = [\"a\"]\nkey = \"prefix#suffix\" # trailing comment\n",
             "gates.sample",
             "key",
         );
         assert_eq!(hash_val, Ok(Some("prefix#suffix".to_owned())));
+        assert_eq!(
+            extract_toml_string(
+                "[gates.sample]\nitems = [\"a\"]\n",
+                "gates.sample",
+                "missing",
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            extract_toml_string("[gates.sample]\nkey = 42\n", "gates.sample", "key"),
+            Err("invalid-toml-string".to_owned())
+        );
         assert_eq!(
             extract_toml_string(
                 "[gates.sample]\nkey = \"a\"\nkey = \"b\"\n",
