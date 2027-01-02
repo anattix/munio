@@ -365,28 +365,6 @@ pub(crate) fn canonical_cooldown_duration(days: u64) -> Option<String> {
     }
 }
 
-/// Extract a TOML value for `key` within a specific `[section]` header.
-pub(crate) fn find_toml_value<'a>(toml_text: &'a str, section: &str, key: &str) -> Option<&'a str> {
-    let mut current_section = "";
-    for raw_line in toml_text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            current_section = inner.trim();
-            continue;
-        }
-        if current_section == section
-            && let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == key
-        {
-            return Some(rhs.trim());
-        }
-    }
-    None
-}
-
 /// Strip matching double quotes from a TOML string literal.
 pub(crate) fn unquote_toml_string(raw: &str) -> Option<&str> {
     raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
@@ -397,102 +375,172 @@ pub(crate) fn validate_cooldown_projection(
     cargo_config_toml: &str,
     gates_toml: &str,
 ) -> Result<(), String> {
-    let days_raw = find_toml_value(gates_toml, "dependency_updates", "minimum_publish_age_days")
-        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    let days = days_raw
-        .parse::<u64>()
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let gates_doc =
+        parse_toml_document(gates_toml).map_err(|err| format!("invalid-gates-toml: {err}"))?;
+    let Some(TomlValue::Table(dep_updates)) = gates_doc.get("dependency_updates") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    let Some(TomlValue::Integer(raw_days)) = dep_updates.get("minimum_publish_age_days") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    let days = u64::try_from(*raw_days)
         .map_err(|_| "dependency-cooldown-projection-mismatch".to_owned())?;
     let expected = canonical_cooldown_duration(days)
         .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    let actual_raw = find_toml_value(cargo_config_toml, "registry", "global-min-publish-age")
-        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    let actual = unquote_toml_string(actual_raw)
-        .ok_or_else(|| "dependency-cooldown-projection-mismatch".to_owned())?;
-    if actual == expected {
+
+    let cfg_doc = parse_toml_document(cargo_config_toml)
+        .map_err(|err| format!("invalid-cargo-config-toml: {err}"))?;
+    let Some(TomlValue::Table(registry)) = cfg_doc.get("registry") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    let Some(TomlValue::String(actual)) = registry.get("global-min-publish-age") else {
+        return Err("dependency-cooldown-projection-mismatch".to_owned());
+    };
+    if *actual == expected {
         Ok(())
     } else {
         Err("dependency-cooldown-projection-mismatch".to_owned())
     }
 }
 
+/// Parse `[coverage.xtask_glue].paths` from `ci/gates.toml` using the shared strict TOML parser.
+pub(crate) fn parse_xtask_glue_paths(gates_toml: &str) -> Result<Vec<String>, String> {
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let doc =
+        parse_toml_document(gates_toml).map_err(|err| format!("invalid-gates-toml: {err}"))?;
+    let Some(TomlValue::Table(coverage)) = doc.get("coverage") else {
+        return Err("missing-xtask-glue-paths".to_owned());
+    };
+    let Some(TomlValue::Table(xtask_glue)) = coverage.get("xtask_glue") else {
+        return Err("missing-xtask-glue-paths".to_owned());
+    };
+    let Some(paths_val) = xtask_glue.get("paths") else {
+        return Err("missing-xtask-glue-paths".to_owned());
+    };
+    let TomlValue::Array(items) = paths_val else {
+        return Err("invalid-xtask-glue-paths: expected string array".to_owned());
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let TomlValue::String(s) = item else {
+            return Err("invalid-xtask-glue-paths: non-string path entry".to_owned());
+        };
+        paths.push(s.clone());
+    }
+    if paths.is_empty() {
+        return Err("missing-xtask-glue-paths".to_owned());
+    }
+    Ok(paths)
+}
+
+fn is_valid_codeowners_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with('!')
+        && pattern
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '#')
+}
+
+fn is_valid_github_user_or_org(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.len() <= 39
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !part.contains("--")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn is_valid_github_team_slug(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+}
+
+fn is_valid_codeowners_email(owner: &str) -> bool {
+    let Some((local, domain)) = owner.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() {
+        return false;
+    }
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'));
+    let mut label_count = 0usize;
+    let domain_ok = domain.split('.').all(|label| {
+        label_count += 1;
+        let bytes = label.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    });
+    local_ok && domain_ok && label_count >= 2
+}
+
+fn is_valid_codeowners_owner(owner: &str) -> bool {
+    if let Some(rest) = owner.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((org, team)) => {
+                is_valid_github_user_or_org(org) && is_valid_github_team_slug(team)
+            }
+            None => is_valid_github_user_or_org(rest),
+        }
+    } else {
+        is_valid_codeowners_email(owner)
+    }
+}
+
 /// Deterministically render `.github/CODEOWNERS` from `governance/ownership.toml`.
 pub(crate) fn render_codeowners(ownership_toml: &str) -> Result<String, String> {
-    let default_handle_raw = find_toml_value(ownership_toml, "default", "github_handle")
-        .ok_or_else(|| "codeowners-missing-default-handle".to_owned())?;
-    let default_handle = unquote_toml_string(default_handle_raw)
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "codeowners-invalid-default-handle".to_owned())?;
+    use crate::toml_doc::{TomlValue, parse_toml_document};
+
+    let doc = parse_toml_document(ownership_toml)
+        .map_err(|_| "codeowners-invalid-default-handle".to_owned())?;
+    let Some(TomlValue::Table(default_tbl)) = doc.get("default") else {
+        return Err("codeowners-missing-default-handle".to_owned());
+    };
+    let default_handle = match default_tbl.get("github_handle") {
+        None => return Err("codeowners-missing-default-handle".to_owned()),
+        Some(TomlValue::String(h)) if is_valid_codeowners_owner(h) => h,
+        Some(_) => return Err("codeowners-invalid-default-handle".to_owned()),
+    };
 
     let mut lines = vec![
         "# GENERATED from governance/ownership.toml — do not edit manually.".to_owned(),
         format!("* {default_handle}"),
     ];
 
-    let mut in_path = false;
-    let mut current_pattern: Option<String> = None;
-    let mut current_handle: Option<String> = None;
-
-    for raw_line in ownership_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "[[paths]]" {
-            flush_path_entry(
-                &mut lines,
-                in_path,
-                current_pattern.take(),
-                current_handle.take(),
-            )?;
-            in_path = true;
-            continue;
-        }
-        if line
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .is_some()
-        {
-            flush_path_entry(
-                &mut lines,
-                in_path,
-                current_pattern.take(),
-                current_handle.take(),
-            )?;
-            in_path = false;
-            continue;
-        }
-        if in_path && let Some((lhs, rhs)) = line.split_once('=') {
-            let key = lhs.trim();
-            let val = unquote_toml_string(rhs.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "codeowners-invalid-path-value".to_owned())?;
-            if key == "pattern" {
-                current_pattern = Some(val.to_owned());
-            } else if key == "github_handle" {
-                current_handle = Some(val.to_owned());
-            }
+    if let Some(paths_val) = doc.get("paths") {
+        let TomlValue::Array(paths) = paths_val else {
+            return Err("codeowners-invalid-path-value".to_owned());
+        };
+        for entry_val in paths {
+            let TomlValue::Table(entry) = entry_val else {
+                return Err("codeowners-invalid-path-value".to_owned());
+            };
+            let pattern = match entry.get("pattern") {
+                None => return Err("codeowners-incomplete-path-entry".to_owned()),
+                Some(TomlValue::String(s)) if is_valid_codeowners_pattern(s) => s,
+                Some(_) => return Err("codeowners-invalid-path-value".to_owned()),
+            };
+            let handle = match entry.get("github_handle") {
+                None => return Err("codeowners-incomplete-path-entry".to_owned()),
+                Some(TomlValue::String(s)) if is_valid_codeowners_owner(s) => s,
+                Some(_) => return Err("codeowners-invalid-path-value".to_owned()),
+            };
+            lines.push(format!("{pattern} {handle}"));
         }
     }
-    flush_path_entry(&mut lines, in_path, current_pattern, current_handle)?;
     Ok(lines.join("\n"))
-}
-
-pub(super) fn flush_path_entry(
-    lines: &mut Vec<String>,
-    in_path: bool,
-    pattern: Option<String>,
-    handle: Option<String>,
-) -> Result<(), String> {
-    if !in_path {
-        return Ok(());
-    }
-    match (pattern, handle) {
-        (Some(p), Some(h)) => {
-            lines.push(format!("{p} {h}"));
-            Ok(())
-        }
-        _ => Err("codeowners-incomplete-path-entry".to_owned()),
-    }
 }
 
 /// Verify `.github/CODEOWNERS` matches the deterministic projection of `governance/ownership.toml`.
@@ -649,38 +697,29 @@ pub(crate) fn validate_glue_ownership(glue_src: &str) -> Result<(), String> {
         "unsupported llvm version",
     ];
     const FORBIDDEN_DECISION_FN_PREFIXES: [&str; 7] = [
-        "fn parse_",
-        "fn validate_",
-        "fn verify_",
-        "fn check_",
-        "fn classify_",
-        "fn eval_",
-        "fn enforce_",
+        "parse_",
+        "validate_",
+        "verify_",
+        "check_",
+        "classify_",
+        "eval_",
+        "enforce_",
     ];
-    let (_total_lines, test_only_lines) =
-        crate::evidence::classify_test_only_rust_lines(glue_src, "<glue>")
-            .map_err(|_| "hygiene-glue-ownership-violation".to_owned())?;
-    for (idx, raw_line) in glue_src.lines().enumerate() {
-        let line_no = (idx + 1) as u64;
-        if test_only_lines.contains(&line_no) {
-            continue;
-        }
-        if FORBIDDEN_DECISION_TOKENS
+    let surface = crate::evidence::classify_prod_rust_glue_surface(glue_src, "<glue>")
+        .map_err(|_| "hygiene-glue-ownership-violation".to_owned())?;
+    if surface.string_literals.iter().any(|lit| {
+        FORBIDDEN_DECISION_TOKENS
             .iter()
-            .any(|token| raw_line.contains(token))
-        {
-            return Err("hygiene-glue-ownership-violation".to_owned());
-        }
-        let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if FORBIDDEN_DECISION_FN_PREFIXES
+            .any(|token| lit.contains(token))
+    }) {
+        return Err("hygiene-glue-ownership-violation".to_owned());
+    }
+    if surface.fn_names.iter().any(|name| {
+        FORBIDDEN_DECISION_FN_PREFIXES
             .iter()
-            .any(|prefix| trimmed.contains(prefix))
-        {
-            return Err("hygiene-glue-ownership-violation".to_owned());
-        }
+            .any(|prefix| name.starts_with(prefix))
+    }) {
+        return Err("hygiene-glue-ownership-violation".to_owned());
     }
     Ok(())
 }
@@ -690,38 +729,12 @@ pub(crate) fn plan_dependency_updates(
     as_of_rfc3339: &str,
     min_age_days: u64,
 ) -> Result<String, String> {
+    const MIN_PLAN_UNIX: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
     let cooldown = canonical_cooldown_duration(min_age_days)
         .ok_or_else(|| "invalid-minimum-publish-age".to_owned())?;
-    let bytes = as_of_rfc3339.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
-        return Err("invalid-as-of-timestamp".to_owned());
-    }
-    let parse_part = |range: std::ops::Range<usize>| -> Result<u32, String> {
-        as_of_rfc3339
-            .get(range)
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| "invalid-as-of-timestamp".to_owned())
-    };
-    let year = parse_part(0..4)?;
-    let month = parse_part(5..7)?;
-    let day = parse_part(8..10)?;
-    let hour = parse_part(11..13)?;
-    let minute = parse_part(14..16)?;
-    let second = parse_part(17..19)?;
-    if year < 2020
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+    let unix = crate::toml_doc::parse_rfc3339_utc_unix(as_of_rfc3339)
+        .map_err(|_| "invalid-as-of-timestamp".to_owned())?;
+    if as_of_rfc3339.len() != 20 || unix < MIN_PLAN_UNIX {
         return Err("invalid-as-of-timestamp".to_owned());
     }
     Ok(format!(

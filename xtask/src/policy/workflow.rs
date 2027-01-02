@@ -6,7 +6,7 @@ use super::{
     PR_HYGIENE_BASE_REVISION_SOURCE, PR_HYGIENE_BINARY_PLACEHOLDER, PR_HYGIENE_RULES_PATH_MODE,
     PR_HYGIENE_RULES_PLACEHOLDER, PR_HYGIENE_WORKSPACE_PLACEHOLDER,
     PR_METADATA_NEUTRALITY_GATE_SPEC, PR_TREE_NEUTRALITY_GATE_SPEC, decode_hex_scalar,
-    extract_toml_array, extract_toml_string, parse_string_list, require_ruleset_status_check,
+    extract_toml_array, parse_string_list, require_ruleset_status_check,
     validate_ruleset_invariants,
 };
 
@@ -3807,46 +3807,50 @@ fn parse_pr_tree_neutrality_contract(gates_toml: &str) -> Result<PrTreeNeutralit
     const MISSING: &str = "missing-pr-hygiene-gate";
     const INVALID: &str = "invalid-pr-hygiene-input-contract";
 
-    let status_context = extract_toml_string(gates_toml, SPEC.section, "status_context")
-        .map_err(|_| INVALID.to_owned())?
+    let doc = crate::toml_doc::parse_toml_document(gates_toml).map_err(|_| INVALID.to_owned())?;
+    let table = crate::toml_doc::lookup_toml_table(&doc, SPEC.section)
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let base_revision_source =
-        extract_toml_string(gates_toml, SPEC.section, "base_revision_source")
-            .map_err(|_| INVALID.to_owned())?
-            .ok_or_else(|| MISSING.to_owned())?;
+
+    let status_context = crate::toml_doc::toml_table_string(table, "status_context")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
+    let base_revision_source = crate::toml_doc::toml_table_string(table, "base_revision_source")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
     if base_revision_source != PR_HYGIENE_BASE_REVISION_SOURCE {
         return Err(INVALID.to_owned());
     }
-    let checkout_mode = extract_toml_string(gates_toml, SPEC.section, "checkout_mode")
-        .map_err(|_| INVALID.to_owned())?
+    let checkout_mode = crate::toml_doc::toml_table_string(table, "checkout_mode")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
     if checkout_mode != SPEC.expected_checkout_mode {
         return Err(INVALID.to_owned());
     }
-    let rules_path_mode = extract_toml_string(gates_toml, SPEC.section, "rules_path_mode")
-        .map_err(|_| INVALID.to_owned())?
+    let rules_path_mode = crate::toml_doc::toml_table_string(table, "rules_path_mode")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
     if rules_path_mode != PR_HYGIENE_RULES_PATH_MODE {
         return Err(INVALID.to_owned());
     }
     let target_dir_placeholder =
-        extract_toml_string(gates_toml, SPEC.section, "target_dir_placeholder")
-            .map_err(|_| INVALID.to_owned())?
+        crate::toml_doc::toml_table_string(table, "target_dir_placeholder")
+            .map_err(|()| INVALID.to_owned())?
             .ok_or_else(|| MISSING.to_owned())?;
-    let build_cmd = extract_toml_array(gates_toml, SPEC.section, "build_command")
-        .map_err(|_| INVALID.to_owned())?
+    let build_tokens = crate::toml_doc::toml_table_string_array(table, "build_command")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let build_tokens = parse_string_list(&build_cmd).map_err(|_| INVALID.to_owned())?;
-    let build_joined = render_xtask_build_command(&build_tokens, &target_dir_placeholder, INVALID)?;
-    let binary_placeholder = extract_toml_string(gates_toml, SPEC.section, "binary_placeholder")
-        .map_err(|_| INVALID.to_owned())?
+    let build_joined = render_xtask_build_command(&build_tokens, target_dir_placeholder, INVALID)?;
+    let binary_placeholder = crate::toml_doc::toml_table_string(table, "binary_placeholder")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let workspace_placeholder =
-        extract_toml_string(gates_toml, SPEC.section, "workspace_placeholder")
-            .map_err(|_| INVALID.to_owned())?
-            .ok_or_else(|| MISSING.to_owned())?;
-    let rules_placeholder = extract_toml_string(gates_toml, SPEC.section, "rules_placeholder")
-        .map_err(|_| INVALID.to_owned())?
+    let workspace_placeholder = crate::toml_doc::toml_table_string(table, "workspace_placeholder")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let rules_placeholder = crate::toml_doc::toml_table_string(table, "rules_placeholder")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
     if binary_placeholder != PR_HYGIENE_BINARY_PLACEHOLDER
         || workspace_placeholder != PR_HYGIENE_WORKSPACE_PLACEHOLDER
@@ -3854,26 +3858,25 @@ fn parse_pr_tree_neutrality_contract(gates_toml: &str) -> Result<PrTreeNeutralit
     {
         return Err(INVALID.to_owned());
     }
-    let tree_cmd = extract_toml_array(gates_toml, SPEC.section, "tree_command")
-        .map_err(|_| INVALID.to_owned())?
+    let tree_tokens = crate::toml_doc::toml_table_string_array(table, "tree_command")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let tree_tokens = parse_string_list(&tree_cmd).map_err(|_| INVALID.to_owned())?;
     if SPEC
         .expected_tree_cmd
         .is_none_or(|expected| tree_tokens != expected)
     {
         return Err(INVALID.to_owned());
     }
-    let range_cmd = extract_toml_array(gates_toml, SPEC.section, "command")
-        .map_err(|_| INVALID.to_owned())?
+    let range_tokens = crate::toml_doc::toml_table_string_array(table, "command")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let range_tokens = parse_string_list(&range_cmd).map_err(|_| INVALID.to_owned())?;
     if range_tokens != SPEC.expected_cmd {
         return Err(INVALID.to_owned());
     }
-    let neutral_dir = extract_toml_string(gates_toml, SPEC.section, "neutral_working_directory")
-        .map_err(|_| INVALID.to_owned())?
-        .ok_or_else(|| MISSING.to_owned())?;
+    let neutral_dir = crate::toml_doc::toml_table_string(table, "neutral_working_directory")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
     validate_neutral_working_directory(&neutral_dir, INVALID)?;
     let tree_shell_invoke = format!(
         "\"{binary_placeholder}\" hygiene --root \"{workspace_placeholder}\" --rules-file \"{rules_placeholder}\""
@@ -3896,58 +3899,63 @@ fn parse_pr_metadata_neutrality_contract(
     const MISSING: &str = "missing-pr-hygiene-gate";
     const INVALID: &str = "invalid-pr-hygiene-input-contract";
 
-    let status_context = extract_toml_string(gates_toml, SPEC.section, "status_context")
-        .map_err(|_| INVALID.to_owned())?
+    let doc = crate::toml_doc::parse_toml_document(gates_toml).map_err(|_| INVALID.to_owned())?;
+    let table = crate::toml_doc::lookup_toml_table(&doc, SPEC.section)
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let base_revision_source =
-        extract_toml_string(gates_toml, SPEC.section, "base_revision_source")
-            .map_err(|_| INVALID.to_owned())?
-            .ok_or_else(|| MISSING.to_owned())?;
+
+    let status_context = crate::toml_doc::toml_table_string(table, "status_context")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
+    let base_revision_source = crate::toml_doc::toml_table_string(table, "base_revision_source")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
     if base_revision_source != PR_HYGIENE_BASE_REVISION_SOURCE {
         return Err(INVALID.to_owned());
     }
-    let checkout_mode = extract_toml_string(gates_toml, SPEC.section, "checkout_mode")
-        .map_err(|_| INVALID.to_owned())?
+    let checkout_mode = crate::toml_doc::toml_table_string(table, "checkout_mode")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
     if checkout_mode != SPEC.expected_checkout_mode {
         return Err(INVALID.to_owned());
     }
-    let rules_path_mode = extract_toml_string(gates_toml, SPEC.section, "rules_path_mode")
-        .map_err(|_| INVALID.to_owned())?
+    let rules_path_mode = crate::toml_doc::toml_table_string(table, "rules_path_mode")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
     if rules_path_mode != PR_HYGIENE_RULES_PATH_MODE {
         return Err(INVALID.to_owned());
     }
     let target_dir_placeholder =
-        extract_toml_string(gates_toml, SPEC.section, "target_dir_placeholder")
-            .map_err(|_| INVALID.to_owned())?
+        crate::toml_doc::toml_table_string(table, "target_dir_placeholder")
+            .map_err(|()| INVALID.to_owned())?
             .ok_or_else(|| MISSING.to_owned())?;
-    let build_cmd = extract_toml_array(gates_toml, SPEC.section, "build_command")
-        .map_err(|_| INVALID.to_owned())?
+    let build_tokens = crate::toml_doc::toml_table_string_array(table, "build_command")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let build_tokens = parse_string_list(&build_cmd).map_err(|_| INVALID.to_owned())?;
-    let build_joined = render_xtask_build_command(&build_tokens, &target_dir_placeholder, INVALID)?;
-    let binary_placeholder = extract_toml_string(gates_toml, SPEC.section, "binary_placeholder")
-        .map_err(|_| INVALID.to_owned())?
+    let build_joined = render_xtask_build_command(&build_tokens, target_dir_placeholder, INVALID)?;
+    let binary_placeholder = crate::toml_doc::toml_table_string(table, "binary_placeholder")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let rules_placeholder = extract_toml_string(gates_toml, SPEC.section, "rules_placeholder")
-        .map_err(|_| INVALID.to_owned())?
+    let rules_placeholder = crate::toml_doc::toml_table_string(table, "rules_placeholder")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
     if binary_placeholder != PR_HYGIENE_BINARY_PLACEHOLDER
         || rules_placeholder != PR_HYGIENE_RULES_PLACEHOLDER
     {
         return Err(INVALID.to_owned());
     }
-    let meta_cmd = extract_toml_array(gates_toml, SPEC.section, "command")
-        .map_err(|_| INVALID.to_owned())?
+    let meta_tokens = crate::toml_doc::toml_table_string_array(table, "command")
+        .map_err(|()| INVALID.to_owned())?
         .ok_or_else(|| MISSING.to_owned())?;
-    let meta_tokens = parse_string_list(&meta_cmd).map_err(|_| INVALID.to_owned())?;
     if meta_tokens != SPEC.expected_cmd {
         return Err(INVALID.to_owned());
     }
-    let neutral_dir = extract_toml_string(gates_toml, SPEC.section, "neutral_working_directory")
-        .map_err(|_| INVALID.to_owned())?
-        .ok_or_else(|| MISSING.to_owned())?;
+    let neutral_dir = crate::toml_doc::toml_table_string(table, "neutral_working_directory")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
     validate_neutral_working_directory(&neutral_dir, INVALID)?;
     let shell_invoke = format!(
         "\"{binary_placeholder}\" hygiene --rules-file \"{rules_placeholder}\" --check-text-stdin"
@@ -3966,79 +3974,68 @@ const CUSTODY_SEAL_GATE_PRECONDITION: &str = "locked-toolchain-and-offline-metad
 pub(super) fn parse_custody_seal_gate_contract(
     gates_toml: &str,
 ) -> Result<CustodySealGateContract, String> {
-    let status_context =
-        extract_toml_string(gates_toml, "gates.custody_seal_gate", "status_context")
-            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-            .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let executor_job = extract_toml_string(gates_toml, "gates.custody_seal_gate", "executor_job")
-        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-        .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let native_matrix_job =
-        extract_toml_string(gates_toml, "gates.custody_seal_gate", "native_matrix_job")
-            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-            .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    const MISSING: &str = "missing-custody-seal-gate-binding";
+    const INVALID: &str = "invalid-custody-seal-gate-contract";
+
+    let doc = crate::toml_doc::parse_toml_document(gates_toml).map_err(|_| INVALID.to_owned())?;
+    let table = crate::toml_doc::lookup_toml_table(&doc, "gates.custody_seal_gate")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+
+    let status_context = crate::toml_doc::toml_table_string(table, "status_context")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
+    let executor_job = crate::toml_doc::toml_table_string(table, "executor_job")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
+    let native_matrix_job = crate::toml_doc::toml_table_string(table, "native_matrix_job")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
     if !is_valid_step_id(&executor_job)
         || !is_valid_step_id(&native_matrix_job)
         || executor_job == native_matrix_job
     {
-        return Err("invalid-custody-seal-gate-contract".to_owned());
+        return Err(INVALID.to_owned());
     }
-    let pre_cargo_action =
-        extract_toml_string(gates_toml, "gates.custody_seal_gate", "pre_cargo_action")
-            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-            .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let target_dir_placeholder = extract_toml_string(
-        gates_toml,
-        "gates.custody_seal_gate",
-        "target_dir_placeholder",
-    )
-    .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-    .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let custody_build_cmd =
-        extract_toml_array(gates_toml, "gates.custody_seal_gate", "build_command")
-            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-            .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let build_tokens = parse_string_list(&custody_build_cmd)
-        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?;
-    let build_joined = render_xtask_build_command(
-        &build_tokens,
-        &target_dir_placeholder,
-        "invalid-custody-seal-gate-contract",
-    )?;
-    let binary_placeholder =
-        extract_toml_string(gates_toml, "gates.custody_seal_gate", "binary_placeholder")
-            .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-            .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let workspace_placeholder = extract_toml_string(
-        gates_toml,
-        "gates.custody_seal_gate",
-        "workspace_placeholder",
-    )
-    .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-    .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let custody_cmd = extract_toml_array(gates_toml, "gates.custody_seal_gate", "command")
-        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-        .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    let custody_cmd_tokens = parse_string_list(&custody_cmd)
-        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?;
+    let pre_cargo_action = crate::toml_doc::toml_table_string(table, "pre_cargo_action")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
+    let target_dir_placeholder =
+        crate::toml_doc::toml_table_string(table, "target_dir_placeholder")
+            .map_err(|()| INVALID.to_owned())?
+            .ok_or_else(|| MISSING.to_owned())?;
+    let build_tokens = crate::toml_doc::toml_table_string_array(table, "build_command")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let build_joined = render_xtask_build_command(&build_tokens, target_dir_placeholder, INVALID)?;
+    let binary_placeholder = crate::toml_doc::toml_table_string(table, "binary_placeholder")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let workspace_placeholder = crate::toml_doc::toml_table_string(table, "workspace_placeholder")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
+    let custody_cmd_tokens = crate::toml_doc::toml_table_string_array(table, "command")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
     let shell_invoke = render_custody_seal_shell_invoke(
         &custody_cmd_tokens,
-        &binary_placeholder,
-        &workspace_placeholder,
+        binary_placeholder,
+        workspace_placeholder,
     )?;
-    let neutral_dir = extract_toml_string(
-        gates_toml,
-        "gates.custody_seal_gate",
-        "neutral_working_directory",
-    )
-    .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-    .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
-    validate_neutral_working_directory(&neutral_dir, "invalid-custody-seal-gate-contract")?;
-    let precondition = extract_toml_string(gates_toml, "gates.custody_seal_gate", "precondition")
-        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
-        .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    let neutral_dir = crate::toml_doc::toml_table_string(table, "neutral_working_directory")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?
+        .to_owned();
+    validate_neutral_working_directory(&neutral_dir, INVALID)?;
+    let precondition = crate::toml_doc::toml_table_string(table, "precondition")
+        .map_err(|()| INVALID.to_owned())?
+        .ok_or_else(|| MISSING.to_owned())?;
     if precondition != CUSTODY_SEAL_GATE_PRECONDITION {
-        return Err("invalid-custody-seal-gate-contract".to_owned());
+        return Err(INVALID.to_owned());
     }
     Ok(CustodySealGateContract {
         status_context,
@@ -5461,6 +5458,20 @@ jobs:
         assert_eq!(
             validate_gate_network_declarations("[gates.a]\nnetwork = 123\n"),
             Err("invalid-gate-network-policy".to_owned())
+        );
+        assert_eq!(
+            validate_gate_network_declarations("[gates.a\n"),
+            Err("invalid-gates-toml: malformed-toml".to_owned())
+        );
+        assert_eq!(
+            validate_gate_network_declarations("[gates.a]\nnetwork = \"none\"\n[gates.a]\n"),
+            Err("invalid-gates-toml: duplicate-table".to_owned())
+        );
+        assert_eq!(
+            validate_gate_network_declarations(
+                "[gates.a]\nnetwork = \"none\"\nnetwork = \"none\"\n"
+            ),
+            Err("invalid-gates-toml: duplicate-key".to_owned())
         );
 
         // Ruleset applicability invariants (target=branch + present empty exclude array)
@@ -11585,5 +11596,97 @@ jobs:
             "rust-governance-linux",
             "native-platform-tests"
         ));
+
+        // Workflow gate contract parsers share `toml_doc`: quoted headers are accepted and
+        // multiline-string decoy headers/assignments cannot mask missing or altered contracts.
+        let tree_valid = r#"
+[gates."pr_tree_and_commits_neutrality"]
+status_context = "Pull Request Neutrality"
+base_revision_source = "github.event.pull_request.base.sha"
+checkout_mode = "base-first-then-candidate-data"
+rules_path_mode = "absolute-base-path"
+target_dir_placeholder = "${xtask_target_dir}"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]
+binary_placeholder = "${xtask_bin}"
+workspace_placeholder = "${GITHUB_WORKSPACE}"
+rules_placeholder = "${base_rules}"
+tree_command = ["${xtask_bin}", "hygiene", "--root", "${GITHUB_WORKSPACE}", "--rules-file", "${base_rules}"]
+command = ["${xtask_bin}", "hygiene", "--root", "${GITHUB_WORKSPACE}", "--rules-file", "${base_rules}", "--check-git-range"]
+neutral_working_directory = "/tmp"
+"#;
+        assert!(parse_pr_tree_neutrality_contract(tree_valid).is_ok());
+        let tree_decoy = format!(
+            "[gates.other]\nnote = \"\"\"\n{tree_valid}\n\"\"\"\n{}",
+            tree_valid.replace("--check-git-range", "--tampered")
+        );
+        assert_eq!(
+            parse_pr_tree_neutrality_contract(&tree_decoy)
+                .err()
+                .as_deref(),
+            Some("invalid-pr-hygiene-input-contract")
+        );
+        assert_eq!(
+            parse_pr_tree_neutrality_contract("gates = 1\n")
+                .err()
+                .as_deref(),
+            Some("invalid-pr-hygiene-input-contract")
+        );
+
+        let meta_valid = r#"
+["gates"."pr_metadata_neutrality"]
+status_context = "Pull Request Metadata Neutrality"
+base_revision_source = "github.event.pull_request.base.sha"
+checkout_mode = "base-only-no-credentials"
+rules_path_mode = "absolute-base-path"
+target_dir_placeholder = "${xtask_target_dir}"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]
+binary_placeholder = "${xtask_bin}"
+rules_placeholder = "${base_rules}"
+command = ["${xtask_bin}", "hygiene", "--rules-file", "${base_rules}", "--check-text-stdin"]
+neutral_working_directory = "/tmp"
+"#;
+        assert!(parse_pr_metadata_neutrality_contract(meta_valid).is_ok());
+        let meta_decoy = format!("[gates.other]\nnote = \"\"\"\n{meta_valid}\n\"\"\"\n");
+        assert_eq!(
+            parse_pr_metadata_neutrality_contract(&meta_decoy)
+                .err()
+                .as_deref(),
+            Some("missing-pr-hygiene-gate")
+        );
+        assert_eq!(
+            parse_pr_metadata_neutrality_contract("gates = 1\n")
+                .err()
+                .as_deref(),
+            Some("invalid-pr-hygiene-input-contract")
+        );
+
+        let custody_valid = r#"
+["gates"."custody_seal_gate"]
+status_context = "Rust Governance (Linux)"
+executor_job = "rust-governance-linux"
+native_matrix_job = "native-platform-tests"
+pre_cargo_action = "./.github/actions/pre-cargo-env"
+target_dir_placeholder = "${xtask_target_dir}"
+build_command = ["cargo", "build", "--locked", "--profile", "dev", "--target-dir", "${xtask_target_dir}", "--package", "xtask", "--bin", "xtask"]
+binary_placeholder = "${xtask_bin}"
+workspace_placeholder = "${GITHUB_WORKSPACE}"
+command = ["${xtask_bin}", "policy-check", "--root", "${GITHUB_WORKSPACE}"]
+neutral_working_directory = "/tmp"
+precondition = "locked-toolchain-and-offline-metadata-cache"
+"#;
+        assert!(parse_custody_seal_gate_contract(custody_valid).is_ok());
+        let custody_decoy = format!("[gates.other]\nnote = \"\"\"\n{custody_valid}\n\"\"\"\n");
+        assert_eq!(
+            parse_custody_seal_gate_contract(&custody_decoy)
+                .err()
+                .as_deref(),
+            Some("missing-custody-seal-gate-binding")
+        );
+        assert_eq!(
+            parse_custody_seal_gate_contract("gates = 1\n")
+                .err()
+                .as_deref(),
+            Some("invalid-custody-seal-gate-contract")
+        );
     }
 }

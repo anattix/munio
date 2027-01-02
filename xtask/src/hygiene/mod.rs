@@ -48,7 +48,7 @@ pub(crate) use git::{collect_commit_range_identities, validate_git_commit_range_
 pub(crate) use matching::validate_text_neutrality_with_policy;
 pub(crate) use policy::{
     TextHygienePolicy, load_enforced_text_hygiene_rules, load_pinned_text_hygiene_rules,
-    load_text_hygiene_rules, plan_dependency_updates, unquote_toml_string,
+    load_text_hygiene_rules, parse_xtask_glue_paths, plan_dependency_updates, unquote_toml_string,
     validate_codeowners_drift, validate_cooldown_projection, validate_glue_ownership,
 };
 
@@ -80,14 +80,7 @@ pub(crate) fn run_hygiene_with_policy(
 
     validate_cooldown_projection(&cargo_config, &gates_toml)?;
     validate_codeowners_drift(&ownership_toml, &codeowners)?;
-    let glue_array = crate::policy::extract_toml_array(&gates_toml, "coverage.xtask_glue", "paths")
-        .map_err(|err| format!("invalid-xtask-glue-paths: {err}"))?
-        .ok_or_else(|| "missing-xtask-glue-paths".to_owned())?;
-    let glue_paths = crate::policy::parse_string_list(&glue_array)
-        .map_err(|err| format!("invalid-xtask-glue-paths: {err}"))?;
-    if glue_paths.is_empty() {
-        return Err("missing-xtask-glue-paths".to_owned());
-    }
+    let glue_paths = parse_xtask_glue_paths(&gates_toml)?;
     for rel_path in &glue_paths {
         let glue_src = read_text(repo_root, rel_path)?;
         validate_glue_ownership(&glue_src)?;

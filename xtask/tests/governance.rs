@@ -799,6 +799,8 @@ fn is_process_alive(pid: &str) -> Result<bool, String> {
 #[cfg(unix)]
 const CI_FULL_ALL_CORE_FILES: &[&str] = &[
     "xtask/src/cli.rs",
+    "xtask/src/deps_age.rs",
+    "xtask/src/toml_doc.rs",
     "xtask/src/policy/mod.rs",
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/matrix.rs",
@@ -6812,7 +6814,7 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
         (
             "gates-parent-dotted-key",
             "\n[gates]\nkani_proofs.unknown_child = true\n",
-            "dotted or inline table definition `kani_proofs.unknown_child` is forbidden",
+            "invalid-gates-toml",
         ),
     ];
 
@@ -11275,11 +11277,11 @@ fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_
     fs::write(&gates_path, &bad_glue_gates).map_err(|e| format!("write gates.toml: {e}"))?;
     assert_eq!(
         xtask::run(["hygiene", "--root", seed_str]).map_err(|e| e.reason().to_owned()),
-        Err("invalid-xtask-glue-paths: invalid-toml-string-list".to_owned())
+        Err("invalid-gates-toml: malformed-toml".to_owned())
     );
     assert_eq!(
         run_policy_check_clean_env(seed_str),
-        Err("invalid-coverage-paths: invalid-toml-string-list".to_owned())
+        Err("invalid-gates-toml: malformed-toml".to_owned())
     );
     let bad_glue_array = orig_gates.replacen(
         "paths = [\"xtask/src/quality.rs\"",
@@ -11290,7 +11292,7 @@ fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_
     fs::write(&gates_path, &bad_glue_array).map_err(|e| format!("write gates.toml: {e}"))?;
     assert_eq!(
         xtask::run(["hygiene", "--root", seed_str]).map_err(|e| e.reason().to_owned()),
-        Err("invalid-xtask-glue-paths: invalid-toml-array".to_owned())
+        Err("invalid-xtask-glue-paths: expected string array".to_owned())
     );
     fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
     run_policy_check_clean_env(seed_str)?;

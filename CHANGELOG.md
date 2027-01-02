@@ -15,6 +15,42 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Dependency minimum publish-age gate (`xtask deps-age`) and shared strict TOML v1.0 parser
+  (`xtask/src/toml_doc.rs`, `xtask/src/deps_age.rs`, `xtask/src/policy/mod.rs`):**
+  - Added a strict pure-Rust TOML v1.0 document parser (`xtask/src/toml_doc.rs`) supporting
+    basic/literal/multiline strings, decimal and radix integers (`0x`, `0o`, `0b`), IEEE-754 floats
+    (including `inf`/`nan`), booleans, offset/local date-times/dates/times with Gregorian calendar
+    validation, static arrays, inline tables, nested and dotted keys, tables, and arrays of tables
+    with per-node provenance tracking and a unified container/table nesting depth cap, alongside
+    consolidated UTC civil-date and RFC 3339 timestamp helpers.
+  - Added the decoupled `cargo xtask deps-age` subcommand supporting
+    `--provision --diff-base <rev> --pubtimes-out <path> [--pubtimes-sha256-out <path>]` and
+    `--check --offline --diff-base <rev> --pubtimes-file <path> --pubtimes-sha256 <64-hex>
+    [--advisory-db <path>]` so CI strictly separates online authoritative `crates.io` publish-time
+    provisioning (with contact-URL User-Agent, `>= 1s` inter-request pacing, and bounded HTTP
+    `429`/`5xx` backoff) from offline (`network = "none"`) gate evaluation with atomic snapshot
+    writes and mandatory SHA-256 digest binding. Both phases pin `--diff-base` and `HEAD` once to
+    immutable 40-hex Git commit OIDs, read blobs via `git cat-file blob -- <oid>:<path>`, diff
+    `<base_oid>:Cargo.lock` against `<head_oid>:Cargo.lock` first, reject git and
+    alternate-registry sources fail-closed, evaluate publish times strictly from the verified
+    snapshot, and verify RustSec `[versions].patched` SemVer version ranges against `--advisory-db`
+    or an unambiguous single `CARGO_HOME` advisory database before admitting a `dependency-age`
+    exemption. CI workflow and `ci/gates.toml` gate-table enforcement (trusted-base online
+    provisioning followed by `deps-age --check --offline` with digest-bound snapshot input and
+    `network = "none"`) is tracked in issue `#242` once `xtask deps-age` lands on the trusted base
+    branch.
+  - Migrated `governance/exceptions.toml`, `governance/identities.toml` (registered roles and
+    identity registry), `governance/ownership.toml` (with strict CODEOWNERS pattern/owner syntax
+    validation preventing newline/control/comment injection), and `ci/gates.toml` consumers for
+    `[coverage.xtask_glue].paths`, `[dependency_updates].minimum_publish_age_days` cooldown
+    projection, registered `owner` role checks, and `[gates.*]` network policy validation onto the
+    shared `toml_doc` parser (remaining legacy line-oriented TOML scanners in `xtask` are tracked
+    for migration in issue `#254`). Enforced `[dependency_updates].minimum_publish_age_days` inside
+    `cargo xtask policy-check`, and extended exception validation to enforce inclusive 14-day
+    (`1..=14` UTC calendar days) RustSec-backed `kind = "dependency-age"` exceptions with full
+    cross-entry renewal-chain validation (existing predecessor, identical `(package, version,
+    advisory)`, at most one renewal and 28 cumulative UTC days, no cycles or forked renewals, and
+    independent two-person approval distinct from both the renewal and predecessor approvers).
 - **Non-initializing read-only floor store open (`munio-store-local`):**
   - Added `LocalFloorStore::open_existing`, `LocalFloorStore::open_existing_with_limits`,
     `LocalFloorStore::open_existing_with_tenant_limits`, and `LocalFloorStore::is_read_only` so

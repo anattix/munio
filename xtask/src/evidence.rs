@@ -2039,7 +2039,7 @@ enum RustTokKind {
     Lifetime,
     Ident(String),
     RawIdent(String),
-    StringLit,
+    StringLit(String),
     Other,
 }
 
@@ -2218,9 +2218,11 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
                         "malformed rust source `{path}`: unterminated raw string literal"
                     ));
                 }
-                rest = consume_rust_literal_suffix(inner);
+                let after_lit = consume_rust_literal_suffix(inner);
+                let raw_lit = rest[..rest.len() - after_lit.len()].to_owned();
+                rest = after_lit;
                 tokens.push(RustToken {
-                    kind: RustTokKind::StringLit,
+                    kind: RustTokKind::StringLit(raw_lit),
                     start_line,
                     end_line: line,
                 });
@@ -2241,9 +2243,11 @@ fn tokenize_rust_source(source: &str, path: &str) -> Result<Vec<RustToken>, Stri
                     "malformed rust source `{path}`: unterminated string literal"
                 ));
             }
-            rest = consume_rust_literal_suffix(next_rest);
+            let after_lit = consume_rust_literal_suffix(next_rest);
+            let raw_lit = rest[..rest.len() - after_lit.len()].to_owned();
+            rest = after_lit;
             tokens.push(RustToken {
-                kind: RustTokKind::StringLit,
+                kind: RustTokKind::StringLit(raw_lit),
                 start_line,
                 end_line: line,
             });
@@ -2591,7 +2595,7 @@ fn eval_cfg_predicate(
                 ..
             },
             RustToken {
-                kind: RustTokKind::StringLit,
+                kind: RustTokKind::StringLit(_),
                 ..
             },
         ]
@@ -3228,7 +3232,7 @@ fn find_control_header_body_brace(
             }
             RustTokKind::Ident(_)
             | RustTokKind::RawIdent(_)
-            | RustTokKind::StringLit
+            | RustTokKind::StringLit(_)
             | RustTokKind::Other
             | RustTokKind::Question => {
                 expect_expr = false;
@@ -3476,7 +3480,7 @@ fn find_item_end(
                 let after_extern = idx + 1;
                 scan = if matches!(
                     scope.get(after_extern).map(|t| &t.kind),
-                    Some(RustTokKind::StringLit)
+                    Some(RustTokKind::StringLit(_))
                 ) {
                     after_extern + 1
                 } else {
@@ -3886,22 +3890,24 @@ impl RustScopeScan<'_> {
     }
 }
 
-/// Classify 1-based source lines of a Rust file, returning `(total_lines, test_only_lines)`.
-///
-/// A line is excluded as test-only only when every construct on that line is provably excluded
-/// from production builds (`#[cfg(...)]` evaluating to `False` when `test = false` under Kleene
-/// three-valued logic, `#![cfg(...)]` with the same property, or `#[test]`). Any line containing
-/// production tokens or ambiguous/platform-mixed `cfg` predicates (e.g. `#[cfg(any(unix, test))]`)
-/// remains classified as production.
-pub(crate) fn classify_test_only_rust_lines(
+/// Production-only Rust surface extracted from a source file for glue-ownership auditing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProdRustGlueSurface {
+    /// Raw source slices of string literals that are not strictly inside `#[cfg(test)]` / `#[test]` lines.
+    pub(crate) string_literals: Vec<String>,
+    /// Function identifier names immediately following a production `fn` keyword token.
+    pub(crate) fn_names: Vec<String>,
+}
+
+fn classify_test_only_rust_lines_with_tokens(
     source: &str,
     path: &str,
-) -> Result<(usize, BTreeSet<u64>), String> {
+) -> Result<(usize, Vec<RustToken>, BTreeSet<u64>), String> {
     let total_lines = source.lines().count();
     let tokens = tokenize_rust_source(source, path)?;
     let match_delim = precompute_matching_delims(&tokens, path)?;
     if total_lines == 0 {
-        return Ok((0, BTreeSet::new()));
+        return Ok((0, tokens, BTreeSet::new()));
     }
     let mut has_prod = vec![false; total_lines];
     let mut has_test_only = vec![false; total_lines];
@@ -3920,7 +3926,58 @@ pub(crate) fn classify_test_only_rust_lines(
             test_only_lines.insert((line_idx + 1) as u64);
         }
     }
+    Ok((total_lines, tokens, test_only_lines))
+}
+
+/// Classify 1-based source lines of a Rust file, returning `(total_lines, test_only_lines)`.
+///
+/// A line is excluded as test-only only when every construct on that line is provably excluded
+/// from production builds (`#[cfg(...)]` evaluating to `False` when `test = false` under Kleene
+/// three-valued logic, `#![cfg(...)]` with the same property, or `#[test]`). Any line containing
+/// production tokens or ambiguous/platform-mixed `cfg` predicates (e.g. `#[cfg(any(unix, test))]`)
+/// remains classified as production.
+pub(crate) fn classify_test_only_rust_lines(
+    source: &str,
+    path: &str,
+) -> Result<(usize, BTreeSet<u64>), String> {
+    let (total_lines, _tokens, test_only_lines) =
+        classify_test_only_rust_lines_with_tokens(source, path)?;
     Ok((total_lines, test_only_lines))
+}
+
+/// Extract production-only string literals and `fn <ident>` declarations from a Rust source file.
+///
+/// Comments (`//` and nested `/* ... */`) are discarded during lexing, string literals are
+/// separated from code tokens, and strictly test-only scopes (`#[cfg(test)]` / `#[test]`) are
+/// excluded using the same fail-closed scope classifier as coverage enforcement.
+pub(crate) fn classify_prod_rust_glue_surface(
+    source: &str,
+    path: &str,
+) -> Result<ProdRustGlueSurface, String> {
+    let (_total_lines, tokens, test_only_lines) =
+        classify_test_only_rust_lines_with_tokens(source, path)?;
+    let mut string_literals = Vec::new();
+    let mut fn_names = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let is_test_only =
+            (tok.start_line..=tok.end_line).all(|line| test_only_lines.contains(&(line as u64)));
+        if is_test_only {
+            continue;
+        }
+        match &tok.kind {
+            RustTokKind::StringLit(raw) => string_literals.push(raw.clone()),
+            RustTokKind::Ident(kw) if kw == "fn" => {
+                if let Some(name) = tokens.get(idx + 1).and_then(|next| next.kind.ident_name()) {
+                    fn_names.push(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ProdRustGlueSurface {
+        string_literals,
+        fn_names,
+    })
 }
 
 /// Verify per-file production-only line coverage floors declared in `ci/gates.toml` for the
@@ -4112,39 +4169,38 @@ pub(crate) struct IdentityRegistry {
 /// nested table headers (`[apps.<name>.*]`) are rejected as malformed. `[apps.metadata_publisher]`
 /// additionally rejects unknown keys.
 pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityRegistry, String> {
+    use crate::toml_doc::{TomlParseError, TomlValue, parse_toml_document_detailed};
+
+    let root = parse_toml_document_detailed(identities_toml).map_err(|err| match err {
+        TomlParseError::DuplicateTable => "duplicate-identity-registry-table".to_owned(),
+        TomlParseError::DuplicateKey => "duplicate-identity-registry-key".to_owned(),
+        TomlParseError::Malformed => "malformed-identity-registry".to_owned(),
+    })?;
+
     let mut registry = IdentityRegistry::default();
     let mut alias_owners: BTreeMap<String, String> = BTreeMap::new();
-    let mut seen_keys: BTreeSet<(ScopedTomlPath, String)> = BTreeSet::new();
-    let mut declared_tables: BTreeMap<ScopedTomlPath, bool> = BTreeMap::new();
-    let mut declared_array_tables: BTreeMap<ScopedTomlPath, usize> = BTreeMap::new();
-    let mut declared_scalar_paths: BTreeSet<ScopedTomlPath> = BTreeSet::new();
-    let mut current_table: ScopedTomlPath = Vec::new();
-    let mut in_array = false;
-    let mut array_expecting_comma = false;
-    let mut active_array_target: Option<(Vec<String>, String)> = None;
-    let mut active_array_items: Vec<TomlScalar> = Vec::new();
 
-    let mut flush_array = |target: Option<(Vec<String>, String)>,
-                           items: &mut Vec<TomlScalar>,
-                           registry: &mut IdentityRegistry|
-     -> Result<(), String> {
-        let Some((table_names, key)) = target else {
-            items.clear();
-            return Ok(());
+    let extract_strings = |val: &TomlValue| -> Result<Vec<String>, String> {
+        let TomlValue::Array(items) = val else {
+            return Err("malformed-identity-registry".to_owned());
         };
-        let as_strings = |vals: &[TomlScalar]| -> Result<Vec<String>, String> {
-            let mut out = Vec::with_capacity(vals.len());
-            for val in vals {
-                let TomlScalar::Str(s) = val else {
-                    return Err("malformed-identity-registry".to_owned());
-                };
-                out.push(s.clone());
-            }
-            Ok(out)
-        };
-        match (table_names.as_slice(), key.as_str()) {
-            ([sec], "registered") if sec == "reviewers" || sec == "security_authorizers" => {
-                for item in as_strings(items)? {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let TomlValue::String(s) = item else {
+                return Err("malformed-identity-registry".to_owned());
+            };
+            out.push(s.clone());
+        }
+        Ok(out)
+    };
+
+    for (sec, is_reviewer) in [("reviewers", true), ("security_authorizers", false)] {
+        if let Some(sec_val) = root.get(sec) {
+            let TomlValue::Table(sec_tbl) = sec_val else {
+                return Err("malformed-identity-registry".to_owned());
+            };
+            if let Some(reg_val) = sec_tbl.get("registered") {
+                for item in extract_strings(reg_val)? {
                     let trimmed = item.trim();
                     if trimmed.is_empty() {
                         return Err("empty-registered-identity".to_owned());
@@ -4152,7 +4208,7 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
                     if !is_valid_reviewer_id(trimmed) {
                         return Err("invalid-registered-identity".to_owned());
                     }
-                    if sec == "reviewers" {
+                    if is_reviewer {
                         registry.registered_reviewers.insert(trimmed.to_owned());
                     } else {
                         registry
@@ -4161,284 +4217,133 @@ pub(crate) fn parse_identity_registry(identities_toml: &str) -> Result<IdentityR
                     }
                 }
             }
-            ([sec, sub], id_key)
-                if (sec == "reviewers" || sec == "security_authorizers") && sub == "aliases" =>
-            {
-                if !is_valid_reviewer_id(id_key) {
-                    return Err("invalid-registered-identity".to_owned());
-                }
-                let aliases = registry
-                    .identity_aliases
-                    .entry(id_key.to_owned())
-                    .or_default();
-                for alias in as_strings(items)? {
-                    let trimmed = alias.trim();
-                    if trimmed.is_empty() {
-                        return Err("empty-identity-alias".to_owned());
+            if let Some(aliases_val) = sec_tbl.get("aliases") {
+                let TomlValue::Table(aliases_tbl) = aliases_val else {
+                    return Err("malformed-identity-registry".to_owned());
+                };
+                for (id_key, vals) in aliases_tbl {
+                    if !is_valid_reviewer_id(id_key) {
+                        return Err("invalid-registered-identity".to_owned());
                     }
-                    let lowered = trimmed.to_ascii_lowercase();
-                    if let Some(existing_owner) = alias_owners.get(&lowered)
-                        && existing_owner != id_key
-                    {
-                        return Err("duplicate-identity-alias".to_owned());
+                    let aliases = registry.identity_aliases.entry(id_key.clone()).or_default();
+                    for alias in extract_strings(vals)? {
+                        let trimmed = alias.trim();
+                        if trimmed.is_empty() {
+                            return Err("empty-identity-alias".to_owned());
+                        }
+                        let lowered = trimmed.to_ascii_lowercase();
+                        if let Some(existing_owner) = alias_owners.get(&lowered)
+                            && existing_owner != id_key
+                        {
+                            return Err("duplicate-identity-alias".to_owned());
+                        }
+                        alias_owners.insert(lowered.clone(), id_key.clone());
+                        aliases.insert(lowered);
                     }
-                    alias_owners.insert(lowered.clone(), id_key.to_owned());
-                    aliases.insert(lowered);
-                }
-            }
-            ([sec], "non_reviewers") if sec == "contributors" => {
-                for item in as_strings(items)? {
-                    let trimmed = item.trim();
-                    if trimmed.is_empty() {
-                        return Err("empty-contributor-identity".to_owned());
-                    }
-                    registry
-                        .non_reviewer_contributors
-                        .insert(trimmed.to_ascii_lowercase());
                 }
             }
-            ([sec, app], "permissions") if sec == "apps" && app == "metadata_publisher" => {
-                let perms = as_strings(items)?;
-                let publisher = registry
-                    .metadata_publisher
-                    .get_or_insert_with(MetadataPublisherIdentity::default);
-                publisher.permissions = Some(perms);
-            }
-            ([sec, app], "required_check_context")
-                if sec == "apps" && app == "metadata_publisher" =>
-            {
-                let publisher = registry
-                    .metadata_publisher
-                    .get_or_insert_with(MetadataPublisherIdentity::default);
-                publisher.has_required_check_context = true;
-            }
-            ([sec, app], _) if sec == "apps" && app == "metadata_publisher" => {
-                return Err("malformed-identity-registry".to_owned());
-            }
-            _ => {}
         }
-        items.clear();
-        Ok(())
-    };
+    }
 
-    for raw_line in identities_toml.lines() {
-        let stripped_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line = trim_toml_ws(strip_toml_comment(stripped_cr));
-        if line.is_empty() {
-            continue;
-        }
-        if in_array {
-            if let Some(before_close) = line.strip_suffix(']') {
-                parse_toml_array_scalars(
-                    before_close,
-                    &mut array_expecting_comma,
-                    &mut active_array_items,
-                )
-                .map_err(|_| "malformed-identity-registry".to_owned())?;
-                flush_array(
-                    active_array_target.take(),
-                    &mut active_array_items,
-                    &mut registry,
-                )?;
-                in_array = false;
-                array_expecting_comma = false;
-            } else {
-                parse_toml_array_scalars(line, &mut array_expecting_comma, &mut active_array_items)
-                    .map_err(|_| "malformed-identity-registry".to_owned())?;
-            }
-            continue;
-        }
-        if line.starts_with('[') {
-            let (is_array_table, raw_inner) = if let Some(inner) =
-                line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
-            {
-                (true, trim_toml_ws(inner))
-            } else if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                (false, trim_toml_ws(inner))
-            } else {
-                return Err("malformed-identity-registry".to_owned());
-            };
-            let segments = parse_table_path_segments(raw_inner)
-                .map_err(|_| "malformed-identity-registry".to_owned())?;
-            let mut scoped: ScopedTomlPath = Vec::with_capacity(segments.len());
-            for (idx_pos, seg) in segments.iter().enumerate() {
-                let is_last = idx_pos + 1 == segments.len();
-                let mut probe = scoped.clone();
-                probe.push((seg.clone(), 0));
-                if declared_scalar_paths.contains(&probe) {
-                    return Err("malformed-identity-registry".to_owned());
-                }
-                if is_last {
-                    if is_array_table {
-                        if declared_tables.contains_key(&probe) {
-                            return Err("malformed-identity-registry".to_owned());
-                        }
-                        let count = declared_array_tables.entry(probe).or_insert(0);
-                        *count += 1;
-                        scoped.push((seg.clone(), *count));
-                    } else {
-                        if declared_array_tables.contains_key(&probe) {
-                            return Err("duplicate-identity-registry-table".to_owned());
-                        }
-                        match declared_tables.get_mut(&probe) {
-                            Some(explicit) if *explicit => {
-                                return Err("duplicate-identity-registry-table".to_owned());
-                            }
-                            Some(explicit) => {
-                                *explicit = true;
-                            }
-                            None => {
-                                declared_tables.insert(probe, true);
-                            }
-                        }
-                        scoped.push((seg.clone(), 0));
-                    }
-                } else if let Some(&active_elem) = declared_array_tables.get(&probe) {
-                    scoped.push((seg.clone(), active_elem));
-                } else {
-                    declared_tables.entry(probe).or_insert(false);
-                    scoped.push((seg.clone(), 0));
-                }
-            }
-            current_table = scoped;
-            let table_names_hdr: Vec<&str> = current_table
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect();
-            if table_names_hdr.first() == Some(&"apps") {
-                if current_table.iter().any(|(_, idx)| *idx != 0) || table_names_hdr.len() > 2 {
-                    return Err("malformed-identity-registry".to_owned());
-                }
-                if table_names_hdr.get(1) == Some(&"metadata_publisher") {
-                    registry
-                        .metadata_publisher
-                        .get_or_insert_with(MetadataPublisherIdentity::default);
-                }
-            }
-            continue;
-        }
-        let Some((lhs, rhs)) = split_toml_kv(line) else {
+    if let Some(contrib_val) = root.get("contributors") {
+        let TomlValue::Table(contrib_tbl) = contrib_val else {
             return Err("malformed-identity-registry".to_owned());
         };
-        let key = parse_toml_key(trim_toml_ws(lhs))
-            .map_err(|_| "malformed-identity-registry".to_owned())?;
-        let mut full_path = current_table.clone();
-        full_path.push((key.clone(), 0));
-        if declared_tables.contains_key(&full_path)
-            || declared_array_tables.contains_key(&full_path)
-        {
+        if let Some(non_rev_val) = contrib_tbl.get("non_reviewers") {
+            for item in extract_strings(non_rev_val)? {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return Err("empty-contributor-identity".to_owned());
+                }
+                registry
+                    .non_reviewer_contributors
+                    .insert(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+
+    if let Some(apps_val) = root.get("apps") {
+        let TomlValue::Table(apps_tbl) = apps_val else {
             return Err("malformed-identity-registry".to_owned());
-        }
-        if !seen_keys.insert((current_table.clone(), key.clone())) {
-            return Err("duplicate-identity-registry-key".to_owned());
-        }
-        declared_scalar_paths.insert(full_path);
-
-        let table_names: Vec<String> = current_table.iter().map(|(name, _)| name.clone()).collect();
-        let table_refs: Vec<&str> = table_names.iter().map(String::as_str).collect();
-        let val_raw = trim_toml_ws(rhs);
-        let is_managed_array = matches!(
-            (table_refs.as_slice(), key.as_str()),
-            (["reviewers" | "security_authorizers"], "registered")
-                | (["contributors"], "non_reviewers")
-                | (["apps", "metadata_publisher"], "permissions")
-                | (["reviewers" | "security_authorizers", "aliases"], _)
-        );
-
-        if let Some(after_open) = val_raw.strip_prefix('[') {
-            array_expecting_comma = false;
-            active_array_items.clear();
-            if let Some(inner) = after_open.strip_suffix(']') {
-                parse_toml_array_scalars(
-                    inner,
-                    &mut array_expecting_comma,
-                    &mut active_array_items,
-                )
-                .map_err(|_| "malformed-identity-registry".to_owned())?;
-                flush_array(
-                    Some((table_names, key)),
-                    &mut active_array_items,
-                    &mut registry,
-                )?;
-            } else {
-                parse_toml_array_scalars(
-                    after_open,
-                    &mut array_expecting_comma,
-                    &mut active_array_items,
-                )
-                .map_err(|_| "malformed-identity-registry".to_owned())?;
-                in_array = true;
-                active_array_target = Some((table_names, key));
-            }
-        } else {
-            if is_managed_array {
+        };
+        for (app_name, app_val) in apps_tbl {
+            let TomlValue::Table(app_tbl) = app_val else {
                 return Err("malformed-identity-registry".to_owned());
-            }
-            let scalar = validate_toml_scalar_token(val_raw)
-                .map_err(|_| "malformed-identity-registry".to_owned())?;
-            if table_names.len() == 2 && table_names[0] == "apps" && table_names[1] == "gatekeeper"
-            {
-                match (key.as_str(), scalar) {
-                    ("slug", TomlScalar::Str(s)) if !s.trim().is_empty() => {
-                        registry.gatekeeper_slug = Some(s);
-                    }
-                    ("slug", _) => return Err("malformed-identity-registry".to_owned()),
-                    ("app_id", TomlScalar::Int(n)) if n > 0 => {
-                        registry.gatekeeper_app_id = u64::try_from(n).ok();
-                    }
-                    ("app_id", _) => return Err("malformed-identity-registry".to_owned()),
-                    ("required_check_context", TomlScalar::Str(s)) if !s.trim().is_empty() => {
-                        registry.gatekeeper_check_context = Some(s);
-                    }
-                    ("required_check_context", _) => {
+            };
+            if app_name == "gatekeeper" {
+                for (key, val) in app_tbl {
+                    if matches!(val, TomlValue::Table(_)) {
                         return Err("malformed-identity-registry".to_owned());
                     }
-                    _ => {}
+                    match (key.as_str(), val) {
+                        ("slug", TomlValue::String(s)) if !s.trim().is_empty() => {
+                            registry.gatekeeper_slug = Some(s.clone());
+                        }
+                        ("slug", _) => return Err("malformed-identity-registry".to_owned()),
+                        ("app_id", TomlValue::Integer(n)) if *n > 0 => {
+                            registry.gatekeeper_app_id = u64::try_from(*n).ok();
+                        }
+                        ("app_id", _) => return Err("malformed-identity-registry".to_owned()),
+                        ("required_check_context", TomlValue::String(s))
+                            if !s.trim().is_empty() =>
+                        {
+                            registry.gatekeeper_check_context = Some(s.clone());
+                        }
+                        ("required_check_context", _) => {
+                            return Err("malformed-identity-registry".to_owned());
+                        }
+                        _ => {}
+                    }
                 }
-            } else if table_names.len() == 2
-                && table_names[0] == "apps"
-                && table_names[1] == "metadata_publisher"
-            {
+            } else if app_name == "metadata_publisher" {
                 let publisher = registry
                     .metadata_publisher
                     .get_or_insert_with(MetadataPublisherIdentity::default);
-                match (key.as_str(), scalar) {
-                    ("slug", TomlScalar::Str(s)) => {
-                        publisher.slug = Some(s);
+                for (key, val) in app_tbl {
+                    match (key.as_str(), val) {
+                        ("slug", TomlValue::String(s)) => {
+                            publisher.slug = Some(s.clone());
+                        }
+                        ("provisioned", TomlValue::Bool(b)) => {
+                            publisher.provisioned = Some(*b);
+                        }
+                        ("app_id", TomlValue::Integer(n)) if *n > 0 => {
+                            publisher.app_id = u64::try_from(*n).ok();
+                        }
+                        ("permissions", TomlValue::Array(_)) => {
+                            publisher.permissions = Some(extract_strings(val)?);
+                        }
+                        ("required_check_context", TomlValue::Table(_)) => {
+                            return Err("malformed-identity-registry".to_owned());
+                        }
+                        ("required_check_context", _) => {
+                            publisher.has_required_check_context = true;
+                        }
+                        _ => return Err("malformed-identity-registry".to_owned()),
                     }
-                    ("provisioned", TomlScalar::Bool(b)) => {
-                        publisher.provisioned = Some(b);
-                    }
-                    ("app_id", TomlScalar::Int(n)) if n > 0 => {
-                        publisher.app_id = u64::try_from(n).ok();
-                    }
-                    ("required_check_context", _) => {
-                        publisher.has_required_check_context = true;
-                    }
-                    _ => return Err("malformed-identity-registry".to_owned()),
                 }
-            } else if table_names.len() == 2 && table_names[0] == "apps" {
-                let app_entry = registry
-                    .other_apps
-                    .entry(table_names[1].clone())
-                    .or_default();
-                match (key.as_str(), scalar) {
-                    ("slug", TomlScalar::Str(s)) if !s.trim().is_empty() => {
-                        app_entry.slug = Some(s);
+            } else {
+                let app_entry = registry.other_apps.entry(app_name.clone()).or_default();
+                for (key, val) in app_tbl {
+                    if matches!(val, TomlValue::Table(_)) {
+                        return Err("malformed-identity-registry".to_owned());
                     }
-                    ("slug", _) => return Err("malformed-identity-registry".to_owned()),
-                    ("app_id", TomlScalar::Int(n)) if n > 0 => {
-                        app_entry.app_id = u64::try_from(n).ok();
+                    match (key.as_str(), val) {
+                        ("slug", TomlValue::String(s)) if !s.trim().is_empty() => {
+                            app_entry.slug = Some(s.clone());
+                        }
+                        ("slug", _) => return Err("malformed-identity-registry".to_owned()),
+                        ("app_id", TomlValue::Integer(n)) if *n > 0 => {
+                            app_entry.app_id = u64::try_from(*n).ok();
+                        }
+                        ("app_id", _) => return Err("malformed-identity-registry".to_owned()),
+                        _ => {}
                     }
-                    ("app_id", _) => return Err("malformed-identity-registry".to_owned()),
-                    _ => {}
                 }
             }
         }
     }
-    if in_array {
-        return Err("malformed-identity-registry".to_owned());
-    }
+
     for canonical in registry
         .registered_reviewers
         .iter()
@@ -8563,6 +8468,7 @@ provisioned = true
             "[apps.gatekeeper.nested]\nslug = \"a\"\n",
             "[apps.observer.nested]\nslug = \"a\"\n",
             "[apps.metadata_publisher.nested]\nslug = \"a\"\n",
+            "[apps.metadata_publisher.required_check_context]\nslug = \"a\"\n",
             "[apps.metadata_publisher]\nslug = 123\n",
             "[apps.metadata_publisher]\nprovisioned = \"false\"\n",
             "[apps.metadata_publisher]\napp_id = 0\n",
@@ -9059,13 +8965,15 @@ VERIFICATION:- SUCCESSFUL
         assert!(toks.iter().any(|t| {
             t.kind == RustTokKind::Ident("let".to_owned()) && t.start_line == 4 && t.end_line == 4
         }));
-        assert!(
-            toks.iter().any(|t| {
-                t.kind == RustTokKind::StringLit && t.start_line == 4 && t.end_line == 5
-            })
-        );
         assert!(toks.iter().any(|t| {
-            t.kind == RustTokKind::StringLit && t.start_line == 10 && t.end_line == 11
+            matches!(&t.kind, RustTokKind::StringLit(raw) if raw == "r#\"raw\n\"quote\"\"#")
+                && t.start_line == 4
+                && t.end_line == 5
+        }));
+        assert!(toks.iter().any(|t| {
+            matches!(&t.kind, RustTokKind::StringLit(raw) if raw == "\"line1\nline2\"")
+                && t.start_line == 10
+                && t.end_line == 11
         }));
         assert_eq!(
             toks.iter()

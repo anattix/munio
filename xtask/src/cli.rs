@@ -102,12 +102,43 @@ pub(crate) struct NoticeArgs {
     pub(crate) mode: NoticeMode,
 }
 
-/// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
-pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
+/// Operating mode for `xtask deps-age`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DepsAgeMode<'a> {
+    Provision {
+        pubtimes_out: &'a str,
+        pubtimes_sha256_out: Option<&'a str>,
+    },
+    Check {
+        pubtimes_file: &'a str,
+        pubtimes_sha256: &'a str,
+        advisory_db: Option<&'a str>,
+    },
+}
+
+/// Parsed arguments for `xtask deps-age`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DepsAgeArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) diff_base: &'a str,
+    pub(crate) mode: DepsAgeMode<'a>,
+}
+
+fn validate_sha256_hex(raw: &str, err_code: &str) -> Result<(), String> {
     if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err("invalid-plan-digest".to_owned());
+        return Err(err_code.to_owned());
     }
     Ok(())
+}
+
+/// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
+pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
+    validate_sha256_hex(raw, "invalid-plan-digest")
+}
+
+/// Validate a 64-character lowercase hexadecimal SHA-256 publish-time snapshot digest.
+pub(crate) fn validate_pubtimes_sha256(raw: &str) -> Result<(), String> {
+    validate_sha256_hex(raw, "invalid-pubtimes-sha256")
 }
 
 /// Validate a single Git commit-ish argument passed to `--diff-base`.
@@ -115,6 +146,8 @@ pub(crate) fn validate_git_rev_arg(raw: &str) -> Result<(), String> {
     if raw.is_empty()
         || raw.starts_with('-')
         || raw.contains("..")
+        || raw.contains(':')
+        || raw.contains("@{")
         || raw
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -842,6 +875,153 @@ pub(crate) fn parse_notice_args(
     })
 }
 
+/// Parse arguments for `xtask deps-age` (`--root <dir>`, required `--diff-base <rev>`, and
+/// mutually exclusive `--provision --pubtimes-out <path> [--pubtimes-sha256-out <path>]` vs
+/// `--check --offline --pubtimes-file <path> --pubtimes-sha256 <64-hex> [--advisory-db <path>]`).
+pub(crate) fn parse_deps_age_args<'a>(
+    args: &'a [String],
+    default_root: &Path,
+) -> Result<DepsAgeArgs<'a>, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut diff_base: Option<&'a str> = None;
+    let mut check = false;
+    let mut provision = false;
+    let mut offline = false;
+    let mut pubtimes_file: Option<&'a str> = None;
+    let mut pubtimes_sha256: Option<&'a str> = None;
+    let mut advisory_db: Option<&'a str> = None;
+    let mut pubtimes_out: Option<&'a str> = None;
+    let mut pubtimes_sha256_out: Option<&'a str> = None;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--diff-base" => {
+                if diff_base.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-diff-base-argument")?;
+                validate_git_rev_arg(val)?;
+                diff_base = Some(val);
+            }
+            "--check" => {
+                if check {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                check = true;
+            }
+            "--provision" => {
+                if provision {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                provision = true;
+            }
+            "--offline" => {
+                if offline {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                offline = true;
+            }
+            "--pubtimes-file" => {
+                if pubtimes_file.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                pubtimes_file = Some(next_non_flag(&mut iter, "missing-pubtimes-file-argument")?);
+            }
+            "--pubtimes-sha256" => {
+                if pubtimes_sha256.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-pubtimes-sha256-argument")?;
+                validate_pubtimes_sha256(val)?;
+                pubtimes_sha256 = Some(val);
+            }
+            "--advisory-db" => {
+                if advisory_db.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                advisory_db = Some(next_non_flag(&mut iter, "missing-advisory-db-argument")?);
+            }
+            "--pubtimes-out" => {
+                if pubtimes_out.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                pubtimes_out = Some(next_non_flag(&mut iter, "missing-pubtimes-out-argument")?);
+            }
+            "--pubtimes-sha256-out" => {
+                if pubtimes_sha256_out.is_some() {
+                    return Err("duplicate-deps-age-flag".to_owned());
+                }
+                pubtimes_sha256_out = Some(next_non_flag(
+                    &mut iter,
+                    "missing-pubtimes-sha256-out-argument",
+                )?);
+            }
+            _ => return Err("unknown-deps-age-flag".to_owned()),
+        }
+    }
+
+    let mode = match (check, provision) {
+        (true, false) => {
+            if pubtimes_out.is_some() {
+                return Err("pubtimes-out-requires-provision-mode".to_owned());
+            }
+            if pubtimes_sha256_out.is_some() {
+                return Err("pubtimes-sha256-out-requires-provision-mode".to_owned());
+            }
+            if !offline {
+                return Err("check-requires-offline".to_owned());
+            }
+            let pubtimes_file =
+                pubtimes_file.ok_or_else(|| "missing-pubtimes-file-argument".to_owned())?;
+            let pubtimes_sha256 =
+                pubtimes_sha256.ok_or_else(|| "missing-pubtimes-sha256-argument".to_owned())?;
+            DepsAgeMode::Check {
+                pubtimes_file,
+                pubtimes_sha256,
+                advisory_db,
+            }
+        }
+        (false, true) => {
+            if offline {
+                return Err("offline-requires-check-mode".to_owned());
+            }
+            if pubtimes_file.is_some() {
+                return Err("pubtimes-file-requires-check-mode".to_owned());
+            }
+            if pubtimes_sha256.is_some() {
+                return Err("pubtimes-sha256-requires-check-mode".to_owned());
+            }
+            if advisory_db.is_some() {
+                return Err("advisory-db-requires-check-mode".to_owned());
+            }
+            let out = pubtimes_out.ok_or_else(|| "missing-pubtimes-out-argument".to_owned())?;
+            DepsAgeMode::Provision {
+                pubtimes_out: out,
+                pubtimes_sha256_out,
+            }
+        }
+        (true, true) => return Err("conflicting-deps-age-modes".to_owned()),
+        (false, false) => return Err("missing-deps-age-mode".to_owned()),
+    };
+
+    let diff_base = diff_base.ok_or_else(|| "missing-diff-base-argument".to_owned())?;
+    Ok(DepsAgeArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        diff_base,
+        mode,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,6 +1230,9 @@ mod tests {
             "-HEAD",
             "--all",
             "a..b",
+            "HEAD:Cargo.lock",
+            "HEAD@{0}",
+            "main@{yesterday}",
             "origin main",
             "origin\nmain",
             "origin\x00main",
@@ -1879,6 +2062,455 @@ mod tests {
                 parse_notice_args(&args, def),
                 Err(expected.to_owned()),
                 "notice({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_deps_age_args_enforces_decoupled_modes_and_flags() {
+        let def = Path::new("/default");
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "origin/main",
+                    "--pubtimes-file",
+                    "/tmp/pubtimes.json",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/default"),
+                diff_base: "origin/main",
+                mode: DepsAgeMode::Check {
+                    pubtimes_file: "/tmp/pubtimes.json",
+                    pubtimes_sha256: valid_sha,
+                    advisory_db: None,
+                },
+            })
+        );
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--root",
+                    "/repo",
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "abcdef1234",
+                    "--pubtimes-file",
+                    "/tmp/pubtimes.json",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                    "--advisory-db",
+                    "/tmp/advisory-db",
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/repo"),
+                diff_base: "abcdef1234",
+                mode: DepsAgeMode::Check {
+                    pubtimes_file: "/tmp/pubtimes.json",
+                    pubtimes_sha256: valid_sha,
+                    advisory_db: Some("/tmp/advisory-db"),
+                },
+            })
+        );
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "origin/main",
+                    "--pubtimes-out",
+                    "/tmp/out.json",
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/default"),
+                diff_base: "origin/main",
+                mode: DepsAgeMode::Provision {
+                    pubtimes_out: "/tmp/out.json",
+                    pubtimes_sha256_out: None,
+                },
+            })
+        );
+        assert_eq!(
+            parse_deps_age_args(
+                &vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "origin/main",
+                    "--pubtimes-out",
+                    "/tmp/out.json",
+                    "--pubtimes-sha256-out",
+                    "/tmp/out.sha256",
+                ]),
+                def,
+            ),
+            Ok(DepsAgeArgs {
+                root: PathBuf::from("/default"),
+                diff_base: "origin/main",
+                mode: DepsAgeMode::Provision {
+                    pubtimes_out: "/tmp/out.json",
+                    pubtimes_sha256_out: Some("/tmp/out.sha256"),
+                },
+            })
+        );
+
+        for (args, expected) in [
+            (vec_s(&[]), "missing-deps-age-mode"),
+            (vec_s(&["--diff-base", "HEAD"]), "missing-deps-age-mode"),
+            (
+                vec_s(&[
+                    "--check",
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "conflicting-deps-age-modes",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                ]),
+                "missing-diff-base-argument",
+            ),
+            (
+                vec_s(&["--provision", "--pubtimes-out", "/tmp/o.json"]),
+                "missing-diff-base-argument",
+            ),
+            (
+                vec_s(&["--provision", "--diff-base", "HEAD"]),
+                "missing-pubtimes-out-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                ]),
+                "check-requires-offline",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                ]),
+                "missing-pubtimes-file-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                ]),
+                "missing-pubtimes-sha256-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "pubtimes-out-requires-provision-mode",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-sha256-out",
+                    "/tmp/o.sha256",
+                ]),
+                "pubtimes-sha256-out-requires-provision-mode",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--pubtimes-sha256",
+                    "not-hex",
+                ]),
+                "invalid-pubtimes-sha256",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--pubtimes-sha256",
+                    "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+                ]),
+                "invalid-pubtimes-sha256",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "offline-requires-check-mode",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "pubtimes-file-requires-check-mode",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "pubtimes-sha256-requires-check-mode",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--advisory-db",
+                    "/tmp/adv-db",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "advisory-db-requires-check-mode",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--diff-base", "a..b"]),
+                "invalid-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--diff-base", "-bad"]),
+                "invalid-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--diff-base", "HEAD:Cargo.lock"]),
+                "invalid-diff-base-argument",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--diff-base", "HEAD@{0}"]),
+                "invalid-diff-base-argument",
+            ),
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (vec_s(&["--diff-base"]), "missing-diff-base-argument"),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                ]),
+                "missing-pubtimes-file-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/tmp/in.json",
+                    "--pubtimes-sha256",
+                ]),
+                "missing-pubtimes-sha256-argument",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--advisory-db",
+                ]),
+                "missing-advisory-db-argument",
+            ),
+            (
+                vec_s(&["--provision", "--diff-base", "HEAD", "--pubtimes-out"]),
+                "missing-pubtimes-out-argument",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                    "--pubtimes-sha256-out",
+                ]),
+                "missing-pubtimes-sha256-out-argument",
+            ),
+            (
+                vec_s(&[
+                    "--root",
+                    "/a",
+                    "--root",
+                    "/b",
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "a",
+                    "--diff-base",
+                    "b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--check", "--offline", "--diff-base", "HEAD"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/tmp/o.json",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--offline", "--diff-base", "HEAD"]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/a",
+                    "--pubtimes-file",
+                    "/b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-file",
+                    "/a",
+                    "--pubtimes-sha256",
+                    valid_sha,
+                    "--pubtimes-sha256",
+                    valid_sha,
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--offline",
+                    "--diff-base",
+                    "HEAD",
+                    "--advisory-db",
+                    "/a",
+                    "--advisory-db",
+                    "/b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/a",
+                    "--pubtimes-out",
+                    "/b",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&[
+                    "--provision",
+                    "--diff-base",
+                    "HEAD",
+                    "--pubtimes-out",
+                    "/a",
+                    "--pubtimes-sha256-out",
+                    "/b",
+                    "--pubtimes-sha256-out",
+                    "/c",
+                ]),
+                "duplicate-deps-age-flag",
+            ),
+            (
+                vec_s(&["--check", "--offline", "--diff-base", "HEAD", "--bogus"]),
+                "unknown-deps-age-flag",
+            ),
+        ] {
+            assert_eq!(
+                parse_deps_age_args(&args, def),
+                Err(expected.to_owned()),
+                "deps-age({args:?})"
             );
         }
     }
