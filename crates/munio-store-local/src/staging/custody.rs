@@ -1017,6 +1017,73 @@ pub(crate) fn lock_existing_store_shared(
     Ok(lock)
 }
 
+/// Acquire a read-only shared lock on an already-opened store directory without creating
+/// `.munio.lock` when absent, re-verifying root identity and `.munio-store-kind` under the lock.
+pub(crate) fn lock_existing_store_shared_readonly(
+    dir: &Path,
+    expected_kind: &'static str,
+    expected_root_id: &DirIdentity,
+) -> Result<SharedDirLock, LocalStoreError> {
+    preflight_existing_store_root(dir, expected_root_id)?;
+    let lock = SharedDirLock::acquire_existing_in_dir(dir, expected_root_id)?;
+    verify_locked_store_root(dir, expected_kind, expected_root_id)?;
+    Ok(lock)
+}
+
+fn check_forbidden_existing_entries(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    expected_kind: &'static str,
+    forbidden_existing_entries: &[&str],
+) -> Result<(), LocalStoreError> {
+    for &entry in forbidden_existing_entries {
+        #[cfg(unix)]
+        match rustix::fs::statat(
+            &*expected_dir_id.pin,
+            entry,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => {
+                return Err(LocalStoreError::StoreKindMismatch {
+                    expected: expected_kind,
+                    found: format!("conflicting layout entry `{entry}`"),
+                });
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => return Err(LocalStoreError::Io(std::io::Error::from(errno))),
+        }
+        #[cfg(not(unix))]
+        check_forbidden_entry_absent_portable(dir, expected_kind, entry)?;
+    }
+    #[cfg(unix)]
+    let _ = dir;
+    #[cfg(not(unix))]
+    let _ = expected_dir_id;
+    Ok(())
+}
+
+/// Open, pin, and validate an already-initialized local store directory for non-initializing
+/// read-only access under a shared OS lock without creating missing directories, lock files, or
+/// `.munio-store-kind` markers, and without reclaiming or mutating any files.
+pub(crate) fn open_existing_store_root_shared(
+    dir: &Path,
+    expected_kind: &'static str,
+    forbidden_existing_entries: &[&str],
+) -> Result<(DirIdentity, SharedDirLock), LocalStoreError> {
+    reject_parent_dir_components(dir)?;
+    let root_id = capture_dir_identity(dir)?;
+    ensure_no_trust_anchor_marker_pinned(dir, &root_id, expected_kind)?;
+    check_forbidden_existing_entries(dir, &root_id, expected_kind, forbidden_existing_entries)?;
+    let Some(raw) = read_regular_utf8_in_verified_dir(dir, &root_id, STORE_KIND_FILE, 128)? else {
+        return Err(LocalStoreError::StoreNotFound);
+    };
+    validate_store_kind_marker(raw, expected_kind)?;
+    let lock = SharedDirLock::acquire_existing_in_dir(dir, &root_id)?;
+    verify_locked_store_root(dir, expected_kind, &root_id)?;
+    check_forbidden_existing_entries(dir, &root_id, expected_kind, forbidden_existing_entries)?;
+    Ok((root_id, lock))
+}
+
 fn preflight_uninitialized_dir_before_lock(
     dir: &Path,
     expected_dir_id: &DirIdentity,
