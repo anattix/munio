@@ -31,7 +31,9 @@ use super::{
 use super::{capture_dir_identity, test_create_dir_all_owner_only};
 use crate::LocalStoreError;
 #[cfg(not(unix))]
-use crate::staging_portable::{apply_owner_only_file_mode, handle_lock_create_error};
+use crate::staging_portable::{
+    apply_owner_only_file_mode, handle_lock_create_error, open_existing_readonly_lock_file_portable,
+};
 
 /// Stream the first `len` bytes of `file` through domain-separated SHA-256 without allocating the
 /// full prefix, returning `Ok(None)` if EOF is reached before `len` bytes.
@@ -327,8 +329,13 @@ fn try_acquire_lock_once(
     dir: &Path,
     dir_id: &DirIdentity,
     exclusive: bool,
+    create_if_missing: bool,
 ) -> Result<File, LocalStoreError> {
-    let file = open_or_create_lock_file(dir, dir_id)?;
+    let file = if create_if_missing {
+        open_or_create_lock_file(dir, dir_id)?
+    } else {
+        open_existing_readonly_lock_file(dir, dir_id)?
+    };
     let lock_res = if exclusive {
         file.try_lock()
     } else {
@@ -345,11 +352,12 @@ fn acquire_lock_in_existing_dir(
     dir: &Path,
     dir_id: &DirIdentity,
     exclusive: bool,
+    create_if_missing: bool,
 ) -> Result<File, LocalStoreError> {
     #[cfg(unix)]
     {
         for _ in 0..MAX_LOCK_IDENTITY_RETRIES {
-            let file = try_acquire_lock_once(dir, dir_id, exclusive)?;
+            let file = try_acquire_lock_once(dir, dir_id, exclusive, create_if_missing)?;
             #[cfg(test)]
             fault_injection::run_after_lock_acquired_hook(dir);
             match verify_locked_file_matches_lock_entry(dir_id, &file) {
@@ -367,7 +375,44 @@ fn acquire_lock_in_existing_dir(
     }
     #[cfg(not(unix))]
     {
-        try_acquire_lock_once(dir, dir_id, exclusive)
+        try_acquire_lock_once(dir, dir_id, exclusive, create_if_missing)
+    }
+}
+
+fn open_existing_readonly_lock_file(
+    dir: &Path,
+    dir_id: &DirIdentity,
+) -> Result<File, LocalStoreError> {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
+        let st = match statat(&*dir_id.pin, ".munio.lock", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => {
+                return Err(LocalStoreError::CorruptedRecord(
+                    "existing store is missing .munio.lock",
+                ));
+            }
+            Err(errno) => return Err(LocalStoreError::Io(std::io::Error::from(errno))),
+        };
+        check_unix_stat_plain_regular_file(&st)?;
+        let euid = rustix::process::geteuid().as_raw();
+        validate_unix_lock_file_owner_and_mode(st.st_uid, euid, widen_to_u32(st.st_mode))?;
+        let open_flags = OFlags::RDONLY
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::NONBLOCK)
+            .union(OFlags::CLOEXEC);
+        let fd = openat(&*dir_id.pin, ".munio.lock", open_flags, Mode::empty())
+            .map_err(|errno| map_open_error(std::io::Error::from(errno)))?;
+        let file = File::from(fd);
+        let _ = verify_opened_file_matches_unix_stat(&file, &st)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir_id;
+        open_existing_readonly_lock_file_portable(&dir.join(".munio.lock"))
     }
 }
 
@@ -488,7 +533,7 @@ impl ExclusiveDirLock {
         dir: &Path,
         dir_id: &DirIdentity,
     ) -> Result<Self, LocalStoreError> {
-        let file = acquire_lock_in_existing_dir(dir, dir_id, true)?;
+        let file = acquire_lock_in_existing_dir(dir, dir_id, true, true)?;
         Ok(Self { file })
     }
 }
@@ -548,7 +593,17 @@ impl SharedDirLock {
         dir: &Path,
         dir_id: &DirIdentity,
     ) -> Result<Self, LocalStoreError> {
-        let file = acquire_lock_in_existing_dir(dir, dir_id, false)?;
+        let file = acquire_lock_in_existing_dir(dir, dir_id, false, true)?;
+        Ok(Self { file })
+    }
+
+    /// Acquire a non-blocking shared OS lock on an already-existing `.munio.lock` file inside
+    /// `dir_id` opened strictly read-only without creating `.munio.lock` when absent.
+    pub(crate) fn acquire_existing_in_dir(
+        dir: &Path,
+        dir_id: &DirIdentity,
+    ) -> Result<Self, LocalStoreError> {
+        let file = acquire_lock_in_existing_dir(dir, dir_id, false, false)?;
         Ok(Self { file })
     }
 }

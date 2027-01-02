@@ -51,6 +51,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     cross-entry renewal-chain validation (existing predecessor, identical `(package, version,
     advisory)`, at most one renewal and 28 cumulative UTC days, no cycles or forked renewals, and
     independent two-person approval distinct from both the renewal and predecessor approvers).
+- **Non-initializing read-only floor store open (`munio-store-local`):**
+  - Added `LocalFloorStore::open_existing`, `LocalFloorStore::open_existing_with_limits`,
+    `LocalFloorStore::open_existing_with_tenant_limits`, and `LocalFloorStore::is_read_only` so
+    read-only inspection flows validate existing floor stores under a shared read-only lock
+    without creating directories, lock files, or store-kind markers, without reclaiming orphan
+    files, and without replaying `commit.wal`, while failing closed on any mutating call or
+    unrecovered WAL.
 - **Pure-Rust `HMAC-SHA-256`, `PBKDF2-HMAC-SHA-256`, streaming `SHA-256` parts/drop-scrubbing,
   and centralized secret scrubbing (`munio-crypto`, `munio-custody`, `munio-secrets`):**
   - Added `munio_crypto::scrub::{scrub_bytes, ct_eq_slices}` with bounded Kani verification,

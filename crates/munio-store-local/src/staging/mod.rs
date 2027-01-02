@@ -1958,7 +1958,8 @@ pub(crate) use custody::capture_dir_identity;
 pub(crate) use custody::ensure_store_kind;
 pub(crate) use custody::{
     DirIdentity, DirWitnessKey, lock_existing_store_exclusive, lock_existing_store_shared,
-    open_and_initialize_store_root, prepare_existing_store_for_repair,
+    lock_existing_store_shared_readonly, open_and_initialize_store_root,
+    open_existing_store_root_shared, prepare_existing_store_for_repair,
     verify_existing_plain_dir_with_identity,
 };
 #[cfg(not(unix))]
