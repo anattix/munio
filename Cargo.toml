@@ -11,6 +11,7 @@ members = [
     "crates/munio-bundle",
     "crates/munio-cli",
     "crates/munio-connector-ssh",
+    "crates/munio-connector-winrm",
     "crates/munio-contracts",
     "crates/munio-crypto",
     "crates/munio-custody",
