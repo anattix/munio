@@ -1112,15 +1112,18 @@ impl PgTimeoutStream for TcpStream {
     }
 }
 
-/// Normalize a Unix `SO_RCVTIMEO` error when the remote peer has already closed its end.
+/// Normalize a Unix `SO_RCVTIMEO` / `SO_SNDTIMEO` error when the remote peer has already closed
+/// its end.
 ///
-/// BSD/Darwin kernels return `EINVAL` from `setsockopt(SO_RCVTIMEO)` on `AF_UNIX` sockets once the
-/// peer has closed its end, even while unread response frames (such as a server `ErrorResponse` or
-/// `ReadyForQuery`) remain buffered. Because the peer is already disconnected, subsequent `read()`
-/// calls cannot block, so normalizing that specific `InvalidInput` error to `Ok(())` is sound on
-/// every Unix target while preserving rejection of zero timeouts and unrelated I/O errors.
+/// BSD/Darwin kernels return `EINVAL` from `setsockopt(SO_RCVTIMEO | SO_SNDTIMEO)` on `AF_UNIX`
+/// sockets once the peer has closed its end, even while unread response frames (such as a server
+/// `ErrorResponse`, `AuthenticationOk`, or `ReadyForQuery`) remain buffered or while `flush()` is
+/// completing after writing the request. Because the peer is already disconnected, subsequent
+/// `read()`/`write()`/`flush()` calls cannot block, so normalizing that specific `InvalidInput`
+/// error to `Ok(())` is sound on every Unix target while preserving rejection of zero timeouts and
+/// unrelated I/O errors.
 #[cfg(unix)]
-fn normalize_unix_read_timeout_result(
+fn normalize_unix_timeout_result(
     result: std::io::Result<()>,
     timeout: Option<Duration>,
     peer_disconnected: bool,
@@ -1141,7 +1144,7 @@ fn normalize_unix_read_timeout_result(
 #[cfg(unix)]
 impl PgTimeoutStream for UnixStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        normalize_unix_read_timeout_result(
+        normalize_unix_timeout_result(
             UnixStream::set_read_timeout(self, timeout),
             timeout,
             self.peer_addr().is_err(),
@@ -1149,7 +1152,11 @@ impl PgTimeoutStream for UnixStream {
     }
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        UnixStream::set_write_timeout(self, timeout)
+        normalize_unix_timeout_result(
+            UnixStream::set_write_timeout(self, timeout),
+            timeout,
+            self.peer_addr().is_err(),
+        )
     }
 }
 
@@ -2377,17 +2384,15 @@ impl PgStreamConnection<UnixStream> {
         application_name: &str,
         auth: PgUnixAuth,
     ) -> Result<Self, PgStoreError> {
-        let stream = UnixStream::connect(socket_path).map_err(|err| {
+        let mut stream = UnixStream::connect(socket_path).map_err(|err| {
             PgStoreError::TransportIo(format!(
                 "connect unix socket `{}` failed: {err}",
                 socket_path.display()
             ))
         })?;
-        stream
-            .set_read_timeout(Some(PG_DEFAULT_IO_TIMEOUT))
+        PgTimeoutStream::set_read_timeout(&mut stream, Some(PG_DEFAULT_IO_TIMEOUT))
             .map_err(|err| PgStoreError::TransportIo(format!("set_read_timeout failed: {err}")))?;
-        stream
-            .set_write_timeout(Some(PG_DEFAULT_IO_TIMEOUT))
+        PgTimeoutStream::set_write_timeout(&mut stream, Some(PG_DEFAULT_IO_TIMEOUT))
             .map_err(|err| PgStoreError::TransportIo(format!("set_write_timeout failed: {err}")))?;
 
         let mode = match auth {
@@ -4432,7 +4437,12 @@ mod tests {
             assert!(
                 PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::ZERO)).is_err()
             );
+            assert!(
+                PgTimeoutStream::set_write_timeout(&mut client_pair, Some(Duration::ZERO)).is_err()
+            );
             PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::from_secs(1)))
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            PgTimeoutStream::set_write_timeout(&mut client_pair, Some(Duration::from_secs(1)))
                 .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
             server_pair
                 .write_all(b"Z")
@@ -4441,7 +4451,12 @@ mod tests {
             assert!(
                 PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::ZERO)).is_err()
             );
+            assert!(
+                PgTimeoutStream::set_write_timeout(&mut client_pair, Some(Duration::ZERO)).is_err()
+            );
             PgTimeoutStream::set_read_timeout(&mut client_pair, Some(Duration::from_secs(1)))
+                .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
+            PgTimeoutStream::set_write_timeout(&mut client_pair, Some(Duration::from_secs(1)))
                 .map_err(|e| PgStoreError::TransportIo(e.to_string()))?;
             let mut drained = [0u8; 1];
             client_pair
@@ -5070,57 +5085,72 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_read_timeout_normalization_enforces_all_guards()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn unix_timeout_normalization_enforces_all_guards() -> Result<(), Box<dyn std::error::Error>> {
         let non_zero = Some(Duration::from_millis(25));
         let zero = Some(Duration::ZERO);
         let einval = || std::io::Error::new(ErrorKind::InvalidInput, "einval");
         let other = || std::io::Error::new(ErrorKind::PermissionDenied, "eperm");
 
         // Ok passes through regardless of peer state or timeout value.
-        assert!(normalize_unix_read_timeout_result(Ok(()), non_zero, false).is_ok());
-        assert!(normalize_unix_read_timeout_result(Ok(()), zero, true).is_ok());
+        assert!(normalize_unix_timeout_result(Ok(()), non_zero, false).is_ok());
+        assert!(normalize_unix_timeout_result(Ok(()), zero, true).is_ok());
 
         // Non-zero or None timeout + InvalidInput + disconnected peer normalizes to Ok(()).
-        assert!(normalize_unix_read_timeout_result(Err(einval()), non_zero, true).is_ok());
-        assert!(normalize_unix_read_timeout_result(Err(einval()), None, true).is_ok());
+        assert!(normalize_unix_timeout_result(Err(einval()), non_zero, true).is_ok());
+        assert!(normalize_unix_timeout_result(Err(einval()), None, true).is_ok());
 
         // Zero timeout is always rejected, even when the peer has disconnected.
         assert_eq!(
-            normalize_unix_read_timeout_result(Err(einval()), zero, true)
+            normalize_unix_timeout_result(Err(einval()), zero, true)
                 .err()
                 .map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
         );
         // Connected peer + InvalidInput stays an error.
         assert_eq!(
-            normalize_unix_read_timeout_result(Err(einval()), non_zero, false)
+            normalize_unix_timeout_result(Err(einval()), non_zero, false)
                 .err()
                 .map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
         );
         // Unrelated error kinds stay errors even when peer is disconnected.
         assert_eq!(
-            normalize_unix_read_timeout_result(Err(other()), non_zero, true)
+            normalize_unix_timeout_result(Err(other()), non_zero, true)
                 .err()
                 .map(|e| e.kind()),
             Some(ErrorKind::PermissionDenied)
         );
 
-        // Live UnixStream trait path rejects zero timeouts and accepts non-zero / None timeouts.
+        // Live UnixStream trait path rejects zero timeouts and accepts non-zero / None timeouts
+        // for both read and write deadlines, including after peer disconnect on BSD/Darwin.
         let (mut client, server) = UnixStream::pair()?;
         assert!(PgTimeoutStream::set_read_timeout(&mut client, non_zero).is_ok());
         assert!(PgTimeoutStream::set_read_timeout(&mut client, None).is_ok());
+        assert!(PgTimeoutStream::set_write_timeout(&mut client, non_zero).is_ok());
+        assert!(PgTimeoutStream::set_write_timeout(&mut client, None).is_ok());
         assert_eq!(
             PgTimeoutStream::set_read_timeout(&mut client, zero)
                 .err()
                 .map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
         );
+        assert_eq!(
+            PgTimeoutStream::set_write_timeout(&mut client, zero)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
         drop(server);
         assert!(PgTimeoutStream::set_read_timeout(&mut client, non_zero).is_ok());
+        assert!(PgTimeoutStream::set_write_timeout(&mut client, non_zero).is_ok());
         assert_eq!(
             PgTimeoutStream::set_read_timeout(&mut client, zero)
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            PgTimeoutStream::set_write_timeout(&mut client, zero)
                 .err()
                 .map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
