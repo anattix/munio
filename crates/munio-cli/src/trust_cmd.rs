@@ -1113,8 +1113,15 @@ mod tests {
         let code = handle_trust(&owned, &mut io, &mut ctx);
         assert_eq!(code, MunioExitCode::GeneralError);
 
-        // Non-NotFound inspect error (parent is a regular file -> ENOTDIR) covers
-        // verify_existing_directory_no_symlink and validate_approver_binary GeneralError arms.
+        // On Unix, traversing beneath a regular file returns ENOTDIR (non-NotFound ->
+        // GeneralError), covering verify_existing_directory_no_symlink and
+        // validate_approver_binary GeneralError arms. On Windows, Win32 ERROR_PATH_NOT_FOUND
+        // maps to ErrorKind::NotFound -> NotFound.
+        let expected_under_file_code = if cfg!(windows) {
+            MunioExitCode::NotFound
+        } else {
+            MunioExitCode::GeneralError
+        };
         let reg_file = dir.join("not-a-dir");
         fs::write(&reg_file, b"x")?;
         let child_under_file = reg_file.join("child");
@@ -1133,9 +1140,9 @@ mod tests {
             ],
             &mut ctx,
         );
-        assert_eq!(code, MunioExitCode::GeneralError);
+        assert_eq!(code, expected_under_file_code);
         let (code, _, _) = run_trust_args(&["anchor", "--approver-bin", &child_s], &mut ctx);
-        assert_eq!(code, MunioExitCode::GeneralError);
+        assert_eq!(code, expected_under_file_code);
 
         // Corrupted floor store directory (wal path is a directory) -> LocalFloorStore::open fails.
         let bad_floor_dir = dir.join("corrupt-floor");
